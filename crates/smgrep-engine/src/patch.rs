@@ -13,9 +13,9 @@
 
 use crate::ignore_rules::{is_secret_filename, ALWAYS_IGNORED_DIRS};
 use crate::language::Language;
-use crate::outline::{extract_outline_from_str, load_ts_language};
+use crate::outline::{extract_outline_from_str, load_ts_language, resolve_symbol_outline};
 use crate::suggest::{
-    levenshtein, resolve_workspace_path_with_suggestions, suggest_symbol_not_found,
+    levenshtein, resolve_workspace_path_with_suggestions,
 };
 use anyhow::{bail, Context, Result};
 use smgrep_core::{normalize_rel_path, LspEditResult, PatchOptions, PatchResult};
@@ -99,14 +99,14 @@ pub fn compute_compact_diff(before: &str, after: &str) -> (usize, String) {
     (changed, out.join("\n"))
 }
 
-struct LoadedFile {
-    raw_sha256: [u8; 32],
-    has_bom: bool,
-    uses_crlf: bool,
-    text_lf: String,
+pub(crate) struct LoadedFile {
+    pub(crate) raw_sha256: [u8; 32],
+    pub(crate) has_bom: bool,
+    pub(crate) uses_crlf: bool,
+    pub(crate) text_lf: String,
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     let digest = h.finalize();
@@ -115,7 +115,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn load_file_preserving_format(path: &Path, rel: &str) -> Result<LoadedFile> {
+pub(crate) fn load_file_preserving_format(path: &Path, rel: &str) -> Result<LoadedFile> {
     let raw = std::fs::read(path)
         .with_context(|| format!("Failed to read file '{rel}' for editing"))?;
     let raw_sha256 = sha256_bytes(&raw);
@@ -143,7 +143,7 @@ fn load_file_preserving_format(path: &Path, rel: &str) -> Result<LoadedFile> {
     })
 }
 
-fn encode_preserving_format(text_lf: &str, has_bom: bool, uses_crlf: bool) -> Vec<u8> {
+pub(crate) fn encode_preserving_format(text_lf: &str, has_bom: bool, uses_crlf: bool) -> Vec<u8> {
     let final_text = if uses_crlf {
         text_lf.replace('\n', "\r\n")
     } else {
@@ -186,7 +186,7 @@ fn count_error_nodes(node: Node) -> usize {
 
 /// Performs hardened atomic write via `NamedTempFile::new_in`, `fsync`, Unix permission
 /// preservation, and anti-TOCTOU SHA-256 verification immediately before `persist`.
-fn commit_atomic_edit<F>(
+pub(crate) fn commit_atomic_edit<F>(
     canon_target: &Path,
     rel: &str,
     initial_sha256: &[u8; 32],
@@ -368,62 +368,7 @@ pub fn edit_symbol_native(
         format!("Tree-sitter symbolic editing unsupported for '{rel}'. Use smg.patch().")
     })?;
 
-    // Support exact symbol name or suffix after `/` (e.g. `Struct/method` -> `method`)
-    let leaf_name = trimmed_sym.rsplit('/').next().unwrap_or(trimmed_sym);
-    let matching: Vec<_> = syms
-        .iter()
-        .filter(|s| s.name == trimmed_sym || s.name == leaf_name)
-        .collect();
-
-    if matching.is_empty() {
-        bail!("{}", suggest_symbol_not_found(&canon_root, &rel, trimmed_sym));
-    }
-
-    let chosen = if matching.len() == 1 {
-        let sym = matching[0];
-        if let Some(req_line) = start_line {
-            if req_line < sym.start_line || req_line > sym.end_line {
-                bail!(
-                    "Symbol '{trimmed_sym}' in {rel} is at lines {}-{}, not line {req_line}.",
-                    sym.start_line,
-                    sym.end_line
-                );
-            }
-        }
-        sym
-    } else {
-        // Disambiguate via `startLine`
-        if let Some(req_line) = start_line {
-            let exact: Vec<_> = matching
-                .iter()
-                .copied()
-                .filter(|s| s.start_line == req_line)
-                .collect();
-            if exact.len() == 1 {
-                exact[0]
-            } else {
-                let containing: Vec<_> = matching
-                    .iter()
-                    .copied()
-                    .filter(|s| req_line >= s.start_line && req_line <= s.end_line)
-                    .collect();
-                if containing.len() == 1 {
-                    containing[0]
-                } else {
-                    let list = format_ambiguous_symbols(&matching);
-                    bail!(
-                        "Symbol '{trimmed_sym}' is ambiguous in {rel} (startLine {req_line} did not uniquely match): {list}. Pass {{ startLine: <line> }}."
-                    );
-                }
-            }
-        } else {
-            let list = format_ambiguous_symbols(&matching);
-            bail!(
-                "Symbol '{trimmed_sym}' matched {} times in {rel}: {list}. Pass {{ startLine: <line> }} to disambiguate.",
-                matching.len()
-            );
-        }
-    };
+    let chosen = resolve_symbol_outline(&canon_root, &rel, &syms, trimmed_sym, start_line)?;
 
     // Replace line range [start_line..=end_line] (1-indexed, inclusive)
     let had_trailing_nl = loaded.text_lf.ends_with('\n');
@@ -471,21 +416,6 @@ pub fn edit_symbol_native(
         diff,
         syntax_errors_delta,
     })
-}
-
-fn format_ambiguous_symbols(matching: &[&smgrep_core::SymbolOutline]) -> String {
-    matching
-        .iter()
-        .map(|s| {
-            let sig = s
-                .signature
-                .as_deref()
-                .map(|sg| format!(" `{sg}`"))
-                .unwrap_or_default();
-            format!("line {}-{}{sig}", s.start_line, s.end_line)
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn find_closest_line(content: &str, old_text: &str) -> Option<(usize, String)> {

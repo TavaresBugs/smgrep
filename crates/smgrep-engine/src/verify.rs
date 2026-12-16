@@ -1,0 +1,242 @@
+//! Filtered verification runner (`smgrep verify` / `smg.verify`).
+//!
+//! Reads `[verify].commands` from `.smgrep.toml` (or auto-detects stack defaults)
+//! and filters stdout/stderr down to summary lines, compiler errors, and failed tests.
+
+use crate::repo_config::{detect_stacks, RepoConfig};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::process::Command;
+
+const MAX_OUTPUT_LINES_PER_STEP: usize = 35;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyOptions {
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyStep {
+    pub command: String,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyResult {
+    pub ok: bool,
+    pub steps: Vec<VerifyStep>,
+    pub text: String,
+}
+
+/// Runs configured or auto-detected verification commands and returns compact filtered output.
+pub fn run_verify(workspace_root: &Path, opts: &VerifyOptions) -> Result<VerifyResult> {
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    let cfg = RepoConfig::load(&canon_root);
+
+    let commands: Vec<String> = if let Some(ref single) = opts.command {
+        let trimmed = single.trim();
+        if trimmed.is_empty() {
+            bail!("smg.verify: command cannot be empty.");
+        }
+        vec![trimmed.to_string()]
+    } else if !cfg.verify_commands.is_empty() {
+        cfg.verify_commands
+    } else {
+        auto_detect_verify_commands(&canon_root)
+    };
+
+    if commands.is_empty() {
+        bail!("No verify commands configured in .smgrep.toml or auto-detected for this workspace.");
+    }
+
+    let mut steps = Vec::with_capacity(commands.len());
+    let mut all_ok = true;
+    let mut rendered = Vec::new();
+
+    for cmd_str in commands {
+        let output = run_shell_command(&canon_root, &cmd_str)?;
+        let code = output.status.code().unwrap_or(-1);
+        let ok = output.status.success();
+        all_ok = all_ok && ok;
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines = filter_verify_lines(&combined, ok);
+        let badge = if ok { "OK" } else { "FAIL" };
+        rendered.push(format!("[{badge}] {cmd_str}"));
+        for l in &lines {
+            rendered.push(format!("  {l}"));
+        }
+        steps.push(VerifyStep {
+            command: cmd_str,
+            ok,
+            exit_code: code,
+            lines,
+        });
+    }
+
+    rendered.push(format!("VERIFY {}", if all_ok { "PASS" } else { "FAIL" }));
+
+    Ok(VerifyResult {
+        ok: all_ok,
+        steps,
+        text: rendered.join("\n"),
+    })
+}
+
+fn auto_detect_verify_commands(root: &Path) -> Vec<String> {
+    let stacks = detect_stacks(root);
+    let mut cmds = Vec::new();
+    if stacks.iter().any(|s| s == "rust") {
+        cmds.push("cargo test --workspace --no-fail-fast".into());
+    }
+    if stacks.iter().any(|s| s == "node" || s == "typescript") {
+        if root.join("scripts/verify-compact.mjs").is_file() {
+            cmds.push("node scripts/verify-compact.mjs --changed".into());
+        } else {
+            if root.join("node_modules/.bin/tsc").is_file() {
+                cmds.push("./node_modules/.bin/tsc --noEmit --pretty false".into());
+            }
+            if root.join("node_modules/.bin/vitest").is_file() {
+                cmds.push("./node_modules/.bin/vitest run --reporter=dot".into());
+            }
+        }
+    }
+    if stacks.iter().any(|s| s == "python") {
+        cmds.push("pytest -q".into());
+    }
+    if stacks.iter().any(|s| s == "go") {
+        cmds.push("go test ./...".into());
+    }
+    cmds
+}
+
+fn run_shell_command(cwd: &Path, cmd_str: &str) -> Result<std::process::Output> {
+    #[cfg(windows)]
+    let out = Command::new("cmd")
+        .args(["/C", cmd_str])
+        .current_dir(cwd)
+        .output()
+        .with_context(|| format!("Failed to execute verify command: {cmd_str}"))?;
+    #[cfg(not(windows))]
+    let out = Command::new("sh")
+        .args(["-lc", cmd_str])
+        .current_dir(cwd)
+        .output()
+        .with_context(|| format!("Failed to execute verify command: {cmd_str}"))?;
+    Ok(out)
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for inner in chars.by_ref() {
+                    if inner.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
+    let cleaned: Vec<String> = raw
+        .lines()
+        .map(strip_ansi)
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+
+    if ok {
+        let summary: Vec<String> = cleaned
+            .iter()
+            .filter(|l| {
+                let lo = l.to_ascii_lowercase();
+                lo.contains("test result:")
+                    || lo.contains("passed")
+                    || lo.contains("verify pass")
+                    || lo.contains("[typecheck] ok")
+                    || lo.contains("[check-arch] ok")
+                    || lo.contains("[tests] ok")
+            })
+            .take(6)
+            .cloned()
+            .collect();
+        if !summary.is_empty() {
+            return summary;
+        }
+        return cleaned.into_iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+    }
+
+    let important: Vec<String> = cleaned
+        .iter()
+        .filter(|l| {
+            let lo = l.to_ascii_lowercase();
+            !lo.starts_with("compiling ")
+                && !lo.starts_with("downloading ")
+                && !lo.starts_with("running unittests")
+                && !lo.ends_with("... ok")
+                && !l.contains("node_modules/")
+        })
+        .cloned()
+        .collect();
+
+    let src = if important.is_empty() { cleaned } else { important };
+    if src.len() <= MAX_OUTPUT_LINES_PER_STEP {
+        return src;
+    }
+    let mut out: Vec<String> = src.into_iter().take(MAX_OUTPUT_LINES_PER_STEP).collect();
+    out.push("... (truncated)".into());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn verify_runs_configured_commands_and_filters_failures() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(".smgrep.toml"),
+            "[verify]\ncommands = [\n  \"echo test result: ok. 2 passed\"\n]\n",
+        )
+        .unwrap();
+        let res = run_verify(root, &VerifyOptions::default()).unwrap();
+        assert!(res.ok);
+        assert!(res.text.contains("VERIFY PASS"));
+
+        let fail = run_verify(
+            root,
+            &VerifyOptions {
+                command: Some("echo 'error TS2322: bad type' && exit 1".into()),
+            },
+        )
+        .unwrap();
+        assert!(!fail.ok);
+        assert!(fail.text.contains("error TS2322"));
+        assert!(fail.text.contains("VERIFY FAIL"));
+    }
+}

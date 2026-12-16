@@ -239,14 +239,46 @@ pub struct WorkspaceRequest<T> {
     pub payload: T,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegexContextLine {
+    pub line: usize,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegexOptions {
     pub path: Option<String>,
     pub glob: Option<String>,
     #[serde(default)]
     pub case_insensitive: bool,
+    #[serde(default)]
+    pub word_regexp: bool,
+    #[serde(default)]
+    pub fixed_strings: bool,
+    #[serde(default)]
+    pub files_with_matches: bool,
+    #[serde(default)]
+    pub before_context: usize,
+    #[serde(default)]
+    pub after_context: usize,
     #[serde(default = "default_regex_limit")]
     pub limit: usize,
+}
+
+impl Default for RegexOptions {
+    fn default() -> Self {
+        Self {
+            path: None,
+            glob: None,
+            case_insensitive: false,
+            word_regexp: false,
+            fixed_strings: false,
+            files_with_matches: false,
+            before_context: 0,
+            after_context: 0,
+            limit: default_regex_limit(),
+        }
+    }
 }
 
 fn default_regex_limit() -> usize {
@@ -259,6 +291,17 @@ pub struct RegexMatch {
     pub line: usize,
     pub column: usize,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<RegexContextLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<RegexContextLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanReport {
+    pub ok: bool,
+    pub removed: bool,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,9 +370,20 @@ impl From<Vec<String>> for PathFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Hybrid,
+    Sem,
+    Lex,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub path: Option<PathFilter>,
+    #[serde(default)]
+    pub mode: SearchMode,
     #[serde(default)]
     pub rerank: bool,
     #[serde(default = "default_rerank_top")]
@@ -356,6 +410,7 @@ impl Default for SearchOptions {
     fn default() -> Self {
         Self {
             path: None,
+            mode: SearchMode::Hybrid,
             rerank: false,
             rerank_top: default_rerank_top(),
             content: false,
@@ -408,6 +463,20 @@ pub struct SymbolOutline {
     pub end_line: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+}
+
+/// Result of surgical symbol read (`smg.readSymbol`), capped at `max_lines` (default 150).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSymbolResult {
+    pub path: String,
+    pub symbol: String,
+    pub kind: String,
+    pub start: usize,
+    pub end: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

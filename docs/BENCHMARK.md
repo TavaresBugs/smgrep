@@ -1,0 +1,106 @@
+# Benchmark Report: SMGrep vs. ripgrep, ck, and mgrep on `openai/whisper`
+
+Reproducible side-by-side speed and retrieval quality benchmark evaluated on **104 grounded queries** over [`openai/whisper`](https://github.com/openai/whisper) (pinned commit `86098128c0b4f24f0e2aa2994de830614b474227`).
+
+> **100% Local vs. Cloud Separation:** `rg`, `smgrep`, and `ck` execute completely offline on local hardware after one-time model caching. `mgrep` uploads repository files to Mixedbread's hosted cloud store (`mgrep search -s`) and executes queries over network API calls requiring authentication and account credits.
+
+---
+
+## Visual Summary
+
+### Same Cross-Language Query (`q22` PT -> English Python)
+
+![Console comparison across ripgrep, ck, mgrep, and SMGrep](../assets/benchmark-console.svg)
+
+### Speed vs. Semantic Recall@5 (104 Queries)
+
+![Speed and Recall@5 chart across all tools](../assets/benchmark-chart.svg)
+
+---
+
+## Corpus, Query Suite, and Hardware
+
+- **Corpus:** `openai/whisper` at `86098128c0b4f24f0e2aa2994de830614b474227` (32 Python/Notebook/Asset/Test/Doc files)
+- **Hardware:** `x86_64` Linux (16 logical CPUs), `NVIDIA GeForce RTX 3070 Laptop GPU` (8192 MiB VRAM; idle desktop baseline `3016 MiB`)
+- **Query Suite ([`benchmarks/queries.json`](../benchmarks/queries.json), 104 queries):**
+  - `A_short` (26 queries: 13 EN + 13 PT): short 3–6 word conceptual lookups
+  - `B_specific` (30 queries: 15 EN + 15 PT): concrete implementation logic without leaking symbol names
+  - `C_flow` (24 queries: 12 EN + 12 PT): multi-module execution flows across 2–3 files
+  - `D_exact` (24 queries: EN): exact identifiers, decorators, and literals (`N_FRAMES`, `SDPA_AVAILABLE`, `def exact_div`, `@triton.jit`, etc.)
+- **Methodology:**
+  - Each tool indexed/synced its own clean isolated copy of Whisper at the pinned commit so sidecars/indexes (`.smgrep/`, `.ckignore`) never interfered.
+  - All timed query runs include 2 warmup queries beforehand (`smgrep` queries hit its warm local daemon; `ck` CLI runs in-process loading its ONNX embedder per command; `mgrep` calls the Mixedbread Cloud endpoint).
+  - `Recall@5` counts a hit when at least one `expected_files` path appears in the Top-5 unique returned file paths.
+
+---
+
+## Full Results Table (104 Queries)
+
+### 100% Local Tools
+
+| Tool & Mode | Index Time | Query p50 | Query p95 | All 104 R@5 | Semantic (80) | EN (40) | PT (40) | Exact D (24) | MRR@5 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`rg -F`** (`ripgrep 16.0.0`, exact literal) | `0.0s` | **`6.47 ms`** | `7.01 ms` | `23.08%` | `0.00%` | `0.0%` | `0.0%` | **`100.0%`** | `0.2308` |
+| **`smgrep -r -F`** (parallel `grep-searcher`) | `0.0s` | `7.28 ms` | `8.44 ms` | `23.08%` | `0.00%` | `0.0%` | `0.0%` | **`100.0%`** | `0.2212` |
+| **`smgrep --lex`** (Tantivy BM25 only) | `(shared)` | `10.16 ms` | `12.26 ms` | `89.42%` | `86.25%` | `100.0%` | `72.5%` | **`100.0%`** | `0.8510` |
+| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`10.01s`** | **`19.41 ms`** | `24.70 ms` | `90.38%` | `90.00%` | **`100.0%`** | `80.0%` | `91.67%` | `0.7135` |
+| **`smgrep` 1-shot GPU** (`Qwen3-0.6B Q8_0`, Apache-2.0) | `54.66s` | **`24.34 ms`** | `31.94 ms` | **`98.08%`** | `97.50%` | **`100.0%`** | `95.0%` | **`100.0%`** | `0.9096` |
+| **`smgrep --rerank --snippet 5`** (GPU FP16, **CC-BY-NC-4.0**) | `54.66s` | `189.13 ms` | `263.33 ms` | **`98.08%`** | **`98.75%`** | **`100.0%`** | **`97.5%`** | `95.83%` | `0.9159` |
+| **`ck --hybrid`** (`ck 0.8.1`, `bge-small` CPU) | `722.77s` | `565.03 ms` | `881.82 ms` | `77.88%` | `71.25%` | `97.5%` | `45.0%` | **`100.0%`** | `0.7059` |
+
+### Cloud / Server-Side Tool
+
+| Tool & Mode | Sync / Upload Time | Query p50 | Query p95 | All 104 R@5 | Semantic (80) | EN (40) | PT (40) | Exact D (24) | MRR@5 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`mgrep` 1-shot** (`0.1.13`, Mixedbread Cloud) | `73.0s` | `1,238.37 ms` | `1,452.47 ms` | **`99.04%`** | **`98.75%`** | `97.5%` | **`100.0%`** | **`100.0%`** | **`0.9856`** |
+
+> **Note on `mgrep --agentic`:** Executed 7 queries (`7/7` hits, `p50 = 3,412.94 ms`) before failing on query 8 (`q08`) with `403 Your credits are depleted. Request more credits or upgrade your plan.`, so it is excluded from the 104-query accuracy table above. Local `smgrep` modes ran all 104 queries with zero external dependencies or credit limits.
+
+---
+
+## Category Breakdown (`R@5` %)
+
+| Tool | `A_short` (26) | `B_specific` (30) | `C_flow` (24) | `D_exact` (24) | `--snippet 5` Critical-Line Hit |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `rg -F` | `0.00%` | `0.00%` | `0.00%` | **`100.0%`** | — |
+| `smgrep -r` | `0.00%` | `0.00%` | `0.00%` | **`100.0%`** | — |
+| `smgrep --lex` | `76.92%` | `90.00%` | `91.67%` | **`100.0%`** | — |
+| `smgrep` CPU (`mxbai-xsmall`) | `84.62%` | `90.00%` | `95.83%` | `91.67%` | — |
+| `smgrep` GPU (`qwen3-emb-0.6b-gguf`) | **`96.15%`** | `96.67%` | **`100.0%`** | **`100.0%`** | — |
+| `smgrep --rerank --snippet 5` | **`96.15%`** | **`100.0%`** | **`100.0%`** | `95.83%` | `60.78%` |
+| `ck --hybrid` | `73.08%` | `70.00%` | `70.83%` | **`100.0%`** | — |
+| `mgrep` (Cloud 1-shot) | **`96.15%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | — |
+
+---
+
+## Key Takeaways
+
+1. **Multilingual parity with Cloud at 6.5x–51x lower latency:** `smgrep --rerank` tied `mgrep` 1-shot on Semantic Recall@5 (**`98.75%`** = 79/80 queries) while running **6.5x faster** locally (`189.1 ms` vs. `1,238.4 ms`). Even without `--rerank`, **Apache-2.0 `smgrep` 1-shot GPU** achieved **`97.50%` Semantic / `98.08%` Total** in **`24.34 ms` p50** (**51x faster than `mgrep` cloud**).
+2. **Portable CPU-only performance:** `smgrep` CPU (`mxbai-xsmall`, Apache-2.0) indexed Whisper in **`10.01s`** (`72x` faster than `ck`'s `722.77s`), served queries in **`19.41 ms` p50**, and reached **`100.0%` English Recall@5** (`90.0%` semantic overall vs. `ck`'s `71.25%`).
+3. **Why `ck --index` took `722.77s`:** `notebooks/Multilingual_ASR.ipynb` (5.8 MB, mostly embedded base64 PNG plots) produced 6,451 chunks in `ck`, plus 1,571 chunks per `.tiktoken` BPE table (`10,037` chunks total on CPU). `smgrep` automatically skips files `> 2 MB`, keeping its index compact (`2,135` chunks) and avoiding base64 PNG noise in Top-5 hits.
+4. **VRAM footprint (`nvidia-smi` delta over `3016 MiB` desktop idle):**
+   - `smgrep` 1-shot GPU (`llama-server` Qwen3-0.6B Q8_0): `4048 MiB` total (**`+1032 MiB`**)
+   - `smgrep --rerank` (`llama-server` + Jina v2 FP16 ONNX, `RERANK_BATCH_SIZE=8`): `6317 MiB` total (**`+3301 MiB`**)
+5. **Opt-in License Reminder:** `smgrep` code, `mxbai-xsmall`, and `Qwen3-Embedding-0.6B` are **Apache-2.0**. `--rerank` uses `jinaai/jina-reranker-v2-base-multilingual` (**CC-BY-NC-4.0**, non-commercial).
+
+---
+
+## Reproducing Locally
+
+```bash
+# Clone pinned corpus
+git clone --depth 1 https://github.com/openai/whisper.git /tmp/bench_whisper
+git -C /tmp/bench_whisper checkout 86098128c0b4f24f0e2aa2994de830614b474227
+
+# Run all 100% local tools (omit --tools to run defaults)
+python3 benchmarks/run.py \
+  --corpus /tmp/bench_whisper \
+  --tools rg,smgrep-regex,ck-hybrid,smgrep-cpu,smgrep-gpu,smgrep-lex,smgrep-rerank
+
+# Optional: include Mixedbread Cloud (requires prior `mgrep login` + credits)
+cd /tmp/bench_whisper && mgrep search -s -m 1 "audio" && cd -
+python3 benchmarks/run.py --corpus /tmp/bench_whisper --tools mgrep-1shot --mgrep-index-sec 73.0
+
+# Regenerate SVGs directly from benchmarks/results.json
+python3 benchmarks/render_svgs.py --sample-id q22
+```

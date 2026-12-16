@@ -1,0 +1,41 @@
+# SMGrep Capabilities & Contract Matrix
+
+Single source of truth crossing **runtime MCP `tools/list` + CLI** with `crates/` implementation.
+Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
+
+## 1. Exposed MCP Surface (`execute` -> `smg.*`)
+
+| Method | Category | Engine / Owner | Notes & Hard Caps |
+| :--- | :--- | :--- | :--- |
+| `smg.search` | Exposta | SMGrep (`search.rs`, `reranker.rs`) | Hybrid BM25 + vectors + RRF; default `limit=8`, `snippetLines=5`, optional ONNX rerank |
+| `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
+| `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing honoring `.gitignore`, `.smgrepignore`, and built-in noise guard |
+| `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |
+| `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read with traversal guard |
+| `smg.readSymbol` | Exposta | SMGrep (`read.rs`, `outline.rs`) | Native Tree-sitter symbol body read, hard cap `150` lines |
+| `smg.status` | Exposta | SMGrep (`store.rs`) | Index readiness, model, dims, chunk & byte counts |
+| `smg.refs` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`) with cold-start retry |
+| `smg.def` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline |
+| `smg.hover` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/hover`) type/doc summary |
+| `smg.diag` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`) |
+| `smg.rename` | Exposta | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` |
+| `smg.edit` | Exposta | SMGrep (`patch.rs`) | Native Rust Tree-sitter symbol replacement + `syntax_errors_delta` |
+| `smg.patch` | Exposta | SMGrep (`patch.rs`) | Native Rust atomic surgical replacement + BOM/EOL/anti-TOCTOU + `syntax_errors_delta` |
+| `smg.diff` | Exposta | SMGrep (`git.rs`) | Skim-first Git status summary + secret-redacted patch |
+| `smg.recent` | Exposta | SMGrep (`git.rs`) | Recent Git commits |
+| `smg.repoMap` | Exposta | SMGrep (`repo_map.rs`) | Multi-language AST + import centrality map capped to `maxTokens` (default `1500`) |
+| `smg.verify` | Exposta | SMGrep (`verify.rs`) | Filtered runner executing `.smgrep.toml` `[verify].commands` or auto-detected stack checks |
+
+## 2. CLI-Only Surface (`smgrep <subcommand>`)
+
+- `init` (generates `.smgrepignore` + `.smgrep.toml`), `index`, `clean`, `doctor [--json]`, `daemon`, `mcp`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
+
+## 3. Internal Engine Modules (Not Exposed as Tools)
+
+- `ignore_rules.rs`: built-in noise guard skipping `.next/`, `node_modules/`, `target/`, `.venv/`, media/fonts/binaries, and minified bundles.
+- `chunker.rs`, `embedder.rs`, `reranker.rs`, `suggest.rs`, `watch.rs`, `repo_config.rs`.
+
+## 4. External Fallback Boundary (`serena`)
+
+- `serena` is **not** required for TS/JS, Rust, or Python (`smgrep` talks LSP JSON-RPC directly to `typescript-language-server`, `rust-analyzer`, and `pyright`).
+- Keep `serena` only as an explicit out-of-scope fallback (unsupported languages via `SMGREP_LSP_COMMAND=serena`, `.serena/memories`, `insert_before_symbol` / `insert_after_symbol`, `safe_delete_symbol`, `replace_in_files`).

@@ -140,6 +140,7 @@ async fn multi_workspace_single_model_and_isolation() {
                 glob: None,
                 case_insensitive: false,
                 limit: 10,
+                ..RegexOptions::default()
             },
         )
         .await

@@ -13,6 +13,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#comparison">Comparison</a> ·
+  <a href="#benchmarks-openaiwhisper--104-queries">Benchmarks</a> ·
   <a href="#cli--mcp-reference">CLI &amp; MCP</a> ·
   <a href="#models--licenses">Models &amp; Licenses</a> ·
   <a href="#architecture--security">Architecture &amp; Security</a>
@@ -130,11 +131,36 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Data & Auth** | 100% local; zero login; downloads HF weights once into `~/.cache/smgrep/` | Syncs files to Mixedbread store; requires login or `MXBAI_API_KEY` | 100% local; selectable models (`bge-small`, `mxbai-xsmall`, `nomic`, `jina-code`) |
 | **Installation** | `cargo build` (+ `llama-server` only for GPU preset) | `npm i -g @mixedbread/mgrep` | `cargo install ck-search` |
-| **Search Modes** | Hybrid vector + BM25 + RRF, built-in Rust regex (`-r`), opt-in `--rerank` | Semantic (server-side), `--no-rerank` | `--sem`, `--hybrid` (RRF), regex |
+| **Search Modes** | Hybrid vector + BM25 + RRF (`--hybrid`), `--sem`, `--lex`, built-in Rust regex (`-r` with `-w`/`-F`/`-l`/`-C`), opt-in `--rerank` | Semantic (server-side), `--no-rerank` | `--sem`, `--lex`, `--hybrid`, regex |
 | **Agent Integration** | Single MCP tool (`execute`) with 14 `smg.*` JS helpers in QuickJS sandbox | Plugins for Claude Code, OpenCode, Codex, Droid | MCP server `ck --serve` (6 tools) |
 | **Edit, LSP & Git** | Built-in `patch`, AST `edit`, secret-redacted `diff`/`recent`, on-demand `serena` LSP | Not included | Not included |
-| **Published Benchmarks** | *Not yet published in-repo* | 50 QA tasks, ~2x fewer tokens (self-reported, LLM judge) | `benchmarks/` (SWE-bench scripts) |
+| **Published Benchmarks** | [104 queries on `openai/whisper`](docs/BENCHMARK.md): **24.3 ms p50** (`97.5%` semantic GPU), **19.4 ms** (`90.0%` CPU) | 50 QA tasks (self-reported); `1,238 ms` p50 on Whisper (cloud) | `benchmarks/` (SWE-bench); `565 ms` p50 on Whisper |
 | **License** | Apache-2.0 (`jina-reranker-v2` opt-in under `CC-BY-NC-4.0`) | Apache-2.0 | MIT / Apache-2.0 |
+
+---
+
+## Benchmarks (`openai/whisper` · 104 Queries)
+
+Side-by-side speed and retrieval benchmark on [`openai/whisper`](https://github.com/openai/whisper) (`8609812`), covering **80 cross-language natural queries** (40 EN + 40 PT) and **24 exact identifier/literal queries** on an RTX 3070 Laptop GPU (`8 GiB` VRAM). **100% local** tools are explicitly separated from **cloud** API calls; full methodology and raw outputs live in [docs/BENCHMARK.md](docs/BENCHMARK.md) and [`benchmarks/`](benchmarks/).
+
+<div align="center">
+<img src="assets/benchmark-console.svg" alt="Verbatim console comparison across ripgrep, ck, mgrep, and SMGrep on openai/whisper" width="100%" />
+<br /><br />
+<img src="assets/benchmark-chart.svg" alt="Speed p50 latency and Recall@5 comparison chart across local and cloud search tools" width="100%" />
+</div>
+
+| Tool & Deployment | Index / Sync | Query p50 | Semantic R@5 (80) | EN (40) | PT (40) | Exact D (24) | MRR@5 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`rg -F`** (Local exact baseline) | `0.0s` | **`6.5 ms`** | `0.0%` | `0.0%` | `0.0%` | **`100.0%`** | `0.231` |
+| **`smgrep -r -F`** (Local parallel Rust regex) | `0.0s` | `7.3 ms` | `0.0%` | `0.0%` | `0.0%` | **`100.0%`** | `0.221` |
+| **`smgrep --lex`** (Local BM25 only) | `(shared)` | `10.2 ms` | `86.3%` | `100.0%` | `72.5%` | **`100.0%`** | `0.851` |
+| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`10.0s`** | **`19.4 ms`** | `90.0%` | **`100.0%`** | `80.0%` | `91.7%` | `0.714` |
+| **`smgrep` 1-shot GPU** (`Qwen3-0.6B`, Apache-2.0) | `54.7s` | **`24.3 ms`** | **`97.5%`** | **`100.0%`** | `95.0%` | **`100.0%`** | `0.910` |
+| **`smgrep --rerank --snippet 5`** (Local GPU, `CC-BY-NC`) | `54.7s` | `189.1 ms` | **`98.8%`** | **`100.0%`** | **`97.5%`** | `95.8%` | `0.916` |
+| **`ck --hybrid`** (Local CPU CLI, `bge-small`) | `722.8s` | `565.0 ms` | `71.3%` | `97.5%` | `45.0%` | **`100.0%`** | `0.706` |
+| **`mgrep` 1-shot** (Cloud API, Mixedbread) | `73.0s` sync | `1,238.4 ms` | **`98.8%`** | `97.5%` | **`100.0%`** | **`100.0%`** | **`0.986`** |
+
+> `mgrep --agentic` completed 7 queries (`p50 = 3,413 ms`) before hitting `403 Your credits are depleted` and is omitted from the 104-query table. Full metrics (`p95`, VRAM delta, category breakdown, and `--snippet 5` accuracy) are in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ---
 
@@ -148,6 +174,7 @@ sequenceDiagram
 | `smgrep -r "<pattern>"` | Direct built-in regex shortcut (`grep-searcher` honoring ignore files) |
 | `smgrep index [--model <id>] [--force] [--switch-model]` | Build or incrementally update `.smgrep/` vector + BM25 index |
 | `smgrep status` | Show active index metadata (`model`, `dimensions`, `indexed_files`, `indexed_chunks`, `index_size_bytes`) |
+| `smgrep clean` | Remove `.smgrep/` cleanly (stops active workspace watcher if daemon is running) |
 | `smgrep doctor` | Inspect OS/arch, compiled ONNX EP, `llama-server`, daemon, and cached models |
 | `smgrep files / regex / outline / read` | Skim-first inspection respecting `.gitignore`/`.smgrepignore` and `.env*` blocks |
 | `smgrep diff / recent` | Secret-redacted Git summary/hunks and commit log |
@@ -159,14 +186,15 @@ sequenceDiagram
 | Flag | Description |
 | :--- | :--- |
 | `-m, --limit <N>` | Maximum hits returned (`8` default semantic, `20` with `-r`) |
+| `--hybrid` / `--sem` / `--lex` | Retrieval mode: RRF hybrid (default), vector-only (`--sem`), or BM25-only (`--lex`) |
 | `-r, --regex` | Run deterministic Rust regex instead of semantic search |
-| `-i, --case-insensitive` / `--glob <pat>` | Case-insensitive matching and glob filtering (with `-r`) |
+| `-i`, `-w`, `-F`, `-l`, `-n`, `-C/-B/-A <N>`, `--glob <pat>` | `grep`/`rg`-compatible flags for `-r` (case-insensitive, whole-word, fixed-string, files-only, context lines, glob) |
 | `--rerank` | Opt-in cross-encoder rerank (`jina-reranker-v2-base-multilingual`, `CC-BY-NC-4.0`) |
 | `--rerank-top <N>` | RRF candidates sent to reranker (default: `40`) |
 | `--snippet <N>` | Centered `N`-line anchor window around the matching region |
 | `--strict` | Score cutoff (`>= 48%`), always preserving at least 1 hit |
 | `--path <prefix>` | Include (`src/`) or negate (`!docs/`) prefix (repeatable in semantic search; single prefix in `-r`) |
-| `--per-file <N>` / `--content` / `--json` | Override per-file cap, include full chunk body, or emit compact JSON |
+| `--per-file <N>` / `--content` / `--json` / `--jsonl` | Override per-file cap, include full chunk body, or emit JSON / streaming JSONL |
 | `--root <dir>` / `--no-daemon` / `--runtime-dir <dir>` | Global overrides for workspace root, in-process execution, and `daemon.json` dir |
 
 <details>

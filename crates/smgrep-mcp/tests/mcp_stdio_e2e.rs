@@ -178,9 +178,10 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1, "MCP deve expor exatamente 1 tool");
     assert_eq!(tools[0]["name"], "execute");
+    assert_eq!(tools[0]["description"], smgrep_mcp::EXECUTE_TOOL_DESCRIPTION);
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_schema_bytes <= 2600,
+        tools_schema_bytes <= 3000,
         "tools/list schema too large: {tools_schema_bytes} bytes"
     );
 
@@ -287,4 +288,36 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let _ = server_task.await;
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
+}
+
+#[test]
+fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
+    let caps = include_str!("../../../CAPABILITIES.md");
+    let desc = smgrep_mcp::EXECUTE_TOOL_DESCRIPTION;
+
+    // Parse every declared method inside `declare const smg:{ ... };`
+    let start = desc.find("declare const smg:{").expect("smg declaration missing");
+    let block = &desc[start..];
+    let mut declared = Vec::new();
+    for line in block.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("/**") || trimmed.starts_with("};") || trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = trimmed.split_once('(') {
+            let clean = name.trim();
+            if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                declared.push(clean.to_string());
+            }
+        }
+    }
+
+    assert!(!declared.is_empty(), "No smg.* methods parsed from EXECUTE_TOOL_DESCRIPTION");
+    for method in &declared {
+        let needle = format!("`smg.{method}`");
+        assert!(
+            caps.contains(&needle),
+            "Method {needle} exposed in MCP tools/list is missing from CAPABILITIES.md"
+        );
+    }
 }

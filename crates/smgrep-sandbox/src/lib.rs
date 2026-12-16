@@ -14,10 +14,12 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, PathFilter, RegexMatch, RegexOptions, SearchHit, SearchOptions, SymbolOutline,
+    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions, SymbolOutline,
     DEFAULT_MAX_OUTPUT_BYTES,
 };
 use std::path::{Path, PathBuf};
@@ -136,6 +138,14 @@ pub trait SandboxBackend: Send + Sync {
         start_line: usize,
         end_line: usize,
     ) -> Result<String>;
+    async fn read_symbol(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        start_line: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> Result<ReadSymbolResult>;
     async fn status(&self, root: &Path) -> Result<IndexStatus>;
     async fn lsp_refs(
         &self,
@@ -145,7 +155,7 @@ pub trait SandboxBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<RegexMatch>>;
     async fn lsp_def(&self, root: &Path, path: &str, symbol: &str) -> Result<Vec<SearchHit>>;
-    async fn lsp_edit(
+    async fn edit_symbol(
         &self,
         root: &Path,
         path: &str,
@@ -166,6 +176,14 @@ pub trait SandboxBackend: Send + Sync {
         symbol: &str,
         new_name: &str,
     ) -> Result<LspRenameResult>;
+    async fn lsp_hover(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+    ) -> Result<Option<String>>;
+    async fn repo_map(&self, root: &Path, opts: RepoMapOptions) -> Result<RepoMapResult>;
+    async fn verify(&self, root: &Path, opts: VerifyOptions) -> Result<VerifyResult>;
     async fn patch(
         &self,
         root: &Path,
@@ -279,6 +297,23 @@ struct JsEditOpts {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+struct JsRepoMapOpts {
+    scope: Option<String>,
+    max_tokens: Option<usize>,
+    max_sigs: Option<usize>,
+    root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JsReadSymbolOpts {
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+    root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct JsRefsOpts {
     limit: Option<usize>,
     root: Option<String>,
@@ -347,11 +382,17 @@ globalThis.smg = Object.freeze({
   files: (glob = null, opts = {}) => __smg_invoke("files", { glob, opts }),
   outline: (path, opts = {}) => __smg_invoke("outline", { path, opts }),
   read: (path, start, end, opts = {}) => __smg_invoke("read", { path, start, end, opts }),
+  readSymbol: (path, symbol, opts = {}) => __smg_invoke("read_symbol", { path, symbol, opts }),
+  read_symbol: (path, symbol, opts = {}) => __smg_invoke("read_symbol", { path, symbol, opts }),
   status: (opts = {}) => __smg_invoke("status", { opts }),
   refs: (path, symbol, opts = {}) => __smg_invoke("refs", { path, symbol, opts }),
   def: (path, symbol, opts = {}) => __smg_invoke("def", { path, symbol, opts }),
   edit: (path, symbol, newBody, opts = {}) => __smg_invoke("edit", { path, symbol, newBody, opts }),
   rename: (path, symbol, newName, opts = {}) => __smg_invoke("rename", { path, symbol, newName, opts }),
+  hover: (path, symbol, opts = {}) => __smg_invoke("hover", { path, symbol, opts }),
+  repoMap: (opts = {}) => __smg_invoke("repo_map", { opts }),
+  repo_map: (opts = {}) => __smg_invoke("repo_map", { opts }),
+  verify: (opts = {}) => __smg_invoke("verify", { opts }),
   diag: async (paths, opts = {}) => {
     const res = await __smg_invoke("diag", { paths, opts });
     if (Array.isArray(res)) {
@@ -477,7 +518,7 @@ async fn execute_in_quickjs(
                 async move {
                     let elapsed_ms = start_instant.elapsed().as_millis() as u64;
                     let required_window = match method.as_str() {
-                        "refs" | "def" | "diag" | "rename" => lsp_window_ms,
+                        "refs" | "def" | "diag" | "rename" | "hover" | "verify" => lsp_window_ms,
                         _ => 0,
                     };
                     if required_window > 0 {
@@ -728,6 +769,7 @@ async fn dispatch_smg_call(
                 glob: opts.glob,
                 case_insensitive: opts.case_insensitive.unwrap_or(false),
                 limit: opts.limit.unwrap_or(20),
+                ..RegexOptions::default()
             };
             let matches = backend.regex(&root, pattern, rx_opts).await?;
             let flat: Vec<FlatMatch> = matches
@@ -811,6 +853,28 @@ async fn dispatch_smg_call(
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let raw = backend.read(&root, path, start, end).await?;
             Ok(JsonValue::String(format_numbered_lines(&raw, start)))
+        }
+        "read_symbol" => {
+            let path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("smg.readSymbol(path, symbol, opts?): `path` deve ser string"))?;
+            let symbol = payload
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("smg.readSymbol(path, symbol, opts?): `symbol` deve ser string"))?;
+            let opts: JsReadSymbolOpts = payload
+                .get("opts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            let mut res = backend
+                .read_symbol(&root, path, symbol, opts.start_line, opts.max_lines)
+                .await?;
+            res.content = format_numbered_lines(&res.content, res.start);
+            Ok(serde_json::to_value(res)?)
         }
         "status" => {
             let opts: JsRootOpts = payload
@@ -925,7 +989,7 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let res = backend
-                .lsp_edit(&root, path, symbol, new_body, opts.start_line)
+                .edit_symbol(&root, path, symbol, new_body, opts.start_line)
                 .await?;
             Ok(serde_json::to_value(res)?)
         }
@@ -980,6 +1044,56 @@ async fn dispatch_smg_call(
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let res = backend.lsp_rename(&root, path, symbol, new_name).await?;
             Ok(serde_json::to_value(res)?)
+        }
+        "hover" => {
+            let path = payload
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("smg.hover(path, symbol, opts?): `path` deve ser string"))?;
+            let symbol = payload
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("smg.hover(path, symbol, opts?): `symbol` deve ser string"))?;
+            let opts: JsRootOpts = payload
+                .get("opts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            let res = backend.lsp_hover(&root, path, symbol).await?;
+            Ok(JsonValue::String(res.unwrap_or_else(|| "(no hover info)".into())))
+        }
+        "repo_map" => {
+            let opts: JsRepoMapOpts = payload
+                .get("opts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            let res = backend
+                .repo_map(
+                    &root,
+                    RepoMapOptions {
+                        scope: opts.scope,
+                        max_tokens: opts.max_tokens,
+                        max_sigs: opts.max_sigs,
+                    },
+                )
+                .await?;
+            Ok(JsonValue::String(res.text))
+        }
+        "verify" => {
+            let opts: JsRootOpts = payload
+                .get("opts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            let res = backend.verify(&root, VerifyOptions::default()).await?;
+            Ok(JsonValue::String(res.text))
         }
         "patch" => {
             let path = payload
@@ -1096,6 +1210,8 @@ mod tests {
                 line: 42,
                 column: 5,
                 text: format!("matched {pattern}"),
+                before: Vec::new(),
+                after: Vec::new(),
             }])
         }
 
@@ -1134,6 +1250,26 @@ mod tests {
             Ok("fn a() {}\nfn b() {}".into())
         }
 
+        async fn read_symbol(
+            &self,
+            _root: &Path,
+            path: &str,
+            symbol: &str,
+            _start_line: Option<usize>,
+            _max_lines: Option<usize>,
+        ) -> Result<ReadSymbolResult> {
+            Ok(ReadSymbolResult {
+                path: path.into(),
+                symbol: symbol.into(),
+                kind: "function".into(),
+                start: 10,
+                end: 11,
+                total_lines: 2,
+                truncated: false,
+                content: "fn a() {}\nfn b() {}".into(),
+            })
+        }
+
         async fn status(&self, _root: &Path) -> Result<IndexStatus> {
             Ok(IndexStatus {
                 ready: true,
@@ -1157,6 +1293,8 @@ mod tests {
                 line: 15,
                 column: 3,
                 text: format!("call {symbol}()"),
+                before: Vec::new(),
+                after: Vec::new(),
             }])
         }
 
@@ -1175,7 +1313,7 @@ mod tests {
             }])
         }
 
-        async fn lsp_edit(
+        async fn edit_symbol(
             &self,
             _root: &Path,
             path: &str,
@@ -1240,6 +1378,33 @@ mod tests {
                         count: 2,
                     },
                 ],
+            })
+        }
+
+        async fn lsp_hover(
+            &self,
+            _root: &Path,
+            _path: &str,
+            symbol: &str,
+        ) -> Result<Option<String>> {
+            Ok(Some(format!("fn {symbol}() -> bool")))
+        }
+
+        async fn repo_map(&self, _root: &Path, _opts: RepoMapOptions) -> Result<RepoMapResult> {
+            Ok(RepoMapResult {
+                total_files: 1,
+                shown_files: 1,
+                estimated_tokens: 12,
+                items: Vec::new(),
+                text: "# Repo Map (1 files)".into(),
+            })
+        }
+
+        async fn verify(&self, _root: &Path, _opts: VerifyOptions) -> Result<VerifyResult> {
+            Ok(VerifyResult {
+                ok: true,
+                steps: Vec::new(),
+                text: "VERIFY PASS".into(),
             })
         }
 
@@ -1492,6 +1657,25 @@ mod tests {
             async fn read(&self, _r: &Path, _p: &str, _s: usize, _e: usize) -> Result<String> {
                 Ok(String::new())
             }
+            async fn read_symbol(
+                &self,
+                _r: &Path,
+                p: &str,
+                sym: &str,
+                _sl: Option<usize>,
+                _ml: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                Ok(ReadSymbolResult {
+                    path: p.into(),
+                    symbol: sym.into(),
+                    kind: "function".into(),
+                    start: 1,
+                    end: 1,
+                    total_lines: 1,
+                    truncated: false,
+                    content: String::new(),
+                })
+            }
             async fn status(&self, _r: &Path) -> Result<IndexStatus> {
                 Ok(IndexStatus {
                     ready: true,
@@ -1514,7 +1698,7 @@ mod tests {
             async fn lsp_def(&self, _r: &Path, _p: &str, _s: &str) -> Result<Vec<SearchHit>> {
                 Ok(Vec::new())
             }
-            async fn lsp_edit(
+            async fn edit_symbol(
                 &self,
                 _r: &Path,
                 _p: &str,
@@ -1539,6 +1723,15 @@ mod tests {
                 _s: &str,
                 _n: &str,
             ) -> Result<LspRenameResult> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_hover(&self, _r: &Path, _p: &str, _s: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            async fn repo_map(&self, _r: &Path, _o: RepoMapOptions) -> Result<RepoMapResult> {
+                anyhow::bail!("unused")
+            }
+            async fn verify(&self, _r: &Path, _o: VerifyOptions) -> Result<VerifyResult> {
                 anyhow::bail!("unused")
             }
             async fn patch(

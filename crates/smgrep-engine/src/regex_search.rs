@@ -1,15 +1,134 @@
 //! Deterministic lexical/regex search (`smg.regex`) using `grep-searcher` and `grep-regex` (ripgrep core).
 
-use crate::ignore_rules::build_walker;
+use crate::ignore_rules::build_fast_regex_walker;
 use anyhow::{Context, Result};
-use smgrep_core::{normalize_rel_path, resolve_workspace_path, RegexMatch, RegexOptions};
 use globset::{Glob, GlobMatcher};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
+use ignore::WalkState;
+use smgrep_core::{
+    normalize_rel_path, resolve_workspace_path, RegexContextLine, RegexMatch, RegexOptions,
+};
+use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 const MAX_SNIPPET_CHARS: usize = 240;
+
+fn search_single_file(
+    canon_root: &Path,
+    file_path: &Path,
+    matcher: &grep_regex::RegexMatcher,
+    glob_matcher: Option<&GlobMatcher>,
+    searcher: &mut grep_searcher::Searcher,
+    opts: &RegexOptions,
+    limit: usize,
+    shared_count: Option<&AtomicUsize>,
+    out: &mut Vec<RegexMatch>,
+) -> bool {
+    let mut rel_cached: Option<String> = None;
+    if let Some(gm) = glob_matcher {
+        let Ok(rel) = normalize_rel_path(canon_root, file_path) else {
+            return true;
+        };
+        if rel.is_empty() || !gm.is_match(&rel) {
+            return true;
+        }
+        rel_cached = Some(rel);
+    }
+
+    let need_context = !opts.files_with_matches && (opts.before_context > 0 || opts.after_context > 0);
+    let start_idx = out.len();
+    let _ = searcher.search_path(
+        matcher,
+        file_path,
+        UTF8(|line_num, line| {
+            if let Some(cnt) = shared_count {
+                if cnt.load(Ordering::Relaxed) >= limit {
+                    return Ok(false);
+                }
+            } else if out.len() >= limit {
+                return Ok(false);
+            }
+
+            let rel = match rel_cached.as_ref() {
+                Some(r) => r.clone(),
+                None => match normalize_rel_path(canon_root, file_path) {
+                    Ok(r) if !r.is_empty() => {
+                        rel_cached = Some(r.clone());
+                        r
+                    }
+                    _ => return Ok(false),
+                },
+            };
+
+            let col = match grep_matcher::Matcher::find(matcher, line.as_bytes()) {
+                Ok(Some(m)) => line[..m.start()].chars().count() + 1,
+                _ => 1,
+            };
+
+            let trimmed = line.trim();
+            let snippet = truncate_snippet(trimmed, MAX_SNIPPET_CHARS);
+
+            out.push(RegexMatch {
+                path: rel,
+                line: line_num as usize,
+                column: col,
+                text: snippet,
+                before: Vec::new(),
+                after: Vec::new(),
+            });
+
+            if let Some(cnt) = shared_count {
+                let prev = cnt.fetch_add(1, Ordering::Relaxed);
+                if opts.files_with_matches || prev + 1 >= limit {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            if opts.files_with_matches {
+                return Ok(false);
+            }
+            Ok(out.len() < limit)
+        }),
+    );
+
+    if need_context && out.len() > start_idx {
+        if let Ok(bytes) = fs::read(file_path) {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            for m in &mut out[start_idx..] {
+                let idx0 = m.line.saturating_sub(1);
+                let b_start = idx0.saturating_sub(opts.before_context);
+                for i in b_start..idx0 {
+                    if let Some(raw) = lines.get(i) {
+                        m.before.push(RegexContextLine {
+                            line: i + 1,
+                            text: truncate_snippet(raw.trim_end(), MAX_SNIPPET_CHARS),
+                        });
+                    }
+                }
+                let a_end = (idx0 + 1 + opts.after_context).min(lines.len());
+                for i in (idx0 + 1)..a_end {
+                    if let Some(raw) = lines.get(i) {
+                        m.after.push(RegexContextLine {
+                            line: i + 1,
+                            text: truncate_snippet(raw.trim_end(), MAX_SNIPPET_CHARS),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cnt) = shared_count {
+        cnt.load(Ordering::Relaxed) < limit
+    } else {
+        out.len() < limit
+    }
+}
 
 pub fn regex_search(
     workspace_root: &Path,
@@ -27,74 +146,102 @@ pub fn regex_search(
 
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(opts.case_insensitive)
+        .word(opts.word_regexp)
+        .fixed_strings(opts.fixed_strings)
         .build(pattern)
         .with_context(|| format!("Invalid regex pattern: {pattern}"))?;
 
     let glob_matcher: Option<GlobMatcher> = match opts.glob.as_deref() {
-        Some(g) if !g.is_empty() => Some(Glob::new(g).context("Invalid glob pattern")?.compile_matcher()),
+        Some(g) if !g.is_empty() => {
+            Some(Glob::new(g).context("Invalid glob pattern")?.compile_matcher())
+        }
         _ => None,
     };
 
     let limit = if opts.limit == 0 { 20 } else { opts.limit };
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .line_number(true)
-        .build();
 
-    let mut matches = Vec::new();
-    let walker = build_walker(&canon_root, &search_root).build();
-
-    for dent in walker.flatten() {
-        if matches.len() >= limit {
-            break;
-        }
-        let Some(ft) = dent.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
-
-        let file_path = dent.path();
-        let rel = match normalize_rel_path(&canon_root, file_path) {
-            Ok(r) if !r.is_empty() => r,
-            _ => continue,
-        };
-
-        if let Some(ref gm) = glob_matcher {
-            if !gm.is_match(&rel) {
-                continue;
-            }
-        }
-
-        let _ = searcher.search_path(
+    if search_root.is_file() {
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .build();
+        let mut matches = Vec::new();
+        let _ = search_single_file(
+            &canon_root,
+            &search_root,
             &matcher,
-            file_path,
-            UTF8(|line_num, line| {
-                if matches.len() >= limit {
-                    return Ok(false);
-                }
-
-                let col = match grep_matcher::Matcher::find(&matcher, line.as_bytes()) {
-                    Ok(Some(m)) => line[..m.start()].chars().count() + 1,
-                    _ => 1,
-                };
-
-                let trimmed = line.trim();
-                let snippet = truncate_snippet(trimmed, MAX_SNIPPET_CHARS);
-
-                matches.push(RegexMatch {
-                    path: rel.clone(),
-                    line: line_num as usize,
-                    column: col,
-                    text: snippet,
-                });
-
-                Ok(matches.len() < limit)
-            }),
+            glob_matcher.as_ref(),
+            &mut searcher,
+            opts,
+            limit,
+            None,
+            &mut matches,
         );
+        return Ok(matches);
     }
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let mut wb = build_fast_regex_walker(&canon_root, &search_root);
+    wb.threads(threads);
+
+    let shared_count = AtomicUsize::new(0);
+    let collected: Mutex<Vec<RegexMatch>> = Mutex::new(Vec::new());
+
+    wb.build_parallel().run(|| {
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .build();
+        let matcher_ref = &matcher;
+        let glob_ref = glob_matcher.as_ref();
+        let canon_ref = &canon_root;
+        let count_ref = &shared_count;
+        let collected_ref = &collected;
+        let mut local_hits: Vec<RegexMatch> = Vec::new();
+
+        Box::new(move |dent_res| {
+            if count_ref.load(Ordering::Relaxed) >= limit {
+                return WalkState::Quit;
+            }
+            let Ok(dent) = dent_res else {
+                return WalkState::Continue;
+            };
+            let Some(ft) = dent.file_type() else {
+                return WalkState::Continue;
+            };
+            if !ft.is_file() {
+                return WalkState::Continue;
+            }
+            local_hits.clear();
+            let keep_going = search_single_file(
+                canon_ref,
+                dent.path(),
+                matcher_ref,
+                glob_ref,
+                &mut searcher,
+                opts,
+                limit,
+                Some(count_ref),
+                &mut local_hits,
+            );
+            if !local_hits.is_empty() {
+                if let Ok(mut guard) = collected_ref.lock() {
+                    guard.append(&mut local_hits);
+                }
+            }
+            if !keep_going {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
+
+    let mut matches = collected.into_inner().unwrap_or_default();
+    matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    matches.truncate(limit);
     Ok(matches)
 }
 

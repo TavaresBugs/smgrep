@@ -1,0 +1,452 @@
+//! Per-repository configuration (`.smgrep.toml`) and smart workspace initializer (`smgrep init`).
+//!
+//! Zero-dependency TOML subset parser so `smgrep` keeps fast offline Rust builds while
+//! letting every user customize `verify` commands, `repo_map` token budget, and search defaults.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+pub const CONFIG_FILENAME: &str = ".smgrep.toml";
+pub const IGNORE_FILENAME: &str = ".smgrepignore";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoConfig {
+    pub repo_map_max_tokens: usize,
+    pub repo_map_max_sigs: usize,
+    pub search_limit: usize,
+    pub verify_commands: Vec<String>,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            repo_map_max_tokens: 1500,
+            repo_map_max_sigs: 8,
+            search_limit: 8,
+            verify_commands: Vec::new(),
+        }
+    }
+}
+
+impl RepoConfig {
+    /// Loads `.smgrep.toml` from `workspace_root` if present, otherwise returns defaults.
+    pub fn load(workspace_root: &Path) -> Self {
+        let path = workspace_root.join(CONFIG_FILENAME);
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        parse_smgrep_toml(&raw)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitReport {
+    pub detected_stacks: Vec<String>,
+    pub noisy_dirs: Vec<String>,
+    pub created_ignore: bool,
+    pub created_config: bool,
+    pub ignore_path: String,
+    pub config_path: String,
+}
+
+/// Inspects `workspace_root`, detects framework stacks and high-volume non-code directories,
+/// and generates `.smgrepignore` + `.smgrep.toml`.
+pub fn init_workspace(workspace_root: &Path, force: bool) -> Result<InitReport> {
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+
+    let stacks = detect_stacks(&canon_root);
+    let noisy_dirs = detect_noisy_asset_dirs(&canon_root);
+    let verify_cmds = default_verify_commands(&canon_root, &stacks);
+
+    let ignore_abs = canon_root.join(IGNORE_FILENAME);
+    let mut created_ignore = false;
+    if force || !ignore_abs.exists() {
+        let content = render_smgrepignore(&stacks, &noisy_dirs);
+        fs::write(&ignore_abs, content)
+            .with_context(|| format!("Failed to write {}", ignore_abs.display()))?;
+        created_ignore = true;
+    }
+
+    let config_abs = canon_root.join(CONFIG_FILENAME);
+    let mut created_config = false;
+    if force || !config_abs.exists() {
+        let content = render_smgreptoml(&stacks, &verify_cmds);
+        fs::write(&config_abs, content)
+            .with_context(|| format!("Failed to write {}", config_abs.display()))?;
+        created_config = true;
+    }
+
+    Ok(InitReport {
+        detected_stacks: stacks,
+        noisy_dirs,
+        created_ignore,
+        created_config,
+        ignore_path: IGNORE_FILENAME.to_string(),
+        config_path: CONFIG_FILENAME.to_string(),
+    })
+}
+
+pub fn detect_stacks(root: &Path) -> Vec<String> {
+    let mut stacks = Vec::new();
+    if root.join("Cargo.toml").is_file() {
+        stacks.push("rust".into());
+    }
+    if root.join("package.json").is_file() {
+        stacks.push("node".into());
+    }
+    if root.join("tsconfig.json").is_file() || root.join("tsconfig.base.json").is_file() {
+        stacks.push("typescript".into());
+    }
+    let has_next = ["next.config.ts", "next.config.mjs", "next.config.js"]
+        .iter()
+        .any(|f| root.join(f).is_file() || root.join("apps/web").join(f).is_file());
+    if has_next {
+        stacks.push("nextjs".into());
+    }
+    if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() {
+        stacks.push("python".into());
+    }
+    if root.join("go.mod").is_file() {
+        stacks.push("go".into());
+    }
+    if stacks.is_empty() {
+        stacks.push("generic".into());
+    }
+    stacks
+}
+
+fn detect_noisy_asset_dirs(root: &Path) -> Vec<String> {
+    let mut asset_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut vendor_dirs: BTreeSet<String> = BTreeSet::new();
+    walk_for_noise(root, root, 0, &mut asset_counts, &mut vendor_dirs);
+
+    let mut out: Vec<String> = vendor_dirs.into_iter().collect();
+    for (dir, count) in asset_counts {
+        if count >= 25 && !out.iter().any(|existing| dir.starts_with(existing)) {
+            out.push(format!("{dir}/"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn walk_for_noise(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    asset_counts: &mut BTreeMap<String, usize>,
+    vendor_dirs: &mut BTreeSet<String>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git" | ".smgrep" | "node_modules" | "target" | ".next" | ".venv" | "__pycache__"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            if matches!(name.as_str(), "vendor" | "fixtures") {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if name == "vendor" {
+                        vendor_dirs.insert("**/vendor/".to_string());
+                    } else if s.contains("tests/fixtures") {
+                        vendor_dirs.insert(format!("{s}/"));
+                    }
+                }
+            }
+            walk_for_noise(root, &path, depth + 1, asset_counts, vendor_dirs);
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_asset = lower.ends_with(".svg")
+            || lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".woff2")
+            || lower.ends_with(".min.js")
+            || lower.ends_with(".min.css");
+        if is_asset {
+            if let Ok(rel_dir) = dir.strip_prefix(root) {
+                let mut comps = rel_dir.components();
+                let bucket = match (comps.next(), comps.next(), comps.next()) {
+                    (Some(a), Some(b), Some(c)) if a.as_os_str() == "apps" => format!(
+                        "{}/{}/{}",
+                        a.as_os_str().to_string_lossy(),
+                        b.as_os_str().to_string_lossy(),
+                        c.as_os_str().to_string_lossy()
+                    ),
+                    (Some(a), _, _) => a.as_os_str().to_string_lossy().to_string(),
+                    _ => String::new(),
+                };
+                if !bucket.is_empty() {
+                    *asset_counts.entry(bucket).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+}
+
+fn default_verify_commands(root: &Path, stacks: &[String]) -> Vec<String> {
+    let mut cmds = Vec::new();
+    if stacks.iter().any(|s| s == "rust") {
+        cmds.push("cargo check --workspace".into());
+        cmds.push("cargo test --workspace".into());
+    }
+    if stacks.iter().any(|s| s == "node" || s == "typescript") {
+        if root.join("scripts/verify-compact.mjs").is_file() {
+            cmds.push("node scripts/verify-compact.mjs".into());
+        } else {
+            if root.join("node_modules/.bin/tsc").is_file() {
+                cmds.push("./node_modules/.bin/tsc --noEmit".into());
+            }
+            if root.join("node_modules/.bin/vitest").is_file() {
+                cmds.push("./node_modules/.bin/vitest run".into());
+            } else if root.join("package.json").is_file() {
+                cmds.push("npm test".into());
+            }
+        }
+    }
+    if stacks.iter().any(|s| s == "python") {
+        cmds.push("pytest -q".into());
+    }
+    if stacks.iter().any(|s| s == "go") {
+        cmds.push("go test ./...".into());
+    }
+    cmds
+}
+
+fn render_smgrepignore(stacks: &[String], noisy_dirs: &[String]) -> String {
+    let mut lines = vec![
+        "# .smgrepignore — Generated by `smgrep init`".to_string(),
+        "# Keeps semantic index, AST repo-map, and file watcher focused on source code.".to_string(),
+        "".to_string(),
+        "# Build & framework artifacts".to_string(),
+        "dist/".to_string(),
+        "build/".to_string(),
+        "out/".to_string(),
+        "coverage/".to_string(),
+    ];
+    if stacks.iter().any(|s| s == "nextjs" || s == "typescript" || s == "node") {
+        lines.push(".next/".into());
+        lines.push(".turbo/".into());
+        lines.push(".vite/".into());
+        lines.push("next-env.d.ts".into());
+        lines.push("*.tsbuildinfo".into());
+    }
+    if stacks.iter().any(|s| s == "python") {
+        lines.push(".venv/".into());
+        lines.push("__pycache__/".into());
+    }
+    if !noisy_dirs.is_empty() {
+        lines.push("".into());
+        lines.push("# High-volume asset / vendor / fixture directories detected in workspace".into());
+        for d in noisy_dirs {
+            lines.push(d.clone());
+        }
+    }
+    lines.extend([
+        "".to_string(),
+        "# Minified bundles, binaries, media & databases".to_string(),
+        "*.min.js".to_string(),
+        "*.min.cjs".to_string(),
+        "*.min.mjs".to_string(),
+        "*.min.css".to_string(),
+        "*.map".to_string(),
+        "*.png".to_string(),
+        "*.jpg".to_string(),
+        "*.jpeg".to_string(),
+        "*.svg".to_string(),
+        "*.webp".to_string(),
+        "*.ico".to_string(),
+        "*.woff".to_string(),
+        "*.woff2".to_string(),
+        "*.db".to_string(),
+        "*.sqlite*".to_string(),
+    ]);
+    lines.join("\n") + "\n"
+}
+
+fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
+    let cmds_toml = verify_cmds
+        .iter()
+        .map(|c| format!("  \"{}\"", c.replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let cmds_block = if cmds_toml.is_empty() {
+        "commands = []".to_string()
+    } else {
+        format!("commands = [\n{cmds_toml}\n]")
+    };
+    format!(
+        "# .smgrep.toml — Repository configuration generated by `smgrep init`\n\
+         # Detected stacks: {}\n\n\
+         [search]\n\
+         limit = 8\n\n\
+         [repo_map]\n\
+         max_tokens = 1500\n\
+         max_sigs = 8\n\n\
+         [verify]\n\
+         {cmds_block}\n",
+        stacks.join(", ")
+    )
+}
+
+fn parse_smgrep_toml(raw: &str) -> RepoConfig {
+    let mut cfg = RepoConfig::default();
+    let mut section = String::new();
+    let mut in_array = false;
+    let mut array_key = String::new();
+    let mut array_items: Vec<String> = Vec::new();
+
+    for raw_line in raw.lines() {
+        let line = strip_toml_comment(raw_line).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if in_array {
+            collect_quoted_strings(&line, &mut array_items);
+            if line.contains(']') {
+                apply_array(&mut cfg, &section, &array_key, &array_items);
+                in_array = false;
+                array_key.clear();
+                array_items.clear();
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.starts_with('[') {
+            collect_quoted_strings(val, &mut array_items);
+            if val.contains(']') {
+                apply_array(&mut cfg, &section, key, &array_items);
+                array_items.clear();
+            } else {
+                in_array = true;
+                array_key = key.to_string();
+            }
+            continue;
+        }
+        if let Ok(num) = val.parse::<usize>() {
+            match (section.as_str(), key) {
+                ("repo_map", "max_tokens") if num >= 100 => cfg.repo_map_max_tokens = num,
+                ("repo_map", "max_sigs") if num >= 1 => cfg.repo_map_max_sigs = num,
+                ("search", "limit") if num >= 1 => cfg.search_limit = num,
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+fn apply_array(cfg: &mut RepoConfig, section: &str, key: &str, items: &[String]) {
+    if section == "verify" && key == "commands" {
+        cfg.verify_commands = items.to_vec();
+    }
+}
+
+fn collect_quoted_strings(slice: &str, out: &mut Vec<String>) {
+    let mut in_quote = false;
+    let mut escape = false;
+    let mut cur = String::new();
+    for ch in slice.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if in_quote {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                out.push(cur.clone());
+                cur.clear();
+                in_quote = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quote = true;
+        }
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quote = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_quote {
+            escape = true;
+        } else if ch == '"' {
+            in_quote = !in_quote;
+        } else if ch == '#' && !in_quote {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn init_detects_nextjs_and_noisy_assets_and_parses_toml() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        fs::write(root.join("next.config.ts"), "").unwrap();
+        fs::create_dir_all(root.join("public/icons")).unwrap();
+        for i in 0..30 {
+            fs::write(root.join(format!("public/icons/{i}.svg")), "<svg/>").unwrap();
+        }
+
+        let report = init_workspace(root, false).unwrap();
+        assert!(report.created_ignore);
+        assert!(report.created_config);
+        assert!(report.detected_stacks.contains(&"nextjs".to_string()));
+        assert!(report.noisy_dirs.iter().any(|d| d.contains("public")));
+
+        let ig = fs::read_to_string(root.join(".smgrepignore")).unwrap();
+        assert!(ig.contains(".next/"));
+        assert!(ig.contains("next-env.d.ts"));
+
+        fs::write(
+            root.join(".smgrep.toml"),
+            "[repo_map]\nmax_tokens = 1200\n[verify]\ncommands = [\n  \"cargo test\"\n]\n",
+        )
+        .unwrap();
+        let cfg = RepoConfig::load(root);
+        assert_eq!(cfg.repo_map_max_tokens, 1200);
+        assert_eq!(cfg.verify_commands, vec!["cargo test"]);
+    }
+}

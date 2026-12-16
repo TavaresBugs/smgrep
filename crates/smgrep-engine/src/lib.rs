@@ -17,6 +17,9 @@ pub mod outline;
 pub mod patch;
 pub mod read;
 pub mod regex_search;
+pub mod repo_config;
+pub mod repo_map;
+pub mod verify;
 pub mod reranker;
 pub mod search;
 pub mod store;
@@ -26,15 +29,16 @@ pub mod watch;
 use anyhow::Result;
 use async_trait::async_trait;
 use smgrep_core::{
-    CodeEngine, FileEntry, FilesOptions, IndexStatus, RegexMatch, RegexOptions, SearchHit,
-    SearchOptions, SymbolOutline,
+    CleanReport, CodeEngine, FileEntry, FilesOptions, IndexStatus, RegexMatch, RegexOptions,
+    SearchHit, SearchMode, SearchOptions, SymbolOutline,
 };
-use embedder::{create_embedder, Embedder};
+use embedder::{create_embedder, Embedder, LexOnlyEmbedder};
 use models::DEFAULT_MODEL_ID;
 use reranker::{NeuralReranker, Reranker};
 use std::path::{Path, PathBuf};
 use store::{
-    index_status, index_workspace, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
+    clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
+    INDEX_DIR_NAME,
 };
 
 /// Local per-workspace search and indexing engine.
@@ -69,8 +73,34 @@ impl LocalEngine {
         read::read_lines(&self.root, path, start_line, end_line)
     }
 
+    pub fn read_symbol_sync(
+        &self,
+        path: &str,
+        symbol: &str,
+        start_line: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> Result<smgrep_core::ReadSymbolResult> {
+        read::read_symbol(&self.root, path, symbol, start_line, max_lines)
+    }
+
+    pub fn init_sync(&self, force: bool) -> Result<repo_config::InitReport> {
+        repo_config::init_workspace(&self.root, force)
+    }
+
+    pub fn repo_map_sync(&self, opts: &repo_map::RepoMapOptions) -> Result<repo_map::RepoMapResult> {
+        repo_map::build_repo_map(&self.root, opts)
+    }
+
+    pub fn verify_sync(&self, opts: &verify::VerifyOptions) -> Result<verify::VerifyResult> {
+        verify::run_verify(&self.root, opts)
+    }
+
     pub fn status_sync(&self) -> Result<IndexStatus> {
         index_status(&self.root)
+    }
+
+    pub fn clean_sync(&self) -> Result<CleanReport> {
+        clean_workspace_index(&self.root)
     }
 
     /// Indexes the workspace using the specified embedding model preset.
@@ -106,10 +136,16 @@ impl LocalEngine {
     /// Runs hybrid search using the model recorded in the workspace manifest and lazy reranker (only loads when `opts.rerank`).
     pub fn search_sync(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchHit>> {
         let index_dir = self.root.join(INDEX_DIR_NAME);
-        let model_id = IndexManifest::load(&index_dir)?
-            .map(|m| m.model_id)
-            .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
-        let mut emb = create_embedder(&model_id)?;
+        let manifest = IndexManifest::load(&index_dir)?;
+        let (model_id, dimensions) = manifest
+            .as_ref()
+            .map(|m| (m.model_id.clone(), m.dimensions))
+            .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
+        let mut emb: Box<dyn Embedder> = if opts.mode == SearchMode::Lex {
+            Box::new(LexOnlyEmbedder::new(model_id, dimensions))
+        } else {
+            create_embedder(&model_id)?
+        };
         if opts.rerank {
             let mut rr = NeuralReranker::new()?;
             search::hybrid_search(&self.root, query, opts, emb.as_mut(), Some(&mut rr))
@@ -309,12 +345,97 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
                     glob: None,
                     case_insensitive: false,
                     limit: 10,
+                    ..RegexOptions::default()
                 },
             )
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].text.chars().count() <= 240);
         assert!(hits[0].text.ends_with("..."));
+    }
+
+    #[test]
+    fn regex_helpers_word_fixed_files_context_and_clean_work() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/a.rs"),
+            "fn prefix_line() {}\nfn log_check() { log.Error(); }\nfn testing_other() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/b.rs"), "fn test() {}\nfn after_test() {}\n").unwrap();
+
+        let engine = LocalEngine::new(root).unwrap();
+
+        // -F (fixed strings): literal "log.Error()" must not act as regex wildcard
+        let fixed = engine
+            .regex_sync(
+                "log.Error()",
+                &RegexOptions {
+                    fixed_strings: true,
+                    before_context: 1,
+                    after_context: 1,
+                    ..RegexOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(fixed[0].path, "src/a.rs");
+        assert_eq!(fixed[0].line, 2);
+        assert_eq!(fixed[0].before.len(), 1);
+        assert_eq!(fixed[0].before[0].line, 1);
+        assert_eq!(fixed[0].after.len(), 1);
+        assert_eq!(fixed[0].after[0].line, 3);
+
+        // -w (word boundary): "test" should match src/b.rs (`fn test()`), not `testing_other`
+        let word = engine
+            .regex_sync(
+                "test",
+                &RegexOptions {
+                    word_regexp: true,
+                    ..RegexOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(word.len(), 1);
+        assert_eq!(word[0].path, "src/b.rs");
+
+        // -l (files_with_matches): one hit per file matching "fn"
+        let files = engine
+            .regex_sync(
+                "fn",
+                &RegexOptions {
+                    files_with_matches: true,
+                    ..RegexOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(files.len(), 2);
+
+        // --lex, --sem, and clean
+        let mut emb = MockEmbedder::new("mock", 64);
+        engine
+            .index_with_embedder(&mut emb, &IndexOptions::default())
+            .unwrap();
+        let lex_hits = engine
+            .search_with_backends(
+                "testing_other",
+                &SearchOptions {
+                    mode: SearchMode::Lex,
+                    limit: 5,
+                    ..SearchOptions::default()
+                },
+                &mut LexOnlyEmbedder::new(emb.model_id(), emb.dimensions()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(lex_hits[0].path, "src/a.rs");
+
+        let clean1 = engine.clean_sync().unwrap();
+        assert!(clean1.removed);
+        let clean2 = engine.clean_sync().unwrap();
+        assert!(!clean2.removed);
     }
 
     #[test]

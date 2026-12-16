@@ -9,7 +9,7 @@ use crate::reranker::{
 };
 use crate::store::{HybridStore, IndexManifest, INDEX_DIR_NAME};
 use anyhow::{bail, Context, Result};
-use smgrep_core::{SearchHit, SearchOptions};
+use smgrep_core::{SearchHit, SearchMode, SearchOptions};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -142,16 +142,23 @@ pub fn hybrid_search_multi(
             || norm.ends_with(".csv")
     });
 
-    // 2. Multi-query hybrid retrieval + weighted RRF fusion
+    // 2. Multi-query hybrid/sem/lex retrieval + weighted RRF fusion
     let mut combined_scores: HashMap<u32, f32> = HashMap::new();
     for (q_text, weight) in weighted_queries {
         if q_text.trim().is_empty() || *weight <= 0.0 {
             continue;
         }
-        let query_vec = embedder.embed_query(q_text)?;
-        let vector_hits =
-            store.vector_search_filtered(&query_vec, retrieve_k, allowed_ids.as_ref())?;
-        let bm25_hits = store.bm25_search_filtered(q_text, retrieve_k, allowed_ids.as_ref())?;
+        let vector_hits = if opts.mode != SearchMode::Lex {
+            let query_vec = embedder.embed_query(q_text)?;
+            store.vector_search_filtered(&query_vec, retrieve_k, allowed_ids.as_ref())?
+        } else {
+            Vec::new()
+        };
+        let bm25_hits = if opts.mode != SearchMode::Sem {
+            store.bm25_search_filtered(q_text, retrieve_k, allowed_ids.as_ref())?
+        } else {
+            Vec::new()
+        };
         let fused = rrf_fusion(&vector_hits, &bm25_hits, DEFAULT_RRF_K);
         for cand in fused {
             *combined_scores.entry(cand.chunk_id).or_insert(0.0) += cand.rrf_score * *weight;

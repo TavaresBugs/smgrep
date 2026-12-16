@@ -32,6 +32,40 @@ pub trait Embedder: Send + Sync {
     fn embed_query(&mut self, query: &str) -> Result<Vec<f32>>;
 }
 
+/// Zero-cost stub embedder used in `--lex` (BM25-only) search mode to avoid
+/// initializing `llama-server` or ONNX models on lexical-only queries.
+pub struct LexOnlyEmbedder {
+    model_id: String,
+    dimensions: usize,
+}
+
+impl LexOnlyEmbedder {
+    pub fn new(model_id: impl Into<String>, dimensions: usize) -> Self {
+        Self {
+            model_id: model_id.into(),
+            dimensions,
+        }
+    }
+}
+
+impl Embedder for LexOnlyEmbedder {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn embed_documents(&mut self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        bail!("LexOnlyEmbedder cannot embed documents")
+    }
+
+    fn embed_query(&mut self, _query: &str) -> Result<Vec<f32>> {
+        bail!("LexOnlyEmbedder cannot embed queries")
+    }
+}
+
 /// Builds the real embedder for the requested preset/model id.
 pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
     let spec = resolve_model_spec(model_id)?;

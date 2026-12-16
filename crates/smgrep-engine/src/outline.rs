@@ -133,11 +133,31 @@ fn parse_markdown_heading(node: Node, source: &[u8]) -> Option<(usize, String, S
     Some((level, title.to_string(), truncate_sig(title)))
 }
 
+fn outer_js_const_span(node: Node) -> Node {
+    if node.kind() != "variable_declarator" {
+        return node;
+    }
+    if let Some(decl) = node.parent() {
+        if matches!(decl.kind(), "lexical_declaration" | "variable_declaration")
+            && decl.named_child_count() == 1
+        {
+            if let Some(exp) = decl.parent() {
+                if exp.kind() == "export_statement" {
+                    return exp;
+                }
+            }
+            return decl;
+        }
+    }
+    node
+}
+
 fn collect_symbols(node: Node, source: &[u8], lang: Language, out: &mut Vec<SymbolOutline>) {
     if let Some(kind_label) = classify_definition(node, lang) {
         if let Some(name) = extract_name(node, source, lang) {
-            let start_line = node.start_position().row + 1;
-            let end_line = node.end_position().row + 1;
+            let span_node = outer_js_const_span(node);
+            let start_line = span_node.start_position().row + 1;
+            let end_line = span_node.end_position().row + 1;
             let signature = extract_signature(node, source);
             out.push(SymbolOutline {
                 name,
@@ -189,6 +209,14 @@ fn classify_definition(node: Node, lang: Language) -> Option<&'static str> {
         },
         Language::JavaScript | Language::TypeScript | Language::Tsx => match k {
             "function_declaration" => Some("function"),
+            "variable_declarator" => {
+                let val_kind = node.child_by_field_name("value").map(|v| v.kind());
+                if matches!(val_kind, Some("arrow_function" | "function_expression" | "function")) {
+                    Some("function")
+                } else {
+                    None
+                }
+            }
             "method_definition" => Some("method"),
             "class_declaration" => Some("class"),
             "interface_declaration" => Some("interface"),
@@ -300,11 +328,16 @@ fn find_first_identifier(node: Node, source: &[u8]) -> Option<String> {
 }
 
 fn extract_signature(node: Node, source: &[u8]) -> Option<String> {
-    let start_byte = node.start_byte();
+    let span_node = outer_js_const_span(node);
+    let start_byte = span_node.start_byte();
     let end_byte = node
         .child_by_field_name("body")
+        .or_else(|| {
+            node.child_by_field_name("value")
+                .and_then(|v| v.child_by_field_name("body"))
+        })
         .map(|b| b.start_byte())
-        .unwrap_or_else(|| node.end_byte());
+        .unwrap_or_else(|| span_node.end_byte());
 
     if end_byte <= start_byte || end_byte > source.len() {
         return None;
@@ -338,4 +371,102 @@ fn truncate_sig(s: &str) -> String {
     let mut out: String = s.chars().take(MAX_SIGNATURE_CHARS - 3).collect();
     out.push_str("...");
     out
+}
+
+/// Resolves a single `SymbolOutline` by name (or `Parent/member` leaf) with optional `start_line` disambiguation.
+pub fn resolve_symbol_outline(
+    canon_root: &Path,
+    rel: &str,
+    syms: &[SymbolOutline],
+    symbol: &str,
+    start_line: Option<usize>,
+) -> Result<SymbolOutline> {
+    let trimmed_sym = symbol.trim();
+    if trimmed_sym.is_empty() {
+        bail!("symbol cannot be empty.");
+    }
+    let leaf_name = trimmed_sym.rsplit('/').next().unwrap_or(trimmed_sym);
+    let matching: Vec<&SymbolOutline> = syms
+        .iter()
+        .filter(|s| s.name == trimmed_sym || s.name == leaf_name)
+        .collect();
+
+    if matching.is_empty() {
+        bail!("{}", crate::suggest::suggest_symbol_not_found(canon_root, rel, trimmed_sym));
+    }
+
+    if matching.len() == 1 {
+        let sym = matching[0];
+        if let Some(req_line) = start_line {
+            if req_line < sym.start_line || req_line > sym.end_line {
+                bail!(
+                    "Symbol '{trimmed_sym}' in {rel} is at lines {}-{}, not line {req_line}.",
+                    sym.start_line,
+                    sym.end_line
+                );
+            }
+        }
+        return Ok(sym.clone());
+    }
+
+    let format_matches = |list: &[&SymbolOutline]| {
+        list.iter()
+            .map(|s| {
+                let sig = s
+                    .signature
+                    .as_deref()
+                    .map(|sg| format!(" `{sg}`"))
+                    .unwrap_or_default();
+                format!("line {}-{}{sig}", s.start_line, s.end_line)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    if let Some(req_line) = start_line {
+        let exact: Vec<&SymbolOutline> = matching
+            .iter()
+            .copied()
+            .filter(|s| s.start_line == req_line)
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0].clone());
+        }
+        let containing: Vec<&SymbolOutline> = matching
+            .iter()
+            .copied()
+            .filter(|s| req_line >= s.start_line && req_line <= s.end_line)
+            .collect();
+        if containing.len() == 1 {
+            return Ok(containing[0].clone());
+        }
+        let list = format_matches(&matching);
+        bail!(
+            "Symbol '{trimmed_sym}' is ambiguous in {rel} (startLine {req_line} did not uniquely match): {list}. Pass {{ startLine: <line> }}."
+        );
+    }
+
+    let list = format_matches(&matching);
+    bail!(
+        "Symbol '{trimmed_sym}' matched {} times in {rel}: {list}. Pass {{ startLine: <line> }} to disambiguate.",
+        matching.len()
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_extracts_exported_ts_arrow_functions() {
+        let src = "export const cn = (...inputs: string[]) => inputs.join(' ');\nexport const fmt = (v: number): string => {\n  return String(v);\n};\n";
+        let syms = extract_outline_from_str(Language::TypeScript, src).unwrap();
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "cn");
+        assert_eq!(syms[0].kind, "function");
+        assert_eq!(syms[0].start_line, 1);
+        assert_eq!(syms[1].name, "fmt");
+        assert_eq!(syms[1].start_line, 2);
+        assert_eq!(syms[1].end_line, 4);
+    }
 }

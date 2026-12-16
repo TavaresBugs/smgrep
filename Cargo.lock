@@ -3187,6 +3187,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smgrep-core",
+ "smgrep-engine",
  "tempfile",
  "tokio",
 ]

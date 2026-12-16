@@ -117,6 +117,11 @@ fn render_object(map: &Map<String, Value>) -> String {
         return format_status(map);
     }
 
+    // 1a. Symbol read result (ex.: smg.readSymbol)
+    if is_read_symbol_obj(map) {
+        return format_read_symbol(map);
+    }
+
     // 1b. Symbolic edit result (e.g. smg.edit)
     if is_lsp_edit_obj(map) {
         return format_lsp_edit(map);
@@ -150,6 +155,7 @@ fn render_object(map: &Map<String, Value>) -> String {
                     || is_git_diff_obj(o)
                     || is_patch_result_obj(o)
                     || is_lsp_edit_obj(o)
+                    || is_read_symbol_obj(o)
             })
     });
     if looks_grouped {
@@ -194,6 +200,36 @@ fn render_object(map: &Map<String, Value>) -> String {
     // Fallback: JSON minificado sem campos vazios/nulos
     let cleaned = strip_empty_json(Value::Object(map.clone()));
     serde_json::to_string(&cleaned).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn is_read_symbol_obj(map: &Map<String, Value>) -> bool {
+    map.get("path").is_some_and(|v| v.is_string())
+        && map.get("symbol").is_some_and(|v| v.is_string())
+        && map.get("start").is_some_and(|v| v.is_number())
+        && map.get("end").is_some_and(|v| v.is_number())
+        && map.get("content").is_some_and(|v| v.is_string())
+        && map.get("truncated").is_some_and(|v| v.is_boolean())
+}
+
+fn format_read_symbol(map: &Map<String, Value>) -> String {
+    let path = map.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let symbol = map.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = map.get("kind").and_then(|v| v.as_str()).unwrap_or("symbol");
+    let start = map.get("start").and_then(|v| v.as_u64()).unwrap_or(1);
+    let end = map.get("end").and_then(|v| v.as_u64()).unwrap_or(start);
+    let total = map.get("totalLines").and_then(|v| v.as_u64()).unwrap_or(end.saturating_sub(start) + 1);
+    let truncated = map.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+    let content = map.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let suffix = if truncated {
+        format!(" (truncated, total {total} lines)")
+    } else {
+        String::new()
+    };
+    if content.is_empty() {
+        format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}")
+    } else {
+        format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}\n{content}")
+    }
 }
 
 fn is_lsp_edit_obj(map: &Map<String, Value>) -> bool {

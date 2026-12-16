@@ -9,7 +9,7 @@ use crate::ignore_rules::build_walker;
 use anyhow::{anyhow, bail, Context, Result};
 use arroy::distances::Cosine;
 use arroy::{Database as ArroyDatabase, Reader, Writer};
-use smgrep_core::{normalize_rel_path, IndexStatus};
+use smgrep_core::{normalize_rel_path, CleanReport, IndexStatus};
 use heed::byteorder::BigEndian;
 use heed::types::{Bytes, U32};
 use heed::{Database, Env, EnvOpenOptions};
@@ -764,6 +764,26 @@ pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
         indexed_files: manifest.files.len(),
         indexed_chunks: total_chunks,
         index_size_bytes: size_bytes,
+    })
+}
+
+/// Removes the workspace index directory (`<workspace>/.smgrep/`) if present.
+pub fn clean_workspace_index(workspace_root: &Path) -> Result<CleanReport> {
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    let index_dir = canon_root.join(INDEX_DIR_NAME);
+    let removed = if index_dir.exists() {
+        fs::remove_dir_all(&index_dir)
+            .with_context(|| format!("Failed to remove index directory {}", index_dir.display()))?;
+        true
+    } else {
+        false
+    };
+    Ok(CleanReport {
+        ok: true,
+        removed,
+        path: index_dir.display().to_string(),
     })
 }
 

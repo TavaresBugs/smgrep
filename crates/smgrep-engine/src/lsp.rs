@@ -1,38 +1,45 @@
-//! Lazy LSP bridge for `serena` via an external MCP `stdio` child process.
+//! Direct native LSP client (`Content-Length` JSON-RPC 2.0 over stdio) with optional
+//! external bridge fallback (`SMGREP_LSP_COMMAND`).
 //!
-//! - Strict license isolation (`Apache-2.0` <-> `GPL-3.0-or-later`): zero code linking,
-//!   communicating strictly over JSON-RPC on child-process stdin/stdout.
-//! - 100% lazy per-workspace startup: no Python/LSP process spawns until the first call
-//!   to `smg.refs`, `smg.def`, or `smg.edit`.
-//! - Silent project activation: any `serena` onboarding text or tool facades are discarded
-//!   in the Rust backend and never leak into `smgrep` output.
-//! - Mandatory idle shutdown (`lsp_idle_secs`, default `600 s`) + clean teardown on
-//!   daemon shutdown.
+//! - Default mode (`"native"`): spawns language servers directly (`typescript-language-server`,
+//!   `rust-analyzer`, `basedpyright-langserver`/`pyright-langserver`) with zero Python wrapper.
+//! - Uses native Tree-sitter outlines (`outline.rs`) to resolve symbol positions (`line`, `character`)
+//!   before invoking `textDocument/references`, `textDocument/definition`, `textDocument/diagnostic`,
+//!   and `textDocument/rename`.
+//! - Optional external bridge mode (`SMGREP_LSP_COMMAND=serena` or test overrides): communicates
+//!   strictly over stdio JSON-RPC (`Apache-2.0` <-> `GPL-3.0-or-later` isolation).
+//! - 100% lazy per-workspace startup + mandatory idle shutdown (`lsp_idle_secs`, default `600 s`).
 
 use anyhow::{anyhow, bail, Context, Result};
-use crate::patch::compute_compact_diff;
+use crate::language::Language;
+use crate::outline::{extract_outline, extract_outline_from_str, resolve_symbol_outline};
+use crate::patch::{
+    check_path_allowed_for_write, commit_atomic_edit, encode_preserving_format,
+    load_file_preserving_format, sha256_bytes,
+};
 use crate::suggest::{
     check_symbol_in_local_outline, resolve_workspace_path_with_suggestions,
     suggest_symbol_not_found,
 };
-use smgrep_core::{
-    normalize_rel_path, DiagOptions, DiagnosticItem, LspEditResult, LspRenameResult, RegexMatch,
-    RenameFileEdit, SearchHit,
-};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use smgrep_core::{
+    normalize_rel_path, DiagOptions, DiagnosticItem, LspRenameResult, RegexMatch, RenameFileEdit,
+    SearchHit,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, RwLock};
 
 pub const DEFAULT_LSP_IDLE_SECS: u64 = 600;
+pub const NATIVE_LSP_COMMAND: &str = "native";
 
-/// Configuration for the external `serena` MCP child process.
+/// Configuration for LSP sessions (defaults to direct native LSP servers).
 #[derive(Debug, Clone)]
 pub struct LspBridgeConfig {
     pub command: String,
@@ -45,8 +52,9 @@ impl Default for LspBridgeConfig {
     fn default() -> Self {
         let command = std::env::var("SMGREP_LSP_COMMAND")
             .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "uvx".to_string());
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| NATIVE_LSP_COMMAND.to_string());
 
         let args = if let Ok(raw) = std::env::var("SMGREP_LSP_ARGS") {
             if raw.trim().starts_with('[') {
@@ -61,6 +69,8 @@ impl Default for LspBridgeConfig {
                 "serena".into(),
                 "start-mcp-server".into(),
             ]
+        } else if command == NATIVE_LSP_COMMAND {
+            Vec::new()
         } else {
             vec!["start-mcp-server".into()]
         };
@@ -78,6 +88,429 @@ impl Default for LspBridgeConfig {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NativeServerKind {
+    TypeScript,
+    Rust,
+    Python,
+}
+
+impl NativeServerKind {
+    fn from_path(path: &Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())?;
+        match ext.as_str() {
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
+            "rs" => Some(Self::Rust),
+            "py" | "pyi" => Some(Self::Python),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::TypeScript => "ts",
+            Self::Rust => "rust",
+            Self::Python => "python",
+        }
+    }
+
+    fn language_id(path: &Path) -> &'static str {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "ts" | "mts" | "cts" => "typescript",
+            "tsx" => "typescriptreact",
+            "js" | "mjs" | "cjs" => "javascript",
+            "jsx" => "javascriptreact",
+            "rs" => "rust",
+            "py" | "pyi" => "python",
+            _ => "plaintext",
+        }
+    }
+
+    fn resolve_binary(self, workspace_root: &Path) -> Result<(PathBuf, Vec<String>)> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        match self {
+            Self::TypeScript => {
+                candidates.push((
+                    workspace_root.join("node_modules/.bin/typescript-language-server"),
+                    vec!["--stdio".into()],
+                ));
+                if let Some(bin) = find_in_path("typescript-language-server") {
+                    candidates.push((bin, vec!["--stdio".into()]));
+                }
+                if let Some(ref h) = home {
+                    candidates.push((
+                        h.join(".local/bin/typescript-language-server"),
+                        vec!["--stdio".into()],
+                    ));
+                    candidates.push((
+                        h.join(".serena/language_servers/static/TypeScriptLanguageServer/ts-lsp/node_modules/.bin/typescript-language-server"),
+                        vec!["--stdio".into()],
+                    ));
+                }
+            }
+            Self::Rust => {
+                if let Some(bin) = find_in_path("rust-analyzer") {
+                    candidates.push((bin, Vec::new()));
+                }
+                if let Some(ref h) = home {
+                    candidates.push((h.join(".cargo/bin/rust-analyzer"), Vec::new()));
+                }
+            }
+            Self::Python => {
+                for bin_name in ["basedpyright-langserver", "pyright-langserver"] {
+                    if let Some(bin) = find_in_path(bin_name) {
+                        candidates.push((bin, vec!["--stdio".into()]));
+                    }
+                }
+            }
+        }
+
+        for (path, args) in candidates {
+            if path.is_file() {
+                return Ok((path, args));
+            }
+        }
+
+        let missing = match self {
+            Self::TypeScript => "typescript-language-server",
+            Self::Rust => "rust-analyzer",
+            Self::Python => "basedpyright-langserver / pyright-langserver",
+        };
+        bail!(
+            "Native LSP '{missing}' not found for {} files. Install it on PATH (or set SMGREP_LSP_COMMAND=serena for external fallback).",
+            self.label()
+        );
+    }
+}
+
+/// Reports detected native LSP server binaries for `smgrep doctor`.
+pub fn detected_native_lsp_servers(workspace_root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for kind in [NativeServerKind::TypeScript, NativeServerKind::Rust, NativeServerKind::Python] {
+        match kind.resolve_binary(workspace_root) {
+            Ok((bin, _)) => out.push((kind.label().to_string(), bin.display().to_string())),
+            Err(_) => out.push((kind.label().to_string(), "missing".to_string())),
+        }
+    }
+    out
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+// ---------- Direct Native LSP Session (Content-Length JSON-RPC 2.0) ----------
+
+struct NativeLspSession {
+    child: Child,
+    pid: Option<u32>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+    spawned_at: Instant,
+    last_used: Instant,
+    opened_docs: HashMap<PathBuf, (i64, [u8; 32])>,
+    diagnostics_by_uri: HashMap<String, Vec<Value>>,
+}
+
+impl NativeLspSession {
+    async fn spawn(
+        canon_root: &Path,
+        kind: NativeServerKind,
+        call_timeout_secs: u64,
+    ) -> Result<Self> {
+        let (bin, args) = kind.resolve_binary(canon_root)?;
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .current_dir(canon_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            anyhow!(
+                "Failed to spawn native LSP '{}' ({}): {err}",
+                bin.display(),
+                kind.label()
+            )
+        })?;
+
+        let pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Failed to open stdin for native LSP"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("Failed to open stdout for native LSP"))?;
+
+        let mut session = Self {
+            child,
+            pid,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            spawned_at: Instant::now(),
+            last_used: Instant::now(),
+            opened_docs: HashMap::new(),
+            diagnostics_by_uri: HashMap::new(),
+        };
+
+        let timeout = Duration::from_secs(call_timeout_secs.max(5));
+        let root_uri = path_to_file_uri(canon_root);
+        let root_name = canon_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
+
+        let _ = session
+            .lsp_call(
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "clientInfo": { "name": "smgrep", "version": env!("CARGO_PKG_VERSION") },
+                    "rootPath": canon_root.to_string_lossy(),
+                    "rootUri": root_uri,
+                    "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
+                    "capabilities": {
+                        "workspace": { "workspaceEdit": { "documentChanges": true } },
+                        "textDocument": {
+                            "synchronization": { "didSave": true },
+                            "definition": { "linkSupport": true },
+                            "references": {},
+                            "rename": { "prepareSupport": false },
+                            "publishDiagnostics": { "relatedInformation": false },
+                            "diagnostic": {}
+                        }
+                    }
+                }),
+                timeout,
+            )
+            .await
+            .with_context(|| format!("Native LSP '{}' initialize failed", kind.label()))?;
+
+        session.lsp_notify("initialized", json!({})).await?;
+        session.last_used = Instant::now();
+        Ok(session)
+    }
+
+    async fn send_frame(&mut self, payload: &Value) -> Result<()> {
+        let body = serde_json::to_vec(payload)?;
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        self.stdin.write_all(header.as_bytes()).await?;
+        self.stdin.write_all(&body).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn read_frame(&mut self) -> Result<Value> {
+        let mut content_len: Option<usize> = None;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.stdout.read_line(&mut line).await?;
+            if n == 0 {
+                bail!("Native LSP closed stdout unexpectedly.");
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("Content-Length") {
+                    content_len = v.trim().parse::<usize>().ok();
+                }
+            }
+        }
+        let len = content_len.ok_or_else(|| anyhow!("Missing Content-Length header from LSP"))?;
+        let mut buf = vec![0u8; len];
+        self.stdout.read_exact(&mut buf).await?;
+        let val: Value = serde_json::from_slice(&buf)?;
+        Ok(val)
+    }
+
+    async fn handle_server_message(&mut self, msg: &Value) -> Result<()> {
+        // Server-initiated request -> reply immediately so server never deadlocks.
+        if let Some(req_id) = msg.get("id").cloned() {
+            if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
+                let result = match method {
+                    "workspace/configuration" => {
+                        let count = msg
+                            .get("params")
+                            .and_then(|p| p.get("items"))
+                            .and_then(|i| i.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        Value::Array(vec![Value::Null; count])
+                    }
+                    _ => Value::Null,
+                };
+                self.send_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result
+                }))
+                .await?;
+            }
+            return Ok(());
+        }
+
+        if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics") {
+            if let Some(params) = msg.get("params") {
+                if let Some(uri) = params.get("uri").and_then(|u| u.as_str()) {
+                    let diags = params
+                        .get("diagnostics")
+                        .and_then(|d| d.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    self.diagnostics_by_uri.insert(uri.to_string(), diags);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn lsp_notify(&mut self, method: &str, params: Value) -> Result<()> {
+        self.send_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        }))
+        .await
+    }
+
+    async fn lsp_call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .await?;
+
+        let resp = tokio::time::timeout(timeout, async {
+            loop {
+                let msg = self.read_frame().await?;
+                if msg.get("id").and_then(|v| v.as_u64()) == Some(id) && msg.get("method").is_none()
+                {
+                    return Ok::<Value, anyhow::Error>(msg);
+                }
+                self.handle_server_message(&msg).await?;
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("Timed out waiting for native LSP response on '{method}'."))??;
+
+        self.last_used = Instant::now();
+
+        if let Some(err) = resp.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown LSP error");
+            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            bail!("LSP ({code}): {msg}");
+        }
+
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn pump_notifications_until(&mut self, target_uri: &str, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while Instant::now() < deadline {
+            if self.diagnostics_by_uri.contains_key(target_uri) {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let step = rem.min(Duration::from_millis(250));
+            match tokio::time::timeout(step, self.read_frame()).await {
+                Ok(Ok(msg)) => {
+                    let _ = self.handle_server_message(&msg).await;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn ensure_open(&mut self, canon_target: &Path) -> Result<String> {
+        let raw_bytes = std::fs::read(canon_target)
+            .with_context(|| format!("Failed to read {}", canon_target.display()))?;
+        let hash = sha256_bytes(&raw_bytes);
+        let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        let uri = path_to_file_uri(canon_target);
+
+        match self.opened_docs.get(canon_target).cloned() {
+            None => {
+                self.lsp_notify(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": NativeServerKind::language_id(canon_target),
+                            "version": 1,
+                            "text": text
+                        }
+                    }),
+                )
+                .await?;
+                self.opened_docs.insert(canon_target.to_path_buf(), (1, hash));
+            }
+            Some((ver, prev_hash)) if prev_hash != hash => {
+                let next_ver = ver + 1;
+                self.diagnostics_by_uri.remove(&uri);
+                self.lsp_notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": uri, "version": next_ver },
+                        "contentChanges": [{ "text": text }]
+                    }),
+                )
+                .await?;
+                self.opened_docs
+                    .insert(canon_target.to_path_buf(), (next_ver, hash));
+            }
+            Some(_) => {}
+        }
+
+        Ok(uri)
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = self.stdin.shutdown().await;
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+// ---------- External Serena MCP Bridge (explicit SMGREP_LSP_COMMAND override) ----------
 
 struct SerenaSession {
     child: Child,
@@ -108,11 +541,11 @@ impl SerenaSession {
 
         let mut child = cmd.spawn().map_err(|err| match err.kind() {
             ErrorKind::NotFound => anyhow!(
-                "Serena LSP not found ('{}'). Install serena/uvx or configure SMGREP_LSP_COMMAND / SMGREP_LSP_ARGS.",
+                "Serena LSP not found ('{}'). Configure SMGREP_LSP_COMMAND / SMGREP_LSP_ARGS.",
                 cfg.command
             ),
             _ => anyhow!(
-                "Failed to spawn external Serena process ('{}'): {err}",
+                "Failed to spawn external LSP bridge ('{}'): {err}",
                 cfg.command
             ),
         })?;
@@ -121,11 +554,11 @@ impl SerenaSession {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| anyhow!("Failed to open stdin of Serena process"))?;
+            .ok_or_else(|| anyhow!("Failed to open stdin of external LSP process"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow!("Failed to open stdout of Serena process"))?;
+            .ok_or_else(|| anyhow!("Failed to open stdout of external LSP process"))?;
 
         let mut session = Self {
             child,
@@ -138,7 +571,6 @@ impl SerenaSession {
 
         let timeout = Duration::from_secs(cfg.call_timeout_secs.max(5));
 
-        // 1. Handshake MCP initialize
         let _ = session
             .rpc_call(
                 "initialize",
@@ -150,13 +582,12 @@ impl SerenaSession {
                 timeout,
             )
             .await
-            .context("Serena MCP initialize handshake failed")?;
+            .context("External LSP MCP initialize handshake failed")?;
 
         session
             .rpc_notify("notifications/initialized", json!({}))
             .await?;
 
-        // 2. Silent project activation (discards any onboarding/facade text!)
         let _ = session
             .call_tool(
                 "activate_project",
@@ -201,14 +632,13 @@ impl SerenaSession {
                 buf.clear();
                 let n = self.stdout.read_line(&mut buf).await?;
                 if n == 0 {
-                    bail!("Serena process closed unexpectedly during '{method}'.");
+                    bail!("External LSP process closed unexpectedly during '{method}'.");
                 }
                 let trimmed = buf.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    // Ignore any non-JSON-RPC lines on stdout
                     continue;
                 };
                 if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
@@ -217,7 +647,7 @@ impl SerenaSession {
             }
         })
         .await
-        .map_err(|_| anyhow!("Timed out waiting for Serena response on '{method}'."))??;
+        .map_err(|_| anyhow!("Timed out waiting for external LSP response on '{method}'."))??;
 
         self.last_used = Instant::now();
 
@@ -225,8 +655,8 @@ impl SerenaSession {
             let msg = err
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("unknown Serena error");
-            bail!("Serena LSP: {msg}");
+                .unwrap_or("unknown external LSP error");
+            bail!("External LSP: {msg}");
         }
 
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
@@ -246,10 +676,7 @@ impl SerenaSession {
 
         if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
             let text = extract_mcp_text(&result);
-            bail!(
-                "Serena LSP ({name}): {}",
-                truncate_single_line(&text, 240)
-            );
+            bail!("External LSP ({name}): {}", truncate_single_line(&text, 240));
         }
         Ok(result)
     }
@@ -261,18 +688,27 @@ impl SerenaSession {
     }
 }
 
-/// Multi-repository manager for lazy Serena LSP sessions.
+// ---------- Unified LspManager ----------
+
+/// Manages lazy per-workspace LSP sessions (native direct LSP by default,
+/// or external MCP bridge when `SMGREP_LSP_COMMAND` / custom `LspBridgeConfig` is set).
 pub struct LspManager {
     config: LspBridgeConfig,
-    sessions: RwLock<HashMap<PathBuf, Arc<Mutex<SerenaSession>>>>,
+    native_sessions: RwLock<HashMap<(PathBuf, NativeServerKind), Arc<Mutex<NativeLspSession>>>>,
+    bridge_sessions: RwLock<HashMap<PathBuf, Arc<Mutex<SerenaSession>>>>,
 }
 
 impl LspManager {
     pub fn new(config: LspBridgeConfig) -> Self {
         Self {
             config,
-            sessions: RwLock::new(HashMap::new()),
+            native_sessions: RwLock::new(HashMap::new()),
+            bridge_sessions: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn is_native_mode(&self) -> bool {
+        self.config.command == NATIVE_LSP_COMMAND
     }
 
     pub fn idle_secs(&self) -> u64 {
@@ -280,95 +716,164 @@ impl LspManager {
     }
 
     pub async fn active_session_roots(&self) -> Vec<String> {
-        let guard = self.sessions.read().await;
-        let mut list: Vec<String> = guard.keys().map(|p| p.display().to_string()).collect();
-        list.sort();
-        list
+        let mut out: Vec<String> = Vec::new();
+        {
+            let map = self.native_sessions.read().await;
+            for (root, kind) in map.keys() {
+                out.push(format!("{}:{}", root.display(), kind.label()));
+            }
+        }
+        {
+            let map = self.bridge_sessions.read().await;
+            for root in map.keys() {
+                out.push(root.display().to_string());
+            }
+        }
+        out.sort();
+        out
     }
 
     pub async fn active_pids(&self) -> Vec<u32> {
-        let sessions: Vec<Arc<Mutex<SerenaSession>>> = {
-            let guard = self.sessions.read().await;
-            guard.values().cloned().collect()
-        };
         let mut pids = Vec::new();
-        for s in sessions {
-            if let Some(pid) = s.lock().await.pid {
+        let native_list: Vec<Arc<Mutex<NativeLspSession>>> = {
+            let map = self.native_sessions.read().await;
+            map.values().cloned().collect()
+        };
+        for sess in native_list {
+            let guard = sess.lock().await;
+            if let Some(pid) = guard.pid {
+                pids.push(pid);
+            }
+        }
+        let bridge_list: Vec<Arc<Mutex<SerenaSession>>> = {
+            let map = self.bridge_sessions.read().await;
+            map.values().cloned().collect()
+        };
+        for sess in bridge_list {
+            let guard = sess.lock().await;
+            if let Some(pid) = guard.pid {
                 pids.push(pid);
             }
         }
         pids
     }
 
-    async fn get_or_spawn(&self, canonical_root: &Path) -> Result<Arc<Mutex<SerenaSession>>> {
+    async fn get_or_spawn_native(
+        &self,
+        canon_root: &Path,
+        kind: NativeServerKind,
+    ) -> Result<Arc<Mutex<NativeLspSession>>> {
+        let key = (canon_root.to_path_buf(), kind);
         {
-            let guard = self.sessions.read().await;
-            if let Some(existing) = guard.get(canonical_root) {
-                return Ok(Arc::clone(existing));
+            let map = self.native_sessions.read().await;
+            if let Some(sess) = map.get(&key) {
+                return Ok(sess.clone());
             }
         }
 
-        let mut guard = self.sessions.write().await;
-        if let Some(existing) = guard.get(canonical_root) {
-            return Ok(Arc::clone(existing));
+        let spawned = NativeLspSession::spawn(canon_root, kind, self.config.call_timeout_secs).await?;
+        let arc = Arc::new(Mutex::new(spawned));
+        let mut map = self.native_sessions.write().await;
+        if let Some(existing) = map.get(&key).cloned() {
+            drop(map);
+            arc.lock().await.shutdown().await;
+            return Ok(existing);
         }
-
-        let session = SerenaSession::spawn_and_activate(&self.config, canonical_root).await?;
-        let arc = Arc::new(Mutex::new(session));
-        guard.insert(canonical_root.to_path_buf(), Arc::clone(&arc));
+        map.insert(key, arc.clone());
         Ok(arc)
     }
 
-    /// Shuts down Serena sessions idle for at least `idle_limit`.
+    async fn get_or_spawn_bridge(&self, canon_root: &Path) -> Result<Arc<Mutex<SerenaSession>>> {
+        {
+            let map = self.bridge_sessions.read().await;
+            if let Some(sess) = map.get(canon_root) {
+                return Ok(sess.clone());
+            }
+        }
+
+        let spawned = SerenaSession::spawn_and_activate(&self.config, canon_root).await?;
+        let arc = Arc::new(Mutex::new(spawned));
+        let mut map = self.bridge_sessions.write().await;
+        if let Some(existing) = map.get(canon_root).cloned() {
+            drop(map);
+            arc.lock().await.shutdown().await;
+            return Ok(existing);
+        }
+        map.insert(canon_root.to_path_buf(), arc.clone());
+        Ok(arc)
+    }
+
     pub async fn evict_idle_sessions(&self, idle_limit: Duration) -> usize {
-        let candidates: Vec<(PathBuf, Arc<Mutex<SerenaSession>>)> = {
-            let guard = self.sessions.read().await;
-            guard
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
-        };
-
-        let mut stale_keys = Vec::new();
-        for (key, sess) in candidates {
-            let expired = {
-                let guard = sess.lock().await;
-                guard.last_used.elapsed() >= idle_limit
-            };
-            if expired {
-                stale_keys.push(key);
-            }
+        if idle_limit.is_zero() {
+            return 0;
         }
-
         let mut evicted = 0usize;
-        if !stale_keys.is_empty() {
-            let mut guard = self.sessions.write().await;
-            for key in stale_keys {
-                if let Some(sess) = guard.remove(&key) {
-                    sess.lock().await.shutdown().await;
-                    tracing::info!(
-                        "Serena LSP session closed due to inactivity at {}",
-                        key.display()
-                    );
-                    evicted += 1;
-                }
+
+        let native_cand: Vec<((PathBuf, NativeServerKind), Arc<Mutex<NativeLspSession>>)> = {
+            let map = self.native_sessions.read().await;
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut native_stale = Vec::new();
+        for (key, sess_arc) in native_cand {
+            let guard = sess_arc.lock().await;
+            if guard.last_used.elapsed() >= idle_limit {
+                native_stale.push(key);
             }
         }
+        for key in native_stale {
+            let removed = {
+                let mut map = self.native_sessions.write().await;
+                map.remove(&key)
+            };
+            if let Some(sess_arc) = removed {
+                sess_arc.lock().await.shutdown().await;
+                evicted += 1;
+            }
+        }
+
+        let bridge_cand: Vec<(PathBuf, Arc<Mutex<SerenaSession>>)> = {
+            let map = self.bridge_sessions.read().await;
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut bridge_stale = Vec::new();
+        for (root, sess_arc) in bridge_cand {
+            let guard = sess_arc.lock().await;
+            if guard.last_used.elapsed() >= idle_limit {
+                bridge_stale.push(root);
+            }
+        }
+        for root in bridge_stale {
+            let removed = {
+                let mut map = self.bridge_sessions.write().await;
+                map.remove(&root)
+            };
+            if let Some(sess_arc) = removed {
+                sess_arc.lock().await.shutdown().await;
+                evicted += 1;
+            }
+        }
+
         evicted
     }
 
-    /// Shuts down all active Serena sessions (called during clean daemon shutdown).
     pub async fn shutdown_all(&self) {
-        let all: Vec<Arc<Mutex<SerenaSession>>> = {
-            let mut guard = self.sessions.write().await;
-            guard.drain().map(|(_, v)| v).collect()
+        let all_native: Vec<Arc<Mutex<NativeLspSession>>> = {
+            let mut map = self.native_sessions.write().await;
+            map.drain().map(|(_, v)| v).collect()
         };
-        for sess in all {
+        for sess in all_native {
+            sess.lock().await.shutdown().await;
+        }
+        let all_bridge: Vec<Arc<Mutex<SerenaSession>>> = {
+            let mut map = self.bridge_sessions.write().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for sess in all_bridge {
             sess.lock().await.shutdown().await;
         }
     }
 
-    /// `smg.refs(path, symbol, { limit? })` -> flat `Match[]` without Serena chatter.
+    /// `smg.refs(path, symbol, { limit? })` -> flat `Match[]`.
     pub async fn refs(
         &self,
         workspace_root: &Path,
@@ -387,17 +892,50 @@ impl LspManager {
             bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
         }
 
-        let sess_arc = self.get_or_spawn(&canon_root).await?;
+        if self.is_native_mode() {
+            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
+                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
+            })?;
+            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
+            let mut sess = sess_arc.lock().await;
+            let uri = sess.ensure_open(&canon_target).await?;
+            let mut matches = Vec::new();
+            let attempts = if sess.spawned_at.elapsed() < Duration::from_secs(6) {
+                3
+            } else {
+                1
+            };
+            for attempt in 0..attempts {
+                let raw = sess
+                    .lsp_call(
+                        "textDocument/references",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": { "line": line0, "character": char0 },
+                            "context": { "includeDeclaration": false }
+                        }),
+                        timeout,
+                    )
+                    .await?;
+                matches = parse_lsp_locations_as_matches(&canon_root, &raw, cap);
+                if !matches.is_empty() || attempt + 1 >= attempts {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            return Ok(matches);
+        }
+
+        let sess_arc = self.get_or_spawn_bridge(&canon_root).await?;
         let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
         let raw = {
             let mut sess = sess_arc.lock().await;
             match sess
                 .call_tool(
                     "find_referencing_symbols",
-                    json!({
-                        "name_path": symbol,
-                        "relative_path": rel
-                    }),
+                    json!({ "name_path": symbol, "relative_path": rel }),
                     timeout,
                 )
                 .await
@@ -413,7 +951,7 @@ impl LspManager {
         Ok(parse_serena_refs(&canon_root, &raw, cap))
     }
 
-    /// `smg.def(path, symbol)` -> flat `Hit[]` without Serena chatter.
+    /// `smg.def(path, symbol)` -> flat `Hit[]`.
     pub async fn def(
         &self,
         workspace_root: &Path,
@@ -430,7 +968,33 @@ impl LspManager {
             bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
         }
 
-        let sess_arc = self.get_or_spawn(&canon_root).await?;
+        if self.is_native_mode() {
+            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
+                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
+            })?;
+            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
+            let mut sess = sess_arc.lock().await;
+            let uri = sess.ensure_open(&canon_target).await?;
+            let raw = sess
+                .lsp_call(
+                    "textDocument/definition",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line0, "character": char0 }
+                    }),
+                    timeout,
+                )
+                .await?;
+            let hits = parse_lsp_locations_as_hits(&canon_root, symbol, &raw);
+            if hits.is_empty() {
+                bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
+            }
+            return Ok(hits);
+        }
+
+        let sess_arc = self.get_or_spawn_bridge(&canon_root).await?;
         let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
         let raw = {
             let mut sess = sess_arc.lock().await;
@@ -461,64 +1025,50 @@ impl LspManager {
         Ok(hits)
     }
 
-    /// `smg.edit(path, symbol, newBody)` -> `LspEditResult` with strict path traversal guard + compact diff.
-    pub async fn edit(
+    /// `smg.hover(path, symbol)` -> compact type/signature/doc summary via native LSP.
+    pub async fn hover(
         &self,
         workspace_root: &Path,
         path: &str,
         symbol: &str,
-        new_body: &str,
-    ) -> Result<LspEditResult> {
+    ) -> Result<Option<String>> {
         let canon_root = workspace_root
             .canonicalize()
             .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
         let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
 
-        let before = std::fs::read_to_string(&canon_target).unwrap_or_default();
-
         if check_symbol_in_local_outline(&canon_root, &rel, symbol) == Some(false) {
             bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
         }
 
-        let sess_arc = self.get_or_spawn(&canon_root).await?;
-        let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
-        let _raw = {
+        if self.is_native_mode() {
+            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
+                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
+            })?;
+            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
-            match sess
-                .call_tool(
-                    "replace_symbol_body",
+            let uri = sess.ensure_open(&canon_target).await?;
+            let raw = sess
+                .lsp_call(
+                    "textDocument/hover",
                     json!({
-                        "name_path": symbol,
-                        "relative_path": rel,
-                        "body": new_body
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line0, "character": char0 }
                     }),
                     timeout,
                 )
-                .await
-            {
-                Ok(v) => v,
-                Err(err) if is_symbol_not_found_err(&err) => {
-                    bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
-                }
-                Err(err) => return Err(err),
-            }
-        };
+                .await?;
+            return Ok(extract_lsp_hover_text(&raw));
+        }
 
-        let after = std::fs::read_to_string(&canon_target).unwrap_or_default();
-        let (lines_changed, diff) = compute_compact_diff(&before, &after);
-
-        Ok(LspEditResult {
-            ok: true,
-            path: rel,
-            symbol: symbol.to_string(),
-            lines_changed,
-            diff,
-            syntax_errors_delta: 0,
-        })
+        let hits = self.def(workspace_root, path, symbol).await?;
+        Ok(hits.into_iter().next().and_then(|h| h.signature))
     }
 
-    /// `smg.diag(paths, { severity?, limit? })` -> instant LSP diagnostics via `serena`.
+    /// `smg.diag(paths, { severity?, limit? })` -> `DiagnosticItem[]`.
     pub async fn diag(
         &self,
         workspace_root: &Path,
@@ -532,23 +1082,83 @@ impl LspManager {
             .canonicalize()
             .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
-        // Default cap of 10 files per call to avoid overloading the LSP
-        let mut rel_paths = Vec::new();
+        let mut targets = Vec::new();
         for p in paths.iter().take(10) {
             let canon_target = resolve_workspace_path_with_suggestions(&canon_root, p)?;
             let rel = normalize_rel_path(&canon_root, &canon_target)?;
-            if !rel_paths.contains(&rel) {
-                rel_paths.push(rel);
+            if !targets.iter().any(|(_, r)| r == &rel) {
+                targets.push((canon_target, rel));
             }
         }
 
-        let sess_arc = self.get_or_spawn(&canon_root).await?;
-        let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
         let limit = if opts.limit == 0 { 50 } else { opts.limit };
         let sev_filter = opts.severity.as_deref().map(normalize_severity);
-
+        let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
         let mut all_diags = Vec::new();
-        for rel in &rel_paths {
+
+        if self.is_native_mode() {
+            for (canon_target, rel) in &targets {
+                let kind = NativeServerKind::from_path(canon_target).ok_or_else(|| {
+                    anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
+                })?;
+                let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+                let mut sess = sess_arc.lock().await;
+                let uri = sess.ensure_open(canon_target).await?;
+
+                // Prefer pull diagnostics (LSP 3.17), fall back to push publishDiagnostics.
+                let mut file_diags: Vec<DiagnosticItem> = Vec::new();
+                if let Ok(pull_res) = sess
+                    .lsp_call(
+                        "textDocument/diagnostic",
+                        json!({ "textDocument": { "uri": uri } }),
+                        timeout.min(Duration::from_secs(10)),
+                    )
+                    .await
+                {
+                    if let Some(items) = pull_res.get("items").and_then(|v| v.as_array()) {
+                        for item in items {
+                            if let Some(obj) = item.as_object() {
+                                if let Some(d) = parse_diag_object(&canon_root, rel, obj) {
+                                    file_diags.push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if file_diags.is_empty() {
+                    if !sess.diagnostics_by_uri.contains_key(&uri) {
+                        sess.pump_notifications_until(&uri, Duration::from_millis(1500))
+                            .await;
+                    }
+                    if let Some(raw_arr) = sess.diagnostics_by_uri.get(&uri) {
+                        for item in raw_arr {
+                            if let Some(obj) = item.as_object() {
+                                if let Some(d) = parse_diag_object(&canon_root, rel, obj) {
+                                    file_diags.push(d);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for item in file_diags {
+                    if let Some(ref want) = sev_filter {
+                        if &item.severity != want {
+                            continue;
+                        }
+                    }
+                    all_diags.push(item);
+                    if all_diags.len() >= limit {
+                        return Ok(all_diags);
+                    }
+                }
+            }
+            return Ok(all_diags);
+        }
+
+        let sess_arc = self.get_or_spawn_bridge(&canon_root).await?;
+        for (_, rel) in &targets {
             let raw = {
                 let mut sess = sess_arc.lock().await;
                 sess.call_tool(
@@ -575,7 +1185,7 @@ impl LspManager {
         Ok(all_diags)
     }
 
-    /// `smg.rename(path, symbol, newName)` -> workspace-wide safe rename via `serena`.
+    /// `smg.rename(path, symbol, newName)` -> workspace-wide safe rename.
     pub async fn rename(
         &self,
         workspace_root: &Path,
@@ -597,7 +1207,31 @@ impl LspManager {
             bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
         }
 
-        let sess_arc = self.get_or_spawn(&canon_root).await?;
+        if self.is_native_mode() {
+            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
+                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
+            })?;
+            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
+            let workspace_edit = {
+                let mut sess = sess_arc.lock().await;
+                let uri = sess.ensure_open(&canon_target).await?;
+                sess.lsp_call(
+                    "textDocument/rename",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line0, "character": char0 },
+                        "newName": new_name
+                    }),
+                    timeout,
+                )
+                .await?
+            };
+            return apply_workspace_edit(&canon_root, symbol, new_name, &workspace_edit);
+        }
+
+        let sess_arc = self.get_or_spawn_bridge(&canon_root).await?;
         let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
         let raw = {
             let mut sess = sess_arc.lock().await;
@@ -625,7 +1259,450 @@ impl LspManager {
     }
 }
 
-// ---------- Noise-filtering parsers for Serena responses ----------
+// ---------- Native LSP Coordinate, Parsing & WorkspaceEdit Helpers ----------
+
+fn locate_symbol_cursor_utf16(
+    canon_root: &Path,
+    canon_target: &Path,
+    rel: &str,
+    symbol: &str,
+) -> Result<(usize, usize)> {
+    let raw = std::fs::read(canon_target)
+        .with_context(|| format!("Failed to read '{rel}' for symbol location"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let lang = Language::from_path(canon_target);
+    let syms = extract_outline_from_str(lang, &text)
+        .with_context(|| format!("Tree-sitter outline unsupported for '{rel}'"))?;
+    let chosen = resolve_symbol_outline(canon_root, rel, &syms, symbol, None)?;
+    let leaf = symbol.trim().rsplit('/').next().unwrap_or(symbol.trim());
+
+    let lines: Vec<&str> = text.lines().collect();
+    let start_idx = chosen.start_line.saturating_sub(1);
+    let end_idx = chosen.end_line.min(lines.len());
+
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(end_idx)
+        .skip(start_idx)
+    {
+        if let Some(byte_col) = find_identifier_byte_offset(line, leaf) {
+            let utf16_col: usize = line[..byte_col].encode_utf16().count();
+            return Ok((idx, utf16_col));
+        }
+    }
+
+    Ok((start_idx, 0))
+}
+
+fn find_identifier_byte_offset(line: &str, ident: &str) -> Option<usize> {
+    if ident.is_empty() {
+        return None;
+    }
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = line.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(pos) = line[search_from..].find(ident) {
+        let abs = search_from + pos;
+        let left_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        let right_idx = abs + ident.len();
+        let right_ok = right_idx >= bytes.len() || !is_ident_char(bytes[right_idx]);
+        if left_ok && right_ok {
+            return Some(abs);
+        }
+        search_from = abs + ident.len();
+    }
+    None
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::from("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'/'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b':' => encoded.push(*b as char),
+            _ => encoded.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    encoded
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    let raw = rest.as_bytes();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    Some(PathBuf::from(decoded))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_lsp_hover_text(result: &Value) -> Option<String> {
+    if result.is_null() {
+        return None;
+    }
+    let contents = result.get("contents")?;
+    let raw = match contents {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(m) => m.get("value").and_then(|v| v.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | "),
+        _ => String::new(),
+    };
+    let clean = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() {
+        None
+    } else {
+        Some(truncate_single_line(&clean, 400))
+    }
+}
+
+fn extract_lsp_location_items(result: &Value) -> Vec<(PathBuf, usize, usize, usize)> {
+    let items: Vec<&Value> = match result {
+        Value::Null => Vec::new(),
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![result],
+        _ => Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let (uri, range) = if let Some(uri) = obj.get("targetUri").and_then(|v| v.as_str()) {
+            let r = obj
+                .get("targetSelectionRange")
+                .or_else(|| obj.get("targetRange"));
+            (uri, r)
+        } else if let Some(uri) = obj.get("uri").and_then(|v| v.as_str()) {
+            (uri, obj.get("range"))
+        } else {
+            continue;
+        };
+        let Some(abs_path) = file_uri_to_path(uri) else {
+            continue;
+        };
+        let start = range.and_then(|r| r.get("start"));
+        let end = range.and_then(|r| r.get("end"));
+        let start_line = start
+            .and_then(|s| s.get("line"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize
+            + 1;
+        let col = start
+            .and_then(|s| s.get("character"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize
+            + 1;
+        let end_line = end
+            .and_then(|e| e.get("line"))
+            .and_then(|v| v.as_u64())
+            .map(|l| l as usize + 1)
+            .unwrap_or(start_line)
+            .max(start_line);
+        out.push((abs_path, start_line, end_line, col));
+    }
+    out
+}
+
+fn read_single_line_text(abs_path: &Path, one_idx_line: usize) -> String {
+    let Ok(content) = std::fs::read_to_string(abs_path) else {
+        return String::new();
+    };
+    content
+        .lines()
+        .nth(one_idx_line.saturating_sub(1))
+        .map(|l| truncate_single_line(l, 200))
+        .unwrap_or_default()
+}
+
+fn parse_lsp_locations_as_matches(canon_root: &Path, result: &Value, limit: usize) -> Vec<RegexMatch> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
+    for (abs_path, line, _end, col) in extract_lsp_location_items(result) {
+        let Ok(canon) = abs_path.canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = normalize_rel_path(canon_root, &canon) else {
+            continue;
+        };
+        if !seen.insert((rel.clone(), line, col)) {
+            continue;
+        }
+        let text = read_single_line_text(&canon, line);
+        out.push(RegexMatch {
+            path: rel,
+            line,
+            column: col,
+            text,
+            before: Vec::new(),
+            after: Vec::new(),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_lsp_locations_as_hits(canon_root: &Path, symbol: &str, result: &Value) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+    for (abs_path, start_line, mut end_line, _col) in extract_lsp_location_items(result) {
+        let Ok(canon) = abs_path.canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = normalize_rel_path(canon_root, &canon) else {
+            continue;
+        };
+        if !seen.insert((rel.clone(), start_line)) {
+            continue;
+        }
+
+        let mut sym_name = symbol.to_string();
+        let mut kind = None;
+        let mut sig = None;
+        if let Ok(outline) = extract_outline(canon_root, &rel) {
+            if let Some(found) = outline
+                .iter()
+                .find(|s| start_line >= s.start_line && start_line <= s.end_line)
+            {
+                sym_name = found.name.clone();
+                kind = Some(found.kind.clone());
+                sig = found.signature.clone();
+                end_line = found.end_line.max(start_line);
+            }
+        }
+        if sig.is_none() {
+            let line_txt = read_single_line_text(&canon, start_line);
+            if !line_txt.is_empty() {
+                sig = Some(line_txt);
+            }
+        }
+
+        out.push(SearchHit {
+            path: rel,
+            start_line,
+            end_line,
+            symbol: Some(sym_name),
+            kind,
+            signature: sig,
+            score: 1.0,
+            match_pct: None,
+            snippet: None,
+            content: None,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct TextEditSpan {
+    start_line: usize,
+    start_char: usize,
+    end_line: usize,
+    end_char: usize,
+    new_text: String,
+}
+
+fn collect_text_edits(val: &Value, out: &mut Vec<TextEditSpan>) {
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(range) = obj.get("range") else {
+            continue;
+        };
+        let Some(start) = range.get("start") else {
+            continue;
+        };
+        let Some(end) = range.get("end") else {
+            continue;
+        };
+        let new_text = obj
+            .get("newText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        out.push(TextEditSpan {
+            start_line: start.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            start_char: start.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            end_line: end.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            end_char: end.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            new_text,
+        });
+    }
+}
+
+fn lsp_pos_to_byte_offset(text_lf: &str, line0: usize, utf16_char0: usize) -> usize {
+    let mut cur_line = 0usize;
+    let mut line_start = 0usize;
+    for (idx, b) in text_lf.bytes().enumerate() {
+        if cur_line == line0 {
+            break;
+        }
+        if b == b'\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if cur_line < line0 {
+        return text_lf.len();
+    }
+    let slice = &text_lf[line_start..];
+    let line_end = slice.find('\n').unwrap_or(slice.len());
+    let line_str = &slice[..line_end];
+
+    let mut units = 0usize;
+    for (byte_idx, ch) in line_str.char_indices() {
+        if units >= utf16_char0 {
+            return line_start + byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    line_start + line_str.len()
+}
+
+fn apply_workspace_edit(
+    canon_root: &Path,
+    symbol: &str,
+    new_name: &str,
+    workspace_edit: &Value,
+) -> Result<LspRenameResult> {
+    if workspace_edit.is_null() {
+        bail!("LSP rename returned null WorkspaceEdit for '{symbol}'.");
+    }
+
+    let mut per_file: BTreeMap<PathBuf, Vec<TextEditSpan>> = BTreeMap::new();
+
+    if let Some(changes) = workspace_edit.get("changes").and_then(|v| v.as_object()) {
+        for (uri, edits_val) in changes {
+            if let Some(abs) = file_uri_to_path(uri) {
+                let entry = per_file.entry(abs).or_default();
+                collect_text_edits(edits_val, entry);
+            }
+        }
+    }
+
+    if let Some(doc_changes) = workspace_edit
+        .get("documentChanges")
+        .and_then(|v| v.as_array())
+    {
+        for dc in doc_changes {
+            let Some(uri) = dc
+                .get("textDocument")
+                .and_then(|td| td.get("uri"))
+                .and_then(|u| u.as_str())
+            else {
+                continue;
+            };
+            if let (Some(abs), Some(edits_val)) = (file_uri_to_path(uri), dc.get("edits")) {
+                let entry = per_file.entry(abs).or_default();
+                collect_text_edits(edits_val, entry);
+            }
+        }
+    }
+
+    if per_file.is_empty() {
+        bail!("LSP rename returned zero edits for '{symbol}'.");
+    }
+
+    let mut file_edits = Vec::new();
+    for (abs_path, mut spans) in per_file {
+        if spans.is_empty() {
+            continue;
+        }
+        let canon_target = abs_path
+            .canonicalize()
+            .with_context(|| format!("Invalid rename target {}", abs_path.display()))?;
+        check_path_allowed_for_write(canon_root, &canon_target)?;
+        let rel = normalize_rel_path(canon_root, &canon_target)?;
+
+        let loaded = load_file_preserving_format(&canon_target, &rel)?;
+        let mut content = loaded.text_lf.clone();
+
+        // Sort reverse by (start_line, start_char) so byte offsets remain valid across edits.
+        spans.sort_by(|a, b| {
+            b.start_line
+                .cmp(&a.start_line)
+                .then_with(|| b.start_char.cmp(&a.start_char))
+        });
+
+        for sp in &spans {
+            let start_b = lsp_pos_to_byte_offset(&content, sp.start_line, sp.start_char);
+            let end_b = lsp_pos_to_byte_offset(&content, sp.end_line, sp.end_char).max(start_b);
+            let new_lf = sp.new_text.replace("\r\n", "\n");
+            content.replace_range(start_b..end_b, &new_lf);
+        }
+
+        let final_bytes = encode_preserving_format(&content, loaded.has_bom, loaded.uses_crlf);
+        commit_atomic_edit(&canon_target, &rel, &loaded.raw_sha256, &final_bytes, |_| {})?;
+        file_edits.push(RenameFileEdit {
+            path: rel,
+            count: spans.len(),
+        });
+    }
+
+    Ok(LspRenameResult {
+        ok: true,
+        symbol: symbol.to_string(),
+        new_name: new_name.to_string(),
+        files_changed: file_edits.len(),
+        edits: file_edits,
+    })
+}
+
+// ---------- Noise-filtering parsers for external Serena MCP responses ----------
 
 fn extract_mcp_text(result: &Value) -> String {
     if let Some(arr) = result.get("content").and_then(|v| v.as_array()) {
@@ -659,8 +1736,6 @@ fn extract_json_payload(result: &Value) -> Option<Value> {
     serde_json::from_str::<Value>(trimmed).ok()
 }
 
-/// Extrai a linha marcada com `>` em `content_around_reference` do Serena
-/// (ex: `"  > 804:        read_lines(...)"` -> `(804, "read_lines(...)")`).
 fn parse_serena_ref_snippet(snippet: &str) -> Option<(usize, String)> {
     for line in snippet.lines() {
         let trimmed = line.trim_start();
@@ -676,10 +1751,8 @@ fn parse_serena_ref_snippet(snippet: &str) -> Option<(usize, String)> {
     None
 }
 
-/// Extrai assinatura limpa do bloco `info` (Markdown hover) retornado pelo Serena.
 fn extract_signature_from_info(info: &str) -> Option<String> {
-    let head = info.split("
----").next().unwrap_or(info);
+    let head = info.split("\n---").next().unwrap_or(info);
     let mut blocks = Vec::new();
     let mut in_fence = false;
     let mut current = Vec::new();
@@ -740,7 +1813,6 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
         return out;
     };
 
-    // Formato nativo do Serena v2: { "<relative_path>": { "<Kind>": [ { name_path, body_location, content_around_reference } ] } }
     if let Value::Object(ref map) = val {
         let is_flat_wrapper = map.contains_key("references")
             || map.contains_key("items")
@@ -787,6 +1859,8 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
                             line,
                             column: 1,
                             text,
+                            before: Vec::new(),
+                            after: Vec::new(),
                         });
                         if out.len() >= limit {
                             return out;
@@ -847,6 +1921,8 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
             line,
             column: col,
             text: truncate_single_line(text_raw, 200),
+            before: Vec::new(),
+            after: Vec::new(),
         });
         if out.len() >= limit {
             break;
@@ -885,9 +1961,12 @@ fn parse_serena_defs(
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_rel);
             let (start, end) = if let Some(bl) = obj.get("body_location").and_then(|b| b.as_object()) {
-                // Serena body_location is 0-indexed; convert to 1-indexed inclusive.
                 let s = bl.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
-                let e = bl.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s.saturating_sub(1) as u64) as usize + 1;
+                let e = bl
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(s.saturating_sub(1) as u64) as usize
+                    + 1;
                 (s, e)
             } else {
                 let s = obj
@@ -973,7 +2052,11 @@ fn severity_from_value(v: Option<&Value>) -> String {
     }
 }
 
-fn parse_diag_object(canon_root: &Path, default_rel: &str, obj: &serde_json::Map<String, Value>) -> Option<DiagnosticItem> {
+fn parse_diag_object(
+    canon_root: &Path,
+    default_rel: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Option<DiagnosticItem> {
     let message = obj
         .get("message")
         .or_else(|| obj.get("msg"))
@@ -991,7 +2074,6 @@ fn parse_diag_object(canon_root: &Path, default_rel: &str, obj: &serde_json::Map
         .unwrap_or(default_rel);
 
     let (line, col) = if let Some(range) = obj.get("range").and_then(|r| r.get("start")) {
-        // LSP Range is 0-indexed
         let l = range.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
         let c = range.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
         (l, c)
@@ -1046,7 +2128,6 @@ fn collect_diags_recursive(
                 out.push(diag);
                 return;
             }
-            // Grouped Serena format (`get_diagnostics_for_file`): keyed by symbol or `diagnostics`
             if let Some(arr) = map.get("diagnostics") {
                 collect_diags_recursive(canon_root, default_rel, arr, out);
                 return;
@@ -1111,11 +2192,13 @@ fn parse_serena_rename(
                 }
             }
         } else if let Some(obj) = val.as_object() {
-            // Formato mapa `{ "<path>": <count_or_array> }`
             let mut keys: Vec<&String> = obj.keys().collect();
             keys.sort();
             for k in keys {
-                if matches!(k.as_str(), "ok" | "symbol" | "newName" | "new_name" | "filesChanged" | "message") {
+                if matches!(
+                    k.as_str(),
+                    "ok" | "symbol" | "newName" | "new_name" | "filesChanged" | "message"
+                ) {
                     continue;
                 }
                 let count = match obj.get(k) {
@@ -1132,12 +2215,15 @@ fn parse_serena_rename(
     }
 
     if edits.is_empty() {
-        // Fallback para resposta textual do Serena ("Successfully renamed ... in N files")
         let text = extract_mcp_text(result);
         for line in text.lines() {
             let trimmed = line.trim().trim_start_matches('-').trim();
             if trimmed.contains('/') && (trimmed.contains('.') || trimmed.ends_with(')')) {
-                let candidate = trimmed.split_whitespace().next().unwrap_or("").trim_end_matches(':');
+                let candidate = trimmed
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(':');
                 if !candidate.is_empty() && !candidate.starts_with("SERENA") {
                     edits.push(RenameFileEdit {
                         path: clean_rel_path(canon_root, candidate),
@@ -1155,12 +2241,60 @@ fn parse_serena_rename(
         });
     }
 
-    let files_changed = edits.len();
     LspRenameResult {
         ok: true,
         symbol: symbol.to_string(),
         new_name: new_name.to_string(),
-        files_changed,
+        files_changed: edits.len(),
         edits,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn locate_symbol_cursor_lands_on_identifier() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("sample.ts");
+        std::fs::write(
+            &file,
+            "export async function verifySession(token: string) {\n  return token.length > 0;\n}\n",
+        )
+        .unwrap();
+        let (line0, char0) =
+            locate_symbol_cursor_utf16(dir.path(), &file, "sample.ts", "verifySession").unwrap();
+        assert_eq!(line0, 0);
+        assert_eq!(char0, "export async function ".len());
+    }
+
+    #[test]
+    fn workspace_edit_applies_reverse_offsets_atomically() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("mod.ts");
+        std::fs::write(&file, "export function foo() { return foo(); }\n").unwrap();
+        let uri = path_to_file_uri(&file);
+        let edit = json!({
+            "changes": {
+                uri: [
+                    {
+                        "range": { "start": { "line": 0, "character": 16 }, "end": { "line": 0, "character": 19 } },
+                        "newText": "bar"
+                    },
+                    {
+                        "range": { "start": { "line": 0, "character": 31 }, "end": { "line": 0, "character": 34 } },
+                        "newText": "bar"
+                    }
+                ]
+            }
+        });
+        let res = apply_workspace_edit(dir.path(), "foo", "bar", &edit).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.files_changed, 1);
+        assert_eq!(res.edits[0].count, 2);
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(updated, "export function bar() { return bar(); }\n");
     }
 }

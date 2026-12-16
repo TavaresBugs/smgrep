@@ -63,3 +63,83 @@ pub fn read_lines(
 
     Ok(selected.join("\n"))
 }
+
+pub const DEFAULT_READ_SYMBOL_MAX_LINES: usize = 150;
+
+/// Reads a single symbol's body via native Tree-sitter outline + bounded line slice (hard cap: 150 lines).
+pub fn read_symbol(
+    workspace_root: &Path,
+    path: &str,
+    symbol: &str,
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<smgrep_core::ReadSymbolResult> {
+    let resolved = resolve_workspace_path_with_suggestions(workspace_root, path)?;
+    let canon_root = workspace_root.canonicalize()?;
+    crate::ignore_rules::check_path_allowed_for_read(
+        &canon_root,
+        &resolved,
+        crate::ignore_rules::allow_ignored_read_from_env(),
+    )?;
+    if !resolved.is_file() {
+        bail!("Path is not a regular file: {path}");
+    }
+    let rel = smgrep_core::normalize_rel_path(&canon_root, &resolved)?;
+    let raw_bytes = std::fs::read(&resolved).with_context(|| format!("Failed to read file: {path}"))?;
+    let source = String::from_utf8_lossy(&raw_bytes);
+    let language = crate::language::Language::from_path(&resolved);
+    let syms = crate::outline::extract_outline_from_str(language, &source)
+        .with_context(|| format!("Tree-sitter symbol read unsupported for {rel}"))?;
+    let chosen = crate::outline::resolve_symbol_outline(&canon_root, &rel, &syms, symbol, start_line)?;
+
+    let cap = max_lines.unwrap_or(DEFAULT_READ_SYMBOL_MAX_LINES).clamp(1, DEFAULT_READ_SYMBOL_MAX_LINES);
+    let total_lines = chosen.end_line.saturating_sub(chosen.start_line) + 1;
+    let capped_end = chosen.end_line.min(chosen.start_line + cap - 1);
+    let truncated = capped_end < chosen.end_line;
+
+    let all_lines: Vec<&str> = source.lines().collect();
+    let s_idx = chosen.start_line.saturating_sub(1).min(all_lines.len());
+    let e_idx = capped_end.min(all_lines.len());
+    let content = all_lines[s_idx..e_idx].join("\n");
+
+    Ok(smgrep_core::ReadSymbolResult {
+        path: rel,
+        symbol: chosen.name,
+        kind: chosen.kind,
+        start: chosen.start_line,
+        end: capped_end,
+        total_lines,
+        truncated,
+        content,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn read_symbol_extracts_body_and_enforces_150_line_cap() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("big.ts");
+        let mut src = String::from("export function smallFn(a: number) {\n  return a + 1;\n}\n\nexport function hugeFn() {\n");
+        for i in 0..180 {
+            src.push_str(&format!("  const v{i} = {i};\n"));
+        }
+        src.push_str("  return 0;\n}\n");
+        std::fs::write(&file, src).unwrap();
+
+        let small = read_symbol(dir.path(), "big.ts", "smallFn", None, None).unwrap();
+        assert_eq!(small.symbol, "smallFn");
+        assert_eq!(small.start, 1);
+        assert_eq!(small.end, 3);
+        assert!(!small.truncated);
+        assert!(small.content.contains("return a + 1;"));
+
+        let huge = read_symbol(dir.path(), "big.ts", "hugeFn", None, Some(500)).unwrap();
+        assert_eq!(huge.symbol, "hugeFn");
+        assert!(huge.truncated);
+        assert_eq!(huge.end - huge.start + 1, DEFAULT_READ_SYMBOL_MAX_LINES);
+    }
+}

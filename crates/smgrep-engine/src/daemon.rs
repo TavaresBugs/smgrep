@@ -1,19 +1,22 @@
 //! Multi-repository HTTP daemon (`axum`), shared ONNX/GGUF model pool,
 //! per-workspace incremental file watching, and global idle-shutdown policy.
 
-use crate::embedder::{create_embedder, Embedder};
+use crate::embedder::{create_embedder, Embedder, LexOnlyEmbedder};
 use crate::files::list_files;
 use crate::git::{git_diff, git_recent};
 use crate::lsp::{LspBridgeConfig, LspManager};
 use crate::models::{resolve_model_spec, DEFAULT_MODEL_ID};
 use crate::outline::extract_outline;
 use crate::patch::{edit_symbol_native, patch_file};
-use crate::read::read_lines;
+use crate::read::{read_lines, read_symbol};
 use crate::regex_search::regex_search;
+use crate::repo_map::{build_repo_map, RepoMapOptions, RepoMapResult};
+use crate::verify::{run_verify, VerifyOptions, VerifyResult};
 use crate::reranker::{NeuralReranker, Reranker};
 use crate::search::hybrid_search;
 use crate::store::{
-    index_status, index_workspace, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
+    clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
+    INDEX_DIR_NAME,
 };
 use crate::watch::FileWatcher;
 use anyhow::{anyhow, Context, Result};
@@ -23,10 +26,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use smgrep_core::{
-    DaemonDiscoveryInfo, DaemonHealthResponse, DiagOptions, DiagnosticItem, FileEntry,
+    CleanReport, DaemonDiscoveryInfo, DaemonHealthResponse, DiagOptions, DiagnosticItem, FileEntry,
     FilesOptions, GitCommitEntry, GitDiffOptions, GitDiffResult, GitRecentOptions, IndexStatus,
-    LspEditResult, LspRenameResult, PatchOptions, PatchResult, RegexMatch, RegexOptions, SearchHit,
-    SearchOptions, SymbolOutline,
+    LspEditResult, LspRenameResult, PatchOptions, PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit,
+    SearchMode, SearchOptions, SymbolOutline,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -296,6 +299,44 @@ pub struct ReadRequest {
     pub path: String,
     pub start_line: usize,
     pub end_line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadSymbolRequest {
+    pub root: PathBuf,
+    pub path: String,
+    pub symbol: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub max_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspHoverRequest {
+    pub root: PathBuf,
+    pub path: String,
+    pub symbol: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspHoverResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoMapRequest {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub opts: RepoMapOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyRequest {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub opts: VerifyOptions,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -901,6 +942,29 @@ async fn handle_status(
     Ok(Json(st))
 }
 
+async fn handle_clean(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<StatusRequest>,
+) -> std::result::Result<Json<CleanReport>, ApiError> {
+    state.touch_global();
+    let canonical = req
+        .root
+        .canonicalize()
+        .map_err(|e| ApiError::bad_request(format!("Invalid workspace: {e}")))?;
+    let removed_ws = {
+        let mut guard = state.workspaces.write().await;
+        guard.remove(&canonical)
+    };
+    if let Some(ws) = removed_ws {
+        ws.stop_watcher();
+        let _write_guard = ws.index_lock.write().await;
+        let report = clean_workspace_index(&canonical).map_err(ApiError::internal)?;
+        return Ok(Json(report));
+    }
+    let report = clean_workspace_index(&canonical).map_err(ApiError::internal)?;
+    Ok(Json(report))
+}
+
 async fn handle_regex(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<RegexRequest>,
@@ -971,6 +1035,25 @@ async fn handle_read(
     Ok(Json(ReadResponse { content }))
 }
 
+async fn handle_read_symbol(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<ReadSymbolRequest>,
+) -> std::result::Result<Json<ReadSymbolResult>, ApiError> {
+    state.touch_global();
+    let ws = state
+        .get_or_register_workspace(&req.root, false)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let root = ws.root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        read_symbol(&root, &req.path, &req.symbol, req.start_line, req.max_lines)
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(res))
+}
+
 struct PoolRerankerAdapter {
     pool: Arc<ModelPool>,
 }
@@ -995,18 +1078,12 @@ async fn handle_search(
 
     let _read_guard = ws.index_lock.read().await;
     let index_dir = ws.root.join(INDEX_DIR_NAME);
-    let model_id = IndexManifest::load(&index_dir)
-        .map_err(ApiError::internal)?
-        .map(|m| m.model_id)
-        .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+    let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
+    let (model_id, dimensions) = manifest
+        .as_ref()
+        .map(|m| (m.model_id.clone(), m.dimensions))
+        .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
 
-    let emb_arc = state
-        .models
-        .get_or_load_embedder(&model_id)
-        .await
-        .map_err(ApiError::internal)?;
-
-    let mut emb_guard = emb_arc.lock().await;
     let mut adapter = PoolRerankerAdapter {
         pool: Arc::clone(&state.models),
     };
@@ -1016,8 +1093,26 @@ async fn handle_search(
         None
     };
 
-    let hits = hybrid_search(&ws.root, &req.query, &req.opts, emb_guard.as_mut(), rr_opt)
-        .map_err(ApiError::internal)?;
+    let hits = if req.opts.mode == SearchMode::Lex {
+        let mut lex_emb = LexOnlyEmbedder::new(model_id, dimensions);
+        hybrid_search(&ws.root, &req.query, &req.opts, &mut lex_emb, rr_opt)
+            .map_err(ApiError::internal)?
+    } else {
+        let emb_arc = state
+            .models
+            .get_or_load_embedder(&model_id)
+            .await
+            .map_err(ApiError::internal)?;
+        let mut emb_guard = emb_arc.lock().await;
+        hybrid_search(
+            &ws.root,
+            &req.query,
+            &req.opts,
+            emb_guard.as_mut(),
+            rr_opt,
+        )
+        .map_err(ApiError::internal)?
+    };
 
     Ok(Json(hits))
 }
@@ -1109,6 +1204,57 @@ async fn handle_lsp_diag(
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(diags))
+}
+
+async fn handle_lsp_hover(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<LspHoverRequest>,
+) -> std::result::Result<Json<LspHoverResponse>, ApiError> {
+    state.touch_global();
+    let ws = state
+        .get_or_register_workspace(&req.root, false)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let hover = state
+        .lsp
+        .hover(&ws.root, &req.path, &req.symbol)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(LspHoverResponse { hover }))
+}
+
+async fn handle_repo_map(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<RepoMapRequest>,
+) -> std::result::Result<Json<RepoMapResult>, ApiError> {
+    state.touch_global();
+    let ws = state
+        .get_or_register_workspace(&req.root, false)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let root = ws.root.clone();
+    let res = tokio::task::spawn_blocking(move || build_repo_map(&root, &req.opts))
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn handle_verify(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<VerifyRequest>,
+) -> std::result::Result<Json<VerifyResult>, ApiError> {
+    state.touch_global();
+    let ws = state
+        .get_or_register_workspace(&req.root, false)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let root = ws.root.clone();
+    let res = tokio::task::spawn_blocking(move || run_verify(&root, &req.opts))
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(res))
 }
 
 async fn handle_lsp_rename(
@@ -1372,16 +1518,21 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         .route("/v1/shutdown", post(handle_shutdown))
         .route("/v1/index", post(handle_index))
         .route("/v1/status", post(handle_status))
+        .route("/v1/clean", post(handle_clean))
         .route("/v1/regex", post(handle_regex))
         .route("/v1/files", post(handle_files))
         .route("/v1/search", post(handle_search))
         .route("/v1/outline", post(handle_outline))
         .route("/v1/read", post(handle_read))
+        .route("/v1/read-symbol", post(handle_read_symbol))
         .route("/v1/lsp/refs", post(handle_lsp_refs))
         .route("/v1/lsp/def", post(handle_lsp_def))
         .route("/v1/lsp/edit", post(handle_lsp_edit))
         .route("/v1/lsp/diag", post(handle_lsp_diag))
         .route("/v1/lsp/rename", post(handle_lsp_rename))
+        .route("/v1/lsp/hover", post(handle_lsp_hover))
+        .route("/v1/repo-map", post(handle_repo_map))
+        .route("/v1/verify", post(handle_verify))
         .route("/v1/patch", post(handle_patch))
         .route("/v1/git/diff", post(handle_git_diff))
         .route("/v1/git/recent", post(handle_git_recent))
@@ -1512,7 +1663,7 @@ impl DaemonClient {
 
         let exe = std::env::current_exe()
             .context("Could not locate current smgrep binary for auto-start")?;
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = std::process::Command::new(&exe);
         cmd.args([
             "--runtime-dir",
             &runtime_dir.to_string_lossy(),
@@ -1528,6 +1679,7 @@ impl DaemonClient {
             "--workspace-idle-secs",
             &workspace_idle_secs.to_string(),
         ]);
+        apply_runtime_env_to_command(&mut cmd, exe.parent());
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1593,6 +1745,16 @@ impl DaemonClient {
     pub async fn status(&self, root: &Path) -> Result<IndexStatus> {
         self.post_json(
             "/v1/status",
+            &StatusRequest {
+                root: root.to_path_buf(),
+            },
+        )
+        .await
+    }
+
+    pub async fn clean(&self, root: &Path) -> Result<CleanReport> {
+        self.post_json(
+            "/v1/clean",
             &StatusRequest {
                 root: root.to_path_buf(),
             },
@@ -1677,6 +1839,27 @@ impl DaemonClient {
         Ok(resp.content)
     }
 
+    pub async fn read_symbol(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        start_line: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> Result<ReadSymbolResult> {
+        self.post_json(
+            "/v1/read-symbol",
+            &ReadSymbolRequest {
+                root: root.to_path_buf(),
+                path: path.to_string(),
+                symbol: symbol.to_string(),
+                start_line,
+                max_lines,
+            },
+        )
+        .await
+    }
+
     pub async fn lsp_refs(
         &self,
         root: &Path,
@@ -1746,6 +1929,47 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn lsp_hover(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+    ) -> Result<Option<String>> {
+        let resp: LspHoverResponse = self
+            .post_json(
+                "/v1/lsp/hover",
+                &LspHoverRequest {
+                    root: root.to_path_buf(),
+                    path: path.to_string(),
+                    symbol: symbol.to_string(),
+                },
+            )
+            .await?;
+        Ok(resp.hover)
+    }
+
+    pub async fn repo_map(&self, root: &Path, opts: &RepoMapOptions) -> Result<RepoMapResult> {
+        self.post_json(
+            "/v1/repo-map",
+            &RepoMapRequest {
+                root: root.to_path_buf(),
+                opts: opts.clone(),
+            },
+        )
+        .await
+    }
+
+    pub async fn verify(&self, root: &Path, opts: &VerifyOptions) -> Result<VerifyResult> {
+        self.post_json(
+            "/v1/verify",
+            &VerifyRequest {
+                root: root.to_path_buf(),
+                opts: opts.clone(),
+            },
+        )
+        .await
+    }
+
     pub async fn lsp_rename(
         &self,
         root: &Path,
@@ -1810,5 +2034,48 @@ impl DaemonClient {
             },
         )
         .await
+    }
+}
+
+fn prepend_env_paths(var: &str, dirs: &[PathBuf]) -> Option<String> {
+    let mut parts: Vec<String> = dirs
+        .iter()
+        .filter(|d| d.is_dir())
+        .map(|d| d.display().to_string())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if let Ok(existing) = std::env::var(var) {
+        if !existing.is_empty() {
+            parts.push(existing);
+        }
+    }
+    Some(parts.join(":"))
+}
+
+fn apply_runtime_env_to_command(cmd: &mut std::process::Command, exe_dir: Option<&Path>) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut bin_dirs = Vec::new();
+    let mut lib_dirs = Vec::new();
+
+    if let Some(dir) = exe_dir {
+        if !dir.as_os_str().is_empty() {
+            lib_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(h) = home {
+        let cache_bin = h.join(".cache/smgrep/bin");
+        let cache_lib = h.join(".cache/smgrep/lib");
+        bin_dirs.push(cache_bin.clone());
+        lib_dirs.push(cache_bin);
+        lib_dirs.push(cache_lib);
+    }
+
+    if let Some(val) = prepend_env_paths("PATH", &bin_dirs) {
+        cmd.env("PATH", val);
+    }
+    if let Some(val) = prepend_env_paths("LD_LIBRARY_PATH", &lib_dirs) {
+        cmd.env("LD_LIBRARY_PATH", val);
     }
 }

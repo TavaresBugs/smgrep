@@ -12,6 +12,7 @@ cuda = []
 anyhow.workspace = true
 async-trait.workspace = true
 smgrep-core.workspace = true
+smgrep-engine.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

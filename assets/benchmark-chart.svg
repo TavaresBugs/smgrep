@@ -1,0 +1,68 @@
+<svg width="980" height="426" viewBox="0 0 980 426" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Speed and Recall@5 benchmark comparison across local and cloud tools on openai/whisper">
+  <rect x="1" y="1" width="978" height="424" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
+  <text x="20" y="28" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F4F4F5">Benchmark Summary: <tspan fill="#22C55E">100% Local</tspan> vs. <tspan fill="#60A5FA">Cloud</tspan> on openai/whisper@8609812 (104 queries)</text>
+  <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">Hardware: NVIDIA GeForce RTX 3070 Laptop GPU | 80 natural-language queries (40 EN + 40 PT) + 24 exact symbol queries</text>
+  <text x="205" y="80" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">Query Latency p50 (ms, lower is faster)</text>
+  <text x="505" y="80" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">Semantic Recall@5 — 80 PT+EN Queries (%)</text>
+  <line x1="20" y1="88" x2="960" y2="88" stroke="#27272A" stroke-width="1"/>
+  <text x="20" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">rg -F (exact only)</text>
+  <rect x="205" y="99" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="99" width="14.1" height="15" rx="3" fill="#71717A"/>
+  <text x="408" y="110.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">6.5 ms</text>
+  <rect x="505" y="99" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="99" width="2.0" height="15" rx="3" fill="#71717A"/>
+  <text x="753" y="110.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">0.0% sem (100% exact)</text>
+  <text x="20" y="145" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">smgrep -r (exact only)</text>
+  <rect x="205" y="133" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="133" width="15.0" height="15" rx="3" fill="#A1A1AA"/>
+  <text x="408" y="144.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">7.3 ms</text>
+  <rect x="505" y="133" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="133" width="2.0" height="15" rx="3" fill="#A1A1AA"/>
+  <text x="753" y="144.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">0.0% sem (100% exact)</text>
+  <text x="20" y="179" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">smgrep --lex (BM25)</text>
+  <rect x="205" y="167" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="167" width="17.7" height="15" rx="3" fill="#38BDF8"/>
+  <text x="408" y="178.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">10 ms</text>
+  <rect x="505" y="167" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="167" width="207.0" height="15" rx="3" fill="#38BDF8"/>
+  <text x="753" y="178.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">86.2% (EN 100% / PT 72%)</text>
+  <text x="20" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">smgrep 1-shot (CPU)</text>
+  <rect x="205" y="201" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="201" width="24.4" height="15" rx="3" fill="#22C55E"/>
+  <text x="408" y="212.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">19 ms</text>
+  <rect x="505" y="201" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="201" width="216.0" height="15" rx="3" fill="#22C55E"/>
+  <text x="753" y="212.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">90.0% (EN 100% / PT 80%)</text>
+  <text x="20" y="247" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">smgrep 1-shot (GPU)</text>
+  <rect x="205" y="235" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="235" width="27.3" height="15" rx="3" fill="#10B981"/>
+  <text x="408" y="246.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">24 ms</text>
+  <rect x="505" y="235" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="235" width="234.0" height="15" rx="3" fill="#10B981"/>
+  <text x="753" y="246.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">97.5% (EN 100% / PT 95%)</text>
+  <text x="20" y="281" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">smgrep --rerank (GPU)</text>
+  <rect x="205" y="269" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="269" width="76.2" height="15" rx="3" fill="#FACC15"/>
+  <text x="408" y="280.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">189 ms</text>
+  <rect x="505" y="269" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="269" width="237.0" height="15" rx="3" fill="#FACC15"/>
+  <text x="753" y="280.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">98.8% (EN 100% / PT 98%)</text>
+  <text x="20" y="315" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">ck --hybrid (CPU CLI)</text>
+  <rect x="205" y="303" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="303" width="131.7" height="15" rx="3" fill="#FB923C"/>
+  <text x="408" y="314.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">565 ms</text>
+  <rect x="505" y="303" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="303" width="171.0" height="15" rx="3" fill="#FB923C"/>
+  <text x="753" y="314.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">71.2% (EN 98% / PT 45%)</text>
+  <line x1="20" y1="332" x2="960" y2="332" stroke="#3F3F46" stroke-dasharray="4 4" stroke-width="1"/>
+  <text x="20" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#E4E4E7">mgrep (Cloud 1-shot)</text>
+  <rect x="205" y="337" width="195" height="15" rx="3" fill="#18181B"/>
+  <rect x="205" y="337" width="195.0" height="15" rx="3" fill="#60A5FA"/>
+  <text x="408" y="348.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7">1238 ms</text>
+  <rect x="505" y="337" width="240" height="15" rx="3" fill="#18181B"/>
+  <rect x="505" y="337" width="237.0" height="15" rx="3" fill="#60A5FA"/>
+  <text x="753" y="348.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#E4E4E7">98.8% (EN 98% / PT 100%)</text>
+  <line x1="20" y1="386" x2="960" y2="386" stroke="#27272A" stroke-width="1"/>
+  <text x="20" y="404" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#A1A1AA">Full Index / Sync Time -&gt; smgrep CPU: 10.0s  |  smgrep GPU: 54.7s  |  ck: 722.8s  |  mgrep cloud: 73.0s</text>
+  <text x="20" y="418" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Latency bars use sqrt scale for readability across 3 ms–multi-second ranges. Dashed line separates 100% local tools from cloud APIs.</text>
+</svg>

@@ -21,8 +21,10 @@ use sha2::{Digest, Sha256};
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, RegexMatch, RegexOptions, SearchHit, SearchOptions, SymbolOutline,
+    PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions, SymbolOutline,
 };
+use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_engine::daemon::{
     DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
     DEFAULT_WORKSPACE_IDLE_SECS,
@@ -41,26 +43,29 @@ pub fn skill_sha256_hex() -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Run JS (top-level await, Promise.all, return) in QuickJS. Auto-renders compact text (max 8KB, skim-first).
+pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first).
 type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};
 type Match={path:string;line:number;col:number;text:string};
 type DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};
 declare const smg:{
-  /** Hybrid search (snippetLines=5 default, 0 disables; rerank=false default, true enables CC-BY-NC reranker). */
   search(q:string,o?:{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;
   regex(pat:string,o?:{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;
   files(glob?:string,o?:{limit?:number;path?:string}):Promise<string[]>;
   outline(p:string):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;
   read(p:string,start:number,end:number):Promise<string>;
+  readSymbol(p:string,sym:string,o?:{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;
   status():Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;
   refs(p:string,sym:string,o?:{limit?:number}):Promise<Match[]>;
   def(p:string,sym:string):Promise<Hit[]>;
+  hover(p:string,sym:string):Promise<string>;
   edit(p:string,sym:string,body:string,o?:{startLine?:number}):Promise<DiffRes&{symbol:string}>;
   rename(p:string,sym:string,newName:string):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;
   diag(paths:string|string[],o?:{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;
   patch(p:string,oldText:string,newText:string,o?:{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;
   diff(o?:{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;
   recent(o?:{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;
+  repoMap(o?:{scope?:string;maxTokens?:number}):Promise<string>;
+  verify():Promise<string>;
 };"#;
 
 /// Sandbox backend backed by the multi-repository HTTP daemon (with transparent auto-start).
@@ -158,6 +163,20 @@ impl SandboxBackend for DaemonSandboxBackend {
             .await
     }
 
+    async fn read_symbol(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        start_line: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> Result<ReadSymbolResult> {
+        self.client()
+            .await?
+            .read_symbol(root, path, symbol, start_line, max_lines)
+            .await
+    }
+
     async fn status(&self, root: &Path) -> Result<IndexStatus> {
         self.client().await?.status(root).await
     }
@@ -179,7 +198,7 @@ impl SandboxBackend for DaemonSandboxBackend {
         self.client().await?.lsp_def(root, path, symbol).await
     }
 
-    async fn lsp_edit(
+    async fn edit_symbol(
         &self,
         root: &Path,
         path: &str,
@@ -213,6 +232,23 @@ impl SandboxBackend for DaemonSandboxBackend {
             .await?
             .lsp_rename(root, path, symbol, new_name)
             .await
+    }
+
+    async fn lsp_hover(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+    ) -> Result<Option<String>> {
+        self.client().await?.lsp_hover(root, path, symbol).await
+    }
+
+    async fn repo_map(&self, root: &Path, opts: RepoMapOptions) -> Result<RepoMapResult> {
+        self.client().await?.repo_map(root, &opts).await
+    }
+
+    async fn verify(&self, root: &Path, opts: VerifyOptions) -> Result<VerifyResult> {
+        self.client().await?.verify(root, &opts).await
     }
 
     async fn patch(
@@ -271,7 +307,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "execute",
-        description = "Run JS (top-level await, Promise.all, return) in QuickJS. Auto-renders compact text (max 8KB, skim-first).\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  /** Hybrid search (snippetLines=5 default, 0 disables; rerank=false default, true enables CC-BY-NC reranker). */\n  search(q:string,o?:{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number):Promise<string>;\n  status():Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;\n  refs(p:string,sym:string,o?:{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string):Promise<Hit[]>;\n  edit(p:string,sym:string,body:string,o?:{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n};"
+        description = "Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first).\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number):Promise<string>;\n  readSymbol(p:string,sym:string,o?:{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status():Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;\n  refs(p:string,sym:string,o?:{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string):Promise<Hit[]>;\n  hover(p:string,sym:string):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:{scope?:string;maxTokens?:number}):Promise<string>;\n  verify():Promise<string>;\n};"
     )]
     async fn execute(
         &self,
@@ -379,7 +415,266 @@ pub async fn run_mcp_stdio(
         }
     }
     let service = SmgrepMcpService::new(backend, default_root, cfg);
-    let server = service.serve(rmcp::transport::stdio()).await?;
+    let transport = sanitizing_stdio_transport();
+    let server = service.serve(transport).await?;
     server.waiting().await?;
     Ok(())
+}
+
+enum IncomingAction {
+    Forward(String),
+    DirectReply(String),
+    Drop,
+}
+
+/// Normalizes incoming MCP JSON-RPC lines and validates them against `rmcp::model::ClientJsonRpcMessage`.
+/// Unrecognized client requests (e.g., Antigravity's pre-flight `server/discover`) receive a clean
+/// JSON-RPC `-32601 Method not found` reply instead of crashing `rmcp::transport::async_rw`.
+fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return IncomingAction::Drop;
+    }
+    if serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(trimmed).is_ok() {
+        return IncomingAction::Forward(trimmed.to_string());
+    }
+
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        tracing::warn!(
+            "smgrep-mcp ignoring non-JSON stdin line: {}",
+            &trimmed[..trimmed.len().min(160)]
+        );
+        return IncomingAction::Drop;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return IncomingAction::Drop;
+    };
+
+    let method = obj
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if method == "initialize" {
+        let id = obj.get("id").cloned().unwrap_or_else(|| serde_json::json!(1));
+        let p_obj = obj.get("params").and_then(|v| v.as_object());
+        let proto = p_obj
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("2025-03-26");
+        let ci = p_obj.and_then(|p| p.get("clientInfo")).and_then(|v| v.as_object());
+        let ci_name = ci
+            .and_then(|c| c.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mcp-client");
+        let ci_ver = ci
+            .and_then(|c| c.get("version"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1.0");
+
+        let mut clean_caps = serde_json::Map::new();
+        if let Some(c_obj) = p_obj.and_then(|p| p.get("capabilities")).and_then(|v| v.as_object()) {
+            for (k, v) in c_obj {
+                match k.as_str() {
+                    "roots" if v.is_object() => {
+                        let mut r = serde_json::Map::new();
+                        if let Some(lc) = v.get("listChanged").and_then(|b| b.as_bool()) {
+                            r.insert("listChanged".into(), serde_json::json!(lc));
+                        }
+                        clean_caps.insert("roots".into(), serde_json::Value::Object(r));
+                    }
+                    "sampling" if v.is_object() => {
+                        clean_caps.insert("sampling".into(), serde_json::json!({}));
+                    }
+                    "elicitation" if v.is_object() => {
+                        let mut e = serde_json::Map::new();
+                        if let Some(sv) = v.get("schemaValidation").and_then(|b| b.as_bool()) {
+                            e.insert("schemaValidation".into(), serde_json::json!(sv));
+                        }
+                        clean_caps.insert("elicitation".into(), serde_json::Value::Object(e));
+                    }
+                    "experimental" if v.is_object() => {
+                        let mut exp_clean = serde_json::Map::new();
+                        if let Some(exp_map) = v.as_object() {
+                            for (ek, ev) in exp_map {
+                                if ev.is_object() {
+                                    exp_clean.insert(ek.clone(), ev.clone());
+                                } else {
+                                    exp_clean.insert(ek.clone(), serde_json::json!({ "value": ev }));
+                                }
+                            }
+                        }
+                        clean_caps.insert("experimental".into(), serde_json::Value::Object(exp_clean));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let candidate = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": proto,
+                "capabilities": clean_caps,
+                "clientInfo": { "name": ci_name, "version": ci_ver }
+            }
+        });
+        let s = serde_json::to_string(&candidate).unwrap_or_default();
+        if serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&s).is_ok() {
+            return IncomingAction::Forward(s);
+        }
+        let minimal = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": candidate["id"],
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "mcp-client", "version": "1.0" }
+            }
+        });
+        return IncomingAction::Forward(serde_json::to_string(&minimal).unwrap_or_default());
+    }
+
+    if method.starts_with("notifications/") {
+        obj.remove("params");
+        if let Ok(s) = serde_json::to_string(&val) {
+            if serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&s).is_ok() {
+                return IncomingAction::Forward(s);
+            }
+        }
+        return IncomingAction::Drop;
+    }
+
+    // Any other unrecognized JSON-RPC request with `id` (e.g. `server/discover`):
+    // reply directly with JSON-RPC `-32601 Method not found` so the handshake proceeds.
+    if let Some(id) = obj.get("id").cloned() {
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}")
+            }
+        });
+        return IncomingAction::DirectReply(serde_json::to_string(&reply).unwrap_or_default());
+    }
+
+    tracing::warn!(
+        "smgrep-mcp dropping unparseable JSON-RPC message: {}",
+        &trimmed[..trimmed.len().min(200)]
+    );
+    IncomingAction::Drop
+}
+
+fn sanitizing_stdio_transport() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    use std::io::{BufRead, Write};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let out_tx_in = out_tx.clone();
+
+    // Reader thread: reads stdin lines, classifies them, and routes unknown requests to DirectReply.
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line_res in stdin.lock().lines() {
+            match line_res {
+                Ok(line) => match classify_incoming_jsonrpc_line(&line) {
+                    IncomingAction::Forward(s) => {
+                        if in_tx.send(s).is_err() {
+                            break;
+                        }
+                    }
+                    IncomingAction::DirectReply(s) => {
+                        let _ = out_tx_in.send(s);
+                    }
+                    IncomingAction::Drop => {}
+                },
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Stdin feeder task for rmcp
+    let (mut rmcp_in_writer, rmcp_in_reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        while let Some(clean) = in_rx.recv().await {
+            if rmcp_in_writer.write_all(clean.as_bytes()).await.is_err() {
+                break;
+            }
+            if rmcp_in_writer.write_all(b"
+").await.is_err() {
+                break;
+            }
+            if rmcp_in_writer.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = rmcp_in_writer.shutdown().await;
+    });
+
+    // Stdout multiplexer: merges rmcp outgoing lines + direct JSON-RPC error replies atomically.
+    let (rmcp_out_reader, rmcp_out_writer) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(rmcp_out_reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if out_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    std::thread::spawn(move || {
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        while let Some(line) = out_rx.blocking_recv() {
+            if handle.write_all(line.as_bytes()).is_err() {
+                break;
+            }
+            if handle.write_all(b"
+").is_err() {
+                break;
+            }
+            if handle.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    (rmcp_in_reader, rmcp_out_writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_handles_experimental_booleans_server_discover_and_unknown_notifications() {
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{}},"experimental":{"antigravity":true},"tasks":{}},"clientInfo":{"name":"agy","version":"1.0"}}}"#;
+        match classify_incoming_jsonrpc_line(raw) {
+            IncomingAction::Forward(clean) => {
+                assert!(serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&clean).is_ok());
+            }
+            _ => panic!("expected Forward for initialize"),
+        }
+
+        let discover = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        match classify_incoming_jsonrpc_line(discover) {
+            IncomingAction::DirectReply(reply) => {
+                let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                assert_eq!(v["id"], 1);
+                assert_eq!(v["error"]["code"], -32601);
+            }
+            _ => panic!("expected DirectReply for server/discover"),
+        }
+
+        let unknown_notif = r#"{"jsonrpc":"2.0","method":"notifications/custom","params":{"x":1}}"#;
+        assert!(matches!(classify_incoming_jsonrpc_line(unknown_notif), IncomingAction::Drop));
+    }
 }

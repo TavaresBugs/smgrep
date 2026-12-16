@@ -22,8 +22,72 @@ pub const DEFAULT_IGNORED_LOCKFILES: &[&str] = &[
     "uv.lock",
 ];
 
+/// Framework/build/dependency directories ignored by default so dev servers and
+/// generated caches never pollute code search, AST maps, or file watchers.
+pub const DEFAULT_NOISE_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".vite",
+    ".parcel-cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+/// Binary, media, font, archive, database, and source-map extensions skipped by default.
+pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "svg", "ico", "webp", "tiff",
+    "woff", "woff2", "ttf", "otf", "eot",
+    "mp4", "avi", "mov", "mkv", "webm", "mp3", "wav", "flac", "ogg", "m4a",
+    "exe", "dll", "so", "dylib", "a", "lib", "o", "obj", "wasm",
+    "zip", "tar", "gz", "tgz", "rar", "7z", "bz2",
+    "db", "sqlite", "sqlite3", "parquet", "arrow",
+    "tsbuildinfo", "map",
+];
+
+/// Returns true if a directory or file entry is non-code noise (framework caches,
+/// lockfiles, minified bundles, binary/media assets) that should be skipped by default.
+pub fn is_default_noise_entry(file_name: &str, is_dir: bool) -> bool {
+    if ALWAYS_IGNORED_DIRS.contains(&file_name) {
+        return true;
+    }
+    if is_dir {
+        return DEFAULT_NOISE_DIRS.contains(&file_name);
+    }
+    if DEFAULT_IGNORED_LOCKFILES.contains(&file_name) || file_name == "next-env.d.ts" {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".min.js")
+        || lower.ends_with(".min.cjs")
+        || lower.ends_with(".min.mjs")
+        || lower.ends_with(".min.css")
+    {
+        return true;
+    }
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        return DEFAULT_NOISE_EXTENSIONS.contains(&ext);
+    }
+    false
+}
+
 /// Builds a `WalkBuilder` configured consistently for `files()`, `regex()`, and indexing.
 pub fn build_walker(workspace_root: &Path, search_root: &Path) -> WalkBuilder {
+    let mut builder = build_fast_regex_walker(workspace_root, search_root);
+    builder.sort_by_file_path(|a, b| a.cmp(b));
+    builder
+}
+
+/// Unsorted `WalkBuilder` sharing identical ignore rules so `regex_search` can walk in parallel
+/// without upfront full-tree sorting overhead.
+pub fn build_fast_regex_walker(workspace_root: &Path, search_root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(search_root);
     builder
         .hidden(true)
@@ -32,11 +96,10 @@ pub fn build_walker(workspace_root: &Path, search_root: &Path) -> WalkBuilder {
         .git_exclude(true)
         .require_git(false)
         .follow_links(false)
-        .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !ALWAYS_IGNORED_DIRS.contains(&name.as_ref())
-                && !DEFAULT_IGNORED_LOCKFILES.contains(&name.as_ref())
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            !is_default_noise_entry(name.as_ref(), is_dir)
         });
 
     for filename in CUSTOM_IGNORE_FILES {
@@ -85,14 +148,14 @@ pub fn is_ignored_by_watcher(
         for comp in rel.components() {
             let s = comp.as_os_str().to_string_lossy();
             if ALWAYS_IGNORED_DIRS.contains(&s.as_ref())
-                || matches!(s.as_ref(), "target" | "node_modules")
+                || DEFAULT_NOISE_DIRS.contains(&s.as_ref())
             {
                 return true;
             }
         }
     }
     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-        if DEFAULT_IGNORED_LOCKFILES.contains(&fname) {
+        if is_default_noise_entry(fname, path.is_dir()) {
             return true;
         }
     }
@@ -244,4 +307,34 @@ fn is_ignored_for_read(canon_root: &Path, canon_target: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn walker_skips_framework_caches_minified_and_media_by_default() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".next/server")).unwrap();
+        fs::create_dir_all(root.join("public/icons")).unwrap();
+        fs::write(root.join("src/app.ts"), "export const x = 1;").unwrap();
+        fs::write(root.join(".next/server/chunk.js"), "console.log(1);").unwrap();
+        fs::write(root.join("next-env.d.ts"), "/// <reference types='next' />").unwrap();
+        fs::write(root.join("public/icons/a.svg"), "<svg/>").unwrap();
+        fs::write(root.join("public/logo.png"), b"PNG").unwrap();
+        fs::write(root.join("src/vendor.min.js"), "function a(){}").unwrap();
+
+        let files: Vec<String> = build_walker(root, root)
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .map(|e| e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(files, vec!["src/app.ts"]);
+    }
 }

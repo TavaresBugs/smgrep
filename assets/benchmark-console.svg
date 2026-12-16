@@ -1,0 +1,66 @@
+<svg width="980" height="534" viewBox="0 0 980 534" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Console speed and output comparison across ripgrep, ck, mgrep, and SMGrep on openai/whisper">
+  <rect x="1" y="1" width="978" height="532" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
+  <text x="20" y="27" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#F4F4F5">Same Cross-Language Query on <tspan fill="#60A5FA">openai/whisper@8609812</tspan> (PT -&gt; English Python)</text>
+  <text x="20" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#A1A1AA">Query [q22]: &quot;juntar pontuacao separada antes ou depois da palavra&quot;</text>
+  <rect x="13" y="54" width="468" height="216" rx="10" fill="#13151C" stroke="#27272A" stroke-width="1"/>
+  <circle cx="31" cy="72" r="4.5" fill="#FF5F56"/>
+  <circle cx="45" cy="72" r="4.5" fill="#FFBD2E"/>
+  <circle cx="59" cy="72" r="4.5" fill="#27C93F"/>
+  <text x="73" y="76" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E4E4E7">ripgrep (-F)</text>
+  <rect x="341.8" y="62" width="129.2" height="20" rx="5" fill="#18181B" stroke="#22C55E" stroke-width="0.9"/>
+  <text x="406.4" y="75.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#22C55E">LOCAL | p50 6.5 ms</text>
+  <text x="27" y="101" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5"><tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="6">rg -F -n &quot;juntar pontuacao separada antes ou depo...</tspan></text>
+  <line x1="25" y1="110" x2="469" y2="110" stroke="#27272A" stroke-width="1"/>
+  <text x="27" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#71717A">(0 matches — literal string not present in codebase)</text>
+  <text x="27" y="258" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717A">This call: <tspan fill="#E4E4E7">6.5 ms</tspan>  |  80-query Semantic R@5: <tspan fill="#22C55E">0.0%</tspan></text>
+  <rect x="499" y="54" width="468" height="216" rx="10" fill="#13151C" stroke="#27272A" stroke-width="1"/>
+  <circle cx="517" cy="72" r="4.5" fill="#FF5F56"/>
+  <circle cx="531" cy="72" r="4.5" fill="#FFBD2E"/>
+  <circle cx="545" cy="72" r="4.5" fill="#27C93F"/>
+  <text x="559" y="76" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E4E4E7">ck --hybrid (CPU)</text>
+  <rect x="827.8" y="62" width="129.2" height="20" rx="5" fill="#18181B" stroke="#22C55E" stroke-width="0.9"/>
+  <text x="892.4" y="75.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#22C55E">LOCAL | p50 565 ms</text>
+  <text x="513" y="101" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5"><tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="6">ck --hybrid --topk 5 --scores &quot;juntar pontuacao s...</tspan></text>
+  <line x1="511" y1="110" x2="955" y2="110" stroke="#27272A" stroke-width="1"/>
+  <text x="513" y="129.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">[0.017] /tmp/bench_whisper_ck/notebooks/Multilingual_ASR.ip...</text>
+  <text x="513" y="145.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">            &quot;image/png&quot;: &quot;iVBORw0KGgoAAAANSUhEUgAABI8AAAO+C...</text>
+  <text x="513" y="162.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">[0.016] /tmp/bench_whisper_ck/notebooks/Multilingual_ASR.ip...</text>
+  <text x="513" y="178.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">            &quot;image/png&quot;: &quot;iVBORw0KGgoAAAANSUhEUgAABIcAAAO+C...</text>
+  <text x="513" y="195.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">[0.016] /tmp/bench_whisper_ck/whisper/assets/multilingual.t...</text>
+  <text x="513" y="211.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">IGTDsw== 18816</text>
+  <text x="513" y="228.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">YXN0ZXJz 18817</text>
+  <text x="513" y="258" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717A">This call: <tspan fill="#E4E4E7">738 ms</tspan>  |  80-query Semantic R@5: <tspan fill="#22C55E">71.2%</tspan></text>
+  <rect x="13" y="288" width="468" height="216" rx="10" fill="#13151C" stroke="#27272A" stroke-width="1"/>
+  <circle cx="31" cy="306" r="4.5" fill="#FF5F56"/>
+  <circle cx="45" cy="306" r="4.5" fill="#FFBD2E"/>
+  <circle cx="59" cy="306" r="4.5" fill="#27C93F"/>
+  <text x="73" y="310" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E4E4E7">mgrep (Cloud API)</text>
+  <rect x="335.4" y="296" width="135.6" height="20" rx="5" fill="#18181B" stroke="#60A5FA" stroke-width="0.9"/>
+  <text x="403.2" y="309.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#60A5FA">CLOUD | p50 1238 ms</text>
+  <text x="27" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5"><tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="6">mgrep search -m 5 &quot;juntar pontuacao separada ante...</tspan></text>
+  <line x1="25" y1="344" x2="469" y2="344" stroke="#27272A" stroke-width="1"/>
+  <text x="27" y="363.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/timing.py:245-277 (97.59% match)</text>
+  <text x="27" y="379.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/transcribe.py:558-585 (85.05% match)</text>
+  <text x="27" y="396.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/transcribe.py:57-115 (82.24% match)</text>
+  <text x="27" y="412.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/timing.py:279-323 (80.42% match)</text>
+  <text x="27" y="429.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/tokenizer.py:286-328 (31.83% match)</text>
+  <text x="27" y="492" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717A">This call: <tspan fill="#E4E4E7">1417 ms</tspan>  |  80-query Semantic R@5: <tspan fill="#60A5FA">98.8%</tspan></text>
+  <rect x="499" y="288" width="468" height="216" rx="10" fill="#13151C" stroke="#27272A" stroke-width="1"/>
+  <circle cx="517" cy="306" r="4.5" fill="#FF5F56"/>
+  <circle cx="531" cy="306" r="4.5" fill="#FFBD2E"/>
+  <circle cx="545" cy="306" r="4.5" fill="#27C93F"/>
+  <text x="559" y="310" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#E4E4E7">smgrep --rerank --snippet 5 (GPU)</text>
+  <rect x="802.2" y="296" width="154.8" height="20" rx="5" fill="#18181B" stroke="#FACC15" stroke-width="0.9"/>
+  <text x="879.6" y="309.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FACC15">LOCAL GPU | p50 189 ms</text>
+  <text x="513" y="335" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5"><tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="6">smgrep --rerank --snippet 5 -m 5 &quot;juntar pontuaca...</tspan></text>
+  <line x1="511" y1="344" x2="955" y2="344" stroke="#27272A" stroke-width="1"/>
+  <text x="513" y="363.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/timing.py:252-307 (86.9% match)</text>
+  <text x="513" y="379.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">  252 |         if previous.word.startswith(&quot; &quot;) and previo...</text>
+  <text x="513" y="396.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">  253 |             # prepend it to the following word</text>
+  <text x="513" y="412.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">  254 |             following.word = previous.word + follow...</text>
+  <text x="513" y="429.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">  255 |             following.tokens = previous.tokens + fo...</text>
+  <text x="513" y="445.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#E4E4E7" xml:space="preserve">  256 |             previous.word = &quot;&quot;</text>
+  <text x="513" y="462.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#60A5FA" xml:space="preserve">./whisper/normalizers/english.py:434-527 (54.5% match)</text>
+  <text x="513" y="492" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#71717A">This call: <tspan fill="#E4E4E7">104 ms</tspan>  |  80-query Semantic R@5: <tspan fill="#FACC15">98.8%</tspan></text>
+  <text x="20" y="524" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#71717A">Verbatim CLI stdout &amp; timings from benchmarks/results.json (104 Whisper queries). Cloud tools require auth + remote sync.</text>
+</svg>

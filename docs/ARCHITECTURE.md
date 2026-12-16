@@ -12,7 +12,7 @@ The Rust workspace is organized into five crates:
    - Multi-workspace local HTTP daemon (`127.0.0.1`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
 3. **`smgrep-sandbox`**: isolated `rquickjs` JavaScript runtime (32 MB memory cap, 15 s JS CPU limit, 8 KB rendered output cap, zero `fs`/`net`/`process` access) exposing `smg.*` and compact text rendering (`render.rs`).
 4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing a single `execute` tool and the `skill://smgrep/SKILL.md` resource.
-5. **`smgrep-cli`**: `smgrep` binary providing direct semantic search (`smgrep "<query>"`), built-in regex mode (`smgrep -r "<pattern>"`), skim-first inspection (`files`, `regex`, `outline`, `read`), `doctor`, `daemon`, `diff`, `recent`, and `mcp`.
+5. **`smgrep-cli`**: `smgrep` binary providing direct semantic/hybrid/lexical search (`smgrep "<query>"`, `--hybrid` / `--sem` / `--lex`, `--jsonl`), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`), `doctor`, `daemon`, `diff`, `recent`, and `mcp`.
 
 ## 2. Two-Stage Retrieval Pipeline
 

@@ -49,8 +49,8 @@ commands = [
 
 - **TypeScript / Next.js Monorepo (e.g., TradeJournal):**
   - Keep `.next/`, `next-env.d.ts`, `public/` icons, and `**/vendor/` in `.smgrepignore`.
-  - Set `[verify].commands` to your typecheck + architecture check + test runner.
-  - Use `smg.repoMap({ scope: "packages/vela/src", maxTokens: 1200 })` in MCP Code Mode to inspect a single subsystem.
+  - Set `[verify].commands` to your typecheck + architecture check + test runner (run selectively via `smg.verify({ filter: "tsc" })`).
+  - Use `smg.repoMap({ scope: "packages/vela/src", maxTokens: 1200 })` in MCP Code Mode to inspect a single subsystem (`smg.read` and `smg.readSymbol` both cap reads at 150 lines).
 - **Rust Workspace:**
   - `rust-analyzer` is used automatically for `smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, and `smg.rename`.
   - Default `[verify].commands`: `["cargo check --workspace", "cargo test --workspace"]`.

@@ -1694,9 +1694,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smg_search_uses_v1_defaults_and_allows_overrides() {
+    async fn smg_defaults_read_cap_and_verify_filter() {
         struct CaptureBackend {
             seen: Mutex<Vec<SearchOptions>>,
+            files_limits: Mutex<Vec<usize>>,
+            refs_limits: Mutex<Vec<usize>>,
+            diag_limits: Mutex<Vec<usize>>,
+            read_ranges: Mutex<Vec<(usize, usize)>>,
+            verify_opts: Mutex<Vec<VerifyOptions>>,
         }
 
         #[async_trait]
@@ -1718,14 +1723,19 @@ mod tests {
             ) -> Result<Vec<RegexMatch>> {
                 Ok(Vec::new())
             }
-            async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
+            async fn files(&self, _r: &Path, o: FilesOptions) -> Result<Vec<FileEntry>> {
+                self.files_limits.lock().unwrap().push(o.limit);
                 Ok(Vec::new())
             }
             async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
                 Ok(Vec::new())
             }
-            async fn read(&self, _r: &Path, _p: &str, _s: usize, _e: usize) -> Result<String> {
-                Ok(String::new())
+            async fn read(&self, _r: &Path, _p: &str, s: usize, e: usize) -> Result<String> {
+                self.read_ranges.lock().unwrap().push((s, e));
+                Ok((s..=e)
+                    .map(|i| format!("line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
             }
             async fn read_symbol(
                 &self,
@@ -1761,8 +1771,9 @@ mod tests {
                 _r: &Path,
                 _p: &str,
                 _s: &str,
-                _l: usize,
+                limit: usize,
             ) -> Result<Vec<RegexMatch>> {
+                self.refs_limits.lock().unwrap().push(limit);
                 Ok(Vec::new())
             }
             async fn lsp_def(&self, _r: &Path, _p: &str, _s: &str) -> Result<Vec<SearchHit>> {
@@ -1782,8 +1793,9 @@ mod tests {
                 &self,
                 _r: &Path,
                 _p: Vec<String>,
-                _o: DiagOptions,
+                opts: DiagOptions,
             ) -> Result<Vec<DiagnosticItem>> {
+                self.diag_limits.lock().unwrap().push(opts.limit);
                 Ok(Vec::new())
             }
             async fn lsp_rename(
@@ -1801,8 +1813,13 @@ mod tests {
             async fn repo_map(&self, _r: &Path, _o: RepoMapOptions) -> Result<RepoMapResult> {
                 anyhow::bail!("unused")
             }
-            async fn verify(&self, _r: &Path, _o: VerifyOptions) -> Result<VerifyResult> {
-                anyhow::bail!("unused")
+            async fn verify(&self, _r: &Path, o: VerifyOptions) -> Result<VerifyResult> {
+                self.verify_opts.lock().unwrap().push(o);
+                Ok(VerifyResult {
+                    ok: true,
+                    steps: Vec::new(),
+                    text: "[OK] filtered".into(),
+                })
             }
             async fn patch(
                 &self,
@@ -1828,6 +1845,11 @@ mod tests {
 
         let backend = Arc::new(CaptureBackend {
             seen: Mutex::new(Vec::new()),
+            files_limits: Mutex::new(Vec::new()),
+            refs_limits: Mutex::new(Vec::new()),
+            diag_limits: Mutex::new(Vec::new()),
+            read_ranges: Mutex::new(Vec::new()),
+            verify_opts: Mutex::new(Vec::new()),
         });
         let runner = SandboxRunner::new(
             backend.clone(),
@@ -1856,5 +1878,36 @@ mod tests {
         assert!(!seen[1].rerank);
         assert_eq!(seen[2].snippet_lines, Some(8));
         assert!(seen[2].rerank);
+
+        runner
+            .execute(r#"return await smg.files();"#)
+            .await
+            .unwrap();
+        runner
+            .execute(r#"return await smg.refs("src/a.rs", "foo");"#)
+            .await
+            .unwrap();
+        runner
+            .execute(r#"return await smg.diag("src/a.rs");"#)
+            .await
+            .unwrap();
+        let big_read = runner
+            .execute(r#"return await smg.read("src/a.rs", 1, 500);"#)
+            .await
+            .unwrap();
+        runner
+            .execute(r#"return await smg.verify({ filter: "tsc" });"#)
+            .await
+            .unwrap();
+
+        assert_eq!(*backend.files_limits.lock().unwrap(), vec![60]);
+        assert_eq!(*backend.refs_limits.lock().unwrap(), vec![25]);
+        assert_eq!(*backend.diag_limits.lock().unwrap(), vec![25]);
+        assert_eq!(*backend.read_ranges.lock().unwrap(), vec![(1, 150)]);
+        assert!(big_read.contains("(truncated to 150 lines; pass smaller range)"));
+        let vopts = backend.verify_opts.lock().unwrap();
+        assert_eq!(vopts.len(), 1);
+        assert_eq!(vopts[0].command, None);
+        assert_eq!(vopts[0].filter.as_deref(), Some("tsc"));
     }
 }

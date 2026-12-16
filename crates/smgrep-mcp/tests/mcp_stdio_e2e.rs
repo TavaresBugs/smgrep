@@ -179,6 +179,11 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert_eq!(tools.len(), 1, "MCP deve expor exatamente 1 tool");
     assert_eq!(tools[0]["name"], "execute");
     assert_eq!(tools[0]["description"], smgrep_mcp::EXECUTE_TOOL_DESCRIPTION);
+    let desc_text = tools[0]["description"].as_str().unwrap();
+    assert!(desc_text.contains("type O={root?:string};"));
+    assert!(desc_text.contains("outline(p:string,o?:O)"));
+    assert!(desc_text.contains("read(p:string,start:number,end:number,o?:O)"));
+    assert!(desc_text.contains("verify(o?:O&{filter?:string}):Promise<string>;"));
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
         tools_schema_bytes <= 3000,

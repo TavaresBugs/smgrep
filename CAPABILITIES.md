@@ -9,15 +9,15 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | :--- | :--- | :--- | :--- |
 | `smg.search` | Exposta | SMGrep (`search.rs`, `reranker.rs`) | Hybrid BM25 + vectors + RRF; default `limit=8`, `snippetLines=5`, optional ONNX rerank |
 | `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
-| `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing honoring `.gitignore`, `.smgrepignore`, and built-in noise guard |
+| `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing (`default limit=60`, `.gitignore`, `.smgrepignore`, noise guard) |
 | `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |
 | `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read (`150`-line cap + traversal guard) |
 | `smg.readSymbol` | Exposta | SMGrep (`read.rs`, `outline.rs`) | Native Tree-sitter symbol body read, hard cap `150` lines |
 | `smg.status` | Exposta | SMGrep (`store.rs`) | Index readiness, model, dims, chunk & byte counts |
-| `smg.refs` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`) with cold-start retry |
+| `smg.refs` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`, `default limit=25`) with cold-start readiness |
 | `smg.def` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline |
 | `smg.hover` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/hover`) type/doc summary |
-| `smg.diag` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`) |
+| `smg.diag` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`, `default limit=25`) |
 | `smg.rename` | Exposta | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` |
 | `smg.edit` | Exposta | SMGrep (`patch.rs`) | Native Rust Tree-sitter symbol replacement + `syntax_errors_delta` |
 | `smg.patch` | Exposta | SMGrep (`patch.rs`) | Native Rust atomic surgical replacement + BOM/EOL/anti-TOCTOU + `syntax_errors_delta` |

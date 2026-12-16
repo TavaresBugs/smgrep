@@ -331,3 +331,58 @@ async fn orphan_daemon_json_recovery() {
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
 }
+
+struct EnvVarReset {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl Drop for EnvVarReset {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_loopback_bind_requires_explicit_env_override() {
+    let _guard = EnvVarReset {
+        key: "SMGREP_ALLOW_NON_LOOPBACK",
+        prev: std::env::var_os("SMGREP_ALLOW_NON_LOOPBACK"),
+    };
+    std::env::remove_var("SMGREP_ALLOW_NON_LOOPBACK");
+
+    let runtime = TempDir::new().unwrap();
+    let mut cfg = test_daemon_config(runtime.path());
+    cfg.host = "0.0.0.0".into();
+
+    let err = match start_daemon(cfg.clone(), mock_model_pool()).await {
+        Ok(_) => panic!("non-loopback bind must be rejected by default"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("SMGREP_ALLOW_NON_LOOPBACK"),
+        "expected error mentioning override env var, got: {err}"
+    );
+    assert!(
+        !discovery_file_path(runtime.path()).exists(),
+        "discovery file must not be written when bind host is rejected"
+    );
+
+    std::env::set_var("SMGREP_ALLOW_NON_LOOPBACK", "1");
+    let daemon = start_daemon(cfg, mock_model_pool())
+        .await
+        .expect("non-loopback bind should succeed when SMGREP_ALLOW_NON_LOOPBACK=1");
+    assert_eq!(daemon.info.host, "0.0.0.0");
+
+    let client = DaemonClient::with_token(
+        format!("http://127.0.0.1:{}", daemon.info.port),
+        daemon.info.token.clone(),
+    );
+    assert!(client.health().await.unwrap().ok);
+
+    client.shutdown().await.unwrap();
+    daemon.join_handle.await.unwrap().unwrap();
+}

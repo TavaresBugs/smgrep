@@ -151,7 +151,13 @@ pub fn write_discovery_atomic(runtime_dir: &Path, info: &DaemonDiscoveryInfo) ->
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| {
+                format!(
+                    "Refusing to write daemon token: failed to set 0700 permissions on runtime_dir '{}'",
+                    runtime_dir.display()
+                )
+            })?;
     }
 
     let target = discovery_file_path(runtime_dir);
@@ -1406,9 +1412,52 @@ impl RunningDaemon {
     }
 }
 
+fn allow_non_loopback_from_env() -> bool {
+    std::env::var("SMGREP_ALLOW_NON_LOOPBACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Validates that the daemon bind host is loopback (`localhost` or `IpAddr::is_loopback()`),
+/// unless explicitly overridden via `SMGREP_ALLOW_NON_LOOPBACK=1`.
+pub fn validate_daemon_bind_host(host: &str, allow_non_loopback: bool) -> Result<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Invalid daemon bind host: host cannot be empty.");
+    }
+    if allow_non_loopback {
+        return Ok(());
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "Refusing to bind smgrep daemon to non-loopback host '{trimmed}'. Use '127.0.0.1'/'localhost'/'::1', or set SMGREP_ALLOW_NON_LOOPBACK=1 to override."
+    );
+}
+
+fn format_bind_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
 /// Starts the multi-repository HTTP daemon in the background (returning a handle for tests or awaiting).
 pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Result<RunningDaemon> {
-    let bind_addr = format!("{}:{}", config.host, config.port);
+    validate_daemon_bind_host(&config.host, allow_non_loopback_from_env())?;
+    let bind_addr = format_bind_addr(&config.host, config.port);
     let listener = match TcpListener::bind(&bind_addr).await {
         Ok(l) => l,
         Err(err) if config.auto_port_fallback => {
@@ -1416,7 +1465,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
                 "Port {} unavailable ({err}); falling back to free ephemeral port",
                 bind_addr
             );
-            TcpListener::bind(format!("{}:0", config.host)).await?
+            TcpListener::bind(format_bind_addr(&config.host, 0)).await?
         }
         Err(err) => return Err(err.into()),
     };
@@ -2076,5 +2125,42 @@ fn apply_runtime_env_to_command(cmd: &mut std::process::Command, exe_dir: Option
     }
     if let Some(val) = prepend_env_paths("LD_LIBRARY_PATH", &lib_dirs) {
         cmd.env("LD_LIBRARY_PATH", val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_daemon_bind_host;
+
+    #[test]
+    fn bind_host_validation_enforces_loopback_unless_overridden() {
+        for ok_host in [
+            "127.0.0.1",
+            "127.0.1.1",
+            "::1",
+            "[::1]",
+            "localhost",
+            "LOCALHOST",
+        ] {
+            assert!(
+                validate_daemon_bind_host(ok_host, false).is_ok(),
+                "expected loopback host '{ok_host}' to be accepted"
+            );
+        }
+
+        for bad_host in ["0.0.0.0", "::", "192.168.1.25", "example.com", "", "   "] {
+            assert!(
+                validate_daemon_bind_host(bad_host, false).is_err(),
+                "expected non-loopback/invalid host '{bad_host}' to be rejected"
+            );
+        }
+
+        for override_host in ["0.0.0.0", "192.168.1.25", "::"] {
+            assert!(
+                validate_daemon_bind_host(override_host, true).is_ok(),
+                "expected host '{override_host}' to be accepted when allow_non_loopback=true"
+            );
+        }
+        assert!(validate_daemon_bind_host("   ", true).is_err());
     }
 }

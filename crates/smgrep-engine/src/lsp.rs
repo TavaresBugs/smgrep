@@ -1367,39 +1367,90 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn split_hover_markdown(md: &str, code_parts: &mut Vec<String>, doc_parts: &mut Vec<String>) {
+    let mut in_fence = false;
+    let mut cur_code = Vec::new();
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                if !cur_code.is_empty() {
+                    code_parts.push(cur_code.join("\n"));
+                    cur_code.clear();
+                }
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            if !trimmed.is_empty() {
+                cur_code.push(line.trim_end().to_string());
+            }
+        } else if !trimmed.is_empty() && trimmed != "---" {
+            doc_parts.push(trimmed.to_string());
+        }
+    }
+    if !cur_code.is_empty() {
+        code_parts.push(cur_code.join("\n"));
+    }
+}
+
 fn extract_lsp_hover_text(result: &Value) -> Option<String> {
     if result.is_null() {
         return None;
     }
     let contents = result.get("contents")?;
-    let raw = match contents {
-        Value::String(s) => s.clone(),
-        Value::Object(map) => map
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        Value::Array(arr) => arr
-            .iter()
-            .filter_map(|item| match item {
-                Value::String(s) => Some(s.as_str()),
-                Value::Object(m) => m.get("value").and_then(|v| v.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" | "),
-        _ => String::new(),
-    };
-    let clean = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+    let mut code_parts: Vec<String> = Vec::new();
+    let mut doc_parts: Vec<String> = Vec::new();
+
+    match contents {
+        Value::String(s) => split_hover_markdown(s, &mut code_parts, &mut doc_parts),
+        Value::Object(map) => {
+            let val = map.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if map.get("language").is_some() {
+                if !val.trim().is_empty() {
+                    code_parts.push(val.trim().to_string());
+                }
+            } else {
+                split_hover_markdown(val, &mut code_parts, &mut doc_parts);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    Value::String(s) => split_hover_markdown(s, &mut code_parts, &mut doc_parts),
+                    Value::Object(m) => {
+                        let val = m.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        if m.get("language").is_some() {
+                            if !val.trim().is_empty() {
+                                code_parts.push(val.trim().to_string());
+                            }
+                        } else {
+                            split_hover_markdown(val, &mut code_parts, &mut doc_parts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let sig = code_parts
+        .into_iter()
+        .map(|s| truncate_single_line(&s, 260))
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    if clean.is_empty() {
-        None
-    } else {
-        Some(truncate_single_line(&clean, 400))
+        .join("\n");
+    let doc = truncate_single_line(&doc_parts.join(" "), 260);
+
+    match (sig.is_empty(), doc.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(sig),
+        (true, false) => Some(format!("DOC:{doc}")),
+        (false, false) => Some(format!("{sig}\n---\n{doc}")),
     }
 }
 
@@ -2296,5 +2347,20 @@ mod tests {
         assert_eq!(res.edits[0].count, 2);
         let updated = std::fs::read_to_string(&file).unwrap();
         assert_eq!(updated, "export function bar() { return bar(); }\n");
+    }
+
+    #[test]
+    fn hover_parser_separates_code_signature_and_prose_doc() {
+        let raw = json!({
+            "contents": {
+                "kind": "markdown",
+                "value": "```typescript\nconst fmtMoney: (value: number) => string\n```\n\nSigned money — always shows sign."
+            }
+        });
+        let parsed = extract_lsp_hover_text(&raw).unwrap();
+        assert_eq!(
+            parsed,
+            "const fmtMoney: (value: number) => string\n---\nSigned money — always shows sign."
+        );
     }
 }

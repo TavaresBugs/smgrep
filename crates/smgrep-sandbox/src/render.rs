@@ -35,6 +35,47 @@ fn render_value(value: &Value) -> String {
     }
 }
 
+/// Wraps multi-line text in a Markdown fenced code block so line breaks and
+/// JSX/generic angle brackets (`<span ...>`, `<T>`) are never mangled by UI renderers.
+pub(crate) fn fence_block(lang: &str, body: &str) -> String {
+    let trimmed = body.trim_end_matches('\n');
+    let fence = if trimmed.contains("```") { "````" } else { "```" };
+    format!("{fence}{lang}\n{trimmed}\n{fence}")
+}
+
+/// Infers a clean Markdown code-fence language tag from a workspace file path.
+pub(crate) fn fence_lang_from_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "ts" | "mts" | "cts" => "ts",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "js",
+        "jsx" => "jsx",
+        "rs" => "rs",
+        "py" | "pyi" => "py",
+        "go" => "go",
+        "java" => "java",
+        "cs" => "csharp",
+        "c" | "h" => "c",
+        "cpp" | "hpp" | "cc" | "cxx" => "cpp",
+        "rb" => "rb",
+        "php" => "php",
+        "sh" | "bash" | "zsh" => "bash",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "md",
+        "css" | "scss" => "css",
+        "html" | "htm" => "html",
+        "sql" => "sql",
+        _ => "",
+    }
+}
+
 fn render_array(items: &[Value]) -> String {
     if items.is_empty() {
         return "(empty)".to_string();
@@ -42,11 +83,12 @@ fn render_array(items: &[Value]) -> String {
 
     // 1. string[] (ex.: smg.files)
     if items.iter().all(|v| v.is_string()) {
-        return items
+        let body = items
             .iter()
             .filter_map(|v| v.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        return fence_block("text", &body);
     }
 
     // 1a. GitCommitEntry[] (ex.: smg.recent)
@@ -54,52 +96,56 @@ fn render_array(items: &[Value]) -> String {
         .iter()
         .all(|v| v.as_object().is_some_and(is_git_commit_obj))
     {
-        return items
+        let body = items
             .iter()
             .filter_map(|v| v.as_object())
             .map(format_git_commit)
             .collect::<Vec<_>>()
             .join("\n");
+        return fence_block("text", &body);
     }
 
     // 1b. Diag[] (ex.: smg.diag)
     if items.iter().all(is_diag_obj) {
-        return items
+        let body = items
             .iter()
             .filter_map(|v| v.as_object())
             .map(format_diag)
             .collect::<Vec<_>>()
             .join("\n");
+        return fence_block("text", &body);
     }
 
-    // 2. Match[] (ex.: smg.regex)
+    // 2. Match[] (ex.: smg.regex, smg.refs)
     if items.iter().all(is_match_obj) {
-        return items
+        let body = items
             .iter()
             .filter_map(|v| v.as_object())
             .map(format_match)
             .collect::<Vec<_>>()
             .join("\n");
+        return fence_block("text", &body);
     }
 
-    // 3. Hit[] (ex.: smg.search)
+    // 3. Hit[] (ex.: smg.search, smg.def)
     if items.iter().all(is_hit_obj) {
         return items
             .iter()
             .filter_map(|v| v.as_object())
             .map(format_hit)
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n\n");
     }
 
     // 4. Sym[] (ex.: smg.outline)
     if items.iter().all(is_sym_obj) {
-        return items
+        let body = items
             .iter()
             .filter_map(|v| v.as_object())
             .map(format_sym)
             .collect::<Vec<_>>()
             .join("\n");
+        return fence_block("text", &body);
     }
 
     // Fallback: minified JSON without nulls/empties
@@ -228,7 +274,8 @@ fn format_read_symbol(map: &Map<String, Value>) -> String {
     if content.is_empty() {
         format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}")
     } else {
-        format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}\n{content}")
+        let lang = fence_lang_from_path(path);
+        format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}\n{}", fence_block(lang, content))
     }
 }
 
@@ -340,19 +387,24 @@ fn format_lsp_rename(map: &Map<String, Value>) -> String {
         .get("filesChanged")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let mut lines = vec![format!("renamed {sym} -> {new_name} ({files} files)")];
+    let header = format!("renamed {sym} -> {new_name} ({files} files)");
+    let mut edit_lines = Vec::new();
     if let Some(edits) = map.get("edits").and_then(|v| v.as_array()) {
         for item in edits {
             if let Some(obj) = item.as_object() {
                 let p = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let c = obj.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
                 if !p.is_empty() {
-                    lines.push(format!("{p} ({c} edits)"));
+                    edit_lines.push(format!("{p} ({c} edits)"));
                 }
             }
         }
     }
-    lines.join("\n")
+    if edit_lines.is_empty() {
+        header
+    } else {
+        format!("{header}\n{}", fence_block("text", &edit_lines.join("\n")))
+    }
 }
 
 fn is_patch_result_obj(map: &Map<String, Value>) -> bool {
@@ -465,20 +517,20 @@ fn format_hit(m: &Map<String, Value>) -> String {
         };
         let mut s = format!("{path}:{start}-{end}{tag} ({score:.3})");
         if let Some(sig) = sig {
-            s.push_str("\n  ");
-            s.push_str(sig);
+            s.push('\n');
+            s.push_str(&fence_block("text", sig));
         }
         s
     };
 
+    let lang = fence_lang_from_path(path);
     if let Some(snip) = snippet {
         out.push('\n');
-        out.push_str(snip.trim_end());
+        out.push_str(&fence_block(lang, snip.trim_end()));
     }
     if let Some(code) = content {
-        out.push_str("\n```\n");
-        out.push_str(code.trim_end());
-        out.push_str("\n```");
+        out.push('\n');
+        out.push_str(&fence_block(lang, code.trim_end()));
     }
     out
 }
@@ -549,30 +601,35 @@ fn format_git_diff(map: &Map<String, Value>) -> String {
         .cloned()
         .unwrap_or_default();
 
-    let mut lines = Vec::new();
+    let mut parts = Vec::new();
     if clean || files.is_empty() {
-        lines.push(format!("branch={branch} | clean"));
+        parts.push(format!("branch={branch} | clean"));
     } else {
-        lines.push(format!("branch={branch} | {} changed", files.len()));
+        let mut file_lines = Vec::new();
         for f in &files {
             if let Some(obj) = f.as_object() {
                 let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("M");
                 let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let added = obj.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
                 let deleted = obj.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0);
-                lines.push(format!("{status}  {path} (+{added}/-{deleted})"));
+                file_lines.push(format!("{status}  {path} (+{added}/-{deleted})"));
             }
         }
+        parts.push(format!(
+            "branch={branch} | {} changed\n{}",
+            files.len(),
+            fence_block("text", &file_lines.join("\n"))
+        ));
     }
 
     if let Some(patch) = map.get("patch").and_then(|v| v.as_str()) {
         let trimmed = patch.trim_end();
         if !trimmed.is_empty() {
-            lines.push(format!("```diff\n{trimmed}\n```"));
+            parts.push(fence_block("diff", trimmed));
         }
     }
 
-    lines.join("\n")
+    parts.join("\n")
 }
 
 fn is_git_commit_obj(map: &Map<String, Value>) -> bool {
@@ -616,7 +673,7 @@ mod tests {
         ]);
         assert_eq!(
             render_compact_output(&matches, &[], 8192),
-            "src/a.rs:12: pub fn foo()"
+            "```text\nsrc/a.rs:12: pub fn foo()\n```"
         );
 
         // Hit[] skim-first (sem content)
@@ -625,7 +682,7 @@ mod tests {
         ]);
         assert_eq!(
             render_compact_output(&hits, &[], 8192),
-            "src/read.rs:10-28 [function read_lines] (0.875)\n  pub fn read_lines()"
+            "src/read.rs:10-28 [function read_lines] (0.875)\n```text\npub fn read_lines()\n```"
         );
 
         // Hit[] com content: true
@@ -633,7 +690,7 @@ mod tests {
             {"path": "src/read.rs", "start": 10, "end": 12, "symbol": "read_lines", "kind": "function", "sig": "pub fn read_lines()", "score": 0.875, "content": "pub fn read_lines() {}"}
         ]);
         assert!(render_compact_output(&hits_content, &[], 8192)
-            .contains("```\npub fn read_lines() {}\n```"));
+            .contains("```rs\npub fn read_lines() {}\n```"));
 
         // Sym[]
         let syms = json!([
@@ -641,14 +698,14 @@ mod tests {
         ]);
         assert_eq!(
             render_compact_output(&syms, &[], 8192),
-            "10-28 [function read_lines] pub fn read_lines()"
+            "```text\n10-28 [function read_lines] pub fn read_lines()\n```"
         );
 
         // string[]
         let files = json!(["src/a.rs", "src/b.rs"]);
         assert_eq!(
             render_compact_output(&files, &[], 8192),
-            "src/a.rs\nsrc/b.rs"
+            "```text\nsrc/a.rs\nsrc/b.rs\n```"
         );
 
         // Status
@@ -668,7 +725,7 @@ mod tests {
             "emptyList": []
         });
         let rendered = render_compact_output(&grouped, &[], 8192);
-        assert!(rendered.contains("## daemon (1)\nsrc/daemon.rs:42: pub async fn start_daemon"));
+        assert!(rendered.contains("## daemon (1)\n```text\nsrc/daemon.rs:42: pub async fn start_daemon"));
         assert!(rendered.contains("## emptyList (0)\n(empty)"));
         assert!(!rendered.contains("## logs"));
 
@@ -703,5 +760,15 @@ mod tests {
         let rendered = render_compact_output(&hits, &[], 8192);
         assert!(rendered.starts_with("./src/search.rs:10-42 (72.8% match)\n"));
         assert!(rendered.contains("25 |   let score = 0.60 * z_rerank;"));
+        assert!(rendered.contains("```rs\n"));
+    }
+
+    #[test]
+    fn infers_fence_language_from_extension() {
+        assert_eq!(fence_lang_from_path("apps/web/src/lib/utils.ts"), "ts");
+        assert_eq!(fence_lang_from_path("apps/web/src/app/page.tsx"), "tsx");
+        assert_eq!(fence_lang_from_path("crates/smgrep-engine/src/lsp.rs"), "rs");
+        assert_eq!(fence_lang_from_path("scripts/run.py"), "py");
+        assert_eq!(fence_lang_from_path("README"), "");
     }
 }

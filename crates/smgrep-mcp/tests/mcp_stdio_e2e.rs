@@ -245,9 +245,9 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert_eq!(call_resp["id"], 5);
     assert_ne!(call_resp["result"]["isError"], json!(true));
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("## rx (1)\nsrc/auth.rs:2:"));
+    assert!(text.contains("## rx (1)\n```text\nsrc/auth.rs:2:"));
     assert!(text.contains("## hits (1)\n./src/auth.rs:") && text.contains("% match)"));
-    assert!(text.contains("## syms (1)\n2-2 [function validate_session_token]"));
+    assert!(text.contains("## syms (1)\n```text\n2-2 [function validate_session_token]"));
     assert!(!text.contains("## logs"));
 
     // 6. tools/call chaining smg.diff() + smg.recent() + smg.outline() in a single script
@@ -273,7 +273,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         .as_str()
         .unwrap();
     assert!(
-        git_text.contains("## diff\nbranch=main | 1 changed\nM  src/auth.rs (+1/-1)"),
+        git_text.contains("## diff\nbranch=main | 1 changed\n```text\nM  src/auth.rs (+1/-1)"),
         "Unexpected smg.diff rendering: {git_text}"
     );
     assert!(
@@ -281,7 +281,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
             && git_text.contains("E2E Dev | feat: add session token validator"),
         "Unexpected smg.recent rendering: {git_text}"
     );
-    assert!(git_text.contains("## outline (1)\n2-2 [function validate_session_token]"));
+    assert!(git_text.contains("## outline (1)\n```text\n2-2 [function validate_session_token]"));
 
     // Cleanly shut down transport and daemon
     drop(writer);

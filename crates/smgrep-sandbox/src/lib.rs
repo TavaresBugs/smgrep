@@ -668,7 +668,7 @@ fn resolve_target_root(
     }
     for allowed in allowed_roots {
         if let Ok(canon_allowed) = allowed.canonicalize() {
-            if canon_allowed == canon_req {
+            if canon_req == canon_allowed || canon_req.starts_with(&canon_allowed) {
                 return Ok(canon_req);
             }
         }
@@ -852,7 +852,7 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let raw = backend.read(&root, path, start, end).await?;
-            Ok(JsonValue::String(format_numbered_lines(&raw, start)))
+            Ok(JsonValue::String(render::fence_block(render::fence_lang_from_path(path), &format_numbered_lines(&raw, start))))
         }
         "read_symbol" => {
             let path = payload
@@ -1062,7 +1062,19 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let res = backend.lsp_hover(&root, path, symbol).await?;
-            Ok(JsonValue::String(res.unwrap_or_else(|| "(no hover info)".into())))
+            let lang = render::fence_lang_from_path(path);
+            Ok(JsonValue::String(match res {
+                Some(s) => {
+                    if let Some((sig, doc)) = s.split_once("\n---\n") {
+                        format!("{}\n{}", render::fence_block(lang, sig), doc)
+                    } else if let Some(doc_only) = s.strip_prefix("DOC:") {
+                        doc_only.to_string()
+                    } else {
+                        render::fence_block(lang, &s)
+                    }
+                }
+                None => "(no hover info)".into(),
+            }))
         }
         "repo_map" => {
             let opts: JsRepoMapOpts = payload
@@ -1082,7 +1094,13 @@ async fn dispatch_smg_call(
                     },
                 )
                 .await?;
-            Ok(JsonValue::String(res.text))
+            let (head, rest) = res.text.split_once('\n').unwrap_or((&res.text, ""));
+            let formatted = if rest.is_empty() {
+                head.to_string()
+            } else {
+                format!("{head}\n{}", render::fence_block("text", rest))
+            };
+            Ok(JsonValue::String(formatted))
         }
         "verify" => {
             let opts: JsRootOpts = payload
@@ -1093,7 +1111,7 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let res = backend.verify(&root, VerifyOptions::default()).await?;
-            Ok(JsonValue::String(res.text))
+            Ok(JsonValue::String(render::fence_block("text", &res.text)))
         }
         "patch" => {
             let path = payload
@@ -1491,10 +1509,10 @@ mod tests {
             "## st\nready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
         ));
         assert!(out.contains("## hits (1)\nsrc/read.rs:10-25 [function read_lines] (0.912)"));
-        assert!(out.contains("## rx (1)\nsrc/lib.rs:42: matched foo"));
-        assert!(out.contains("## files (2)\nsrc/lib.rs\nsrc/read.rs"));
-        assert!(out.contains("## syms (1)\n10-25 [function read_lines] pub fn read_lines()"));
-        assert!(out.contains("## code\n10| fn a() {}\n11| fn b() {}"));
+        assert!(out.contains("## rx (1)\n```text\nsrc/lib.rs:42: matched foo"));
+        assert!(out.contains("## files (2)\n```text\nsrc/lib.rs\nsrc/read.rs"));
+        assert!(out.contains("## syms (1)\n```text\n10-25 [function read_lines] pub fn read_lines()"));
+        assert!(out.contains("## code\n```rs\n10| fn a() {}\n11| fn b() {}"));
         assert!(!out.contains("## logs"));
     }
 
@@ -1560,7 +1578,7 @@ mod tests {
             .execute("return await smg.diag('src/lib.rs');")
             .await
             .unwrap();
-        assert_eq!(dirty, "src/lib.rs:12 [error] (E0308) mismatched types");
+        assert_eq!(dirty, "```text\nsrc/lib.rs:12 [error] (E0308) mismatched types\n```");
 
         let ren = runner
             .execute("return await smg.rename('src/lib.rs', 'old_fn', 'new_fn');")

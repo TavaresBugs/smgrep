@@ -1,0 +1,341 @@
+//! Extração instantânea de árvore de símbolos (`code.outline`) via Tree-sitter nativo
+//! (12 linguagens de código + Markdown via `tree-sitter-md`, sem LSP e sem corpo).
+
+use crate::language::Language;
+use crate::suggest::resolve_workspace_path_with_suggestions;
+use anyhow::{bail, Context, Result};
+use smgrep_core::SymbolOutline;
+use std::fs;
+use std::path::Path;
+use tree_sitter::{Language as TsLanguage, Node, Parser};
+
+const MAX_SIGNATURE_CHARS: usize = 160;
+
+pub fn extract_outline(workspace_root: &Path, path: &str) -> Result<Vec<SymbolOutline>> {
+    let resolved = resolve_workspace_path_with_suggestions(workspace_root, path)?;
+    let canon_root = workspace_root.canonicalize()?;
+    crate::ignore_rules::check_path_allowed_for_read(
+        &canon_root,
+        &resolved,
+        crate::ignore_rules::allow_ignored_read_from_env(),
+    )?;
+    if !resolved.is_file() {
+        bail!("Caminho não é um arquivo regular: {path}");
+    }
+
+    let language = Language::from_path(&resolved);
+    let raw_bytes = fs::read(&resolved).with_context(|| format!("Falha ao ler arquivo: {path}"))?;
+    let source = String::from_utf8_lossy(&raw_bytes);
+
+    extract_outline_from_str(language, &source)
+        .with_context(|| format!("Outline Tree-sitter não suportado para {path}"))
+}
+
+/// Extrai símbolos AST diretamente de uma string (reutilizado pelo chunker AST).
+pub fn extract_outline_from_str(language: Language, source: &str) -> Result<Vec<SymbolOutline>> {
+    let Some(ts_lang) = load_ts_language(language) else {
+        bail!("Linguagem sem gramática Tree-sitter suportada: {language:?}");
+    };
+
+    let mut parser = Parser::new();
+    parser
+        .set_language(&ts_lang)
+        .context("Falha ao configurar gramática Tree-sitter")?;
+
+    let tree = parser
+        .parse(source, None)
+        .context("Falha ao fazer parse AST do arquivo")?;
+
+    let mut symbols = Vec::new();
+    if language == Language::Markdown {
+        collect_markdown_sections(tree.root_node(), source.as_bytes(), &mut symbols);
+    } else {
+        collect_symbols(tree.root_node(), source.as_bytes(), language, &mut symbols);
+    }
+    Ok(symbols)
+}
+
+pub(crate) fn load_ts_language(lang: Language) -> Option<TsLanguage> {
+    match lang {
+        Language::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        Language::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        Language::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
+        Language::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        Language::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        Language::Go => Some(tree_sitter_go::LANGUAGE.into()),
+        Language::Java => Some(tree_sitter_java::LANGUAGE.into()),
+        Language::C => Some(tree_sitter_c::LANGUAGE.into()),
+        Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+        Language::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+        Language::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
+        Language::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+        Language::Shell => Some(tree_sitter_bash::LANGUAGE.into()),
+        Language::Markdown => Some(tree_sitter_md::LANGUAGE.into()),
+        _ => None,
+    }
+}
+
+/// Percorre nós `section` do `tree-sitter-md` extraindo headings h1..h6 com intervalo completo da seção.
+fn collect_markdown_sections(node: Node, source: &[u8], out: &mut Vec<SymbolOutline>) {
+    if node.kind() == "section" {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "atx_heading" | "setext_heading") {
+                if let Some((level, title, sig)) = parse_markdown_heading(child, source) {
+                    let start_line = node.start_position().row + 1;
+                    let mut end_line = node.end_position().row + 1;
+                    if node.end_position().column == 0 && end_line > start_line {
+                        end_line -= 1;
+                    }
+                    out.push(SymbolOutline {
+                        name: title,
+                        kind: format!("h{level}"),
+                        start_line,
+                        end_line,
+                        signature: Some(sig),
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_markdown_sections(child, source, out);
+    }
+}
+
+fn parse_markdown_heading(node: Node, source: &[u8]) -> Option<(usize, String, String)> {
+    let raw = node.utf8_text(source).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    if node.kind() == "atx_heading" {
+        let hashes = raw.chars().take_while(|&c| c == '#').count().clamp(1, 6);
+        let title = raw[hashes..].trim().trim_end_matches('#').trim();
+        if title.is_empty() {
+            return None;
+        }
+        let sig = truncate_sig(raw);
+        return Some((hashes, title.to_string(), sig));
+    }
+
+    // setext_heading (linha de título + === ou ---)
+    let mut lines = raw.lines();
+    let title = lines.next()?.trim();
+    let underline = lines.next().unwrap_or("").trim();
+    let level = if underline.starts_with('=') { 1 } else { 2 };
+    if title.is_empty() {
+        return None;
+    }
+    Some((level, title.to_string(), truncate_sig(title)))
+}
+
+fn collect_symbols(node: Node, source: &[u8], lang: Language, out: &mut Vec<SymbolOutline>) {
+    if let Some(kind_label) = classify_definition(node, lang) {
+        if let Some(name) = extract_name(node, source, lang) {
+            let start_line = node.start_position().row + 1;
+            let end_line = node.end_position().row + 1;
+            let signature = extract_signature(node, source);
+            out.push(SymbolOutline {
+                name,
+                kind: kind_label.to_string(),
+                start_line,
+                end_line,
+                signature,
+            });
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_symbols(child, source, lang, out);
+    }
+}
+
+fn classify_definition(node: Node, lang: Language) -> Option<&'static str> {
+    let k = node.kind();
+    match lang {
+        Language::Rust => match k {
+            "function_item" => {
+                if has_ancestor(node, "impl_item") || has_ancestor(node, "trait_item") {
+                    Some("method")
+                } else {
+                    Some("function")
+                }
+            }
+            "function_signature_item" => Some("method"),
+            "struct_item" => Some("struct"),
+            "enum_item" => Some("enum"),
+            "trait_item" => Some("trait"),
+            "impl_item" => Some("impl"),
+            "type_item" => Some("type"),
+            "mod_item" => Some("module"),
+            "const_item" => Some("const"),
+            _ => None,
+        },
+        Language::Python => match k {
+            "function_definition" => {
+                if has_ancestor(node, "class_definition") {
+                    Some("method")
+                } else {
+                    Some("function")
+                }
+            }
+            "class_definition" => Some("class"),
+            _ => None,
+        },
+        Language::JavaScript | Language::TypeScript | Language::Tsx => match k {
+            "function_declaration" => Some("function"),
+            "method_definition" => Some("method"),
+            "class_declaration" => Some("class"),
+            "interface_declaration" => Some("interface"),
+            "type_alias_declaration" => Some("type"),
+            "enum_declaration" => Some("enum"),
+            _ => None,
+        },
+        Language::Go => match k {
+            "function_declaration" => Some("function"),
+            "method_declaration" => Some("method"),
+            "type_spec" => Some("type"),
+            _ => None,
+        },
+        Language::Java | Language::CSharp => match k {
+            "class_declaration" => Some("class"),
+            "interface_declaration" => Some("interface"),
+            "struct_declaration" => Some("struct"),
+            "enum_declaration" => Some("enum"),
+            "method_declaration" | "constructor_declaration" => Some("method"),
+            _ => None,
+        },
+        Language::C | Language::Cpp => match k {
+            "function_definition" => Some("function"),
+            "struct_specifier" => Some("struct"),
+            "class_specifier" => Some("class"),
+            "enum_specifier" => Some("enum"),
+            _ => None,
+        },
+        Language::Ruby => match k {
+            "method" | "singleton_method" => Some("method"),
+            "class" => Some("class"),
+            "module" => Some("module"),
+            _ => None,
+        },
+        Language::Php => match k {
+            "function_definition" => Some("function"),
+            "method_declaration" => Some("method"),
+            "class_declaration" => Some("class"),
+            "interface_declaration" => Some("interface"),
+            "trait_declaration" => Some("trait"),
+            _ => None,
+        },
+        Language::Shell => match k {
+            "function_definition" => Some("function"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn has_ancestor(mut node: Node, kind: &str) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == kind {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn extract_name(node: Node, source: &[u8], lang: Language) -> Option<String> {
+    if lang == Language::Rust && node.kind() == "impl_item" {
+        let ty = node
+            .child_by_field_name("type")
+            .and_then(|n| n.utf8_text(source).ok())
+            .map(str::trim)?;
+        if let Some(tr) = node
+            .child_by_field_name("trait")
+            .and_then(|n| n.utf8_text(source).ok())
+            .map(str::trim)
+        {
+            return Some(format!("{tr} for {ty}"));
+        }
+        return Some(ty.to_string());
+    }
+
+    if let Some(name_node) = node.child_by_field_name("name") {
+        if let Ok(text) = name_node.utf8_text(source) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(decl) = node.child_by_field_name("declarator") {
+        if let Some(id) = find_first_identifier(decl, source) {
+            return Some(id);
+        }
+    }
+
+    None
+}
+
+fn find_first_identifier(node: Node, source: &[u8]) -> Option<String> {
+    if matches!(
+        node.kind(),
+        "identifier" | "field_identifier" | "type_identifier"
+    ) {
+        return node.utf8_text(source).ok().map(|s| s.trim().to_string());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(found) = find_first_identifier(child, source) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_signature(node: Node, source: &[u8]) -> Option<String> {
+    let start_byte = node.start_byte();
+    let end_byte = node
+        .child_by_field_name("body")
+        .map(|b| b.start_byte())
+        .unwrap_or_else(|| node.end_byte());
+
+    if end_byte <= start_byte || end_byte > source.len() {
+        return None;
+    }
+
+    let raw = std::str::from_utf8(&source[start_byte..end_byte]).ok()?;
+    let mut compact = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if let Some(stripped) = compact.strip_suffix('{') {
+        compact = stripped.trim_end().to_string();
+    } else if let Some(stripped) = compact.strip_suffix(':') {
+        compact = stripped.trim_end().to_string();
+    }
+
+    if compact.is_empty() {
+        return None;
+    }
+
+    Some(truncate_sig(&compact))
+}
+
+fn truncate_sig(s: &str) -> String {
+    if s.chars().count() <= MAX_SIGNATURE_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(MAX_SIGNATURE_CHARS - 3).collect();
+    out.push_str("...");
+    out
+}

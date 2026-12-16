@@ -1,0 +1,40 @@
+<svg width="1120" height="336" viewBox="0 0 1120 336" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Verbatim SMGrep CLI output on this repository">
+  <rect x="1" y="1" width="1118" height="334" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
+
+  <!-- Window controls -->
+  <circle cx="32" cy="26" r="5.5" fill="#FF5F56"/>
+  <circle cx="50" cy="26" r="5.5" fill="#FFBD2E"/>
+  <circle cx="68" cy="26" r="5.5" fill="#27C93F"/>
+
+  <!-- Session 1: verbatim semantic rerank + snippet output -->
+  <text x="32" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14">
+    <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep --rerank --snippet 5 -m 3 "hybrid search RRF hygiene multiplier"</tspan>
+  </text>
+
+  <text x="32" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:36-97</tspan>
+    <tspan fill="#71717A"> (99.1% match)</tspan>
+  </text>
+  <text x="42" y="118" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA">42 | /// - Opcionalmente reordena os top candidatos com `jina-reranker-v2-base-multilingual` ONNX FP16.</text>
+  <text x="42" y="138" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA">43 | /// - Reaplica `post_rerank_multiplier` (`.md` 0.55, dados 0.45, testes 0.45) após calibração.</text>
+  <text x="42" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7">46 | pub fn hybrid_search_multi(</text>
+
+  <text x="32" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/lib.rs:364-424</tspan>
+    <tspan fill="#71717A"> (91.6% match)</tspan>
+  </text>
+  <text x="42" y="210" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA">374 |     fn hybrid_search_per_file_content_flag_rerank_incremental_and_mismatch() {</text>
+
+  <!-- Session 2: verbatim built-in regex shortcut output -->
+  <text x="32" y="252" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14">
+    <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 2</tspan>
+  </text>
+  <text x="32" y="280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:205:</tspan>
+    <tspan fill="#A1A1AA"> hygiene_multiplier(&amp;chunk, orig_query, explicit_docs_scope, explicit_data_scope);</tspan>
+  </text>
+  <text x="32" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:355:</tspan>
+    <tspan fill="#E4E4E7"> pub fn hygiene_multiplier(</tspan>
+  </text>
+</svg>

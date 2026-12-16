@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "smgrep": {
+      "command": "smgrep",
+      "args": ["mcp", "--root", "."],
+      "env": {
+        "SMGREP_LOG": "warn"
+      }
+    }
+  }
+}

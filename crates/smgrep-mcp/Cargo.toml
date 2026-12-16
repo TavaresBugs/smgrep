@@ -1,0 +1,26 @@
+[package]
+name = "smgrep-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["smgrep-engine/cuda", "smgrep-sandbox/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+smgrep-core.workspace = true
+smgrep-engine.workspace = true
+smgrep-sandbox.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

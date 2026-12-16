@@ -1,0 +1,27 @@
+[package]
+name = "smgrep-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "smgrep"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["smgrep-engine/cuda", "smgrep-mcp/cuda"]
+coreml = ["smgrep-engine/coreml"]
+directml = ["smgrep-engine/directml"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+smgrep-core.workspace = true
+smgrep-engine.workspace = true
+smgrep-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

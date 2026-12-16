@@ -1,0 +1,11 @@
+# Padrões adicionais além do .gitignore (compatível com .ckignore e .osgrepignore)
+dist/
+build/
+coverage/
+*.min.js
+*.min.css
+*.lock
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+Cargo.lock

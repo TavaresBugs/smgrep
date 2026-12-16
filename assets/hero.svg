@@ -1,0 +1,31 @@
+<svg width="1120" height="200" viewBox="0 0 1120 200" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SMGrep — Local-first semantic code search CLI and MCP for AI agents">
+  <defs>
+    <style><![CDATA[
+      @keyframes smg-blink {
+        0%, 49% { opacity: 1; }
+        50%, 100% { opacity: 0; }
+      }
+      .smg-cursor {
+        animation: smg-blink 1.05s step-end infinite;
+      }
+    ]]></style>
+    <radialGradient id="smgrep-glow" cx="15%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.10"/>
+      <stop offset="40%" stop-color="#FACC15" stop-opacity="0.06"/>
+      <stop offset="75%" stop-color="#3B82F6" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#090A0D" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="198" rx="16" fill="#090A0D" stroke="#27272A" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="196" rx="15" fill="url(#smgrep-glow)"/>
+
+  <!-- Logo & tagline centered-left cleanly for both desktop and mobile viewports -->
+  <text x="56" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="64" letter-spacing="-1.2">
+    <tspan fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="400">&gt;</tspan><tspan fill="#22C55E" font-weight="700" dx="10">S</tspan><tspan fill="#FACC15" font-weight="700">M</tspan><tspan fill="#3B82F6" font-weight="700">G</tspan><tspan fill="#E4E4E7" font-weight="400">rep</tspan><tspan class="smg-cursor" fill="#FAFAFA" font-weight="300" dx="4">|</tspan>
+  </text>
+
+  <text x="58" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="400" fill="#A1A1AA">
+    Local-first semantic code search, regex, AST edit &amp; QuickJS MCP in one Rust binary.
+  </text>
+</svg>

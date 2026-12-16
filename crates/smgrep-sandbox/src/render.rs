@@ -1,0 +1,672 @@
+//! Auto-renderizador de texto compacto (estilo `mgrep`) e guardrail de orçamento de saída (`8 KB`).
+//!
+//! Converte valores retornados pelo script QuickJS (`smg.*`) em texto compacto legível
+//! diretamente para a janela de contexto da IA e o chat do usuário, sem envelope JSON
+//! nem chaves repetidas.
+
+use smgrep_core::strip_empty_json;
+use serde_json::{Map, Value};
+
+/// Renderiza o resultado de um script QuickJS + logs opcionais em texto compacto,
+/// aplicando o guardrail de `max_bytes` **após** a renderização.
+pub fn render_compact_output(value: &Value, logs: &[String], max_bytes: usize) -> String {
+    let mut out = render_value(value);
+
+    if !logs.is_empty() {
+        if !out.is_empty() && out != "(empty)" {
+            out.push_str("\n\n");
+        } else {
+            out.clear();
+        }
+        out.push_str("## logs\n");
+        out.push_str(&logs.join("\n"));
+    }
+
+    enforce_byte_budget(out, max_bytes)
+}
+
+fn render_value(value: &Value) -> String {
+    match value {
+        Value::Null => "(empty)".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => render_array(items),
+        Value::Object(map) => render_object(map),
+    }
+}
+
+fn render_array(items: &[Value]) -> String {
+    if items.is_empty() {
+        return "(empty)".to_string();
+    }
+
+    // 1. string[] (ex.: smg.files)
+    if items.iter().all(|v| v.is_string()) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // 1a. GitCommitEntry[] (ex.: smg.recent)
+    if items
+        .iter()
+        .all(|v| v.as_object().is_some_and(is_git_commit_obj))
+    {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object())
+            .map(format_git_commit)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // 1b. Diag[] (ex.: smg.diag)
+    if items.iter().all(is_diag_obj) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object())
+            .map(format_diag)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // 2. Match[] (ex.: smg.regex)
+    if items.iter().all(is_match_obj) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object())
+            .map(format_match)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // 3. Hit[] (ex.: smg.search)
+    if items.iter().all(is_hit_obj) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object())
+            .map(format_hit)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // 4. Sym[] (ex.: smg.outline)
+    if items.iter().all(is_sym_obj) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object())
+            .map(format_sym)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    // Fallback: JSON minificado sem nulos/vazios
+    let cleaned = strip_empty_json(Value::Array(items.to_vec()));
+    serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn render_object(map: &Map<String, Value>) -> String {
+    if map.is_empty() {
+        return "(empty)".to_string();
+    }
+
+    // 1. Status (ex.: smg.status)
+    if is_status_obj(map) {
+        return format_status(map);
+    }
+
+    // 1b. Resultado de edição simbólica (ex.: smg.edit)
+    if is_lsp_edit_obj(map) {
+        return format_lsp_edit(map);
+    }
+
+    // 1c. Diagnósticos vazios (smg.diag sem erros/avisos)
+    if map.get("__smg_empty_diag").and_then(|v| v.as_bool()) == Some(true) {
+        return "ok (0 diagnostics)".to_string();
+    }
+
+    // 1e. Resultado de renomeação simbólica (ex.: smg.rename)
+    if is_lsp_rename_obj(map) {
+        return format_lsp_rename(map);
+    }
+
+    // 1f. Resultado de edição cirúrgica (ex.: smg.patch)
+    if is_patch_result_obj(map) {
+        return format_patch_result(map);
+    }
+
+    // 1g. Resultado de diff Git skim-first (smg.diff)
+    if is_git_diff_obj(map) {
+        return format_git_diff(map);
+    }
+
+    // 2. Objeto agrupador de múltiplas buscas/resultados (ex.: return { daemon, traversal })
+    let looks_grouped = map.values().any(|v| {
+        v.is_array()
+            || v.as_object().is_some_and(|o| {
+                is_status_obj(o)
+                    || is_git_diff_obj(o)
+                    || is_patch_result_obj(o)
+                    || is_lsp_edit_obj(o)
+            })
+    });
+    if looks_grouped {
+        let mut sections = Vec::with_capacity(map.len());
+        for (key, val) in map {
+            match val {
+                Value::Array(arr) => {
+                    let body = render_array(arr);
+                    sections.push(format!("## {key} ({})\n{body}", arr.len()));
+                }
+                other => {
+                    let body = render_value(other);
+                    sections.push(format!("## {key}\n{body}"));
+                }
+            }
+        }
+        return sections.join("\n\n");
+    }
+
+    // 3. Objeto plano simples -> chave: valor (omitindo nulos/vazios)
+    let all_scalar = map
+        .values()
+        .all(|v| v.is_null() || v.is_boolean() || v.is_number() || v.is_string());
+    if all_scalar {
+        let lines: Vec<String> = map
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Value::Null => None,
+                Value::String(s) if s.is_empty() => None,
+                Value::String(s) => Some(format!("{k}: {s}")),
+                Value::Bool(b) => Some(format!("{k}: {b}")),
+                Value::Number(n) => Some(format!("{k}: {n}")),
+                _ => None,
+            })
+            .collect();
+        if lines.is_empty() {
+            return "(empty)".to_string();
+        }
+        return lines.join("\n");
+    }
+
+    // Fallback: JSON minificado sem campos vazios/nulos
+    let cleaned = strip_empty_json(Value::Object(map.clone()));
+    serde_json::to_string(&cleaned).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn is_lsp_edit_obj(map: &Map<String, Value>) -> bool {
+    map.get("ok").is_some_and(|v| v.is_boolean())
+        && map.get("path").is_some_and(|v| v.is_string())
+        && map.get("symbol").is_some_and(|v| v.is_string())
+        && map.get("linesChanged").is_some_and(|v| v.is_number())
+}
+
+fn format_lsp_edit(map: &Map<String, Value>) -> String {
+    let ok = map.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let path = map.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let symbol = map.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+    let changed = map
+        .get("linesChanged")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let diff = map.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+    let syntax_delta = map
+        .get("syntaxErrorsDelta")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let status = if ok { "edited" } else { "failed" };
+    let mut out = format!("{status} {path} [{symbol}] ({changed} lines changed)");
+    if syntax_delta > 0 {
+        out.push_str(&format!(
+            "\nwarn: +{syntax_delta} syntax error(s) detected by tree-sitter"
+        ));
+    }
+    if !diff.is_empty() {
+        out.push_str(
+            "
+```diff
+",
+        );
+        out.push_str(diff.trim_end());
+        out.push_str(
+            "
+```",
+        );
+    }
+    out
+}
+
+fn is_status_obj(map: &Map<String, Value>) -> bool {
+    map.get("ready").is_some_and(|v| v.is_boolean())
+        && map.get("model").is_some_and(|v| v.is_string())
+        && map.get("dims").is_some_and(|v| v.is_number())
+        && map.get("files").is_some_and(|v| v.is_number())
+        && map.get("chunks").is_some_and(|v| v.is_number())
+        && map.get("sizeMb").is_some_and(|v| v.is_number())
+}
+
+fn format_status(map: &Map<String, Value>) -> String {
+    let ready = if map.get("ready").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "ready"
+    } else {
+        "not-ready"
+    };
+    let model = map.get("model").and_then(|v| v.as_str()).unwrap_or("none");
+    let dims = map.get("dims").and_then(|v| v.as_u64()).unwrap_or(0);
+    let files = map.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
+    let chunks = map.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0);
+    let size_mb = map.get("sizeMb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    format!(
+        "{ready} | model={model} ({dims}d) | files={files} | chunks={chunks} | index={size_mb:.1}MB"
+    )
+}
+
+fn is_diag_obj(v: &Value) -> bool {
+    let Some(m) = v.as_object() else {
+        return false;
+    };
+    m.get("path").is_some_and(|x| x.is_string())
+        && m.get("line").is_some_and(|x| x.is_number())
+        && m.get("severity").is_some_and(|x| x.is_string())
+        && m.get("message").is_some_and(|x| x.is_string())
+}
+
+fn format_diag(m: &Map<String, Value>) -> String {
+    let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+    let sev = m
+        .get("severity")
+        .and_then(|v| v.as_str())
+        .unwrap_or("error");
+    let code = m.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let msg = m.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    if code.is_empty() {
+        format!("{path}:{line} [{sev}] {msg}")
+    } else {
+        format!("{path}:{line} [{sev}] ({code}) {msg}")
+    }
+}
+
+fn is_lsp_rename_obj(map: &Map<String, Value>) -> bool {
+    map.get("ok").is_some_and(|v| v.is_boolean())
+        && map.get("symbol").is_some_and(|v| v.is_string())
+        && map.get("newName").is_some_and(|v| v.is_string())
+        && map.get("filesChanged").is_some_and(|v| v.is_number())
+        && map.get("edits").is_some_and(|v| v.is_array())
+}
+
+fn format_lsp_rename(map: &Map<String, Value>) -> String {
+    let sym = map.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+    let new_name = map.get("newName").and_then(|v| v.as_str()).unwrap_or("");
+    let files = map
+        .get("filesChanged")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut lines = vec![format!("renamed {sym} -> {new_name} ({files} files)")];
+    if let Some(edits) = map.get("edits").and_then(|v| v.as_array()) {
+        for item in edits {
+            if let Some(obj) = item.as_object() {
+                let p = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let c = obj.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
+                if !p.is_empty() {
+                    lines.push(format!("{p} ({c} edits)"));
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn is_patch_result_obj(map: &Map<String, Value>) -> bool {
+    map.get("ok").is_some_and(|v| v.is_boolean())
+        && map.get("path").is_some_and(|v| v.is_string())
+        && map.get("replacements").is_some_and(|v| v.is_number())
+        && map.get("linesChanged").is_some_and(|v| v.is_number())
+}
+
+fn format_patch_result(map: &Map<String, Value>) -> String {
+    let ok = map.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let path = map.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let reps = map
+        .get("replacements")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let changed = map
+        .get("linesChanged")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let diff = map.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+    let syntax_delta = map
+        .get("syntaxErrorsDelta")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let status = if ok { "patched" } else { "failed" };
+    let mut out = format!("{status} {path} ({reps} replacements, {changed} lines changed)");
+    if syntax_delta > 0 {
+        out.push_str(&format!(
+            "\nwarn: +{syntax_delta} syntax error(s) detected by tree-sitter"
+        ));
+    }
+    if !diff.is_empty() {
+        out.push_str("\n```diff\n");
+        out.push_str(diff.trim_end());
+        out.push_str("\n```");
+    }
+    out
+}
+
+fn is_match_obj(v: &Value) -> bool {
+    let Some(m) = v.as_object() else {
+        return false;
+    };
+    m.get("path").is_some_and(|x| x.is_string())
+        && m.get("line").is_some_and(|x| x.is_number())
+        && m.get("text").is_some_and(|x| x.is_string())
+}
+
+fn format_match(m: &Map<String, Value>) -> String {
+    let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+    let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    format!("{path}:{line}: {text}")
+}
+
+fn is_hit_obj(v: &Value) -> bool {
+    let Some(m) = v.as_object() else {
+        return false;
+    };
+    m.get("path").is_some_and(|x| x.is_string())
+        && m.get("start").is_some_and(|x| x.is_number())
+        && m.get("end").is_some_and(|x| x.is_number())
+        && m.get("score").is_some_and(|x| x.is_number())
+}
+
+fn format_hit(m: &Map<String, Value>) -> String {
+    let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let start = m.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
+    let end = m.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
+    let score = m.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let match_pct = m
+        .get("matchPct")
+        .or_else(|| m.get("match_pct"))
+        .and_then(|v| v.as_f64());
+    let kind = m
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let symbol = m
+        .get("symbol")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let sig = m
+        .get("sig")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let snippet = m
+        .get("snippet")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let content = m
+        .get("content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+
+    let mut out = if let Some(pct) = match_pct {
+        let display_path = if path.starts_with("./") {
+            path.to_string()
+        } else {
+            format!("./{path}")
+        };
+        format!("{display_path}:{start}-{end} ({pct:.1}% match)")
+    } else {
+        let tag = match (kind, symbol) {
+            (Some(k), Some(s)) => format!(" [{k} {s}]"),
+            (Some(k), None) => format!(" [{k}]"),
+            (None, Some(s)) => format!(" [{s}]"),
+            (None, None) => String::new(),
+        };
+        let mut s = format!("{path}:{start}-{end}{tag} ({score:.3})");
+        if let Some(sig) = sig {
+            s.push_str("\n  ");
+            s.push_str(sig);
+        }
+        s
+    };
+
+    if let Some(snip) = snippet {
+        out.push('\n');
+        out.push_str(snip.trim_end());
+    }
+    if let Some(code) = content {
+        out.push_str("\n```\n");
+        out.push_str(code.trim_end());
+        out.push_str("\n```");
+    }
+    out
+}
+
+fn is_sym_obj(v: &Value) -> bool {
+    let Some(m) = v.as_object() else {
+        return false;
+    };
+    m.get("kind").is_some_and(|x| x.is_string())
+        && m.get("name").is_some_and(|x| x.is_string())
+        && m.get("start").is_some_and(|x| x.is_number())
+        && m.get("end").is_some_and(|x| x.is_number())
+        && !m.contains_key("path")
+        && !m.contains_key("score")
+}
+
+fn format_sym(m: &Map<String, Value>) -> String {
+    let start = m.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
+    let end = m.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
+    let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let sig = m
+        .get("sig")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    match sig {
+        Some(s) => format!("{start}-{end} [{kind} {name}] {s}"),
+        None => format!("{start}-{end} [{kind} {name}]"),
+    }
+}
+
+fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let orig_len = text.len();
+    let notice = format!(
+        "\n\n[truncated: {orig_len} bytes > {max_bytes} bytes limit — filter, slice, or reduce limit in your script]"
+    );
+    let keep_budget = max_bytes.saturating_sub(notice.len());
+    let mut cut = keep_budget.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // Preferir quebrar em fim de linha para manter legibilidade
+    if let Some(nl) = text[..cut].rfind('\n') {
+        if nl > cut / 2 {
+            cut = nl;
+        }
+    }
+    let mut truncated = text[..cut].to_string();
+    truncated.push_str(&notice);
+    truncated
+}
+
+fn is_git_diff_obj(map: &Map<String, Value>) -> bool {
+    map.get("branch").is_some_and(|v| v.is_string())
+        && map.get("clean").is_some_and(|v| v.is_boolean())
+        && map.get("files").is_some_and(|v| v.is_array())
+}
+
+fn format_git_diff(map: &Map<String, Value>) -> String {
+    let branch = map.get("branch").and_then(|v| v.as_str()).unwrap_or("HEAD");
+    let clean = map.get("clean").and_then(|v| v.as_bool()).unwrap_or(false);
+    let files = map
+        .get("files")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut lines = Vec::new();
+    if clean || files.is_empty() {
+        lines.push(format!("branch={branch} | clean"));
+    } else {
+        lines.push(format!("branch={branch} | {} changed", files.len()));
+        for f in &files {
+            if let Some(obj) = f.as_object() {
+                let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("M");
+                let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let added = obj.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
+                let deleted = obj.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0);
+                lines.push(format!("{status}  {path} (+{added}/-{deleted})"));
+            }
+        }
+    }
+
+    if let Some(patch) = map.get("patch").and_then(|v| v.as_str()) {
+        let trimmed = patch.trim_end();
+        if !trimmed.is_empty() {
+            lines.push(format!("```diff\n{trimmed}\n```"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn is_git_commit_obj(map: &Map<String, Value>) -> bool {
+    map.get("hash").is_some_and(|v| v.is_string())
+        && map.get("date").is_some_and(|v| v.is_string())
+        && map.get("author").is_some_and(|v| v.is_string())
+        && map.get("subject").is_some_and(|v| v.is_string())
+}
+
+fn format_git_commit(map: &Map<String, Value>) -> String {
+    let hash = map.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+    let date = map.get("date").and_then(|v| v.as_str()).unwrap_or("");
+    let author = map.get("author").and_then(|v| v.as_str()).unwrap_or("");
+    let subject = map.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = format!("{hash} {date} {author} | {subject}");
+    if let Some(files) = map.get("files").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = files.iter().filter_map(|v| v.as_str()).collect();
+        if !names.is_empty() {
+            let shown: Vec<&str> = names.iter().take(8).copied().collect();
+            let suffix = if names.len() > 8 {
+                format!(" (+{} more)", names.len() - 8)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!("\n  files: {}{}", shown.join(", "), suffix));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renders_all_compact_types_and_omits_empty_logs() {
+        // Match[]
+        let matches = json!([
+            {"path": "src/a.rs", "line": 12, "col": 5, "text": "pub fn foo()"}
+        ]);
+        assert_eq!(
+            render_compact_output(&matches, &[], 8192),
+            "src/a.rs:12: pub fn foo()"
+        );
+
+        // Hit[] skim-first (sem content)
+        let hits = json!([
+            {"path": "src/read.rs", "start": 10, "end": 28, "symbol": "read_lines", "kind": "function", "sig": "pub fn read_lines()", "score": 0.875}
+        ]);
+        assert_eq!(
+            render_compact_output(&hits, &[], 8192),
+            "src/read.rs:10-28 [function read_lines] (0.875)\n  pub fn read_lines()"
+        );
+
+        // Hit[] com content: true
+        let hits_content = json!([
+            {"path": "src/read.rs", "start": 10, "end": 12, "symbol": "read_lines", "kind": "function", "sig": "pub fn read_lines()", "score": 0.875, "content": "pub fn read_lines() {}"}
+        ]);
+        assert!(render_compact_output(&hits_content, &[], 8192)
+            .contains("```\npub fn read_lines() {}\n```"));
+
+        // Sym[]
+        let syms = json!([
+            {"kind": "function", "name": "read_lines", "start": 10, "end": 28, "sig": "pub fn read_lines()"}
+        ]);
+        assert_eq!(
+            render_compact_output(&syms, &[], 8192),
+            "10-28 [function read_lines] pub fn read_lines()"
+        );
+
+        // string[]
+        let files = json!(["src/a.rs", "src/b.rs"]);
+        assert_eq!(
+            render_compact_output(&files, &[], 8192),
+            "src/a.rs\nsrc/b.rs"
+        );
+
+        // Status
+        let status = json!({
+            "ready": true, "model": "mxbai-xsmall", "dims": 384, "files": 37, "chunks": 468, "sizeMb": 2.2
+        });
+        assert_eq!(
+            render_compact_output(&status, &[], 8192),
+            "ready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
+        );
+    }
+
+    #[test]
+    fn renders_grouped_object_conditional_logs_and_truncation() {
+        let grouped = json!({
+            "daemon": [{"path": "src/daemon.rs", "line": 42, "col": 1, "text": "pub async fn start_daemon"}],
+            "emptyList": []
+        });
+        let rendered = render_compact_output(&grouped, &[], 8192);
+        assert!(rendered.contains("## daemon (1)\nsrc/daemon.rs:42: pub async fn start_daemon"));
+        assert!(rendered.contains("## emptyList (0)\n(empty)"));
+        assert!(!rendered.contains("## logs"));
+
+        let with_logs = render_compact_output(&grouped, &["step 1 ok".to_string()], 8192);
+        assert!(with_logs.contains("## logs\nstep 1 ok"));
+
+        // Truncamento em 8 KB (ou budget menor)
+        let huge: Vec<Value> = (0..300)
+            .map(|i| {
+                json!(format!(
+                    "crates/smgrep-engine/src/very_long_file_name_{i:04}.rs"
+                ))
+            })
+            .collect();
+        let out = render_compact_output(&Value::Array(huge), &[], 512);
+        assert!(out.len() <= 512);
+        assert!(out.contains("[truncated:"));
+    }
+
+    #[test]
+    fn renders_calibrated_match_pct_and_centered_snippet() {
+        let hits = json!([
+            {
+                "path": "src/search.rs",
+                "start": 10,
+                "end": 42,
+                "score": 1.15,
+                "matchPct": 72.8,
+                "snippet": "  10 | pub fn hybrid_search() {\n  ...\n  25 |   let score = 0.60 * z_rerank;"
+            }
+        ]);
+        let rendered = render_compact_output(&hits, &[], 8192);
+        assert!(rendered.starts_with("./src/search.rs:10-42 (72.8% match)\n"));
+        assert!(rendered.contains("25 |   let score = 0.60 * z_rerank;"));
+    }
+}

@@ -1,0 +1,6 @@
+/target
+/.smgrep
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db

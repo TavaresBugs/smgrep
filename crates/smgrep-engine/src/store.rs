@@ -1,0 +1,942 @@
+//! Armazenamento persistente em `<workspace>/.smgrep/`:
+//! - `manifest.json` (modelo, dimensões, hashes/mtimes dos arquivos, indexação incremental e detecção de mismatch)
+//! - `fts/` (Tantivy BM25)
+//! - `vectors.mdb/` (Arroy + Heed LMDB para vetores cosseno e metadados de chunks)
+
+use crate::chunker::{chunk_file_content, ChunkerConfig, CodeChunk, DEFAULT_MAX_CHUNK_CHARS};
+use crate::embedder::Embedder;
+use crate::ignore_rules::build_walker;
+use anyhow::{anyhow, bail, Context, Result};
+use arroy::distances::Cosine;
+use arroy::{Database as ArroyDatabase, Reader, Writer};
+use smgrep_core::{normalize_rel_path, IndexStatus};
+use heed::byteorder::BigEndian;
+use heed::types::{Bytes, U32};
+use heed::{Database, Env, EnvOpenOptions};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+use tantivy::collector::TopDocs;
+use tantivy::directory::MmapDirectory;
+use tantivy::query::QueryParser;
+use tantivy::schema::{Field, NumericOptions, Schema, Value, STORED, STRING, TEXT};
+use tantivy::{Index, IndexSettings, TantivyDocument, Term};
+
+pub const INDEX_DIR_NAME: &str = ".smgrep";
+pub const MANIFEST_VERSION: u32 = 2;
+const LMDB_MAP_SIZE: usize = 512 * 1024 * 1024; // 512 MB virtuais (esparsos no SO)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub sha256: String,
+    pub mtime_secs: u64,
+    pub size_bytes: u64,
+    pub chunk_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexManifest {
+    pub version: u32,
+    pub model_id: String,
+    pub dimensions: usize,
+    pub chunk_max_chars: usize,
+    pub next_chunk_id: u32,
+    pub files: HashMap<String, FileRecord>,
+}
+
+impl IndexManifest {
+    pub fn new(model_id: &str, dimensions: usize) -> Self {
+        Self {
+            version: MANIFEST_VERSION,
+            model_id: model_id.to_string(),
+            dimensions,
+            chunk_max_chars: DEFAULT_MAX_CHUNK_CHARS,
+            next_chunk_id: 1,
+            files: HashMap::new(),
+        }
+    }
+
+    pub fn load(index_dir: &Path) -> Result<Option<Self>> {
+        let p = index_dir.join("manifest.json");
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&p)
+            .with_context(|| format!("Falha ao ler manifesto: {}", p.display()))?;
+        let manifest: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("Manifesto corrompido em {}", p.display()))?;
+        Ok(Some(manifest))
+    }
+
+    pub fn save(&self, index_dir: &Path) -> Result<()> {
+        fs::create_dir_all(index_dir)?;
+        let p = index_dir.join("manifest.json");
+        let tmp = index_dir.join("manifest.json.tmp");
+        let raw = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, raw)?;
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+
+    pub fn total_chunks(&self) -> usize {
+        self.files.values().map(|f| f.chunk_ids.len()).sum()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexOptions {
+    pub force: bool,
+    pub switch_model: bool,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            force: false,
+            switch_model: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub model: String,
+    pub dimensions: usize,
+    pub files_indexed: usize,
+    pub files_skipped: usize,
+    pub files_removed: usize,
+    pub chunks_added: usize,
+    pub total_files: usize,
+    pub total_chunks: usize,
+    pub elapsed_ms: u64,
+}
+
+pub struct HybridStore {
+    index_dir: PathBuf,
+    env: Env,
+    vectors: ArroyDatabase<Cosine>,
+    chunks_db: Database<U32<BigEndian>, Bytes>,
+    fts_index: Index,
+    chunk_id_field: Field,
+    path_field: Field,
+    path_tokens_field: Option<Field>,
+    symbol_field: Field,
+    signature_field: Field,
+    content_field: Field,
+}
+
+impl HybridStore {
+    pub fn open(index_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(index_dir)?;
+        let lmdb_dir = index_dir.join("vectors.mdb");
+        let fts_dir = index_dir.join("fts");
+        fs::create_dir_all(&lmdb_dir)?;
+        fs::create_dir_all(&fts_dir)?;
+
+        let env = unsafe {
+            EnvOpenOptions::new()
+                .map_size(LMDB_MAP_SIZE)
+                .max_dbs(4)
+                .open(&lmdb_dir)
+                .with_context(|| format!("Falha ao abrir LMDB em {}", lmdb_dir.display()))?
+        };
+
+        let mut wtxn = env.write_txn()?;
+        let vectors: ArroyDatabase<Cosine> = env.create_database(&mut wtxn, Some("vectors"))?;
+        let chunks_db: Database<U32<BigEndian>, Bytes> =
+            env.create_database(&mut wtxn, Some("chunks"))?;
+        wtxn.commit()?;
+
+        let mut schema_builder = Schema::builder();
+        let chunk_id_field = schema_builder.add_u64_field(
+            "chunk_id",
+            NumericOptions::default().set_indexed().set_stored(),
+        );
+        let path_field = schema_builder.add_text_field("path", STRING | STORED);
+        let path_tokens_field_default = schema_builder.add_text_field("path_tokens", TEXT);
+        let symbol_field = schema_builder.add_text_field("symbol", TEXT);
+        let signature_field = schema_builder.add_text_field("signature", TEXT);
+        let content_field = schema_builder.add_text_field("content", TEXT);
+        let schema = schema_builder.build();
+
+        let fts_index = if fts_dir.join("meta.json").exists() {
+            Index::open_in_dir(&fts_dir)?
+        } else {
+            let dir = MmapDirectory::open(&fts_dir)?;
+            Index::create(dir, schema, IndexSettings::default())?
+        };
+
+        let active_schema = fts_index.schema();
+        let chunk_id_field = active_schema.get_field("chunk_id").unwrap_or(chunk_id_field);
+        let path_field = active_schema.get_field("path").unwrap_or(path_field);
+        let path_tokens_field = active_schema
+            .get_field("path_tokens")
+            .ok()
+            .or_else(|| if fts_dir.join("meta.json").exists() { None } else { Some(path_tokens_field_default) });
+        let symbol_field = active_schema.get_field("symbol").unwrap_or(symbol_field);
+        let signature_field = active_schema.get_field("signature").unwrap_or(signature_field);
+        let content_field = active_schema.get_field("content").unwrap_or(content_field);
+
+        Ok(Self {
+            index_dir: index_dir.to_path_buf(),
+            env,
+            vectors,
+            chunks_db,
+            fts_index,
+            chunk_id_field,
+            path_field,
+            path_tokens_field,
+            symbol_field,
+            signature_field,
+            content_field,
+        })
+    }
+
+    pub fn vector_search(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<(u32, f32)>> {
+        self.vector_search_filtered(query_vec, top_k, None)
+    }
+
+    pub fn bm25_search(&self, query_text: &str, top_k: usize) -> Result<Vec<(u32, f32)>> {
+        if top_k == 0 || query_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = self.fts_index.reader()?;
+        let searcher = reader.searcher();
+        let mut fields = vec![self.content_field, self.symbol_field, self.signature_field];
+        if let Some(ptf) = self.path_tokens_field {
+            fields.push(ptf);
+        }
+        let mut parser = QueryParser::for_index(&self.fts_index, fields);
+        parser.set_field_boost(self.symbol_field, 3.5);
+        parser.set_field_boost(self.signature_field, 2.0);
+        if let Some(ptf) = self.path_tokens_field {
+            parser.set_field_boost(ptf, 2.0);
+        }
+
+        let sanitized = sanitize_bm25_query(query_text);
+        if sanitized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (query, _errs) = parser.parse_query_lenient(&sanitized);
+        let top_docs = searcher.search(&query, &TopDocs::with_limit(top_k))?;
+
+        let mut hits = Vec::with_capacity(top_docs.len());
+        for (score, doc_addr) in top_docs {
+            let doc: TantivyDocument = searcher.doc(doc_addr)?;
+            if let Some(id) = doc
+                .get_first(self.chunk_id_field)
+                .and_then(|v| v.as_u64())
+            {
+                hits.push((id as u32, score));
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Retorna o conjunto de `chunk_id`s que satisfazem filtros de inclusão (`dir/`)
+    /// e exclusão (`!dir/`), de forma 100% genérica antes do corte Top-K.
+    pub fn chunk_ids_matching_filters(
+        &self,
+        patterns: &[String],
+    ) -> Result<std::collections::HashSet<u32>> {
+        let mut includes: Vec<(String, String, String)> = Vec::new();
+        let mut excludes: Vec<(String, String, String)> = Vec::new();
+
+        for raw in patterns {
+            let trimmed_raw = raw.trim();
+            if trimmed_raw.is_empty() {
+                continue;
+            }
+            let (is_neg, body) = if let Some(rest) = trimmed_raw.strip_prefix('!') {
+                (true, rest)
+            } else {
+                (false, trimmed_raw)
+            };
+            let norm = body
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string();
+            let trimmed = norm.trim_end_matches('/').to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let dir_prefix = format!("{trimmed}/");
+            let entry = (norm, trimmed, dir_prefix);
+            if is_neg {
+                excludes.push(entry);
+            } else {
+                includes.push(entry);
+            }
+        }
+
+        let mut matched = std::collections::HashSet::new();
+        if includes.is_empty() && excludes.is_empty() {
+            return Ok(matched);
+        }
+
+        let matches_any = |path: &str, list: &[(String, String, String)]| -> bool {
+            list.iter().any(|(raw, trimmed, dir_prefix)| {
+                path == trimmed || path.starts_with(dir_prefix) || path.starts_with(raw)
+            })
+        };
+
+        let rtxn = self.env.read_txn()?;
+        for item in self.chunks_db.iter(&rtxn)? {
+            let (id, bytes) = item?;
+            let chunk: CodeChunk = bincode::deserialize(bytes)?;
+            let ok_inc = includes.is_empty() || matches_any(&chunk.path, &includes);
+            let ok_exc = !matches_any(&chunk.path, &excludes);
+            if ok_inc && ok_exc {
+                matched.insert(id);
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Retorna o conjunto de `chunk_id`s cujo `path` pertence ao prefixo informado.
+    pub fn chunk_ids_matching_prefix(&self, prefix: &str) -> Result<std::collections::HashSet<u32>> {
+        let mut matched = std::collections::HashSet::new();
+        let trimmed = prefix.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(matched);
+        }
+        let dir_prefix = format!("{trimmed}/");
+        let rtxn = self.env.read_txn()?;
+        for item in self.chunks_db.iter(&rtxn)? {
+            let (id, bytes) = item?;
+            let chunk: CodeChunk = bincode::deserialize(bytes)?;
+            if chunk.path == trimmed
+                || chunk.path.starts_with(&dir_prefix)
+                || chunk.path.starts_with(prefix)
+            {
+                matched.insert(id);
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Busca vetorial com pré-filtro opcional por `chunk_id`s.
+    /// Para índices até 20.000 vetores (ex.: ~5.6k chunks x 1024d), faz varredura exata de cosseno
+    /// via LMDB mmap (~2 ms, 100% de recall sem erro de aproximação ANN); acima disso usa Arroy ANN.
+    pub fn vector_search_filtered(
+        &self,
+        query_vec: &[f32],
+        top_k: usize,
+        allowed_ids: Option<&std::collections::HashSet<u32>>,
+    ) -> Result<Vec<(u32, f32)>> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(allowed) = allowed_ids {
+            if allowed.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let rtxn = self.env.read_txn()?;
+        let Ok(reader) = Reader::<Cosine>::open(&rtxn, 0, self.vectors) else {
+            return Ok(Vec::new());
+        };
+        let total = reader.n_items() as usize;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Subconjunto compacto explícito ou índice completo <= 20k vetores -> cosseno exato 100% recall
+        let q_norm: f32 = query_vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if q_norm <= 0.0 {
+            return Ok(Vec::new());
+        }
+
+        if let Some(allowed) = allowed_ids {
+            if allowed.len() <= 4096 {
+                let mut scored = Vec::with_capacity(allowed.len());
+                for &id in allowed {
+                    if let Ok(Some(vec)) = reader.item_vector(&rtxn, id) {
+                        let dot: f32 = query_vec.iter().zip(vec.iter()).map(|(a, b)| a * b).sum();
+                        let v_norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+                        let sim = if v_norm > 0.0 {
+                            (dot / (q_norm * v_norm)).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        scored.push((id, sim));
+                    }
+                }
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                scored.truncate(top_k);
+                return Ok(scored);
+            }
+        }
+
+        if total <= 20_000 {
+            let mut scored = Vec::with_capacity(total);
+            for item in reader.iter(&rtxn)? {
+                let (id, vec) = item?;
+                if let Some(allowed) = allowed_ids {
+                    if !allowed.contains(&id) {
+                        continue;
+                    }
+                }
+                let dot: f32 = query_vec.iter().zip(vec.iter()).map(|(a, b)| a * b).sum();
+                let v_norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let sim = if v_norm > 0.0 {
+                    (dot / (q_norm * v_norm)).max(0.0)
+                } else {
+                    0.0
+                };
+                scored.push((id, sim));
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(top_k);
+            return Ok(scored);
+        }
+
+        // Fallback ANN Arroy para repositórios grandes (> 20.000 chunks)
+        let mut k = (top_k * 4).max(128).min(total);
+        loop {
+            let mut query = reader.nns(k);
+            if let Some(sk) = NonZeroUsize::new((k * 8).max(2048)) {
+                query.search_k(sk);
+            }
+            let raw = query.by_vector(&rtxn, query_vec)?;
+            let filtered: Vec<(u32, f32)> = raw
+                .into_iter()
+                .filter(|(id, _)| allowed_ids.map_or(true, |a| a.contains(id)))
+                .take(top_k)
+                .map(|(id, dist)| (id, (1.0 - dist).max(0.0)))
+                .collect();
+            if filtered.len() >= top_k || k >= total {
+                return Ok(filtered);
+            }
+            k = (k * 4).min(total);
+        }
+    }
+
+    /// Busca lexical BM25 com pré-filtro por conjunto de `chunk_id`s (antes do corte Top-K).
+    pub fn bm25_search_filtered(
+        &self,
+        query_text: &str,
+        top_k: usize,
+        allowed_ids: Option<&std::collections::HashSet<u32>>,
+    ) -> Result<Vec<(u32, f32)>> {
+        let Some(allowed) = allowed_ids else {
+            return self.bm25_search(query_text, top_k);
+        };
+        if top_k == 0 || query_text.trim().is_empty() || allowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = self.fts_index.reader()?;
+        let searcher = reader.searcher();
+        let total_docs = searcher.num_docs() as usize;
+        if total_docs == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut fields = vec![self.content_field, self.symbol_field, self.signature_field];
+        if let Some(ptf) = self.path_tokens_field {
+            fields.push(ptf);
+        }
+        let mut parser = QueryParser::for_index(&self.fts_index, fields);
+        parser.set_field_boost(self.symbol_field, 3.5);
+        parser.set_field_boost(self.signature_field, 2.0);
+        if let Some(ptf) = self.path_tokens_field {
+            parser.set_field_boost(ptf, 2.0);
+        }
+
+        let sanitized = sanitize_bm25_query(query_text);
+        if sanitized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (query, _errs) = parser.parse_query_lenient(&sanitized);
+        let top_docs = searcher.search(&query, &TopDocs::with_limit(total_docs))?;
+
+        let mut hits = Vec::with_capacity(top_k);
+        for (score, doc_addr) in top_docs {
+            let doc: TantivyDocument = searcher.doc(doc_addr)?;
+            if let Some(id) = doc
+                .get_first(self.chunk_id_field)
+                .and_then(|v| v.as_u64())
+            {
+                let cid = id as u32;
+                if allowed.contains(&cid) {
+                    hits.push((cid, score));
+                    if hits.len() >= top_k {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    pub fn get_chunk(&self, chunk_id: u32) -> Result<Option<CodeChunk>> {
+        let rtxn = self.env.read_txn()?;
+        let Some(bytes) = self.chunks_db.get(&rtxn, &chunk_id)? else {
+            return Ok(None);
+        };
+        let chunk: CodeChunk = bincode::deserialize(bytes)?;
+        Ok(Some(chunk))
+    }
+
+    pub fn index_dir(&self) -> &Path {
+        &self.index_dir
+    }
+}
+
+/// Executa indexação incremental (ou completa com `--force` / `--switch-model`) em `<workspace>/.smgrep/`.
+pub fn index_workspace(
+    workspace_root: &Path,
+    embedder: &mut dyn Embedder,
+    opts: &IndexOptions,
+) -> Result<IndexReport> {
+    let start = Instant::now();
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+    let index_dir = canon_root.join(INDEX_DIR_NAME);
+
+    let existing_manifest = IndexManifest::load(&index_dir)?;
+    let needs_rebuild = opts.force || opts.switch_model;
+
+    if let Some(ref existing) = existing_manifest {
+        if (existing.model_id != embedder.model_id() || existing.dimensions != embedder.dimensions())
+            && !needs_rebuild
+        {
+            bail!(
+                "Mismatch de modelo detectado no índice em {}: o índice atual usa '{}' ({}d), mas foi solicitado '{}' ({}d). Use `--switch-model` ou `--force` para reindexar do zero.",
+                index_dir.display(),
+                existing.model_id,
+                existing.dimensions,
+                embedder.model_id(),
+                embedder.dimensions()
+            );
+        }
+    }
+
+    if needs_rebuild && index_dir.exists() {
+        fs::remove_dir_all(&index_dir)?;
+    }
+
+    let mut manifest = if needs_rebuild {
+        IndexManifest::new(embedder.model_id(), embedder.dimensions())
+    } else {
+        existing_manifest
+            .unwrap_or_else(|| IndexManifest::new(embedder.model_id(), embedder.dimensions()))
+    };
+
+    let store = HybridStore::open(&index_dir)?;
+
+    // 1. Descobre todos os arquivos elegíveis respeitando .gitignore, .ckignore, .smgrepignore e auto-ignorando .smgrep/
+    let walker = build_walker(&canon_root, &canon_root).build();
+    let mut current_files: HashMap<String, PathBuf> = HashMap::new();
+    for dent in walker.flatten() {
+        let Some(ft) = dent.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = dent.path();
+        if let Ok(rel) = normalize_rel_path(&canon_root, path) {
+            if !rel.is_empty() {
+                current_files.insert(rel, path.to_path_buf());
+            }
+        }
+    }
+
+    // 2. Identifica arquivos removidos
+    let current_set: HashSet<&String> = current_files.keys().collect();
+    let removed_paths: Vec<String> = manifest
+        .files
+        .keys()
+        .filter(|p| !current_set.contains(p))
+        .cloned()
+        .collect();
+
+    let mut ids_to_delete: Vec<u32> = Vec::new();
+    let mut files_removed = 0usize;
+    for rel in removed_paths {
+        if let Some(rec) = manifest.files.remove(&rel) {
+            ids_to_delete.extend(rec.chunk_ids);
+            files_removed += 1;
+        }
+    }
+
+    // 3. Classifica arquivos novos/modificados vs inalterados
+    let mut files_skipped = 0usize;
+    let mut files_to_process: Vec<(String, String, u64, u64, String)> = Vec::new();
+
+    let mut sorted_paths: Vec<(String, PathBuf)> = current_files.into_iter().collect();
+    sorted_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, abs_path) in sorted_paths {
+        let Ok(meta) = fs::metadata(&abs_path) else {
+            continue;
+        };
+        let size_bytes = meta.len();
+        // Ignora arquivos vazios ou excessivamente grandes (> 2 MB)
+        if size_bytes == 0 || size_bytes > 2 * 1024 * 1024 {
+            continue;
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let Ok(bytes) = fs::read(&abs_path) else {
+            continue;
+        };
+        // Pula arquivos binários (presença de NUL nos primeiros 8 KB)
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+
+        let sha = sha256_hex(content.as_bytes());
+        if let Some(prev) = manifest.files.get(&rel) {
+            if prev.sha256 == sha {
+                files_skipped += 1;
+                continue;
+            }
+            // Arquivo modificado: remove chunks antigos antes de inserir os novos
+            ids_to_delete.extend(prev.chunk_ids.iter().copied());
+        }
+
+        files_to_process.push((rel, sha, mtime_secs, size_bytes, content));
+    }
+
+    // 4. Chunking AST real + Embeddings em lote
+    let chunker_cfg = ChunkerConfig::default();
+    let mut staged_chunks: Vec<(u32, CodeChunk)> = Vec::new();
+    let mut new_records: Vec<(String, FileRecord)> = Vec::new();
+
+    for (rel, sha, mtime_secs, size_bytes, content) in &files_to_process {
+        let chunks = chunk_file_content(rel, content, chunker_cfg);
+        let mut chunk_ids = Vec::with_capacity(chunks.len());
+        for ch in chunks {
+            let id = manifest.next_chunk_id;
+            manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
+            chunk_ids.push(id);
+            staged_chunks.push((id, ch));
+        }
+        new_records.push((
+            rel.clone(),
+            FileRecord {
+                sha256: sha.clone(),
+                mtime_secs: *mtime_secs,
+                size_bytes: *size_bytes,
+                chunk_ids,
+            },
+        ));
+    }
+
+    let texts_to_embed: Vec<String> = staged_chunks
+        .iter()
+        .map(|(_, ch)| format_chunk_for_embedding(ch))
+        .collect();
+    let embeddings = if texts_to_embed.is_empty() {
+        Vec::new()
+    } else {
+        embedder.embed_documents(&texts_to_embed)?
+    };
+
+    if embeddings.len() != staged_chunks.len() {
+        bail!(
+            "Número de embeddings ({}) diferente do número de chunks ({})",
+            embeddings.len(),
+            staged_chunks.len()
+        );
+    }
+
+    let mutated = !ids_to_delete.is_empty() || !staged_chunks.is_empty() || needs_rebuild;
+
+    if mutated {
+        // 5. Atualiza Tantivy (BM25)
+        let mut fts_writer = store.fts_index.writer(50_000_000)?;
+        for &old_id in &ids_to_delete {
+            fts_writer.delete_term(Term::from_field_u64(store.chunk_id_field, old_id as u64));
+        }
+        for (id, ch) in &staged_chunks {
+            let mut doc = TantivyDocument::default();
+            doc.add_u64(store.chunk_id_field, *id as u64);
+            doc.add_text(store.path_field, &ch.path);
+            if let Some(ptf) = store.path_tokens_field {
+                let pt = extract_path_tokens(&ch.path);
+                if !pt.is_empty() {
+                    doc.add_text(ptf, &pt);
+                }
+            }
+            if let Some(ref sym) = ch.symbol {
+                doc.add_text(store.symbol_field, &expand_code_tokens(sym));
+            }
+            if let Some(ref sig) = ch.signature {
+                doc.add_text(store.signature_field, &expand_code_tokens(sig));
+            }
+            doc.add_text(store.content_field, &expand_code_tokens(&ch.content));
+            fts_writer.add_document(doc)?;
+        }
+        fts_writer.commit()?;
+
+        // 6. Atualiza Arroy + Heed LMDB
+        let mut wtxn = store.env.write_txn()?;
+        let writer = Writer::<Cosine>::new(store.vectors, 0, embedder.dimensions());
+
+        for &old_id in &ids_to_delete {
+            let _ = writer.del_item(&mut wtxn, old_id);
+            let _ = store.chunks_db.delete(&mut wtxn, &old_id);
+        }
+
+        for ((id, ch), vec) in staged_chunks.iter().zip(embeddings.iter()) {
+            writer
+                .add_item(&mut wtxn, *id, vec)
+                .map_err(|e| anyhow!("Falha ao gravar vetor no Arroy: {e}"))?;
+            let encoded = bincode::serialize(ch)?;
+            store.chunks_db.put(&mut wtxn, id, &encoded)?;
+        }
+
+        // Reconstrói as árvores ANN do Arroy se houver ao menos 1 chunk no índice
+        for (rel, rec) in new_records {
+            manifest.files.insert(rel, rec);
+        }
+
+        if manifest.total_chunks() > 0 {
+            let mut rng = StdRng::seed_from_u64(42);
+            writer
+                .builder(&mut rng)
+                .build(&mut wtxn)
+                .map_err(|e| anyhow!("Falha ao construir índice Arroy: {e}"))?;
+        }
+        wtxn.commit()?;
+    }
+
+    manifest.save(&index_dir)?;
+
+    Ok(IndexReport {
+        model: manifest.model_id.clone(),
+        dimensions: manifest.dimensions,
+        files_indexed: files_to_process.len(),
+        files_skipped,
+        files_removed,
+        chunks_added: staged_chunks.len(),
+        total_files: manifest.files.len(),
+        total_chunks: manifest.total_chunks(),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Retorna o status atual do índice em `<workspace>/.smgrep/`.
+pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+    let index_dir = canon_root.join(INDEX_DIR_NAME);
+
+    let Some(manifest) = IndexManifest::load(&index_dir)? else {
+        return Ok(IndexStatus {
+            ready: false,
+            model: "none".to_string(),
+            dimensions: 0,
+            indexed_files: 0,
+            indexed_chunks: 0,
+            index_size_bytes: 0,
+        });
+    };
+
+    let size_bytes = dir_size_bytes(&index_dir);
+    let total_chunks = manifest.total_chunks();
+
+    Ok(IndexStatus {
+        ready: total_chunks > 0,
+        model: manifest.model_id,
+        dimensions: manifest.dimensions,
+        indexed_files: manifest.files.len(),
+        indexed_chunks: total_chunks,
+        index_size_bytes: size_bytes,
+    })
+}
+
+fn format_chunk_for_embedding(ch: &CodeChunk) -> String {
+    format!("File: {}\n{}", ch.path, ch.content)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+const BM25_STOPWORDS: &[&str] = &[
+    // Português
+    "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "na", "no", "nas",
+    "nos", "para", "pra", "por", "com", "sem", "um", "uma", "uns", "umas", "que", "se", "ao",
+    "aos", "pelo", "pela", "como", "mais", "entre", "sobre", "quando", "onde",
+    // Inglês
+    "the", "and", "or", "of", "to", "in", "for", "with", "on", "at", "by", "from", "is", "are",
+    "was", "were", "be", "an", "as", "it", "this", "that", "how", "what", "where",
+];
+
+fn is_stopword(tok: &str) -> bool {
+    let lower = tok.to_lowercase();
+    BM25_STOPWORDS.binary_search(&lower.as_str()).is_ok()
+        || BM25_STOPWORDS.contains(&lower.as_str())
+}
+
+/// Quebra um identificador em sub-tokens por `_`, `-`, `camelCase` e fronteiras letra↔número
+/// (ex.: `mt5deals` -> `mt5`, `deals`; `v2Api` -> `v2`, `Api`; `sha256Hash` -> `sha256`, `Hash`).
+fn split_identifier_parts(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for seg in raw.split(|c| c == '_' || c == '-') {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut prev_char: Option<char> = None;
+        for ch in seg.chars() {
+            if let Some(prev) = prev_char {
+                let camel_boundary = prev.is_lowercase() && ch.is_uppercase();
+                let digit_to_alpha = prev.is_ascii_digit() && ch.is_alphabetic();
+                if (camel_boundary || digit_to_alpha) && !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            cur.push(ch);
+            prev_char = Some(ch);
+        }
+        if !cur.is_empty() {
+            parts.push(cur);
+        }
+    }
+    // Também emite o prefixo alfabético de tokens alpha+digit longos (ex.: `sha256` -> `sha`, `http2` -> `http`)
+    let mut extra = Vec::new();
+    for p in &parts {
+        if let Some(pos) = p.find(|c: char| c.is_ascii_digit()) {
+            if pos >= 3 && p[pos..].chars().all(|c| c.is_ascii_digit()) {
+                extra.push(p[..pos].to_string());
+            }
+        }
+    }
+    parts.extend(extra);
+    parts
+}
+
+/// Extrai tokens dos diretórios e do stem do arquivo (removendo a extensão) com expansão lexical
+/// para indexação no campo `path_tokens` do Tantivy (IDF nativo do BM25).
+fn extract_path_tokens(rel_path: &str) -> String {
+    let mut tokens = Vec::new();
+    let segments: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        let piece = if idx + 1 == segments.len() {
+            // Último segmento: remove extensão do arquivo
+            Path::new(seg)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(seg)
+        } else {
+            seg
+        };
+        if piece.is_empty() {
+            continue;
+        }
+        tokens.push(piece.to_string());
+        for sub in split_identifier_parts(piece) {
+            if sub.chars().count() >= 2 && !sub.eq_ignore_ascii_case(piece) {
+                tokens.push(sub);
+            }
+        }
+    }
+    tokens.join(" ")
+}
+
+/// Expande identificadores `snake_case`, `camelCase` e letra↔número preservando o token original
+/// para que o BM25 encontre sub-palavras em símbolos de código (ex.: `mt5deals`, `v2Api`, `sha256Hash`).
+fn expand_code_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    out.push_str(text);
+    let mut extras = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if raw.is_empty() {
+            continue;
+        }
+        let has_sep = raw.contains('_');
+        let has_camel =
+            raw.chars().any(|c| c.is_uppercase()) && raw.chars().any(|c| c.is_lowercase());
+        let has_alpha_digit =
+            raw.chars().any(|c| c.is_alphabetic()) && raw.chars().any(|c| c.is_ascii_digit());
+        if !has_sep && !has_camel && !has_alpha_digit {
+            continue;
+        }
+        for sub in split_identifier_parts(raw) {
+            if sub != raw && !sub.is_empty() {
+                extras.push(sub);
+            }
+        }
+    }
+    if !extras.is_empty() {
+        out.push(' ');
+        out.push_str(&extras.join(" "));
+    }
+    out
+}
+
+fn sanitize_bm25_query(q: &str) -> String {
+    let cleaned: String = q
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+
+    let mut all_tokens = Vec::new();
+    for raw in cleaned.split_whitespace() {
+        all_tokens.push(raw.to_string());
+        for sub in split_identifier_parts(raw) {
+            if !sub.is_empty() && sub != raw {
+                all_tokens.push(sub);
+            }
+        }
+    }
+
+    let filtered: Vec<String> = all_tokens
+        .iter()
+        .filter(|t| t.chars().count() >= 2 && !is_stopword(t))
+        .cloned()
+        .collect();
+
+    if filtered.is_empty() {
+        all_tokens.join(" ")
+    } else {
+        filtered.join(" ")
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(m) = entry.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}

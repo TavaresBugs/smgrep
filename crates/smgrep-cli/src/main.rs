@@ -149,43 +149,71 @@ struct Cli {
 enum Commands {
     /// List workspace files respecting .gitignore and .smgrepignore (plus legacy .ckignore/.osgrepignore)
     Files {
+        /// Glob pattern filter (e.g. "*.rs")
         #[arg(long)]
         glob: Option<String>,
+        /// Restrict listing to a relative file or subdirectory
         #[arg(long)]
         path: Option<String>,
+        /// Maximum files returned (default: 200)
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Emit compact JSON array output
+        #[arg(long)]
+        json: bool,
     },
     /// Deterministic regex search (ripgrep / grep-searcher) with compact output
     Regex {
+        /// Regular expression pattern (or literal text when -F is set)
         pattern: String,
+        /// Restrict search to a relative file or subdirectory
         #[arg(long)]
         path: Option<String>,
         #[command(flatten)]
         flags: RegexFlags,
+        /// Maximum matches returned (default: 20)
         #[arg(short = 'm', long, default_value_t = 20)]
         limit: usize,
+        /// Emit compact JSON array output
         #[arg(long, conflicts_with = "jsonl")]
         json: bool,
+        /// Emit streaming JSONL (one JSON object per line)
         #[arg(long, conflicts_with = "json")]
         jsonl: bool,
     },
     /// Extract AST symbol outline (Tree-sitter + Markdown headings) without loading function bodies
-    Outline { file: String },
+    Outline {
+        /// Relative workspace file path
+        file: String,
+        /// Emit compact JSON array output
+        #[arg(long)]
+        json: bool,
+    },
     /// Surgical 1-indexed line-range read (with path traversal guard)
     Read {
+        /// Relative workspace file path
         file: String,
+        /// First 1-indexed line to read
         start_line: usize,
+        /// Last 1-indexed line to read (inclusive)
         end_line: usize,
+        /// Emit compact JSON object output
+        #[arg(long)]
+        json: bool,
     },
     /// Read a single symbol body via AST outline (hard cap: 150 lines)
     ReadSymbol {
+        /// Relative workspace file path
         file: String,
+        /// Symbol name to read from the AST outline
         symbol: String,
+        /// Start line hint when multiple overloaded symbols match
         #[arg(long)]
         start_line: Option<usize>,
+        /// Maximum lines returned per symbol body (hard cap: 150)
         #[arg(long, default_value_t = 150)]
         max_lines: usize,
+        /// Emit compact JSON object output
         #[arg(long)]
         json: bool,
     },
@@ -200,11 +228,22 @@ enum Commands {
         /// Allow switching embedding model by rebuilding the index from scratch
         #[arg(long)]
         switch_model: bool,
+        /// Emit compact JSON index report
+        #[arg(long)]
+        json: bool,
     },
     /// Show workspace index readiness and metadata
-    Status,
+    Status {
+        /// Emit compact JSON status object
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove the workspace search index (`.smgrep/`) cleanly
-    Clean,
+    Clean {
+        /// Emit compact JSON clean report
+        #[arg(long)]
+        json: bool,
+    },
     /// 1-shot hybrid semantic search (BM25 + vectors + RRF) with optional --snippet and legacy --rerank
     Search {
         query: String,
@@ -213,29 +252,37 @@ enum Commands {
     },
     /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, mmproj/pdftoppm/ffmpeg media tools, LSP servers, models)
     Doctor {
+        /// Emit pretty-printed JSON diagnostics
         #[arg(long)]
         json: bool,
     },
     /// Detect stack + non-code asset floods and generate .smgrepignore and .smgrep.toml
     Init {
+        /// Overwrite existing .smgrepignore and .smgrep.toml files
         #[arg(long)]
         force: bool,
+        /// Emit compact JSON init report
         #[arg(long)]
         json: bool,
     },
     /// Generate token-bounded AST repository map ranked by import graph centrality
     RepoMap {
+        /// Restrict map to a relative directory prefix
         #[arg(long)]
         scope: Option<String>,
+        /// Token budget for generated AST map (default: 1500 or .smgrep.toml)
         #[arg(long)]
         max_tokens: Option<usize>,
+        /// Emit compact JSON repo-map payload
         #[arg(long)]
         json: bool,
     },
     /// Run .smgrep.toml (or auto-detected) verification commands with compact failure-only output
     Verify {
+        /// Override .smgrep.toml [verify].commands with a single shell command
         #[arg(long)]
         cmd: Option<String>,
+        /// Emit compact JSON verification report
         #[arg(long)]
         json: bool,
     },
@@ -261,6 +308,9 @@ enum Commands {
         /// Maximum changed files listed (default: 30)
         #[arg(long, default_value_t = 30)]
         limit: usize,
+        /// Emit compact JSON diff object
+        #[arg(long)]
+        json: bool,
     },
     /// List recent Git commits for the repository
     Recent {
@@ -273,9 +323,13 @@ enum Commands {
         /// Include modified files per commit
         #[arg(long, default_value_t = false)]
         files: bool,
+        /// Emit compact JSON commits array
+        #[arg(long)]
+        json: bool,
     },
     /// Start stdio Code Mode MCP server exposing `execute` with `smg.*`
     Mcp {
+        /// MCP transport mode (only 'stdio' is supported)
         #[arg(long, default_value = "stdio")]
         transport: String,
         /// Additional workspace roots explicitly permitted during MCP sessions (repeatable)
@@ -292,12 +346,13 @@ enum Commands {
 enum DaemonAction {
     /// Start the multi-repository daemon (background by default, or --foreground)
     Start {
+        /// Loopback HTTP port (default: 4444 or SMGREP_PORT)
         #[arg(long, env = "SMGREP_PORT", default_value_t = DEFAULT_DAEMON_PORT)]
         port: u16,
         /// Global idle shutdown timeout in seconds (0 = disabled; default: 1800)
         #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_SECS)]
         idle_secs: u64,
-        /// Idle timeout before unloading NeuralReranker (default: 300)
+        /// [Legacy] Idle timeout before unloading NeuralReranker when --rerank is used (default: 300)
         #[arg(long, default_value_t = DEFAULT_RERANKER_IDLE_SECS)]
         reranker_idle_secs: u64,
         /// Idle timeout before closing inactive workspace watchers (default: 600)
@@ -494,10 +549,168 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     }
 }
 
-fn print_index_report(report: &smgrep_engine::store::IndexReport) -> Result<()> {
-    print_compact_json(report)?;
+fn print_index_report(report: &smgrep_engine::store::IndexReport, json: bool) -> Result<()> {
+    if json {
+        print_compact_json(report)?;
+    } else {
+        let secs = report.elapsed_ms as f64 / 1000.0;
+        println!(
+            "indexed {} files ({} chunks added, {} total files, {} total chunks, {}d {}) in {:.2}s",
+            report.files_indexed,
+            report.chunks_added,
+            report.total_files,
+            report.total_chunks,
+            report.dimensions,
+            report.model,
+            secs
+        );
+        if report.files_skipped > 0 || report.files_removed > 0 {
+            println!(
+                "  skipped={} removed={}",
+                report.files_skipped, report.files_removed
+            );
+        }
+    }
     for w in &report.warnings {
         eprintln!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn render_files_output(entries: &[smgrep_core::FileEntry], json: bool) -> Result<()> {
+    if json {
+        return print_compact_json(&entries);
+    }
+    for entry in entries {
+        println!("{}", entry.path);
+    }
+    Ok(())
+}
+
+fn render_outline_output(
+    file: &str,
+    symbols: &[smgrep_core::SymbolOutline],
+    json: bool,
+) -> Result<()> {
+    if json {
+        return print_compact_json(&symbols);
+    }
+    if symbols.is_empty() {
+        println!("{file} (0 symbols)");
+        return Ok(());
+    }
+    let noun = if symbols.len() == 1 {
+        "symbol"
+    } else {
+        "symbols"
+    };
+    println!(
+        "{file} ({} {noun})\n{}",
+        symbols.len(),
+        smgrep_core::format_symbol_outline_rows(symbols)
+    );
+    Ok(())
+}
+
+fn render_read_output(file: &str, start_line: usize, snippet: &str, json: bool) -> Result<()> {
+    let line_count = snippet.lines().count();
+    let actual_end = if line_count == 0 {
+        start_line
+    } else {
+        start_line + line_count - 1
+    };
+    if json {
+        return print_compact_json(&serde_json::json!({
+            "path": file,
+            "start": start_line,
+            "end": actual_end,
+            "content": snippet,
+        }));
+    }
+    if snippet.is_empty() {
+        println!("{file}:{start_line}-{actual_end}\n(empty)");
+    } else {
+        println!(
+            "{file}:{start_line}-{actual_end}\n{}",
+            smgrep_core::format_numbered_lines(snippet, start_line)
+        );
+    }
+    Ok(())
+}
+
+fn render_read_symbol_output(res: &smgrep_core::ReadSymbolResult, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(res)?);
+        return Ok(());
+    }
+    let suffix = if res.truncated {
+        format!(" (truncated, total {} lines)", res.total_lines)
+    } else {
+        String::new()
+    };
+    let numbered = smgrep_core::format_numbered_lines(&res.content, res.start);
+    println!(
+        "{}:{}-{} [{} {}]{suffix}\n{numbered}",
+        res.path, res.start, res.end, res.kind, res.symbol
+    );
+    Ok(())
+}
+
+fn render_status_output(st: &smgrep_core::IndexStatus, json: bool) -> Result<()> {
+    if json {
+        return print_compact_json(st);
+    }
+    println!("{}", smgrep_core::format_index_status(st));
+    Ok(())
+}
+
+fn render_clean_output(report: &smgrep_core::CleanReport, json: bool) -> Result<()> {
+    if json {
+        return print_compact_json(report);
+    }
+    if report.removed {
+        println!("removed index at {}", report.path);
+    } else {
+        println!("no index found at {}", report.path);
+    }
+    Ok(())
+}
+
+fn render_diff_output(res: &smgrep_core::GitDiffResult, json: bool) -> Result<()> {
+    if json {
+        return print_compact_json(res);
+    }
+    if res.clean || res.files.is_empty() {
+        println!("branch={} | clean", res.branch);
+    } else {
+        println!("branch={} | {} changed", res.branch, res.files.len());
+        for f in &res.files {
+            println!("  {}  {} (+{}/-{})", f.status, f.path, f.added, f.deleted);
+        }
+    }
+    if let Some(patch) = &res.patch {
+        let trimmed = patch.trim_end();
+        if !trimmed.is_empty() {
+            println!("{trimmed}");
+        }
+    }
+    Ok(())
+}
+
+fn render_recent_output(commits: &[smgrep_core::GitCommitEntry], json: bool) -> Result<()> {
+    if json {
+        return print_compact_json(&commits);
+    }
+    if commits.is_empty() {
+        println!("(no commits)");
+        return Ok(());
+    }
+    for c in commits {
+        let files: Vec<&str> = c.files.iter().map(String::as_str).collect();
+        println!(
+            "{}",
+            smgrep_core::format_git_commit_entry(&c.hash, &c.date, &c.author, &c.subject, &files)
+        );
     }
     Ok(())
 }
@@ -554,7 +767,9 @@ fn render_search_hits(hits: &[smgrep_core::SearchHit], json: bool, jsonl: bool) 
                 println!("{snip}");
             }
             if let Some(code) = &h.content {
-                println!("```\n{}\n```", code.trim_end());
+                let lang = smgrep_core::fence_lang_from_path(&h.path);
+                let numbered = smgrep_core::format_numbered_lines(code.trim_end(), h.start_line);
+                println!("```{lang}\n{numbered}\n```");
             }
         }
     }
@@ -629,25 +844,30 @@ fn main() -> Result<()> {
             let opts = build_regex_options(path, flags, limit);
             let files_only = opts.files_with_matches;
             let matches = LocalEngine::new(&cli.root)?.regex_sync(&pattern, &opts)?;
-            let use_json = json || !jsonl;
-            render_regex_output(&matches, files_only, use_json && !jsonl, jsonl)?;
+            render_regex_output(&matches, files_only, json, jsonl)?;
         }
-        Commands::Files { glob, path, limit } if cli.no_daemon => {
+        Commands::Files {
+            glob,
+            path,
+            limit,
+            json,
+        } if cli.no_daemon => {
             let opts = FilesOptions { glob, path, limit };
             let entries = LocalEngine::new(&cli.root)?.files_sync(&opts)?;
-            print_compact_json(&entries)?;
+            render_files_output(&entries, json)?;
         }
-        Commands::Outline { file } if cli.no_daemon => {
+        Commands::Outline { file, json } if cli.no_daemon => {
             let symbols = LocalEngine::new(&cli.root)?.outline_sync(&file)?;
-            print_compact_json(&symbols)?;
+            render_outline_output(&file, &symbols, json)?;
         }
         Commands::Read {
             file,
             start_line,
             end_line,
+            json,
         } if cli.no_daemon => {
             let snippet = LocalEngine::new(&cli.root)?.read_sync(&file, start_line, end_line)?;
-            println!("{snippet}");
+            render_read_output(&file, start_line, &snippet, json)?;
         }
         Commands::ReadSymbol {
             file,
@@ -662,29 +882,13 @@ fn main() -> Result<()> {
                 start_line,
                 Some(max_lines),
             )?;
-            if json {
-                println!("{}", serde_json::to_string(&res)?);
-            } else {
-                println!(
-                    "{}:{}-{} [{} {}]{}\n{}",
-                    res.path,
-                    res.start,
-                    res.end,
-                    res.kind,
-                    res.symbol,
-                    if res.truncated {
-                        format!(" (truncated, total {} lines)", res.total_lines)
-                    } else {
-                        String::new()
-                    },
-                    res.content
-                );
-            }
+            render_read_symbol_output(&res, json)?;
         }
         Commands::Index {
             model,
             force,
             switch_model,
+            json,
         } if cli.no_daemon => {
             maybe_reexec_with_cuda_env();
             let report = LocalEngine::new(&cli.root)?.index_sync(
@@ -694,30 +898,34 @@ fn main() -> Result<()> {
                     switch_model,
                 },
             )?;
-            print_index_report(&report)?;
+            print_index_report(&report, json)?;
         }
-        Commands::Status if cli.no_daemon => {
+        Commands::Status { json } if cli.no_daemon => {
             let st = LocalEngine::new(&cli.root)?.status_sync()?;
-            print_compact_json(&st)?;
+            render_status_output(&st, json)?;
         }
-        Commands::Clean if cli.no_daemon || !runtime_dir.join("daemon.json").exists() => {
+        Commands::Clean { json } if cli.no_daemon || !runtime_dir.join("daemon.json").exists() => {
             let report = LocalEngine::new(&cli.root)?.clean_sync()?;
-            print_compact_json(&report)?;
+            render_clean_output(&report, json)?;
         }
         Commands::Init { force, json } => {
             let report = LocalEngine::new(&cli.root)?.init_sync(force)?;
             if json {
                 print_compact_json(&report)?;
             } else {
-                println!(
-                    "smgrep init: stacks=[{}] noisy_dirs={:?} created=({}:{}, {}:{})",
-                    report.detected_stacks.join(", "),
-                    report.noisy_dirs,
-                    report.ignore_path,
-                    report.created_ignore,
-                    report.config_path,
-                    report.created_config
-                );
+                println!("stacks: {}", report.detected_stacks.join(", "));
+                if !report.noisy_dirs.is_empty() {
+                    println!("noisy dirs: {}", report.noisy_dirs.join(", "));
+                }
+                let state = |created: bool| {
+                    if created {
+                        "created"
+                    } else {
+                        "kept (use --force to overwrite)"
+                    }
+                };
+                println!("  {}: {}", report.ignore_path, state(report.created_ignore));
+                println!("  {}: {}", report.config_path, state(report.created_config));
             }
         }
         Commands::RepoMap {
@@ -868,34 +1076,40 @@ async fn run_async_command(
                 }
             }
         },
-        Commands::Files { glob, path, limit } => {
+        Commands::Files {
+            glob,
+            path,
+            limit,
+            json,
+        } => {
             let opts = FilesOptions { glob, path, limit };
             let root = root_arg.canonicalize()?;
             let entries = resolve_daemon_client(&runtime_dir)
                 .await?
                 .files(&root, opts)
                 .await?;
-            print_compact_json(&entries)?;
+            render_files_output(&entries, json)?;
         }
-        Commands::Outline { file } => {
+        Commands::Outline { file, json } => {
             let root = root_arg.canonicalize()?;
             let symbols = resolve_daemon_client(&runtime_dir)
                 .await?
                 .outline(&root, &file)
                 .await?;
-            print_compact_json(&symbols)?;
+            render_outline_output(&file, &symbols, json)?;
         }
         Commands::Read {
             file,
             start_line,
             end_line,
+            json,
         } => {
             let root = root_arg.canonicalize()?;
             let snippet = resolve_daemon_client(&runtime_dir)
                 .await?
                 .read(&root, &file, start_line, end_line)
                 .await?;
-            println!("{snippet}");
+            render_read_output(&file, start_line, &snippet, json)?;
         }
         Commands::ReadSymbol {
             file,
@@ -909,29 +1123,13 @@ async fn run_async_command(
                 .await?
                 .read_symbol(&root, &file, &symbol, start_line, Some(max_lines))
                 .await?;
-            if json {
-                println!("{}", serde_json::to_string(&res)?);
-            } else {
-                println!(
-                    "{}:{}-{} [{} {}]{}\n{}",
-                    res.path,
-                    res.start,
-                    res.end,
-                    res.kind,
-                    res.symbol,
-                    if res.truncated {
-                        format!(" (truncated, total {} lines)", res.total_lines)
-                    } else {
-                        String::new()
-                    },
-                    res.content
-                );
-            }
+            render_read_symbol_output(&res, json)?;
         }
         Commands::Index {
             model,
             force,
             switch_model,
+            json,
         } => {
             let root = root_arg.canonicalize()?;
             let report = resolve_daemon_client(&runtime_dir)
@@ -943,17 +1141,17 @@ async fn run_async_command(
                     switch_model,
                 })
                 .await?;
-            print_index_report(&report)?;
+            print_index_report(&report, json)?;
         }
-        Commands::Status => {
+        Commands::Status { json } => {
             let root = root_arg.canonicalize()?;
             let st = resolve_daemon_client(&runtime_dir)
                 .await?
                 .status(&root)
                 .await?;
-            print_compact_json(&st)?;
+            render_status_output(&st, json)?;
         }
-        Commands::Clean => {
+        Commands::Clean { json } => {
             let report =
                 if let Some((_, client)) = DaemonClient::discover_healthy(&runtime_dir).await {
                     let root = root_arg.canonicalize()?;
@@ -961,7 +1159,7 @@ async fn run_async_command(
                 } else {
                     LocalEngine::new(&root_arg)?.clean_sync()?
                 };
-            print_compact_json(&report)?;
+            render_clean_output(&report, json)?;
         }
         Commands::Search { query, args } => {
             execute_search(&root_arg, &runtime_dir, query, args).await?;
@@ -1234,13 +1432,18 @@ async fn run_async_command(
                 }
             };
             println!(
-                "    embeddinggemma-2-q8-768:     {} (tokenizer.json: {})",
+                "    {:<28} {} (tokenizer.json: {})",
+                "embeddinggemma-2-q8-768:",
                 sha_label(gemma_gguf_present, gemma_gguf_sha_ok),
                 sha_label(gemma_tok_present, gemma_tok_sha_ok)
             );
-            println!("    embeddinggemma-2-mmproj:    {gemma_mmproj_label}");
             println!(
-                "    pdftoppm (PDF visual):      {}",
+                "    {:<28} {gemma_mmproj_label}",
+                "embeddinggemma-2-mmproj:"
+            );
+            println!(
+                "    {:<28} {}",
+                "pdftoppm (PDF visual):",
                 match &pdftoppm_bin {
                     Some(bin) => format!("ok ({bin})"),
                     None => "missing (optional; install poppler-utils for PDF visual search)"
@@ -1248,14 +1451,16 @@ async fn run_async_command(
                 }
             );
             println!(
-                "    ffmpeg (audio opt-in):      {}",
+                "    {:<28} {}",
+                "ffmpeg (audio opt-in):",
                 match &ffmpeg_bin {
                     Some(bin) => format!("ok ({bin})"),
                     None => "missing (optional; install ffmpeg for [audio] indexing)".to_string(),
                 }
             );
             println!(
-                "    mxbai-xsmall:               {}",
+                "    {:<28} {}",
+                "mxbai-xsmall:",
                 if mxbai_ok {
                     "present (hf-hub CPU fallback)"
                 } else {
@@ -1263,7 +1468,8 @@ async fn run_async_command(
                 }
             );
             println!(
-                "    nemotron-3.5-embed-q6-1024: {} (legacy GPU preset)",
+                "    {:<28} {} (legacy GPU preset)",
+                "nemotron-3.5-embed-q6-1024:",
                 if nemotron_ok {
                     "present (sha256 ok)"
                 } else if nemotron_gguf_present || nemotron_tok_present {
@@ -1273,7 +1479,8 @@ async fn run_async_command(
                 }
             );
             println!(
-                "    qwen3-emb-0.6b-gguf:        {} (tokenizer.json: {})",
+                "    {:<28} {} (tokenizer.json: {})",
+                "qwen3-emb-0.6b-gguf:",
                 if qwen_ok {
                     "present (legacy preset)"
                 } else {
@@ -1282,7 +1489,8 @@ async fn run_async_command(
                 if qwen_tok_ok { "present" } else { "not cached" }
             );
             println!(
-                "    jina-v2-fp16:               {}",
+                "    {:<28} {}",
+                "jina-v2-fp16:",
                 if jina_ok {
                     "present (optional legacy --rerank, CC-BY-NC-4.0)"
                 } else {
@@ -1321,6 +1529,7 @@ async fn run_async_command(
             path,
             patch,
             limit,
+            json,
         } => {
             let root = root_arg.canonicalize()?;
             let opts = GitDiffOptions {
@@ -1338,9 +1547,14 @@ async fn run_async_command(
                     .git_diff(&root, opts)
                     .await?
             };
-            print_compact_json(&res)?;
+            render_diff_output(&res, json)?;
         }
-        Commands::Recent { limit, path, files } => {
+        Commands::Recent {
+            limit,
+            path,
+            files,
+            json,
+        } => {
             let root = root_arg.canonicalize()?;
             let opts = GitRecentOptions { limit, path, files };
             let res = if no_daemon {
@@ -1351,7 +1565,7 @@ async fn run_async_command(
                     .git_recent(&root, opts)
                     .await?
             };
-            print_compact_json(&res)?;
+            render_recent_output(&res, json)?;
         }
         Commands::Init { .. } | Commands::Regex { .. } | Commands::Mcp { .. } => unreachable!(),
     }
@@ -1426,8 +1640,23 @@ mod tests {
         assert!(lex_cmd.search.lex);
         assert!(lex_cmd.search.jsonl);
 
-        let clean_cmd = Cli::try_parse_from(["smgrep", "clean"]).unwrap();
-        assert!(matches!(clean_cmd.command, Some(Commands::Clean)));
+        let clean_cmd = Cli::try_parse_from(["smgrep", "clean", "--json"]).unwrap();
+        assert!(matches!(
+            clean_cmd.command,
+            Some(Commands::Clean { json: true })
+        ));
+
+        let status_cmd = Cli::try_parse_from(["smgrep", "status"]).unwrap();
+        assert!(matches!(
+            status_cmd.command,
+            Some(Commands::Status { json: false })
+        ));
+
+        let regex_cmd = Cli::try_parse_from(["smgrep", "regex", "foo", "--json"]).unwrap();
+        assert!(matches!(
+            regex_cmd.command,
+            Some(Commands::Regex { json: true, .. })
+        ));
 
         let sub =
             Cli::try_parse_from(["smgrep", "search", "-m", "3", "--strict", "backoff policy"])

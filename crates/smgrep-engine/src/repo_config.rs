@@ -392,17 +392,25 @@ fn render_smgrepignore(stacks: &[String], noisy_dirs: &[String]) -> String {
     lines.extend([
         "".to_string(),
         "# Minified bundles, binaries, media & databases".to_string(),
+        "# NOTE: If you enable [visual] or [audio] in .smgrep.toml, remove matching extensions below (or negate e.g. !docs/*.pdf, !assets/*.png, !calls/*.mp3)".to_string(),
         "*.min.js".to_string(),
         "*.min.cjs".to_string(),
         "*.min.mjs".to_string(),
         "*.min.css".to_string(),
         "*.map".to_string(),
+        "*.tiktoken".to_string(),
         "*.png".to_string(),
         "*.jpg".to_string(),
         "*.jpeg".to_string(),
         "*.svg".to_string(),
         "*.webp".to_string(),
         "*.ico".to_string(),
+        "*.pdf".to_string(),
+        "*.wav".to_string(),
+        "*.mp3".to_string(),
+        "*.m4a".to_string(),
+        "*.ogg".to_string(),
+        "*.flac".to_string(),
         "*.woff".to_string(),
         "*.woff2".to_string(),
         "*.db".to_string(),
@@ -438,7 +446,7 @@ fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
          # command = \"kotlin-language-server\"\n\
          # args = []\n\
          # language_id = \"kotlin\"\n\n\
-         # Optional visual indexing (images & PDFs via Nemotron-3.5 mmproj, 1024d):\n\
+         # Optional visual indexing (images & PDFs via EmbeddingGemma 2 mmproj, 768d, or legacy Nemotron-3.5, 1024d):\n\
          # [visual]\n\
          # enabled = false\n\
          # extensions = [\"png\", \"jpg\", \"jpeg\", \"webp\", \"pdf\"]\n\
@@ -446,7 +454,14 @@ fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
          # min_height = 128\n\
          # max_edge = 1120\n\
          # max_pdf_pages = 30\n\
-         # pdf_dpi = 150\n",
+         # pdf_dpi = 150\n\n\
+         # Optional audio indexing (requires ffmpeg in PATH, uses shared EmbeddingGemma 2 mmproj, 768d):\n\
+         # [audio]\n\
+         # enabled = false\n\
+         # extensions = [\"wav\", \"mp3\", \"m4a\", \"ogg\", \"flac\"]\n\
+         # window_seconds = 30\n\
+         # max_audio_seconds = 600\n\
+         # sample_rate = 16000\n",
         stacks.join(", ")
     )
 }
@@ -719,6 +734,13 @@ mod tests {
         let ig = fs::read_to_string(root.join(".smgrepignore")).unwrap();
         assert!(ig.contains(".next/"));
         assert!(ig.contains("next-env.d.ts"));
+        assert!(ig.contains("*.mp3"));
+        assert!(ig.contains("!docs/*.pdf"));
+
+        let toml = fs::read_to_string(root.join(".smgrep.toml")).unwrap();
+        assert!(toml.contains("EmbeddingGemma 2 mmproj, 768d"));
+        assert!(toml.contains("# [audio]"));
+        assert!(!toml.contains("Nemotron-3.5 mmproj, 1024d"));
 
         fs::write(
             root.join(".smgrep.toml"),

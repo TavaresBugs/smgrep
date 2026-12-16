@@ -93,6 +93,7 @@ pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
     "pdf",
     "tsbuildinfo",
     "map",
+    "tiktoken",
 ];
 
 /// Returns true if a directory or file entry is non-code noise (framework caches,
@@ -370,6 +371,7 @@ mod tests {
         fs::write(root.join("public/icons/a.svg"), "<svg/>").unwrap();
         fs::write(root.join("public/logo.png"), b"PNG").unwrap();
         fs::write(root.join("src/vendor.min.js"), "function a(){}").unwrap();
+        fs::write(root.join("public/gpt2.tiktoken"), "IQ== 0\n").unwrap();
 
         let files: Vec<String> = build_walker(root, root)
             .build()

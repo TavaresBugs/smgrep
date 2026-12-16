@@ -49,35 +49,7 @@ pub(crate) fn fence_block(lang: &str, body: &str) -> String {
 
 /// Infers a clean Markdown code-fence language tag from a workspace file path.
 pub(crate) fn fence_lang_from_path(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "ts" | "mts" | "cts" => "ts",
-        "tsx" => "tsx",
-        "js" | "mjs" | "cjs" => "js",
-        "jsx" => "jsx",
-        "rs" => "rs",
-        "py" | "pyi" => "py",
-        "go" => "go",
-        "java" => "java",
-        "cs" => "csharp",
-        "c" | "h" => "c",
-        "cpp" | "hpp" | "cc" | "cxx" => "cpp",
-        "rb" => "rb",
-        "php" => "php",
-        "sh" | "bash" | "zsh" => "bash",
-        "json" => "json",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "md" | "markdown" => "md",
-        "css" | "scss" => "css",
-        "html" | "htm" => "html",
-        "sql" => "sql",
-        _ => "",
-    }
+    smgrep_core::fence_lang_from_path(path)
 }
 
 fn render_array(items: &[Value]) -> String {
@@ -336,19 +308,13 @@ fn is_status_obj(map: &Map<String, Value>) -> bool {
 }
 
 fn format_status(map: &Map<String, Value>) -> String {
-    let ready = if map.get("ready").and_then(|v| v.as_bool()).unwrap_or(false) {
-        "ready"
-    } else {
-        "not-ready"
-    };
+    let ready = map.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
     let model = map.get("model").and_then(|v| v.as_str()).unwrap_or("none");
-    let dims = map.get("dims").and_then(|v| v.as_u64()).unwrap_or(0);
-    let files = map.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
-    let chunks = map.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0);
+    let dims = map.get("dims").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let files = map.get("files").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let chunks = map.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let size_mb = map.get("sizeMb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    format!(
-        "{ready} | model={model} ({dims}d) | files={files} | chunks={chunks} | index={size_mb:.1}MB"
-    )
+    smgrep_core::format_status_line(ready, model, dims, files, chunks, size_mb)
 }
 
 fn is_diag_obj(v: &Value) -> bool {
@@ -364,16 +330,22 @@ fn is_diag_obj(v: &Value) -> bool {
 fn format_diag(m: &Map<String, Value>) -> String {
     let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+    let col = m.get("col").and_then(|v| v.as_u64()).unwrap_or(0);
     let sev = m
         .get("severity")
         .and_then(|v| v.as_str())
         .unwrap_or("error");
     let code = m.get("code").and_then(|v| v.as_str()).unwrap_or("");
     let msg = m.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    if code.is_empty() {
-        format!("{path}:{line} [{sev}] {msg}")
+    let loc = if col > 0 {
+        format!("{path}:{line}:{col}")
     } else {
-        format!("{path}:{line} [{sev}] ({code}) {msg}")
+        format!("{path}:{line}")
+    };
+    if code.is_empty() {
+        format!("{loc} [{sev}] {msg}")
+    } else {
+        format!("{loc} [{sev}] ({code}) {msg}")
     }
 }
 
@@ -563,6 +535,7 @@ fn format_hit(m: &Map<String, Value>) -> String {
         return visual_header;
     }
 
+    let lang = fence_lang_from_path(path);
     let mut out = if let Some(pct) = match_pct {
         let display_path = if path.starts_with("./") {
             path.to_string()
@@ -579,13 +552,13 @@ fn format_hit(m: &Map<String, Value>) -> String {
         };
         let mut s = format!("{path}:{start}-{end}{tag} ({score:.3})");
         if let Some(sig) = sig {
+            let sig_lang = if lang.is_empty() { "text" } else { lang };
             s.push('\n');
-            s.push_str(&fence_block("text", sig));
+            s.push_str(&fence_block(sig_lang, sig));
         }
         s
     };
 
-    let lang = fence_lang_from_path(path);
     if let Some(snip) = snippet {
         out.push('\n');
         out.push_str(&fence_block(lang, snip.trim_end()));
@@ -766,20 +739,12 @@ fn format_git_commit(map: &Map<String, Value>) -> String {
     let date = map.get("date").and_then(|v| v.as_str()).unwrap_or("");
     let author = map.get("author").and_then(|v| v.as_str()).unwrap_or("");
     let subject = map.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-    let mut out = format!("{hash} {date} {author} | {subject}");
-    if let Some(files) = map.get("files").and_then(|v| v.as_array()) {
-        let names: Vec<&str> = files.iter().filter_map(|v| v.as_str()).collect();
-        if !names.is_empty() {
-            let shown: Vec<&str> = names.iter().take(8).copied().collect();
-            let suffix = if names.len() > 8 {
-                format!(" (+{} more)", names.len() - 8)
-            } else {
-                String::new()
-            };
-            out.push_str(&format!("\n  files: {}{}", shown.join(", "), suffix));
-        }
-    }
-    out
+    let files: Vec<&str> = map
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    smgrep_core::format_git_commit_entry(hash, date, author, subject, &files)
 }
 
 #[cfg(test)]
@@ -798,13 +763,22 @@ mod tests {
             "src/a.rs (1 match)\n```rs\n12 | pub fn foo()\n```"
         );
 
-        // Hit[] skim-first (sem content)
+        // Hit[] skim-first (sem content, e.g. smg.def)
         let hits = json!([
             {"path": "src/read.rs", "start": 10, "end": 28, "symbol": "read_lines", "kind": "function", "sig": "pub fn read_lines()", "score": 0.875}
         ]);
         assert_eq!(
             render_compact_output(&hits, &[], 8192),
-            "src/read.rs:10-28 [function read_lines] (0.875)\n```text\npub fn read_lines()\n```"
+            "src/read.rs:10-28 [function read_lines] (0.875)\n```rs\npub fn read_lines()\n```"
+        );
+
+        // Diag[] includes column when col > 0
+        let diags = json!([
+            {"path": "src/lib.rs", "line": 42, "col": 7, "severity": "error", "code": "E0308", "message": "mismatched types"}
+        ]);
+        assert_eq!(
+            render_compact_output(&diags, &[], 8192),
+            "```text\nsrc/lib.rs:42:7 [error] (E0308) mismatched types\n```"
         );
 
         // Hit[] com content: true

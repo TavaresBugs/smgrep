@@ -390,7 +390,8 @@ pub fn hygiene_multiplier(
     let is_data = lower_path.ends_with(".json")
         || lower_path.ends_with(".jsonl")
         || lower_path.ends_with(".tsv")
-        || lower_path.ends_with(".csv");
+        || lower_path.ends_with(".csv")
+        || lower_path.ends_with(".ipynb");
     if is_data && !explicit_data_scope {
         return 0.45;
     }
@@ -984,5 +985,29 @@ mod tests {
         assert!((micro_chunk_multiplier(&audio, false) - 1.0).abs() < 1e-6);
         assert!((visual_rrf_multiplier(&audio, false, SearchMode::Hybrid) - 1.95).abs() < 1e-6);
         assert!((visual_rrf_multiplier(&audio, false, SearchMode::Sem) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hygiene_multiplier_penalizes_ipynb_and_data_files_unless_scoped() {
+        let nb = dummy_chunk(
+            "notebooks/LibriSpeech.ipynb",
+            "chunk",
+            1,
+            40,
+            None,
+            "\"cell_type\": \"code\"",
+        );
+        let src = dummy_chunk(
+            "whisper/timing.py",
+            "function",
+            10,
+            30,
+            Some("split_tokens"),
+            "def split_tokens(): pass",
+        );
+
+        assert!((hygiene_multiplier(&nb, "punctuation", false, false) - 0.45).abs() < 1e-6);
+        assert!((hygiene_multiplier(&nb, "notebook", false, true) - 1.0).abs() < 1e-6);
+        assert!((hygiene_multiplier(&src, "punctuation", false, false) - 1.0).abs() < 1e-6);
     }
 }

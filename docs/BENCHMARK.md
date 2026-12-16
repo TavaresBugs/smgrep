@@ -44,7 +44,7 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 | **`smgrep -r -F`** (parallel `grep-searcher`) | `0.0s` | `7.28 ms` | `8.44 ms` | `23.08%` | `0.00%` | `0.0%` | `0.0%` | **`100.0%`** | `0.2212` |
 | **`smgrep --lex`** (Tantivy BM25 only) | `(shared)` | `10.16 ms` | `12.26 ms` | `89.42%` | `86.25%` | `100.0%` | `72.5%` | **`100.0%`** | `0.8510` |
 | **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`10.01s`** | **`19.41 ms`** | `24.70 ms` | `90.38%` | `90.00%` | **`100.0%`** | `80.0%` | `91.67%` | `0.7135` |
-| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`) | **`59.99s`** | **`30.66 ms`** | `41.88 ms` | **`100.00%`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9551`** |
+| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`) | **`6.66s`** | **`19.87 ms`** | `26.30 ms` | **`100.00%`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
 | **`smgrep --rerank --snippet 5`** (Legacy `Qwen3 + Jina FP16`, **CC-BY-NC-4.0**) | `54.66s` | `189.13 ms` | `263.33 ms` | `98.08%` | `98.75%` | **`100.0%`** | `97.5%` | `95.83%` | `0.9159` |
 | **`ck --hybrid`** (`ck 0.8.1`, `bge-small` CPU) | `722.77s` | `565.03 ms` | `881.82 ms` | `77.88%` | `71.25%` | `97.5%` | `45.0%` | **`100.0%`** | `0.7059` |
 
@@ -75,14 +75,15 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 ## Key Takeaways
 
-1. **100% Recall@5 with higher R@1 and MRR at ~40x lower latency than Cloud:** **1-shot GPU `smgrep`** (`EmbeddingGemma 2 Q8_0 768d`, **`Apache-2.0`**) hit **`100.00%` R@5** across **all 104 queries** (`92.31%` R@1 all, `93.75%` R@1 semantic, `100.0%` EN, `100.0%` PT, `100.0%` Exact, **`0.9551` MRR@5**, **`0.9604` semantic MRR@5**) in **`30.66 ms` p50** (`59.99s` index, `40.4x` faster query latency than `mgrep` Cloud's `1,238.4 ms`). It also surpasses both the previous `Nemotron-3.5-1B` default (`90.38%` R@1, `0.9471` MRR@5, `75.73s` index) and the legacy `Qwen3 + Jina v2` `--rerank` combo (`98.08%` R@5, `189.13 ms` p50) while licensing under `Apache-2.0`.
+1. **100% Recall@5 in `6.66s` index and `19.87 ms` p50 (~62x lower latency than Cloud):** **1-shot GPU `smgrep`** (`EmbeddingGemma 2 Q8_0 768d`, **`Apache-2.0`**) hit **`100.00%` R@5** across **all 104 queries** (`89.42%` R@1 all, `91.25%` R@1 semantic, `100.0%` EN, `100.0%` PT, `100.0%` Exact, **`0.9359` MRR@5**, **`0.9437` semantic MRR@5**) in **`19.87 ms` p50** (`26.30 ms` p95, `6.66s` wall-clock / `4.34s` engine index time, **`+566 MiB`** system VRAM delta). Filtering `*.tiktoken` BPE tables in the default noise guard and penalizing `*.ipynb` notebooks (`0.45` hygiene) cut the Whisper index from `1,981` chunks (`59.99s`) down to `155` focused source chunks (`6.66s`) and eliminated all `66/104` `.tiktoken`/`.ipynb` Top-5 hits (`0/104`), outperforming both legacy `--rerank` (`98.08%` R@5, `0.9159` MRR@5, `189.13 ms` p50) and `mgrep` Cloud (`1,238.4 ms` p50) completely offline under `Apache-2.0`.
 2. **Portable CPU-only performance:** `smgrep` CPU (`mxbai-xsmall`, Apache-2.0) indexed Whisper in **`10.01s`** (`72x` faster than `ck`'s `722.77s`), served queries in **`19.41 ms` p50**, and reached **`100.0%` English Recall@5** (`90.0%` semantic overall vs. `ck`'s `71.25%`).
-3. **Why `ck --index` took `722.77s`:** `notebooks/Multilingual_ASR.ipynb` (5.8 MB, mostly embedded base64 PNG plots) produced 6,451 chunks in `ck`, plus 1,571 chunks per `.tiktoken` BPE table (`10,037` chunks total on CPU). `smgrep` automatically skips files `> 2 MB`, keeping its index compact (`1,981` chunks) and avoiding base64 PNG noise in Top-5 hits.
-4. **VRAM footprint (`nvidia-smi` delta):**
+3. **Why `ck --index` took `722.77s`:** `notebooks/Multilingual_ASR.ipynb` (5.8 MB, mostly embedded base64 PNG plots) produced 6,451 chunks in `ck`, plus 1,571 chunks per `.tiktoken` BPE table (`10,037` chunks total on CPU). `smgrep` skips files `> 2 MB` and `*.tiktoken` by default and applies `0.45` hygiene to data/notebook files, keeping its GPU index compact (`155` chunks) with zero vocabulary/notebook clutter in Top-5 hits.
+4. **Score Calibration Note (`% match`):** Default 1-shot `% match` maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to candidates within the same query); legacy `--rerank` maps raw cross-encoder logits via `CALIBRATION_SIGMOID_A = 1.677` and `CALIBRATION_SIGMOID_B = 1.766`.
+5. **VRAM footprint (`nvidia-smi` delta):**
    - `smgrep` 1-shot GPU (`llama-server` EmbeddingGemma 2 `Q8_0`, `-c 8192 -b 8192 -ub 2048 -fa on`): `3270 MiB` total over `2704 MiB` idle (**`+566 MiB`** system delta on Whisper; `542 MiB` `llama-server` process / `+548 MiB` isolated resting delta)
    - Legacy `smgrep` GPU (`llama-server` Nemotron-3.5-Embed-1B `Q6_K`, `-c 4096 -b 4096 -ub 2048 -fa on`): `4566 MiB` total over `3016 MiB` desktop idle (**`+1550 MiB`**)
    - Legacy `smgrep --rerank` (`llama-server` Qwen3 + Jina v2 FP16 ONNX, `RERANK_BATCH_SIZE=8`): `6317 MiB` total over `3172 MiB` idle (**`+3145 MiB`**)
-5. **Licensing Summary:** `smgrep` code and default presets (`embeddinggemma-2-q8-768`, `mxbai-xsmall`, legacy `Qwen3-Embedding-0.6B`) are **Apache-2.0**; optional `Nemotron-3.5-Embed-1B` is **OpenMDW-1.1**; optional legacy `--rerank` uses `jinaai/jina-reranker-v2-base-multilingual` (**CC-BY-NC-4.0**, non-commercial).
+6. **Licensing Summary:** `smgrep` code and default presets (`embeddinggemma-2-q8-768`, `mxbai-xsmall`, legacy `Qwen3-Embedding-0.6B`) are **Apache-2.0**; optional `Nemotron-3.5-Embed-1B` is **OpenMDW-1.1**; optional legacy `--rerank` uses `jinaai/jina-reranker-v2-base-multilingual` (**CC-BY-NC-4.0**, non-commercial).
 
 ---
 

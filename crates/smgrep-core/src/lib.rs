@@ -510,6 +510,125 @@ fn match_line_end_or_start(symbol: Option<&str>, fallback: usize) -> usize {
         .unwrap_or(fallback)
 }
 
+/// Infers a clean Markdown code-fence language tag from a workspace file path.
+pub fn fence_lang_from_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "ts" | "mts" | "cts" => "ts",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "js",
+        "jsx" => "jsx",
+        "rs" => "rs",
+        "py" | "pyi" => "py",
+        "go" => "go",
+        "java" => "java",
+        "cs" => "csharp",
+        "c" | "h" => "c",
+        "cpp" | "hpp" | "cc" | "cxx" => "cpp",
+        "rb" => "rb",
+        "php" => "php",
+        "sh" | "bash" | "zsh" => "bash",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "md",
+        "css" | "scss" => "css",
+        "html" | "htm" => "html",
+        "sql" => "sql",
+        _ => "",
+    }
+}
+
+/// Formats source lines with right-aligned 1-indexed `{line:>w} | ` prefixes.
+pub fn format_numbered_lines(content: &str, start_line: usize) -> String {
+    let base = start_line.max(1);
+    let lines: Vec<&str> = content.lines().collect();
+    let max_width = (base + lines.len().saturating_sub(1)).to_string().len();
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>max_width$} | {}", base + i, line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats a compact 1-line status summary shared by CLI `status` and MCP `smg.status`.
+pub fn format_status_line(
+    ready: bool,
+    model: &str,
+    dims: usize,
+    files: usize,
+    chunks: usize,
+    size_mb: f64,
+) -> String {
+    let ready_label = if ready { "ready" } else { "not-ready" };
+    format!(
+        "{ready_label} | model={model} ({dims}d) | files={files} | chunks={chunks} | index={size_mb:.1}MB"
+    )
+}
+
+/// Formats an `IndexStatus` using the shared compact status line.
+pub fn format_index_status(status: &IndexStatus) -> String {
+    let size_mb = ((status.index_size_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    format_status_line(
+        status.ready,
+        &status.model,
+        status.dimensions,
+        status.indexed_files,
+        status.indexed_chunks,
+        size_mb,
+    )
+}
+
+/// Formats aligned symbol outline rows (`{start}-{end} | {signature_or_kind_name}`).
+pub fn format_symbol_outline_rows(symbols: &[SymbolOutline]) -> String {
+    let max_width = symbols
+        .iter()
+        .map(|s| format!("{}-{}", s.start_line, s.end_line).len())
+        .max()
+        .unwrap_or(1);
+    symbols
+        .iter()
+        .map(|s| {
+            let range = format!("{}-{}", s.start_line, s.end_line);
+            let label = s
+                .signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|sig| !sig.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{} {}", s.kind, s.name));
+            format!("{range:>max_width$} | {label}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats a single commit entry consistently across CLI `recent` and MCP `smg.recent`.
+pub fn format_git_commit_entry(
+    hash: &str,
+    date: &str,
+    author: &str,
+    subject: &str,
+    files: &[&str],
+) -> String {
+    let mut out = format!("{hash} {date} {author} | {subject}");
+    if !files.is_empty() {
+        let shown: Vec<&str> = files.iter().take(8).copied().collect();
+        let suffix = if files.len() > 8 {
+            format!(" (+{} more)", files.len() - 8)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("\n  files: {}{}", shown.join(", "), suffix));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolOutline {
     pub name: String,

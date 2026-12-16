@@ -3502,10 +3502,10 @@
       "label": "smgrep 1-shot GPU (EmbeddingGemma 2 Q8_0 768d, Apache-2.0)",
       "deployment": "local",
       "index": {
-        "index_sec": 59.99,
-        "engine_elapsed_ms": 57973,
-        "total_files": 33,
-        "total_chunks": 1981,
+        "index_sec": 6.66,
+        "engine_elapsed_ms": 4343,
+        "total_files": 31,
+        "total_chunks": 155,
         "dimensions": 768,
         "model": "embeddinggemma-2-q8-768",
         "vram_idle_mb": 2704,
@@ -3514,60 +3514,60 @@
         "vram_peak_query_mb": 3270
       },
       "latency_ms": {
-        "p50": 30.66,
-        "p95": 41.88,
-        "mean": 31.77,
-        "min": 23.32,
-        "max": 44.4
+        "p50": 19.87,
+        "p95": 26.3,
+        "mean": 20.5,
+        "min": 17.91,
+        "max": 31.73
       },
       "metrics": {
         "all": {
           "n": 104,
           "r_at_5": 100.0,
-          "multi_r_at_5": 98.56,
-          "mrr_at_5": 0.9551
+          "multi_r_at_5": 99.52,
+          "mrr_at_5": 0.9359
         },
         "semantic_only": {
           "n": 80,
           "r_at_5": 100.0,
-          "multi_r_at_5": 98.12,
-          "mrr_at_5": 0.9604
+          "multi_r_at_5": 99.38,
+          "mrr_at_5": 0.9437
         },
         "semantic_en": {
           "n": 40,
           "r_at_5": 100.0,
           "multi_r_at_5": 98.75,
-          "mrr_at_5": 0.9833
+          "mrr_at_5": 0.9708
         },
         "semantic_pt": {
           "n": 40,
           "r_at_5": 100.0,
-          "multi_r_at_5": 97.5,
-          "mrr_at_5": 0.9375
+          "multi_r_at_5": 100.0,
+          "mrr_at_5": 0.9167
         },
         "A_short": {
           "n": 26,
           "r_at_5": 100.0,
           "multi_r_at_5": 98.08,
-          "mrr_at_5": 0.9744
+          "mrr_at_5": 0.9519
         },
         "B_specific": {
           "n": 30,
           "r_at_5": 100.0,
-          "multi_r_at_5": 98.33,
-          "mrr_at_5": 0.9167
+          "multi_r_at_5": 100.0,
+          "mrr_at_5": 0.9083
         },
         "C_flow": {
           "n": 24,
           "r_at_5": 100.0,
-          "multi_r_at_5": 97.92,
-          "mrr_at_5": 1.0
+          "multi_r_at_5": 100.0,
+          "mrr_at_5": 0.9792
         },
         "D_exact": {
           "n": 24,
           "r_at_5": 100.0,
           "multi_r_at_5": 100.0,
-          "mrr_at_5": 0.9375
+          "mrr_at_5": 0.9097
         },
         "snippet_hit_pct": null,
         "snippet_checked_n": 0
@@ -3575,27 +3575,27 @@
       "samples": {
         "q02": {
           "command": "smgrep -m 5 \"log mel spectrogram computation\"",
-          "latency_ms": 37.85,
-          "plain_latency_ms": 29.13,
-          "stdout": "./whisper/audio.py:100-157 (96.3% match)\n./whisper/decoding.py:783-826 (95.0% match)\n./notebooks/LibriSpeech.ipynb:56-120 (93.9% match)\n./whisper/transcribe.py:236-315 (92.7% match)\n./whisper/timing.py:155-205 (91.0% match)"
+          "latency_ms": 21.6,
+          "plain_latency_ms": 24.52,
+          "stdout": "./whisper/audio.py:100-157 (95.8% match)\n./whisper/decoding.py:783-826 (94.8% match)\n./whisper/timing.py:298-388 (92.3% match)\n./whisper/transcribe.py:1-37 (91.6% match)\n./whisper/model.py:157-214 (88.0% match)"
         },
         "q17": {
           "command": "smgrep -m 5 \"verify sha256 checksum when downloading pretrained checkpoint\"",
-          "latency_ms": 31.27,
-          "plain_latency_ms": 31.52,
-          "stdout": "./whisper/__init__.py:44-102 (99.9% match)\n./CHANGELOG.md:1-54 (85.1% match)\n./whisper/transcribe.py:507-566 (84.2% match)\n./whisper/assets/gpt2.tiktoken:25411-25475 (83.2% match)\n./whisper/decoding.py:562-614 (83.2% match)"
+          "latency_ms": 20.02,
+          "plain_latency_ms": 18.64,
+          "stdout": "./whisper/__init__.py:44-102 (98.6% match)\n./whisper/decoding.py:562-614 (97.5% match)\n./whisper/transcribe.py:507-566 (96.5% match)\n./whisper/timing.py:196-261 (92.3% match)\n./whisper/normalizers/english.py:378-443 (90.7% match)"
         },
         "q22": {
           "command": "smgrep -m 5 \"juntar pontuacao separada antes ou depois da palavra\"",
-          "latency_ms": 27.73,
-          "plain_latency_ms": 27.24,
-          "stdout": "./whisper/timing.py:252-307 (94.2% match)\n./whisper/tokenizer.py:277-330 (93.7% match)\n./whisper/utils.py:61-122 (92.5% match)\n./whisper/assets/gpt2.tiktoken:56-120 (91.2% match)\n./whisper/assets/multilingual.tiktoken:1-65 (89.9% match)"
+          "latency_ms": 20.18,
+          "plain_latency_ms": 20.54,
+          "stdout": "./whisper/timing.py:252-307 (95.7% match)\n./whisper/tokenizer.py:277-330 (95.3% match)\n./whisper/utils.py:61-122 (94.5% match)\n./whisper/normalizers/english.py:378-443 (93.1% match)\n./whisper/normalizers/basic.py:1-80 (88.6% match)"
         },
         "q38": {
           "command": "smgrep -m 5 \"class ApplyTimestampRules\"",
-          "latency_ms": 35.5,
-          "plain_latency_ms": 27.59,
-          "stdout": "./whisper/decoding.py:428-507 (98.8% match)\n./whisper/utils.py:61-122 (95.8% match)\n./whisper/transcribe.py:328-390 (95.0% match)\n./whisper/timing.py:298-388 (93.6% match)\n./whisper/normalizers/english.py:1-72 (93.6% match)"
+          "latency_ms": 18.59,
+          "plain_latency_ms": 18.12,
+          "stdout": "./whisper/decoding.py:428-507 (96.8% match)\n./whisper/utils.py:1-70 (93.0% match)\n./whisper/normalizers/english.py:1-72 (90.6% match)\n./whisper/transcribe.py:328-390 (87.8% match)\n./whisper/timing.py:252-307 (86.6% match)"
         }
       },
       "per_query": [
@@ -3621,13 +3621,13 @@
           "top5_files": [
             "whisper/audio.py",
             "whisper/decoding.py",
-            "whisper/transcribe.py",
             "whisper/model.py",
+            "whisper/transcribe.py",
             "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 36.55
+          "latency_ms": 29.18
         },
         {
           "id": "q02",
@@ -3651,13 +3651,13 @@
           "top5_files": [
             "whisper/audio.py",
             "whisper/decoding.py",
-            "notebooks/LibriSpeech.ipynb",
+            "whisper/timing.py",
             "whisper/transcribe.py",
-            "whisper/timing.py"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 37.85
+          "latency_ms": 21.6
         },
         {
           "id": "q03",
@@ -3680,14 +3680,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/audio.py",
-            "notebooks/LibriSpeech.ipynb",
+            "whisper/decoding.py",
             "whisper/timing.py",
             "whisper/transcribe.py",
-            "whisper/decoding.py"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 40.63
+          "latency_ms": 21.07
         },
         {
           "id": "q04",
@@ -3720,11 +3720,11 @@
             "whisper/model.py",
             "whisper/__init__.py",
             "whisper/transcribe.py",
-            "CHANGELOG.md"
+            "pyproject.toml"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 31.21
+          "latency_ms": 19.05
         },
         {
           "id": "q05",
@@ -3748,13 +3748,13 @@
           "top5_files": [
             "whisper/decoding.py",
             "whisper/transcribe.py",
-            "whisper/timing.py",
             "whisper/model.py",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/timing.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 31.16
+          "latency_ms": 18.92
         },
         {
           "id": "q06",
@@ -3784,7 +3784,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 36.97
+          "latency_ms": 18.42
         },
         {
           "id": "q07",
@@ -3815,13 +3815,13 @@
           "top5_files": [
             "whisper/triton_ops.py",
             "whisper/timing.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/model.py",
-            "CHANGELOG.md"
+            "CHANGELOG.md",
+            "whisper/audio.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.62
+          "latency_ms": 18.81
         },
         {
           "id": "q08",
@@ -3845,13 +3845,13 @@
           "top5_files": [
             "whisper/audio.py",
             "whisper/decoding.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/model.py",
-            "whisper/transcribe.py"
+            "whisper/transcribe.py",
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 37.95
+          "latency_ms": 31.73
         },
         {
           "id": "q09",
@@ -3875,13 +3875,13 @@
           "top5_files": [
             "whisper/decoding.py",
             "whisper/transcribe.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/tokenizer.py"
+            "whisper/tokenizer.py",
+            "whisper/__init__.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 29.01
+          "latency_ms": 23.64
         },
         {
           "id": "q10",
@@ -3905,13 +3905,13 @@
           "top5_files": [
             "whisper/utils.py",
             "whisper/transcribe.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/tokenizer.py"
+            "whisper/tokenizer.py",
+            "whisper/__init__.py",
+            "requirements.txt"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 32.48
+          "latency_ms": 23.42
         },
         {
           "id": "q11",
@@ -3939,13 +3939,13 @@
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/normalizers/basic.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/utils.py"
+            "whisper/utils.py",
+            "whisper/tokenizer.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 26.6
+          "latency_ms": 24.69
         },
         {
           "id": "q12",
@@ -3970,12 +3970,12 @@
             "whisper/normalizers/basic.py",
             "whisper/normalizers/english.py",
             "whisper/tokenizer.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/transcribe.py"
+            "whisper/transcribe.py",
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 31.8
+          "latency_ms": 27.69
         },
         {
           "id": "q13",
@@ -4005,7 +4005,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 33.93
+          "latency_ms": 31.5
         },
         {
           "id": "q14",
@@ -4029,13 +4029,13 @@
           "top5_files": [
             "whisper/decoding.py",
             "whisper/transcribe.py",
-            "whisper/timing.py",
             "whisper/tokenizer.py",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/timing.py",
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 36.87
+          "latency_ms": 23.18
         },
         {
           "id": "q15",
@@ -4061,11 +4061,11 @@
             "whisper/normalizers/english.py",
             "whisper/tokenizer.py",
             "whisper/utils.py",
-            "whisper/transcribe.py"
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 37.49
+          "latency_ms": 19.25
         },
         {
           "id": "q16",
@@ -4088,14 +4088,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/normalizers/english.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "tests/test_normalizer.py",
-            "whisper/utils.py"
+            "whisper/tokenizer.py",
+            "whisper/utils.py",
+            "whisper/timing.py",
+            "whisper/normalizers/basic.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.53
+          "latency_ms": 19.95
         },
         {
           "id": "q17",
@@ -4118,14 +4118,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/__init__.py",
-            "CHANGELOG.md",
-            "whisper/transcribe.py",
             "whisper/decoding.py",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/transcribe.py",
+            "whisper/timing.py",
+            "whisper/normalizers/english.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 31.27
+          "latency_ms": 20.02
         },
         {
           "id": "q18",
@@ -4155,7 +4155,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 36.14
+          "latency_ms": 21.91
         },
         {
           "id": "q19",
@@ -4181,18 +4181,18 @@
             ]
           },
           "hit_at_5": true,
-          "multi_recall_at_5": 0.5,
+          "multi_recall_at_5": 1.0,
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/utils.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/tokenizer.py"
+            "whisper/tokenizer.py",
+            "whisper/__init__.py",
+            "whisper/transcribe.py",
+            "whisper/triton_ops.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 41.45
+          "latency_ms": 26.58
         },
         {
           "id": "q20",
@@ -4216,17 +4216,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 0.5,
+          "mrr_at_5": 0.3333333333333333,
           "top5_files": [
+            "whisper/tokenizer.py",
             "whisper/decoding.py",
             "whisper/transcribe.py",
-            "whisper/tokenizer.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/timing.py"
+            "whisper/timing.py",
+            "CHANGELOG.md"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 36.89
+          "latency_ms": 20.5
         },
         {
           "id": "q21",
@@ -4254,13 +4254,13 @@
           "top5_files": [
             "whisper/model.py",
             "whisper/decoding.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/triton_ops.py"
+            "whisper/triton_ops.py",
+            "whisper/tokenizer.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 39.85
+          "latency_ms": 19.73
         },
         {
           "id": "q22",
@@ -4285,12 +4285,12 @@
             "whisper/timing.py",
             "whisper/tokenizer.py",
             "whisper/utils.py",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/normalizers/english.py",
+            "whisper/normalizers/basic.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 27.73
+          "latency_ms": 20.18
         },
         {
           "id": "q23",
@@ -4320,7 +4320,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.47
+          "latency_ms": 19.98
         },
         {
           "id": "q24",
@@ -4343,14 +4343,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/tokenizer.py",
-            "whisper/decoding.py",
-            "whisper/transcribe.py",
             "whisper/timing.py",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/transcribe.py",
+            "whisper/decoding.py",
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.57
+          "latency_ms": 19.62
         },
         {
           "id": "q25",
@@ -4387,7 +4387,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 29.51
+          "latency_ms": 20.14
         },
         {
           "id": "q26",
@@ -4417,14 +4417,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/timing.py",
-            "whisper/__init__.py",
             "whisper/model.py",
-            "whisper/transcribe.py",
-            "whisper/decoding.py"
+            "whisper/__init__.py",
+            "whisper/decoding.py",
+            "whisper/transcribe.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.12
+          "latency_ms": 20.03
         },
         {
           "id": "q27",
@@ -4455,13 +4455,13 @@
           "top5_files": [
             "whisper/decoding.py",
             "whisper/transcribe.py",
-            "whisper/model.py",
             "whisper/triton_ops.py",
-            "whisper/audio.py"
+            "whisper/model.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 40.01
+          "latency_ms": 19.75
         },
         {
           "id": "q28",
@@ -4492,13 +4492,13 @@
           "top5_files": [
             "whisper/utils.py",
             "whisper/transcribe.py",
-            "notebooks/LibriSpeech.ipynb",
             "pyproject.toml",
-            "CHANGELOG.md"
+            "whisper/decoding.py",
+            "whisper/tokenizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 40.87
+          "latency_ms": 19.75
         },
         {
           "id": "q29",
@@ -4530,12 +4530,12 @@
             "whisper/triton_ops.py",
             "whisper/timing.py",
             "requirements.txt",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/model.py"
+            "whisper/model.py",
+            "whisper/audio.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 37.21
+          "latency_ms": 20.29
         },
         {
           "id": "q30",
@@ -4564,15 +4564,15 @@
           "multi_recall_at_5": 1.0,
           "mrr_at_5": 1.0,
           "top5_files": [
-            "whisper/model.py",
             "whisper/audio.py",
+            "whisper/model.py",
             "whisper/decoding.py",
             "whisper/transcribe.py",
             "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 27.81
+          "latency_ms": 21.13
         },
         {
           "id": "q31",
@@ -4603,13 +4603,13 @@
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/normalizers/basic.py",
-            "notebooks/LibriSpeech.ipynb",
+            "README.md",
             "whisper/tokenizer.py",
             "whisper/transcribe.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.66
+          "latency_ms": 19.9
         },
         {
           "id": "q32",
@@ -4649,11 +4649,11 @@
             "whisper/decoding.py",
             "whisper/timing.py",
             "whisper/transcribe.py",
-            "whisper/__init__.py"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 26.46
+          "latency_ms": 21.25
         },
         {
           "id": "q33",
@@ -4687,14 +4687,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/model.py",
+            "whisper/triton_ops.py",
             "whisper/decoding.py",
             "whisper/tokenizer.py",
-            "whisper/triton_ops.py",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 39.6
+          "latency_ms": 20.17
         },
         {
           "id": "q34",
@@ -4720,18 +4720,18 @@
             ]
           },
           "hit_at_5": true,
-          "multi_recall_at_5": 0.5,
+          "multi_recall_at_5": 1.0,
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/__init__.py",
+            "whisper/transcribe.py",
             "whisper/triton_ops.py",
-            "whisper/assets/multilingual.tiktoken",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/assets/gpt2.tiktoken"
+            "CHANGELOG.md",
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.66
+          "latency_ms": 19.36
         },
         {
           "id": "q35",
@@ -4760,15 +4760,15 @@
           "multi_recall_at_5": 1.0,
           "mrr_at_5": 1.0,
           "top5_files": [
-            "whisper/audio.py",
             "whisper/transcribe.py",
+            "whisper/audio.py",
             "whisper/timing.py",
             "whisper/triton_ops.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 35.33
+          "latency_ms": 18.5
         },
         {
           "id": "q36",
@@ -4791,14 +4791,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/model.py",
-            "whisper/__init__.py",
             "whisper/timing.py",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/__init__.py",
+            "whisper/transcribe.py",
+            "CHANGELOG.md"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 35.38
+          "latency_ms": 19.91
         },
         {
           "id": "q37",
@@ -4818,17 +4818,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 1.0,
+          "mrr_at_5": 0.3333333333333333,
           "top5_files": [
-            "whisper/utils.py",
             "whisper/audio.py",
-            "whisper/timing.py",
             "whisper/transcribe.py",
-            "whisper/triton_ops.py"
+            "whisper/utils.py",
+            "whisper/timing.py",
+            "whisper/tokenizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 35.99
+          "latency_ms": 19.35
         },
         {
           "id": "q38",
@@ -4852,13 +4852,13 @@
           "top5_files": [
             "whisper/decoding.py",
             "whisper/utils.py",
+            "whisper/normalizers/english.py",
             "whisper/transcribe.py",
-            "whisper/timing.py",
-            "whisper/normalizers/english.py"
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 35.5
+          "latency_ms": 18.59
         },
         {
           "id": "q39",
@@ -4881,14 +4881,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/timing.py",
+            "whisper/transcribe.py",
             "whisper/normalizers/english.py",
             "whisper/tokenizer.py",
-            "whisper/transcribe.py",
-            "whisper/decoding.py"
+            "whisper/normalizers/basic.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 26.11
+          "latency_ms": 19.29
         },
         {
           "id": "q40",
@@ -4911,14 +4911,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/audio.py",
-            "whisper/assets/gpt2.tiktoken",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/__init__.py"
+            "whisper/timing.py",
+            "whisper/__init__.py",
+            "whisper/normalizers/english.py",
+            "whisper/transcribe.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.32
+          "latency_ms": 19.19
         },
         {
           "id": "q41",
@@ -4948,7 +4948,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.41
+          "latency_ms": 19.67
         },
         {
           "id": "q42",
@@ -4974,11 +4974,11 @@
             "whisper/decoding.py",
             "whisper/timing.py",
             "whisper/transcribe.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 38.68
+          "latency_ms": 18.86
         },
         {
           "id": "q43",
@@ -5004,11 +5004,11 @@
             "whisper/timing.py",
             "whisper/tokenizer.py",
             "whisper/transcribe.py",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/normalizers/english.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 38.57
+          "latency_ms": 17.91
         },
         {
           "id": "q44",
@@ -5032,13 +5032,13 @@
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/tokenizer.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/normalizers/english.json",
-            "tests/test_normalizer.py"
+            "whisper/model.py",
+            "whisper/decoding.py",
+            "MANIFEST.in"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 28.79
+          "latency_ms": 19.41
         },
         {
           "id": "q45",
@@ -5062,13 +5062,13 @@
           "top5_files": [
             "whisper/timing.py",
             "whisper/utils.py",
-            "whisper/transcribe.py",
             "whisper/tokenizer.py",
+            "whisper/transcribe.py",
             "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 27.24
+          "latency_ms": 20.37
         },
         {
           "id": "q46",
@@ -5094,11 +5094,11 @@
             "whisper/timing.py",
             "whisper/transcribe.py",
             "whisper/decoding.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/tokenizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 40.63
+          "latency_ms": 19.9
         },
         {
           "id": "q47",
@@ -5122,17 +5122,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 1.0,
+          "mrr_at_5": 0.5,
           "top5_files": [
-            "whisper/__init__.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/model.py",
+            "whisper/__init__.py",
             "whisper/transcribe.py",
-            "whisper/decoding.py"
+            "whisper/decoding.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 44.2
+          "latency_ms": 20.4
         },
         {
           "id": "q48",
@@ -5156,13 +5156,13 @@
           "top5_files": [
             "whisper/model.py",
             "whisper/timing.py",
-            "whisper/assets/multilingual.tiktoken",
             "pyproject.toml",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/__init__.py",
+            "whisper/transcribe.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 43.84
+          "latency_ms": 19.03
         },
         {
           "id": "q49",
@@ -5187,12 +5187,12 @@
             "whisper/model.py",
             "whisper/audio.py",
             "whisper/decoding.py",
-            "whisper/utils.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/transcribe.py",
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 33.93
+          "latency_ms": 20.26
         },
         {
           "id": "q50",
@@ -5215,13 +5215,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/tokenizer.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "requirements.txt"
+            "requirements.txt",
+            "whisper/__init__.py",
+            "whisper/transcribe.py",
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 31.17
+          "latency_ms": 19.75
         },
         {
           "id": "q51",
@@ -5244,14 +5245,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/utils.py",
-            "notebooks/LibriSpeech.ipynb",
+            "whisper/transcribe.py",
             "MANIFEST.in",
             "whisper/normalizers/english.py",
-            "whisper/transcribe.py"
+            "CHANGELOG.md"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 34.28
+          "latency_ms": 19.38
         },
         {
           "id": "q52",
@@ -5274,14 +5275,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/utils.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/tokenizer.py"
+            "whisper/tokenizer.py",
+            "whisper/__init__.py",
+            "whisper/model.py",
+            "whisper/normalizers/english.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.67
+          "latency_ms": 18.96
         },
         {
           "id": "q53",
@@ -5301,17 +5302,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 0.3333333333333333,
+          "mrr_at_5": 0.25,
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/transcribe.py",
-            "whisper/decoding.py",
             "whisper/audio.py",
+            "whisper/decoding.py",
             "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 41.91
+          "latency_ms": 20.43
         },
         {
           "id": "q54",
@@ -5334,14 +5335,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/utils.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/transcribe.py",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/tokenizer.py",
+            "whisper/timing.py",
+            "whisper/normalizers/basic.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 38.4
+          "latency_ms": 19.66
         },
         {
           "id": "q55",
@@ -5371,7 +5372,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.23
+          "latency_ms": 20.56
         },
         {
           "id": "q56",
@@ -5401,7 +5402,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.56
+          "latency_ms": 20.44
         },
         {
           "id": "q57",
@@ -5431,7 +5432,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.96
+          "latency_ms": 19.68
         },
         {
           "id": "q58",
@@ -5455,13 +5456,13 @@
           "top5_files": [
             "whisper/decoding.py",
             "whisper/audio.py",
+            "whisper/transcribe.py",
             "whisper/timing.py",
-            "whisper/model.py",
-            "whisper/transcribe.py"
+            "whisper/normalizers/basic.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 26.51
+          "latency_ms": 20.49
         },
         {
           "id": "q59",
@@ -5491,7 +5492,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.29
+          "latency_ms": 19.43
         },
         {
           "id": "q60",
@@ -5514,14 +5515,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/model.py",
-            "whisper/__init__.py",
+            "whisper/decoding.py",
             "whisper/timing.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/decoding.py"
+            "whisper/__init__.py",
+            "whisper/audio.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.63
+          "latency_ms": 19.13
         },
         {
           "id": "q61",
@@ -5545,13 +5546,13 @@
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/timing.py",
-            "whisper/tokenizer.py",
             "whisper/normalizers/basic.py",
+            "whisper/tokenizer.py",
             "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.89
+          "latency_ms": 19.49
         },
         {
           "id": "q62",
@@ -5577,11 +5578,11 @@
             "whisper/normalizers/basic.py",
             "whisper/timing.py",
             "whisper/utils.py",
-            "whisper/assets/gpt2.tiktoken"
+            "tests/test_normalizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 26.34
+          "latency_ms": 19.44
         },
         {
           "id": "q63",
@@ -5604,14 +5605,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/utils.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/transcribe.py",
-            "CHANGELOG.md",
-            "whisper/normalizers/english.py"
+            "whisper/tokenizer.py",
+            "whisper/normalizers/english.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.99
+          "latency_ms": 19.06
         },
         {
           "id": "q64",
@@ -5634,14 +5635,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/decoding.py",
-            "whisper/timing.py",
             "whisper/transcribe.py",
             "whisper/tokenizer.py",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/timing.py",
+            "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.69
+          "latency_ms": 19.32
         },
         {
           "id": "q65",
@@ -5665,13 +5666,13 @@
           "top5_files": [
             "whisper/timing.py",
             "whisper/triton_ops.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/transcribe.py"
+            "whisper/transcribe.py",
+            "whisper/decoding.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.83
+          "latency_ms": 19.03
         },
         {
           "id": "q66",
@@ -5696,12 +5697,12 @@
             "whisper/utils.py",
             "whisper/normalizers/basic.py",
             "whisper/normalizers/english.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/tokenizer.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.15
+          "latency_ms": 19.47
         },
         {
           "id": "q67",
@@ -5724,14 +5725,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/audio.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/transcribe.py",
             "whisper/timing.py",
+            "whisper/decoding.py",
             "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.29
+          "latency_ms": 20.53
         },
         {
           "id": "q68",
@@ -5757,11 +5758,11 @@
             "whisper/decoding.py",
             "whisper/transcribe.py",
             "whisper/timing.py",
-            "whisper/normalizers/english.py"
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.96
+          "latency_ms": 19.51
         },
         {
           "id": "q69",
@@ -5781,17 +5782,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 0.3333333333333333,
+          "mrr_at_5": 0.25,
           "top5_files": [
-            "whisper/decoding.py",
             "whisper/tokenizer.py",
+            "whisper/decoding.py",
+            "whisper/timing.py",
             "whisper/transcribe.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 38.28
+          "latency_ms": 19.44
         },
         {
           "id": "q70",
@@ -5817,11 +5818,11 @@
             "whisper/tokenizer.py",
             "whisper/transcribe.py",
             "whisper/__init__.py",
-            "whisper/assets/multilingual.tiktoken"
+            "tests/test_normalizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 44.4
+          "latency_ms": 19.19
         },
         {
           "id": "q71",
@@ -5844,14 +5845,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/normalizers/basic.py",
-            "whisper/assets/multilingual.tiktoken",
             "whisper/tokenizer.py",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/normalizers/english.py"
+            "whisper/normalizers/english.py",
+            "whisper/utils.py",
+            "data/meanwhile.json"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 39.39
+          "latency_ms": 19.65
         },
         {
           "id": "q72",
@@ -5876,12 +5877,12 @@
             "whisper/triton_ops.py",
             "whisper/timing.py",
             "requirements.txt",
-            "CHANGELOG.md",
-            "whisper/model.py"
+            "whisper/model.py",
+            "pyproject.toml"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.04
+          "latency_ms": 20.72
         },
         {
           "id": "q73",
@@ -5916,13 +5917,13 @@
           "top5_files": [
             "whisper/transcribe.py",
             "whisper/decoding.py",
-            "whisper/timing.py",
             "whisper/tokenizer.py",
+            "whisper/timing.py",
             "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 39.97
+          "latency_ms": 19.26
         },
         {
           "id": "q74",
@@ -5955,15 +5956,15 @@
           "multi_recall_at_5": 1.0,
           "mrr_at_5": 1.0,
           "top5_files": [
-            "whisper/transcribe.py",
             "whisper/timing.py",
+            "whisper/transcribe.py",
             "whisper/__init__.py",
             "whisper/tokenizer.py",
-            "whisper/utils.py"
+            "whisper/decoding.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 41.63
+          "latency_ms": 18.85
         },
         {
           "id": "q75",
@@ -6000,7 +6001,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 41.6
+          "latency_ms": 19.45
         },
         {
           "id": "q76",
@@ -6023,14 +6024,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/tokenizer.py",
+            "whisper/decoding.py",
             "whisper/transcribe.py",
-            "whisper/assets/multilingual.tiktoken",
-            "CHANGELOG.md",
-            "whisper/__init__.py"
+            "whisper/timing.py",
+            "whisper/audio.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.25
+          "latency_ms": 19.17
         },
         {
           "id": "q77",
@@ -6060,14 +6061,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/utils.py",
-            "whisper/transcribe.py",
             "whisper/timing.py",
+            "whisper/transcribe.py",
             "whisper/tokenizer.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/normalizers/english.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.99
+          "latency_ms": 19.84
         },
         {
           "id": "q78",
@@ -6100,11 +6101,11 @@
             "whisper/timing.py",
             "whisper/decoding.py",
             "whisper/triton_ops.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.03
+          "latency_ms": 20.04
         },
         {
           "id": "q79",
@@ -6132,13 +6133,13 @@
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/normalizers/basic.py",
-            "whisper/transcribe.py",
-            "whisper/timing.py",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/tokenizer.py",
+            "whisper/utils.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.79
+          "latency_ms": 20.29
         },
         {
           "id": "q80",
@@ -6165,17 +6166,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 1.0,
+          "mrr_at_5": 0.5,
           "top5_files": [
+            "whisper/tokenizer.py",
             "whisper/transcribe.py",
             "whisper/decoding.py",
-            "whisper/tokenizer.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/timing.py"
+            "whisper/timing.py",
+            "pyproject.toml"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.07
+          "latency_ms": 21.02
         },
         {
           "id": "q81",
@@ -6204,12 +6205,12 @@
             "whisper/model.py",
             "whisper/decoding.py",
             "whisper/timing.py",
-            "whisper/assets/multilingual.tiktoken",
-            "whisper/__init__.py"
+            "whisper/__init__.py",
+            "README.md"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 30.01
+          "latency_ms": 20.54
         },
         {
           "id": "q82",
@@ -6239,11 +6240,11 @@
             "whisper/tokenizer.py",
             "whisper/transcribe.py",
             "whisper/timing.py",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 32.61
+          "latency_ms": 20.2
         },
         {
           "id": "q83",
@@ -6275,13 +6276,13 @@
           "top5_files": [
             "whisper/audio.py",
             "whisper/timing.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/decoding.py",
+            "whisper/transcribe.py",
             "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 29.73
+          "latency_ms": 20.34
         },
         {
           "id": "q84",
@@ -6318,7 +6319,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 42.35
+          "latency_ms": 20.24
         },
         {
           "id": "q85",
@@ -6351,15 +6352,15 @@
           "multi_recall_at_5": 1.0,
           "mrr_at_5": 1.0,
           "top5_files": [
-            "whisper/timing.py",
             "whisper/model.py",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/__init__.py",
-            "whisper/decoding.py"
+            "whisper/timing.py",
+            "whisper/decoding.py",
+            "whisper/transcribe.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 41.71
+          "latency_ms": 20.57
         },
         {
           "id": "q86",
@@ -6394,13 +6395,13 @@
           "top5_files": [
             "whisper/transcribe.py",
             "whisper/audio.py",
-            "whisper/__main__.py",
             "pyproject.toml",
+            "whisper/__main__.py",
             "whisper/utils.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 42.6
+          "latency_ms": 19.99
         },
         {
           "id": "q87",
@@ -6422,17 +6423,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 0.5,
+          "mrr_at_5": 1.0,
           "top5_files": [
-            "whisper/assets/multilingual.tiktoken",
             "whisper/audio.py",
             "whisper/transcribe.py",
-            "whisper/assets/gpt2.tiktoken",
-            "whisper/timing.py"
+            "whisper/decoding.py",
+            "whisper/timing.py",
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 33.88
+          "latency_ms": 28.71
         },
         {
           "id": "q88",
@@ -6463,13 +6464,13 @@
           "top5_files": [
             "whisper/tokenizer.py",
             "whisper/audio.py",
-            "whisper/assets/gpt2.tiktoken",
             "whisper/timing.py",
+            "whisper/decoding.py",
             "whisper/transcribe.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 38.04
+          "latency_ms": 20.47
         },
         {
           "id": "q89",
@@ -6489,17 +6490,17 @@
           },
           "hit_at_5": true,
           "multi_recall_at_5": 1.0,
-          "mrr_at_5": 1.0,
+          "mrr_at_5": 0.5,
           "top5_files": [
-            "whisper/__init__.py",
             "whisper/timing.py",
+            "whisper/__init__.py",
             "whisper/model.py",
-            "whisper/assets/gpt2.tiktoken",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/tokenizer.py",
+            "CHANGELOG.md"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 41.27
+          "latency_ms": 19.96
         },
         {
           "id": "q90",
@@ -6528,12 +6529,12 @@
             "whisper/triton_ops.py",
             "whisper/timing.py",
             "requirements.txt",
-            "CHANGELOG.md",
-            "whisper/transcribe.py"
+            "pyproject.toml",
+            "CHANGELOG.md"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 39.83
+          "latency_ms": 19.41
         },
         {
           "id": "q91",
@@ -6557,13 +6558,13 @@
           "top5_files": [
             "whisper/triton_ops.py",
             "whisper/timing.py",
-            "whisper/model.py",
             "whisper/tokenizer.py",
-            "whisper/assets/gpt2.tiktoken"
+            "whisper/model.py",
+            "whisper/decoding.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 38.84
+          "latency_ms": 21.1
         },
         {
           "id": "q92",
@@ -6595,12 +6596,12 @@
             "whisper/timing.py",
             "whisper/triton_ops.py",
             "whisper/decoding.py",
-            "notebooks/LibriSpeech.ipynb",
-            "whisper/transcribe.py"
+            "whisper/transcribe.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 25.97
+          "latency_ms": 18.93
         },
         {
           "id": "q93",
@@ -6631,13 +6632,13 @@
           "top5_files": [
             "whisper/model.py",
             "whisper/timing.py",
+            "whisper/transcribe.py",
             "CHANGELOG.md",
-            "whisper/tokenizer.py",
-            "whisper/transcribe.py"
+            "whisper/tokenizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.48
+          "latency_ms": 19.38
         },
         {
           "id": "q94",
@@ -6661,13 +6662,13 @@
           "top5_files": [
             "whisper/model.py",
             "whisper/__init__.py",
-            "notebooks/LibriSpeech.ipynb",
+            "whisper/decoding.py",
             "whisper/timing.py",
-            "whisper/decoding.py"
+            "whisper/tokenizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.58
+          "latency_ms": 19.6
         },
         {
           "id": "q95",
@@ -6692,12 +6693,12 @@
             "whisper/model.py",
             "whisper/decoding.py",
             "whisper/triton_ops.py",
-            "whisper/tokenizer.py",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/timing.py",
+            "whisper/tokenizer.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.98
+          "latency_ms": 19.75
         },
         {
           "id": "q96",
@@ -6722,12 +6723,12 @@
             "whisper/decoding.py",
             "whisper/model.py",
             "whisper/tokenizer.py",
-            "whisper/timing.py",
-            "whisper/transcribe.py"
+            "whisper/utils.py",
+            "whisper/timing.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.72
+          "latency_ms": 19.97
         },
         {
           "id": "q97",
@@ -6757,7 +6758,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.92
+          "latency_ms": 19.43
         },
         {
           "id": "q98",
@@ -6787,7 +6788,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.17
+          "latency_ms": 19.77
         },
         {
           "id": "q99",
@@ -6819,13 +6820,13 @@
           "top5_files": [
             "whisper/tokenizer.py",
             "whisper/transcribe.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/decoding.py",
-            "whisper/timing.py"
+            "whisper/timing.py",
+            "pyproject.toml"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.99
+          "latency_ms": 20.07
         },
         {
           "id": "q100",
@@ -6862,7 +6863,7 @@
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.1
+          "latency_ms": 19.92
         },
         {
           "id": "q101",
@@ -6888,11 +6889,11 @@
             "whisper/normalizers/english.py",
             "whisper/tokenizer.py",
             "whisper/transcribe.py",
-            "whisper/assets/multilingual.tiktoken"
+            "whisper/model.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.03
+          "latency_ms": 19.71
         },
         {
           "id": "q102",
@@ -6916,13 +6917,13 @@
           "top5_files": [
             "whisper/normalizers/english.py",
             "whisper/normalizers/basic.py",
-            "notebooks/LibriSpeech.ipynb",
             "whisper/tokenizer.py",
-            "whisper/normalizers/__init__.py"
+            "whisper/decoding.py",
+            "whisper/transcribe.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.35
+          "latency_ms": 19.68
         },
         {
           "id": "q103",
@@ -6952,14 +6953,14 @@
           "mrr_at_5": 1.0,
           "top5_files": [
             "whisper/tokenizer.py",
-            "whisper/transcribe.py",
             "whisper/decoding.py",
-            "whisper/assets/multilingual.tiktoken",
-            "notebooks/LibriSpeech.ipynb"
+            "whisper/transcribe.py",
+            "whisper/model.py",
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 24.01
+          "latency_ms": 19.81
         },
         {
           "id": "q104",
@@ -6985,11 +6986,11 @@
             "whisper/transcribe.py",
             "whisper/tokenizer.py",
             "whisper/decoding.py",
-            "whisper/model.py"
+            "whisper/__init__.py"
           ],
           "snippet_checked": false,
           "snippet_hit": false,
-          "latency_ms": 23.81
+          "latency_ms": 20.52
         }
       ]
     },
@@ -26236,7 +26237,7 @@
     "corpus": "https://github.com/openai/whisper",
     "commit": "86098128c0b4f24f0e2aa2994de830614b474227",
     "query_count": 104,
-    "generated_at": "2026-12-16T22:42:35Z",
+    "generated_at": "2026-12-16T23:21:34Z",
     "hardware": {
       "platform": "Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44",
       "cpu": "x86_64",

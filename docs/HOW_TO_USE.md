@@ -29,7 +29,7 @@ smgrep repo-map
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
 
-By default, SMGrep automatically skips framework caches and non-code assets (`.next/`, `.nuxt/`, `.turbo/`, `.vite/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`, `next-env.d.ts`, `*.min.js`, `*.min.css`, `*.map`, images, fonts, media, databases, lockfiles).
+- **Built-in noise guard (zero config):** automatically skips framework caches (`.next/`, `.nuxt/`, `.svelte-kit/`, `.turbo/`, `.vite/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`), lockfiles, `next-env.d.ts`, `*.min.{js,cjs,mjs,css}`, `*.map`, `*.tiktoken` BPE tables, binary/media/font/archive/DB assets, and files `> 2 MB`. Notice `hygiene_multiplier` also downranks `.md` (`0.55` unless scoped to docs), data/notebook files (`.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb`, `0.45`), and test blocks (`0.45` unless the query mentions tests).
 
 `smgrep init` additionally scans for directories with high asset/fixture volume (for example `apps/web/public/` with thousands of SVG icons or `tests/fixtures/`) and writes a tailored `.smgrepignore`. Edit `.smgrepignore` using standard `.gitignore` syntax to exclude project-specific generated folders or large datasets.
 
@@ -155,3 +155,57 @@ sample_rate = 16000
 - Audio transcoding/slicing requires `ffmpeg` in `PATH` (or `SMGREP_FFMPEG_BIN`); if `ffmpeg` is absent, audio files are skipped with a warning while code and visuals still index cleanly.
 - If `smgrep init` previously added `*.png` / `*.pdf` / `*.mp3` / `*.wav` rules to `.smgrepignore`, remove those lines (or scope `!docs/*.pdf` / `!calls/*.mp3`) so `smgrep` can discover the media assets you want indexed.
 - Check `smgrep doctor` for `embeddinggemma-2-mmproj`, `pdftoppm`, and `ffmpeg` status.
+
+## 7. Complete Environment Variables & CLI Diagnostics (`smgrep doctor` / `--json`)
+
+Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `status`, `index`, `clean`, `init`, `diff`, `recent`, `regex`, `repo-map`, `verify`) outputs compact human text by default and supports `--json` for scripts.
+
+### Environment Variables Reference
+
+- `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
+- `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ` / `SMGREP_RERANKER_DIR`: local model / projector paths for air-gapped environments
+- `SMGREP_PDFTOPPM_BIN` / `SMGREP_FFMPEG_BIN`: explicit Poppler `pdftoppm` (`[visual].enabled = true`) and `ffmpeg` (`[audio].enabled = true`) binary paths (empty disables PDF or audio indexing respectively)
+- `SMGREP_LLAMA_NGL`: optional GPU layer offload count passed to `llama-server` (`99` default; set `0` to offload all layers to CPU)
+- `SMGREP_VERIFY_GGUF_SHA256`: set to `1`/`true` to re-verify SHA-256 of cached GGUF weights on every startup (initial Hugging Face downloads always verify SHA-256)
+- `SMGREP_HOST` / `SMGREP_PORT` / `SMGREP_RUNTIME_DIR` / `SMGREP_ALLOW_NON_LOOPBACK`: HTTP daemon bind host (`127.0.0.1` loopback by default; set `SMGREP_ALLOW_NON_LOOPBACK=1` only when intentionally exposing non-loopback interfaces), port (`4444`), and `daemon.json` directory (`~/.cache/smgrep/`)
+- `SMGREP_LMDB_MAP_MB`: virtual LMDB map size in MiB for `.smgrep/vectors.mdb/` (default `512` MiB)
+- `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
+- `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*` and `.git`/`.smgrep` always remain blocked)
+- `SMGREP_ALLOWED_ROOTS` / `SMGREP_MAX_OUTPUT_BYTES` / `SMGREP_SANDBOX_TIMEOUT_MS`: MCP workspace allowlist and QuickJS sandbox budget overrides
+- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS`: override the 7 built-in native direct LSPs (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) and `.smgrep.toml` `[lsp.*]` with an optional external bridge (e.g. `SMGREP_LSP_COMMAND=serena`)
+
+### Sample `smgrep doctor`, `index`, and `status` Output
+
+```bash
+$ smgrep doctor
+smgrep doctor v1.2.1
+  os/arch:      linux/x86_64
+  default model: embeddinggemma-2-q8-768
+  onnx ep:      cuda (auto-fallback to CPU if unavailable)
+  llama-server: ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok, -mm: ok]
+  daemon:       stopped (auto-start enabled)
+  models (~/.cache/smgrep):
+    embeddinggemma-2-q8-768:     present (sha256 ok) (tokenizer.json: present (sha256 ok))
+    embeddinggemma-2-mmproj:     cached (sha256 ok, opt-in [visual]/[audio])
+    pdftoppm (PDF visual):       ok (/usr/bin/pdftoppm)
+    ffmpeg (audio opt-in):       ok (/usr/bin/ffmpeg)
+    mxbai-xsmall:                present (hf-hub CPU fallback)
+    nemotron-3.5-embed-q6-1024:  not cached (legacy GPU preset)
+    qwen3-emb-0.6b-gguf:         not cached (optional legacy preset) (tokenizer.json: not cached)
+    jina-v2-fp16:                not cached (optional legacy --rerank only)
+  lsp servers:
+    ts       ~/.local/bin/typescript-language-server
+    rust     ~/.cargo/bin/rust-analyzer
+    python   ~/.local/bin/basedpyright-langserver
+    go       missing
+    c/cpp    missing
+    java     missing
+    csharp   missing
+  workspace:    stacks=[rust] .smgrepignore=true .smgrep.toml=false
+
+$ smgrep index --force
+indexed 54 files (490 chunks added, 54 total files, 490 total chunks, 768d embeddinggemma-2-q8-768) in 11.64s
+
+$ smgrep status
+ready | model=embeddinggemma-2-q8-768 (768d) | files=54 | chunks=490 | index=5.9MB
+```

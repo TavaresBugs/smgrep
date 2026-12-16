@@ -491,6 +491,7 @@ def benchmark_smgrep_suite(
             str(work),
             "index",
             "--force",
+            "--json",
             "--model",
             model,
         ],

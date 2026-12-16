@@ -681,15 +681,7 @@ fn resolve_target_root(
 }
 
 fn format_numbered_lines(content: &str, start_line: usize) -> String {
-    let base = start_line.max(1);
-    let lines: Vec<&str> = content.lines().collect();
-    let max_width = (base + lines.len().saturating_sub(1)).to_string().len();
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| format!("{:>max_width$} | {}", base + i, line))
-        .collect::<Vec<_>>()
-        .join("\n")
+    smgrep_core::format_numbered_lines(content, start_line)
 }
 
 async fn dispatch_smg_call(
@@ -1637,7 +1629,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dirty,
-            "```text\nsrc/lib.rs:12 [error] (E0308) mismatched types\n```"
+            "```text\nsrc/lib.rs:12:5 [error] (E0308) mismatched types\n```"
         );
 
         let ren = runner

@@ -1,4 +1,4 @@
-# SMGrep Architecture (`v1.2.0`)
+# SMGrep Architecture (`v1.2.1`)
 
 ## 1. Workspace Overview
 
@@ -6,7 +6,7 @@ The Rust workspace is organized into five crates:
 
 1. **`smgrep-core`**: serializable contracts (`SearchHit`, `SearchOptions`, `RegexMatch`, `PatchResult`, `LspEditResult`, `GitDiffResult`), path traversal guards (`normalize_rel_path`, `resolve_workspace_path`), and output/secret redaction guardrails (`guard_output`).
 2. **`smgrep-engine`**: local indexing and retrieval engine:
-   - File walker and read guard with a built-in noise guard (skipping binary/media/PDF/audio/font/DB assets, minified bundles, and framework caches like `.next/`, `target/`, `node_modules/`), honoring `.gitignore` (root + nested), `.git/info/exclude`, global gitignore, `.smgrepignore` (plus legacy `.ckignore` / `.osgrepignore`), while unconditionally blocking `.git/**`, `.smgrep/**`, `.env*` secrets, and binary/visual/audio reads (`read.rs`).
+   - File walker and read guard with a built-in noise guard (skipping binary/media/PDF/audio/font/archive/DB assets, `*.tiktoken` BPE tables, minified bundles, and framework caches like `.next/`, `target/`, `node_modules/`), honoring `.gitignore` (root + nested), `.git/info/exclude`, global gitignore, `.smgrepignore` (plus legacy `.ckignore` / `.osgrepignore`), while unconditionally blocking `.git/**`, `.smgrep/**`, `.env*` secrets, and binary/visual/audio reads (`read.rs`).
    - Workspace setup & primitives (`init`, `read_symbol`, `repo_map`, `verify`), opt-in visual indexing (`visual.rs`, images + Poppler `pdftoppm` PDF pages), and opt-in audio indexing (`audio.rs`, `ffmpeg` `16 kHz` mono WAV windows) reading optional `.smgrep.toml` configuration.
    - Tree-sitter AST chunker grouping small adjacent declarations coherently (`min_lines = 30`, `target_lines = 65`, `max_lines = 100`, `overlap = 10`) and formatting chunks cleanly (`title: <rel_path> | text: ` for `EmbeddingGemma 2`, or `File: <rel_path>` for other presets).
    - Vector index (`arroy` `f16` backed by `heed`/LMDB) + lexical BM25 (`tantivy` with `camelCase`/`snake_case` identifier splitting).
@@ -20,7 +20,8 @@ The Rust workspace is organized into five crates:
 1. **Default 1-Shot Hybrid Retrieval**:
    - **GPU preset (`embeddinggemma-2-q8-768`, `Apache-2.0`)**: `LlamaServerEmbedder` manages a local `llama-server` child process (`--embedding --pooling mean -fa on -ngl 99 -c 8192 -b 8192 -ub 2048 --parallel 4`) with `"task: code retrieval | query: "` / `"title: <rel_path> | text: "` formatting, token-length sorted packed micro-batches (`ubatch_size - 16` BOS/EOS headroom), full `768d` (plus `512d`/`256d` MRL + L2 renorm), and legacy `nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf` presets (`SMGREP_LLAMA_NGL` overrides GPU offload).
    - **CPU preset (`mxbai-xsmall`, `Apache-2.0`)**: `MixedbreadOnnxEmbedder` via `ort` (384d).
-   - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by multimodal RRF balancing (`visual_rrf_mult = 1.95` when opt-in visual/audio chunks lack a BM25 hit) and hygiene multipliers (`.md` `0.55` unless scoped to docs; data files `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
+   - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by multimodal RRF balancing (`visual_rrf_mult = 1.95` when opt-in visual/audio chunks lack a BM25 hit) and hygiene multipliers (`.md` `0.55` unless scoped to docs; data/notebook files `.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb` `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
+   - Default 1-shot `% match` calibration maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to other candidates in the same query); legacy `--rerank` maps raw cross-encoder logits via `CALIBRATION_SIGMOID_A = 1.677` and `CALIBRATION_SIGMOID_B = 1.766`.
    - Opt-in visual (`[visual]`) and audio (`[audio]`) indexing spawn `llama-server --mmproj` (`mmproj-BF16.gguf` for `EmbeddingGemma 2`, `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` for `Nemotron-3.5` visual-only) strictly during multimodal embedding and immediately unload it afterward so the resting search daemon remains in lightweight text mode (`0` lingering `--mmproj` processes).
 2. **Legacy Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
    - Retained solely as an opt-in legacy flag (`jinaai/jina-reranker-v2-base-multilingual` FP16 ONNX) for workflows that explicitly pass `--rerank`; unnecessary under the default `EmbeddingGemma 2` GPU pipeline.

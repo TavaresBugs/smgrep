@@ -3,6 +3,10 @@ name = "smgrep-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Isolated QuickJS sandbox and compact text renderer for SMGrep MCP tools"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = []

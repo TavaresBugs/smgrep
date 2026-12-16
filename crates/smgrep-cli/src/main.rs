@@ -1084,7 +1084,7 @@ async fn run_async_command(
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
-            println!("  default model:{DEFAULT_MODEL_ID}");
+            println!("  default model: {DEFAULT_MODEL_ID}");
             println!("  onnx ep:      {gpu}");
             println!("  llama-server: {llama_state}");
             println!("  daemon:       {daemon_state}");

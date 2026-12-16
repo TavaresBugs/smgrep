@@ -3,6 +3,10 @@ name = "smgrep-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Local hybrid semantic/BM25 code search, Tree-sitter AST, and native LSP engine for SMGrep"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 # CPU is the portable default (Linux, macOS, and Windows).

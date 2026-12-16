@@ -12,6 +12,10 @@ members = [
 version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
+description = "Local-first semantic code search, deterministic regex, Tree-sitter AST tools, direct native LSP, and QuickJS MCP in one Rust binary"
+repository = "https://github.com/TavaresBugs/smgrep"
+keywords = ["code-search", "semantic-search", "mcp", "tree-sitter", "lsp"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 anyhow = "1.0"

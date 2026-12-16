@@ -3,6 +3,10 @@ name = "smgrep-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Core types, path guards, and output sanitization contracts for SMGrep"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true

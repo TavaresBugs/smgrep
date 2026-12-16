@@ -10,7 +10,7 @@ use crate::reranker::{
 use crate::store::{HybridStore, IndexManifest, INDEX_DIR_NAME};
 use anyhow::{bail, Context, Result};
 use smgrep_core::{SearchHit, SearchMode, SearchOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Runs hybrid search with optional ONNX FP16 cross-encoder reranking, post-rerank
@@ -144,6 +144,7 @@ pub fn hybrid_search_multi(
 
     // 2. Multi-query hybrid/sem/lex retrieval + weighted RRF fusion
     let mut combined_scores: HashMap<u32, f32> = HashMap::new();
+    let mut bm25_hit_ids: HashSet<u32> = HashSet::new();
     for (q_text, weight) in weighted_queries {
         if q_text.trim().is_empty() || *weight <= 0.0 {
             continue;
@@ -155,7 +156,11 @@ pub fn hybrid_search_multi(
             Vec::new()
         };
         let bm25_hits = if opts.mode != SearchMode::Sem {
-            store.bm25_search_filtered(q_text, retrieve_k, allowed_ids.as_ref())?
+            let hits = store.bm25_search_filtered(q_text, retrieve_k, allowed_ids.as_ref())?;
+            for &(id, _) in &hits {
+                bm25_hit_ids.insert(id);
+            }
+            hits
         } else {
             Vec::new()
         };
@@ -210,7 +215,17 @@ pub fn hybrid_search_multi(
         };
         let hygiene =
             hygiene_multiplier(&chunk, orig_query, explicit_docs_scope, explicit_data_scope);
-        let adjusted = rrf_score * hygiene * sym_mult * micro_mult * regex_boost;
+        // Visual chunks (images / PDF pages) have empty body text and rarely appear in BM25;
+        // compensate missing lexical channel in hybrid mode so top vector hits aren't buried by noise.
+        let visual_rrf_mult = if opts.mode != SearchMode::Sem
+            && crate::visual::is_visual_kind(chunk.kind.as_deref())
+            && !bm25_hit_ids.contains(&chunk_id)
+        {
+            1.95
+        } else {
+            1.0
+        };
+        let adjusted = rrf_score * visual_rrf_mult * hygiene * sym_mult * micro_mult * regex_boost;
         candidates.push((chunk, adjusted));
         if candidates.len() >= pre_filter_cap {
             break;
@@ -321,20 +336,25 @@ pub fn hybrid_search_multi(
 
     let mut hits = Vec::with_capacity(final_items.len());
     for (chunk, score, match_pct) in final_items {
-        let snippet = opts.snippet_lines.and_then(|n| {
-            if n == 0 {
-                None
-            } else {
-                Some(extract_centered_snippet(
-                    &chunk.content,
-                    chunk.start_line,
-                    chunk.signature.as_deref(),
-                    orig_query,
-                    &snippet_extra,
-                    n,
-                ))
-            }
-        });
+        let is_visual = crate::visual::is_visual_kind(chunk.kind.as_deref());
+        let snippet = if is_visual {
+            None
+        } else {
+            opts.snippet_lines.and_then(|n| {
+                if n == 0 {
+                    None
+                } else {
+                    Some(extract_centered_snippet(
+                        &chunk.content,
+                        chunk.start_line,
+                        chunk.signature.as_deref(),
+                        orig_query,
+                        &snippet_extra,
+                        n,
+                    ))
+                }
+            })
+        };
 
         hits.push(SearchHit {
             path: chunk.path,
@@ -346,7 +366,7 @@ pub fn hybrid_search_multi(
             score: (score * 10_000.0).round() / 10_000.0,
             match_pct: Some(match_pct),
             snippet,
-            content: if opts.content {
+            content: if opts.content && !is_visual {
                 Some(chunk.content)
             } else {
                 None
@@ -474,7 +494,7 @@ fn normalize_filter_prefix(raw: &str) -> String {
 /// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`)
 /// so they do not outrank full functions unless the query explicitly names the symbol.
 pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
-    if exact_symbol_match {
+    if exact_symbol_match || crate::visual::is_visual_kind(ch.kind.as_deref()) {
         return 1.0;
     }
     let line_span = ch.end_line.saturating_sub(ch.start_line) + 1;

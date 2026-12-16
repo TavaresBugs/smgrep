@@ -30,6 +30,7 @@ grep-searcher.workspace = true
 heed.workspace = true
 hf-hub.workspace = true
 ignore.workspace = true
+image.workspace = true
 notify.workspace = true
 notify-debouncer-full.workspace = true
 num_cpus.workspace = true

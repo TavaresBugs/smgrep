@@ -24,6 +24,7 @@ pub mod search;
 pub mod store;
 pub mod suggest;
 pub mod verify;
+pub mod visual;
 pub mod watch;
 
 use anyhow::Result;

@@ -4,8 +4,13 @@
 //! - `vectors.mdb/` (Arroy + Heed LMDB for cosine vectors and chunk metadata)
 
 use crate::chunker::{chunk_file_content, ChunkerConfig, CodeChunk, DEFAULT_MAX_CHUNK_CHARS};
-use crate::embedder::Embedder;
+use crate::embedder::{Embedder, VisualEmbedRequest};
 use crate::ignore_rules::build_walker;
+use crate::repo_config::RepoConfig;
+use crate::visual::{
+    discover_visual_files, prepare_visual_file, VisualPrepareOutcome, VISUAL_KIND_IMAGE,
+    VISUAL_KIND_PDF_PAGE,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use arroy::distances::Cosine;
 use arroy::{Database as ArroyDatabase, Reader, Writer};
@@ -580,6 +585,14 @@ pub fn index_workspace(
     let store = HybridStore::open(&index_dir)?;
 
     // 1. Discover eligible files honoring .gitignore, .ckignore, .smgrepignore while ignoring .smgrep/
+    let repo_cfg = RepoConfig::load(&canon_root);
+    let visual_files = if repo_cfg.visual.enabled {
+        discover_visual_files(&canon_root, &repo_cfg.visual)
+    } else {
+        Vec::new()
+    };
+    let visual_rel_set: HashSet<String> = visual_files.iter().map(|(r, _)| r.clone()).collect();
+
     let walker = build_walker(&canon_root, &canon_root).build();
     let mut current_files: HashMap<String, PathBuf> = HashMap::new();
     for dent in walker.flatten() {
@@ -591,18 +604,17 @@ pub fn index_workspace(
         }
         let path = dent.path();
         if let Ok(rel) = normalize_rel_path(&canon_root, path) {
-            if !rel.is_empty() {
+            if !rel.is_empty() && !visual_rel_set.contains(&rel) {
                 current_files.insert(rel, path.to_path_buf());
             }
         }
     }
 
-    // 2. Identify removed files
-    let current_set: HashSet<&String> = current_files.keys().collect();
+    // 2. Identify removed files (including visual files removed or toggled off)
     let removed_paths: Vec<String> = manifest
         .files
         .keys()
-        .filter(|p| !current_set.contains(p))
+        .filter(|p| !current_files.contains_key(*p) && !visual_rel_set.contains(*p))
         .cloned()
         .collect();
 
@@ -691,7 +703,7 @@ pub fn index_workspace(
         .iter()
         .map(|(_, ch)| format_chunk_for_embedding(ch))
         .collect();
-    let embeddings = if texts_to_embed.is_empty() {
+    let mut embeddings = if texts_to_embed.is_empty() {
         Vec::new()
     } else {
         embedder.embed_documents(&texts_to_embed)?
@@ -703,6 +715,122 @@ pub fn index_workspace(
             embeddings.len(),
             staged_chunks.len()
         );
+    }
+
+    // 4b. Opt-in visual indexing (`[visual].enabled = true`): images and PDF pages on demand
+    let mut visual_files_indexed = 0usize;
+    if !visual_files.is_empty() {
+        if !embedder.supports_visual() {
+            tracing::warn!(
+                "Skipping {} visual file(s): active embedder '{}' does not support multimodal visual indexing.",
+                visual_files.len(),
+                embedder.model_id()
+            );
+        } else {
+            const MAX_VISUAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+            let mut staged_visual_chunks: Vec<(u32, CodeChunk)> = Vec::new();
+            let mut visual_requests: Vec<VisualEmbedRequest> = Vec::new();
+
+            for (rel, abs_path) in &visual_files {
+                let Ok(meta) = fs::metadata(abs_path) else {
+                    continue;
+                };
+                let size_bytes = meta.len();
+                if size_bytes == 0 || size_bytes > MAX_VISUAL_FILE_BYTES {
+                    continue;
+                }
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let Ok(raw_bytes) = fs::read(abs_path) else {
+                    continue;
+                };
+                let sha = sha256_hex(&raw_bytes);
+                if let Some(prev) = manifest.files.get(rel) {
+                    if prev.sha256 == sha {
+                        files_skipped += 1;
+                        continue;
+                    }
+                }
+
+                let is_pdf = crate::repo_config::VisualConfig::is_pdf(abs_path);
+                match prepare_visual_file(abs_path, &repo_cfg.visual)? {
+                    VisualPrepareOutcome::Ready(pages) => {
+                        if let Some(prev) = manifest.files.get(rel) {
+                            ids_to_delete.extend(prev.chunk_ids.iter().copied());
+                        }
+                        let mut chunk_ids = Vec::with_capacity(pages.len());
+                        for p in pages {
+                            let id = manifest.next_chunk_id;
+                            manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
+                            chunk_ids.push(id);
+                            let dims_label = format!("{}x{}", p.width, p.height);
+                            let (kind, symbol) = if is_pdf {
+                                (
+                                    VISUAL_KIND_PDF_PAGE,
+                                    format!("page {}/{}", p.page, p.total_pages),
+                                )
+                            } else {
+                                (VISUAL_KIND_IMAGE, dims_label.clone())
+                            };
+                            staged_visual_chunks.push((
+                                id,
+                                CodeChunk {
+                                    path: rel.clone(),
+                                    start_line: p.page,
+                                    end_line: p.total_pages,
+                                    symbol: Some(symbol),
+                                    kind: Some(kind.to_string()),
+                                    signature: Some(dims_label),
+                                    content: String::new(),
+                                },
+                            ));
+                            visual_requests.push(VisualEmbedRequest {
+                                descriptor: format!(
+                                    "{rel} page {} {} {}x{}",
+                                    p.page, p.total_pages, p.width, p.height
+                                ),
+                                data_url: p.data_url,
+                            });
+                        }
+                        new_records.push((
+                            rel.clone(),
+                            FileRecord {
+                                sha256: sha,
+                                mtime_secs,
+                                size_bytes,
+                                chunk_ids,
+                            },
+                        ));
+                        visual_files_indexed += 1;
+                    }
+                    VisualPrepareOutcome::SkippedBelowMinDimensions { .. } => {
+                        if let Some(prev) = manifest.files.remove(rel) {
+                            ids_to_delete.extend(prev.chunk_ids);
+                            files_removed += 1;
+                        }
+                    }
+                    VisualPrepareOutcome::SkippedMissingPdftoppm
+                    | VisualPrepareOutcome::SkippedEmpty => {}
+                }
+            }
+
+            if !visual_requests.is_empty() {
+                let visual_vecs = embedder.embed_visual_items(&visual_requests)?;
+                if visual_vecs.len() != staged_visual_chunks.len() {
+                    bail!(
+                        "Visual embedding count ({}) mismatched visual chunk count ({})",
+                        visual_vecs.len(),
+                        staged_visual_chunks.len()
+                    );
+                }
+                staged_chunks.extend(staged_visual_chunks);
+                embeddings.extend(visual_vecs);
+            }
+        }
     }
 
     let mutated = !ids_to_delete.is_empty() || !staged_chunks.is_empty() || needs_rebuild;
@@ -774,7 +902,7 @@ pub fn index_workspace(
     Ok(IndexReport {
         model: manifest.model_id.clone(),
         dimensions: manifest.dimensions,
-        files_indexed: files_to_process.len(),
+        files_indexed: files_to_process.len() + visual_files_indexed,
         files_skipped,
         files_removed,
         chunks_added: staged_chunks.len(),

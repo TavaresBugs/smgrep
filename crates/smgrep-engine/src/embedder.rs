@@ -6,6 +6,8 @@
 
 use crate::models::{
     llama_gguf_config, resolve_model_spec, LlamaGgufConfig, ModelProvider, ModelSpec,
+    NEMOTRON_CACHE_DIR, NEMOTRON_GGUF_REPO, NEMOTRON_GGUF_REVISION, NEMOTRON_MMPROJ_FILENAME,
+    NEMOTRON_MMPROJ_SHA256, NEMOTRON_MMPROJ_URL,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
@@ -26,12 +28,32 @@ use tokenizers::Tokenizer;
 const MXBAI_ONNX_FILE: &str = "onnx/model_quantized.onnx";
 const MXBAI_TOKENIZER_FILE: &str = "tokenizer.json";
 
+/// Input item for multimodal visual embedding (`image/png` data URL + deterministic offline descriptor).
+#[derive(Debug, Clone)]
+pub struct VisualEmbedRequest {
+    pub descriptor: String,
+    pub data_url: String,
+}
+
 /// Unified embedding interface (allows deterministic mock injection in tests).
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
     fn dimensions(&self) -> usize;
     fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
     fn embed_query(&mut self, query: &str) -> Result<Vec<f32>>;
+
+    /// Whether this embedder supports indexing visual items (`image` / `pdf` pages).
+    fn supports_visual(&self) -> bool {
+        false
+    }
+
+    /// Embeds visual items (`data:image/png;base64,...`) into the same vector space (`dimensions()`).
+    fn embed_visual_items(&mut self, _items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        bail!(
+            "Visual indexing is not supported by embedding model '{}'",
+            self.model_id()
+        )
+    }
 }
 
 /// Zero-cost stub embedder used in `--lex` (BM25-only) search mode to avoid
@@ -438,6 +460,17 @@ impl Embedder for MockEmbedder {
     fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
         Ok(self.hash_embed(query))
     }
+
+    fn supports_visual(&self) -> bool {
+        true
+    }
+
+    fn embed_visual_items(&mut self, items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        Ok(items
+            .iter()
+            .map(|item| self.hash_embed(&item.descriptor))
+            .collect())
+    }
 }
 
 const QWEN3_GGUF_CACHE_DIR: &str = "qwen3_embedding_0.6b_gguf";
@@ -449,64 +482,39 @@ const QWEN3_MAX_DOC_TOKENS: usize = 500;
 const QWEN3_BATCH_TOKEN_BUDGET: usize = 1800;
 const QWEN3_MAX_BATCH_SIZE: usize = 16;
 
-/// Embedding provider backed by a managed `llama-server` child process
-/// supporting causal (`--pooling last`, e.g. Qwen3-Embedding-0.6B) and bidirectional mean-pooled
-/// (`--pooling mean`, e.g. Nemotron-3.5-Embed-1B) GGUF models on an ephemeral `127.0.0.1:0` port.
-pub struct LlamaServerEmbedder {
-    spec: &'static ModelSpec,
-    gguf_cfg: LlamaGgufConfig,
+struct LlamaServerProcess {
     port: u16,
     child: Child,
-    tokenizer: Option<Tokenizer>,
 }
 
-impl Drop for LlamaServerEmbedder {
+impl Drop for LlamaServerProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-impl LlamaServerEmbedder {
-    pub fn new(spec: &'static ModelSpec) -> Result<Self> {
-        let gguf_cfg = llama_gguf_config(spec.id).unwrap_or(LlamaGgufConfig {
-            cache_dir: QWEN3_GGUF_CACHE_DIR,
-            gguf_filename: QWEN3_GGUF_FILENAME,
-            gguf_revision: None,
-            gguf_pinned_url: None,
-            tokenizer_repo: QWEN3_TOKENIZER_REPO,
-            tokenizer_revision: None,
-            tokenizer_pinned_url: None,
-            tokenizer_sha256: None,
-            expected_sha256: Some(QWEN3_GGUF_SHA256),
-            pooling: "last",
-            flash_attn: None,
-            ubatch_size: 512,
-            ctx_size: 2048,
-            parallel_slots: 1,
-            batch_token_budget: QWEN3_BATCH_TOKEN_BUDGET,
-            max_batch_size: QWEN3_MAX_BATCH_SIZE,
-        });
-        let (gguf_path, tokenizer_path) = resolve_gguf_and_tokenizer(spec, &gguf_cfg)?;
-        let bin = resolve_llama_server_embed_bin()?;
-
+impl LlamaServerProcess {
+    fn spawn(
+        bin: &str,
+        gguf_path: &Path,
+        gguf_cfg: &LlamaGgufConfig,
+        spec: &'static ModelSpec,
+        mmproj_path: Option<&Path>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .context("Failed to allocate free 127.0.0.1:0 port for llama-server embedder")?;
         let port = listener.local_addr()?.port();
         drop(listener);
 
-        let mmproj_path = std::env::var("SMGREP_EMBED_MMPROJ")
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.is_file());
-        let args = llama_server_embed_args_for(&gguf_path, port, &gguf_cfg, mmproj_path.as_deref());
-        let mut cmd = Command::new(&bin);
+        let args = llama_server_embed_args_for(gguf_path, port, gguf_cfg, mmproj_path);
+        let mut cmd = Command::new(bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        if let Some(parent) = Path::new(&bin).parent() {
+        if let Some(parent) = Path::new(bin).parent() {
             if !parent.as_os_str().is_empty() {
                 let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
                 let joined = if prev.is_empty() {
@@ -551,26 +559,92 @@ impl LlamaServerEmbedder {
             bail!("Timed out waiting for llama-server embedder /health on 127.0.0.1:{port}");
         }
 
-        let tokenizer = tokenizer_path.and_then(|p| Tokenizer::from_file(&p).ok());
-
-        let inst = Self {
-            spec,
-            gguf_cfg,
-            port,
-            child,
-            tokenizer,
-        };
         tracing::info!(
-            "LlamaServerEmbedder active on 127.0.0.1:{} (model={}, pooling={}, dims={}, bin={})",
-            inst.port,
+            "LlamaServerEmbedder active on 127.0.0.1:{} (model={}, pooling={}, dims={}, mmproj={}, bin={})",
+            port,
             gguf_path.display(),
-            inst.gguf_cfg.pooling,
-            inst.spec.dimensions,
+            gguf_cfg.pooling,
+            spec.dimensions,
+            mmproj_path.is_some(),
             bin
         );
-        // Light warmup to stabilize buffers before first batch
-        let _ = inst.request_embeddings(&[format!("{}warmup", spec.query_prefix)]);
-        Ok(inst)
+        let _ = request_embeddings_on_port(port, spec, &[format!("{}warmup", spec.query_prefix)]);
+        Ok(Self { port, child })
+    }
+}
+
+/// Embedding provider backed by a managed `llama-server` child process
+/// supporting causal (`--pooling last`, e.g. Qwen3-Embedding-0.6B) and bidirectional mean-pooled
+/// (`--pooling mean`, e.g. Nemotron-3.5-Embed-1B) GGUF models on an ephemeral `127.0.0.1:0` port.
+pub struct LlamaServerEmbedder {
+    spec: &'static ModelSpec,
+    gguf_cfg: LlamaGgufConfig,
+    gguf_path: PathBuf,
+    bin: String,
+    default_mmproj: Option<PathBuf>,
+    server: Option<LlamaServerProcess>,
+    tokenizer: Option<Tokenizer>,
+}
+
+impl LlamaServerEmbedder {
+    pub fn new(spec: &'static ModelSpec) -> Result<Self> {
+        let env_mmproj = std::env::var("SMGREP_EMBED_MMPROJ")
+            .ok()
+            .map(|s| PathBuf::from(s.trim().to_string()))
+            .filter(|p| p.is_file());
+        Self::new_with_mmproj(spec, env_mmproj.as_deref())
+    }
+
+    /// Spawns `llama-server` with an optional `--mmproj` projector for multimodal visual indexing.
+    pub fn new_with_mmproj(spec: &'static ModelSpec, mmproj_path: Option<&Path>) -> Result<Self> {
+        let gguf_cfg = llama_gguf_config(spec.id).unwrap_or(LlamaGgufConfig {
+            cache_dir: QWEN3_GGUF_CACHE_DIR,
+            gguf_filename: QWEN3_GGUF_FILENAME,
+            gguf_revision: None,
+            gguf_pinned_url: None,
+            tokenizer_repo: QWEN3_TOKENIZER_REPO,
+            tokenizer_revision: None,
+            tokenizer_pinned_url: None,
+            tokenizer_sha256: None,
+            expected_sha256: Some(QWEN3_GGUF_SHA256),
+            pooling: "last",
+            flash_attn: None,
+            ubatch_size: 512,
+            ctx_size: 2048,
+            parallel_slots: 1,
+            batch_token_budget: QWEN3_BATCH_TOKEN_BUDGET,
+            max_batch_size: QWEN3_MAX_BATCH_SIZE,
+        });
+        let (gguf_path, tokenizer_path) = resolve_gguf_and_tokenizer(spec, &gguf_cfg)?;
+        let bin = resolve_llama_server_embed_bin()?;
+        let srv = LlamaServerProcess::spawn(&bin, &gguf_path, &gguf_cfg, spec, mmproj_path)?;
+        let tokenizer = tokenizer_path.and_then(|p| Tokenizer::from_file(&p).ok());
+
+        Ok(Self {
+            spec,
+            gguf_cfg,
+            gguf_path,
+            bin,
+            default_mmproj: mmproj_path.map(Path::to_path_buf),
+            server: Some(srv),
+            tokenizer,
+        })
+    }
+
+    fn ensure_server_port(&mut self) -> Result<u16> {
+        if let Some(ref srv) = self.server {
+            return Ok(srv.port);
+        }
+        let srv = LlamaServerProcess::spawn(
+            &self.bin,
+            &self.gguf_path,
+            &self.gguf_cfg,
+            self.spec,
+            self.default_mmproj.as_deref(),
+        )?;
+        let port = srv.port;
+        self.server = Some(srv);
+        Ok(port)
     }
 
     fn max_doc_tokens(&self) -> usize {
@@ -664,75 +738,93 @@ impl LlamaServerEmbedder {
 
     /// Embeds a text or multimodal (`image_url` + `text`) item using the active `llama-server`.
     pub fn embed_multimodal_item(
-        &self,
+        &mut self,
         text: &str,
         image_data_url: Option<&str>,
     ) -> Result<Vec<f32>> {
-        let input = match image_data_url {
-            Some(url) => json!([{
-                "content": [
-                    {"type": "image_url", "image_url": {"url": url}},
-                    {"type": "text", "text": text}
-                ]
-            }]),
-            None => json!([text]),
-        };
-        let payload = json!({
-            "model": self.spec.id,
-            "input": input,
-        });
-        let (code, body) = http_request_json(
-            self.port,
-            "POST",
-            "/v1/embeddings",
-            Some(&payload),
-            Duration::from_secs(120),
-        )?;
-        if code != 200 {
-            bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
-        }
-        let mut res = parse_embeddings_json(&body, self.spec.dimensions, 1)?;
-        res.pop()
-            .ok_or_else(|| anyhow!("LlamaServerEmbedder returned empty multimodal embedding"))
+        let port = self.ensure_server_port()?;
+        embed_multimodal_on_port(port, self.spec, text, image_data_url)
     }
+}
 
-    fn request_embeddings(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let payload = json!({
-            "model": self.spec.id,
-            "input": inputs,
-        });
-        let (code, body) = http_request_json(
-            self.port,
-            "POST",
-            "/v1/embeddings",
-            Some(&payload),
-            Duration::from_secs(120),
-        )?;
-        if code != 200 {
-            bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
-        }
-        parse_embeddings_json(&body, self.spec.dimensions, inputs.len())
+fn embed_multimodal_on_port(
+    port: u16,
+    spec: &ModelSpec,
+    text: &str,
+    image_data_url: Option<&str>,
+) -> Result<Vec<f32>> {
+    let input = match image_data_url {
+        Some(url) => json!([{
+            "content": [
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": text}
+            ]
+        }]),
+        None => json!([text]),
+    };
+    let payload = json!({
+        "model": spec.id,
+        "input": input,
+    });
+    let (code, body) = http_request_json(
+        port,
+        "POST",
+        "/v1/embeddings",
+        Some(&payload),
+        Duration::from_secs(120),
+    )?;
+    if code != 200 {
+        bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
     }
+    let mut res = parse_embeddings_json(&body, spec.dimensions, 1)?;
+    res.pop()
+        .ok_or_else(|| anyhow!("LlamaServerEmbedder returned empty multimodal embedding"))
+}
 
-    fn request_embeddings_resilient(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
-        match self.request_embeddings(inputs) {
-            Ok(v) => Ok(v),
-            Err(err) if inputs.len() > 1 => {
-                tracing::warn!(
-                    "Batch of {} failed ({err}); splitting in half",
-                    inputs.len()
-                );
-                let mid = inputs.len() / 2;
-                let mut left = self.request_embeddings_resilient(&inputs[..mid])?;
-                let right = self.request_embeddings_resilient(&inputs[mid..])?;
-                left.extend(right);
-                Ok(left)
-            }
-            Err(err) => Err(err),
+fn request_embeddings_on_port(
+    port: u16,
+    spec: &ModelSpec,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let payload = json!({
+        "model": spec.id,
+        "input": inputs,
+    });
+    let (code, body) = http_request_json(
+        port,
+        "POST",
+        "/v1/embeddings",
+        Some(&payload),
+        Duration::from_secs(120),
+    )?;
+    if code != 200 {
+        bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
+    }
+    parse_embeddings_json(&body, spec.dimensions, inputs.len())
+}
+
+fn request_embeddings_resilient_on_port(
+    port: u16,
+    spec: &ModelSpec,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>> {
+    match request_embeddings_on_port(port, spec, inputs) {
+        Ok(v) => Ok(v),
+        Err(err) if inputs.len() > 1 => {
+            tracing::warn!(
+                "Batch of {} failed ({err}); splitting in half",
+                inputs.len()
+            );
+            let mid = inputs.len() / 2;
+            let mut left = request_embeddings_resilient_on_port(port, spec, &inputs[..mid])?;
+            let right = request_embeddings_resilient_on_port(port, spec, &inputs[mid..])?;
+            left.extend(right);
+            Ok(left)
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -745,10 +837,57 @@ impl Embedder for LlamaServerEmbedder {
         self.spec.dimensions
     }
 
+    fn supports_visual(&self) -> bool {
+        self.spec.id.starts_with("nemotron-3.5-embed")
+    }
+
+    fn embed_visual_items(&mut self, items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.supports_visual() {
+            bail!(
+                "Visual indexing via mmproj is supported only by nemotron-3.5-embed presets (active: {})",
+                self.spec.id
+            );
+        }
+        let mmproj_path = resolve_nemotron_mmproj_path()?;
+        // Release text-only llama-server VRAM before spawning the temporary mmproj worker.
+        self.server.take();
+
+        let vis_srv = LlamaServerProcess::spawn(
+            &self.bin,
+            &self.gguf_path,
+            &self.gguf_cfg,
+            self.spec,
+            Some(&mmproj_path),
+        )?;
+        let port = vis_srv.port;
+        let t_vis = Instant::now();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(embed_multimodal_on_port(
+                port,
+                self.spec,
+                self.spec.doc_prefix,
+                Some(&item.data_url),
+            )?);
+        }
+        tracing::info!(
+            "LlamaServerEmbedder embedded {} visual item(s) with mmproj in {}ms (unloading mmproj worker)",
+            items.len(),
+            t_vis.elapsed().as_millis()
+        );
+        // `vis_srv` drops right here, immediately unloading `--mmproj` from VRAM.
+        Ok(out)
+    }
+
     fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        let port = self.ensure_server_port()?;
+        let spec = self.spec;
         let t_prep = Instant::now();
         let prepared = self.prepare_docs_batch(texts);
         let prep_ms = t_prep.elapsed().as_millis();
@@ -769,7 +908,7 @@ impl Embedder for LlamaServerEmbedder {
             for batch in batches {
                 let batch_texts: Vec<String> =
                     batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
-                let vecs = self.request_embeddings_resilient(&batch_texts)?;
+                let vecs = request_embeddings_resilient_on_port(port, spec, &batch_texts)?;
                 if vecs.len() != batch.len() {
                     bail!(
                         "Vector count ({}) mismatched batch size ({})",
@@ -797,7 +936,8 @@ impl Embedder for LlamaServerEmbedder {
                             let batch = &batches[b_idx];
                             let batch_texts: Vec<String> =
                                 batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
-                            let vecs = self.request_embeddings_resilient(&batch_texts)?;
+                            let vecs =
+                                request_embeddings_resilient_on_port(port, spec, &batch_texts)?;
                             if vecs.len() != batch.len() {
                                 bail!(
                                     "Vector count ({}) mismatched batch size ({})",
@@ -841,8 +981,9 @@ impl Embedder for LlamaServerEmbedder {
     }
 
     fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
+        let port = self.ensure_server_port()?;
         let prompt = format!("{}{query}", self.spec.query_prefix);
-        let mut res = self.request_embeddings(&[prompt])?;
+        let mut res = request_embeddings_on_port(port, self.spec, &[prompt])?;
         res.pop()
             .ok_or_else(|| anyhow!("LlamaServerEmbedder returned no vector for query"))
     }
@@ -1190,6 +1331,123 @@ fn resolve_gguf_and_tokenizer(
     }
 
     Ok((downloaded, tok_candidate))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MmprojCacheStatus {
+    Cached { path: PathBuf, sha_ok: bool },
+    Staged { path: PathBuf, sha_ok: bool },
+    Missing,
+}
+
+/// Inspects the cached status of the opt-in Nemotron-3.5 `mmproj` weight without downloading it.
+pub fn inspect_nemotron_mmproj_status() -> MmprojCacheStatus {
+    let Ok(home) = std::env::var("HOME") else {
+        return MmprojCacheStatus::Missing;
+    };
+    let cache_root = PathBuf::from(home).join(".cache/smgrep");
+    let official = cache_root
+        .join(NEMOTRON_CACHE_DIR)
+        .join(NEMOTRON_MMPROJ_FILENAME);
+    if official.is_file() {
+        let sha_ok = file_sha256_hex(&official)
+            .map(|h| h == NEMOTRON_MMPROJ_SHA256)
+            .unwrap_or(false);
+        return MmprojCacheStatus::Cached {
+            path: official,
+            sha_ok,
+        };
+    }
+    let staged = cache_root
+        .join("visual_staging")
+        .join(NEMOTRON_MMPROJ_FILENAME);
+    if staged.is_file() {
+        let sha_ok = file_sha256_hex(&staged)
+            .map(|h| h == NEMOTRON_MMPROJ_SHA256)
+            .unwrap_or(false);
+        return MmprojCacheStatus::Staged {
+            path: staged,
+            sha_ok,
+        };
+    }
+    MmprojCacheStatus::Missing
+}
+
+/// Resolves and SHA-256 validates `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` strictly on demand.
+/// Reuses `~/.cache/smgrep/visual_staging/` if already validated before fetching from Hugging Face.
+pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
+    if let Ok(explicit) = std::env::var("SMGREP_EMBED_MMPROJ") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            verify_gguf_header_and_optional_sha256(&p, NEMOTRON_MMPROJ_SHA256)?;
+            return Ok(p);
+        }
+        bail!("SMGREP_EMBED_MMPROJ not found: {}", p.display());
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let cache_root = PathBuf::from(&home).join(".cache/smgrep");
+        let official_dir = cache_root.join(NEMOTRON_CACHE_DIR);
+        let official = official_dir.join(NEMOTRON_MMPROJ_FILENAME);
+        if official.is_file() {
+            verify_gguf_header_and_optional_sha256(&official, NEMOTRON_MMPROJ_SHA256)?;
+            return Ok(official);
+        }
+
+        let staged = cache_root
+            .join("visual_staging")
+            .join(NEMOTRON_MMPROJ_FILENAME);
+        if staged.is_file() {
+            let sha = file_sha256_hex(&staged)?;
+            if sha == NEMOTRON_MMPROJ_SHA256 {
+                std::fs::create_dir_all(&official_dir)?;
+                if std::fs::hard_link(&staged, &official).is_ok() {
+                    return Ok(official);
+                }
+                if std::fs::rename(&staged, &official).is_ok() {
+                    return Ok(official);
+                }
+                std::fs::copy(&staged, &official)?;
+                return Ok(official);
+            }
+            tracing::warn!(
+                "Staged mmproj at {} failed SHA256 ({sha} != {NEMOTRON_MMPROJ_SHA256}); fetching pinned revision",
+                staged.display()
+            );
+        }
+    }
+
+    let api = ApiBuilder::new()
+        .with_progress(false)
+        .build()
+        .context("Failed to initialize hf-hub for Nemotron mmproj download")?;
+    let repo = api.repo(Repo::with_revision(
+        NEMOTRON_GGUF_REPO.to_string(),
+        RepoType::Model,
+        NEMOTRON_GGUF_REVISION.to_string(),
+    ));
+    let downloaded = repo.get(NEMOTRON_MMPROJ_FILENAME).with_context(|| {
+        format!("Failed to fetch {NEMOTRON_MMPROJ_FILENAME} from pinned URL {NEMOTRON_MMPROJ_URL}")
+    })?;
+    let sha = file_sha256_hex(&downloaded)?;
+    if sha != NEMOTRON_MMPROJ_SHA256 {
+        bail!(
+            "Invalid SHA256 for {NEMOTRON_MMPROJ_FILENAME}: expected {NEMOTRON_MMPROJ_SHA256}, got {sha}"
+        );
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let dir = PathBuf::from(home)
+            .join(".cache/smgrep")
+            .join(NEMOTRON_CACHE_DIR);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let dest = dir.join(NEMOTRON_MMPROJ_FILENAME);
+            if !dest.exists() && std::fs::copy(&downloaded, &dest).is_ok() {
+                return Ok(dest);
+            }
+        }
+    }
+    Ok(downloaded)
 }
 
 fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Result<()> {

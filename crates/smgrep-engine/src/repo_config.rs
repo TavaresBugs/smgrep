@@ -22,6 +22,62 @@ pub struct CustomLspConfig {
     pub language_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualConfig {
+    pub enabled: bool,
+    pub extensions: Vec<String>,
+    pub min_width: u32,
+    pub min_height: u32,
+    pub max_edge: u32,
+    pub max_pdf_pages: usize,
+    pub pdf_dpi: u32,
+}
+
+impl Default for VisualConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            extensions: vec![
+                "png".into(),
+                "jpg".into(),
+                "jpeg".into(),
+                "webp".into(),
+                "pdf".into(),
+            ],
+            min_width: 128,
+            min_height: 128,
+            max_edge: 1120,
+            max_pdf_pages: 30,
+            pdf_dpi: 150,
+        }
+    }
+}
+
+impl VisualConfig {
+    /// Returns true if `enabled` and the file's lowercase extension is listed in `extensions`.
+    pub fn matches_path(&self, path: &Path) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+        else {
+            return false;
+        };
+        self.extensions.iter().any(|allowed| allowed == &ext)
+    }
+
+    pub fn is_pdf(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoConfig {
@@ -30,6 +86,7 @@ pub struct RepoConfig {
     pub search_limit: usize,
     pub verify_commands: Vec<String>,
     pub lsp_servers: BTreeMap<String, CustomLspConfig>,
+    pub visual: VisualConfig,
 }
 
 impl Default for RepoConfig {
@@ -40,6 +97,7 @@ impl Default for RepoConfig {
             search_limit: 8,
             verify_commands: Vec::new(),
             lsp_servers: BTreeMap::new(),
+            visual: VisualConfig::default(),
         }
     }
 }
@@ -338,7 +396,16 @@ fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
          # extensions = [\"kt\", \"kts\"]\n\
          # command = \"kotlin-language-server\"\n\
          # args = []\n\
-         # language_id = \"kotlin\"\n",
+         # language_id = \"kotlin\"\n\n\
+         # Optional visual indexing (images & PDFs via Nemotron-3.5 mmproj, 1024d):\n\
+         # [visual]\n\
+         # enabled = false\n\
+         # extensions = [\"png\", \"jpg\", \"jpeg\", \"webp\", \"pdf\"]\n\
+         # min_width = 128\n\
+         # min_height = 128\n\
+         # max_edge = 1120\n\
+         # max_pdf_pages = 30\n\
+         # pdf_dpi = 150\n",
         stacks.join(", ")
     )
 }
@@ -441,6 +508,42 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
             }
             continue;
         }
+        if section == "visual" {
+            match key {
+                "enabled" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.visual.enabled = b;
+                    }
+                }
+                "min_width" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.visual.min_width = n;
+                    }
+                }
+                "min_height" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.visual.min_height = n;
+                    }
+                }
+                "max_edge" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.visual.max_edge = n.max(64);
+                    }
+                }
+                "max_pdf_pages" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.visual.max_pdf_pages = n.max(1);
+                    }
+                }
+                "pdf_dpi" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.visual.pdf_dpi = n.clamp(36, 600);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if let Ok(num) = val.parse::<usize>() {
             match (section.as_str(), key) {
                 ("repo_map", "max_tokens") if num >= 100 => cfg.repo_map_max_tokens = num,
@@ -458,6 +561,10 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
 fn apply_array(cfg: &mut RepoConfig, section: &str, key: &str, items: &[String]) {
     if section == "verify" && key == "commands" {
         cfg.verify_commands = items.to_vec();
+        return;
+    }
+    if section == "visual" && key == "extensions" {
+        cfg.visual.extensions = normalize_extensions(items);
         return;
     }
     if let Some(lsp_name) = lsp_section_name(section) {
@@ -594,5 +701,49 @@ extensions = ["lua"]
         assert_eq!(zig.language_id, "zig");
 
         assert!(cfg.find_custom_lsp(Path::new("init.lua")).is_none());
+    }
+
+    #[test]
+    fn parses_visual_config_defaults_and_overrides() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let defaults = RepoConfig::load(root);
+        assert!(!defaults.visual.enabled);
+        assert_eq!(defaults.visual.min_width, 128);
+        assert_eq!(defaults.visual.min_height, 128);
+        assert_eq!(defaults.visual.max_edge, 1120);
+        assert_eq!(defaults.visual.max_pdf_pages, 30);
+        assert_eq!(defaults.visual.pdf_dpi, 150);
+        assert!(!defaults.visual.matches_path(Path::new("diagram.png")));
+
+        fs::write(
+            root.join(".smgrep.toml"),
+            r#"
+[visual]
+enabled = true
+extensions = [".PNG", "pdf"]
+min_width = 256
+min_height = 192
+max_edge = 896
+max_pdf_pages = 12
+pdf_dpi = 200
+"#,
+        )
+        .unwrap();
+
+        let cfg = RepoConfig::load(root);
+        assert!(cfg.visual.enabled);
+        assert_eq!(cfg.visual.extensions, vec!["png", "pdf"]);
+        assert_eq!(cfg.visual.min_width, 256);
+        assert_eq!(cfg.visual.min_height, 192);
+        assert_eq!(cfg.visual.max_edge, 896);
+        assert_eq!(cfg.visual.max_pdf_pages, 12);
+        assert_eq!(cfg.visual.pdf_dpi, 200);
+        assert!(cfg
+            .visual
+            .matches_path(Path::new("assets/architecture.PNG")));
+        assert!(cfg.visual.matches_path(Path::new("docs/manual.pdf")));
+        assert!(!cfg.visual.matches_path(Path::new("photo.jpg")));
     }
 }

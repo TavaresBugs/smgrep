@@ -455,6 +455,45 @@ pub struct SearchHit {
     pub content: Option<String>,
 }
 
+/// Formats visual hits (`visual:image` / `visual:pdf_page`) without emitting binary snippets.
+/// Returns `None` for normal text/code hits.
+pub fn format_visual_hit_header(
+    path: &str,
+    start_line: usize,
+    symbol: Option<&str>,
+    signature: Option<&str>,
+    kind: Option<&str>,
+    score: f32,
+    match_pct: Option<f32>,
+) -> Option<String> {
+    let display_path = if path.starts_with("./") {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    };
+    let score_label = if let Some(pct) = match_pct {
+        format!("{pct:.1}% match")
+    } else {
+        format!("{score:.3}")
+    };
+    match kind {
+        Some("visual:pdf_page") => Some(format!(
+            "{display_path} [page {start_line}, visual {score_label}]"
+        )),
+        Some("visual:image") => {
+            let dims = signature
+                .or(symbol)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match dims {
+                Some(d) => Some(format!("{display_path} [visual {d}, {score_label}]")),
+                None => Some(format!("{display_path} [visual {score_label}]")),
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolOutline {
     pub name: String,

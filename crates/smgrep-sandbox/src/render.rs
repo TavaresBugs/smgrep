@@ -508,6 +508,18 @@ fn format_hit(m: &Map<String, Value>) -> String {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
 
+    if let Some(visual_header) = smgrep_core::format_visual_hit_header(
+        path,
+        start as usize,
+        symbol,
+        sig,
+        kind,
+        score as f32,
+        match_pct.map(|v| v as f32),
+    ) {
+        return visual_header;
+    }
+
     let mut out = if let Some(pct) = match_pct {
         let display_path = if path.starts_with("./") {
             path.to_string()
@@ -849,5 +861,36 @@ mod tests {
         );
         assert_eq!(fence_lang_from_path("scripts/run.py"), "py");
         assert_eq!(fence_lang_from_path("README"), "");
+    }
+
+    #[test]
+    fn renders_visual_and_pdf_hits_cleanly_without_binary_snippets() {
+        let hits = json!([
+            {
+                "path": "docs/architecture.pdf",
+                "start": 2,
+                "end": 3,
+                "symbol": "page 2/3",
+                "kind": "visual:pdf_page",
+                "sig": "1120x865",
+                "score": 0.91,
+                "matchPct": 84.2
+            },
+            {
+                "path": "./assets/diagram.png",
+                "start": 1,
+                "end": 1,
+                "symbol": "1120x487",
+                "kind": "visual:image",
+                "sig": "1120x487",
+                "score": 0.88,
+                "matchPct": 89.1
+            }
+        ]);
+        let rendered = render_compact_output(&hits, &[], 8192);
+        assert_eq!(
+            rendered,
+            "./docs/architecture.pdf [page 2, visual 84.2% match]\n\n./assets/diagram.png [visual 1120x487, 89.1% match]"
+        );
     }
 }

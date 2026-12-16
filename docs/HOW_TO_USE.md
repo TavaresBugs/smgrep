@@ -126,3 +126,24 @@ Add `smgrep` to your MCP client (`mcp_config.json` / `.claude.json` / `.codex/co
   }
 }
 ```
+
+## 6. Opt-In Visual Search (Images & PDFs)
+
+Visual indexing is **disabled by default** (`enabled = false`) so code-only repositories pay zero download or indexing overhead. When enabled with `nemotron-3.5-embed-q6-1024`, `smgrep` embeds PNG/JPEG/WEBP images and PDF pages into the same shared `1024d` vector space and unloads `--mmproj` right after indexing so the search daemon remains lightweight in text mode.
+
+Enable `[visual]` in `.smgrep.toml`:
+
+```toml
+[visual]
+enabled = true
+extensions = ["png", "jpg", "jpeg", "webp", "pdf"]
+min_width = 128
+min_height = 128
+max_edge = 1120
+max_pdf_pages = 30
+pdf_dpi = 150
+```
+
+- PDF page rasterization requires Poppler (`pdftoppm` in `PATH`); if `pdftoppm` is absent, PDFs are skipped with a warning while code and images still index cleanly.
+- If `smgrep init` previously added `*.png` / `*.jpg` / `*.pdf` rules to `.smgrepignore`, remove those lines (or scope `!docs/*.pdf`) so `discover_visual_files` can include the visual assets you want indexed.
+- Check `smgrep doctor` for `nemotron-3.5-mmproj` and `pdftoppm` status.

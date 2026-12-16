@@ -10,7 +10,8 @@ use smgrep_engine::daemon::{
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::embedder::{
-    check_llama_server_capabilities, file_sha256_hex, resolve_llama_server_embed_bin,
+    check_llama_server_capabilities, file_sha256_hex, inspect_nemotron_mmproj_status,
+    resolve_llama_server_embed_bin, MmprojCacheStatus,
 };
 use smgrep_engine::lsp::{
     detected_custom_lsp_servers, detected_native_lsp_servers, DEFAULT_LSP_IDLE_SECS,
@@ -23,6 +24,7 @@ use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME
 use smgrep_engine::repo_map::RepoMapOptions;
 use smgrep_engine::store::IndexOptions;
 use smgrep_engine::verify::VerifyOptions;
+use smgrep_engine::visual::detect_pdftoppm_bin;
 use smgrep_engine::LocalEngine;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -496,6 +498,18 @@ fn render_search_hits(hits: &[smgrep_core::SearchHit], json: bool, jsonl: bool) 
         print_jsonl(hits)?;
     } else {
         for h in hits {
+            if let Some(visual_header) = smgrep_core::format_visual_hit_header(
+                &h.path,
+                h.start_line,
+                h.symbol.as_deref(),
+                h.signature.as_deref(),
+                h.kind.as_deref(),
+                h.score,
+                h.match_pct,
+            ) {
+                println!("{visual_header}");
+                continue;
+            }
             let display_path = if h.path.starts_with("./") {
                 h.path.clone()
             } else {
@@ -1024,6 +1038,27 @@ async fn run_async_command(
                     .map(|h| h == NEMOTRON_TOKENIZER_SHA256)
                     .unwrap_or(false);
             let nemotron_ok = nemotron_gguf_sha_ok && nemotron_tok_sha_ok;
+            let mmproj_status = inspect_nemotron_mmproj_status();
+            let (mmproj_json_status, mmproj_label) = match &mmproj_status {
+                MmprojCacheStatus::Cached { sha_ok: true, .. } => {
+                    ("cached", "cached (sha256 ok, opt-in visual)")
+                }
+                MmprojCacheStatus::Cached { sha_ok: false, .. } => {
+                    ("corrupted", "corrupted (sha256 mismatch)")
+                }
+                MmprojCacheStatus::Staged { sha_ok: true, .. } => (
+                    "staged",
+                    "staged (reused on demand when [visual].enabled = true)",
+                ),
+                MmprojCacheStatus::Staged { sha_ok: false, .. } => {
+                    ("corrupted", "staged corrupted (sha256 mismatch)")
+                }
+                MmprojCacheStatus::Missing => (
+                    "not_downloaded",
+                    "not downloaded (opt-in via [visual].enabled = true)",
+                ),
+            };
+            let pdftoppm_bin = detect_pdftoppm_bin();
 
             let qwen_ok = cache_root
                 .join("qwen3_embedding_0.6b_gguf/Qwen3-Embedding-0.6B-Q8_0.gguf")
@@ -1072,10 +1107,12 @@ async fn run_async_command(
                         "nemotron35EmbedQ61024": nemotron_ok,
                         "nemotronSha256Ok": nemotron_gguf_sha_ok,
                         "nemotronTokenizerSha256Ok": nemotron_tok_sha_ok,
+                        "nemotronMmproj": mmproj_json_status,
                         "qwen3Emb06bGguf": qwen_ok && qwen_tok_ok,
                         "jinaV2Fp16": jina_ok,
                         "mxbaiXsmall": mxbai_ok
                     },
+                    "pdftoppm": pdftoppm_bin,
                     "lspServers": lsp_servers.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>(),
                     "customLspServers": custom_lsp_json,
                     "workspace": {
@@ -1117,6 +1154,15 @@ async fn run_async_command(
             };
             println!(
                 "    nemotron-3.5-embed-q6-1024: {gguf_status} (tokenizer.json: {tok_status})"
+            );
+            println!("    nemotron-3.5-mmproj:        {mmproj_label}");
+            println!(
+                "    pdftoppm (PDF visual):      {}",
+                match &pdftoppm_bin {
+                    Some(bin) => format!("ok ({bin})"),
+                    None => "missing (optional; install poppler-utils for PDF visual search)"
+                        .to_string(),
+                }
             );
             println!(
                 "    mxbai-xsmall:               {}",

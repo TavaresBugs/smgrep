@@ -88,6 +88,7 @@ pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
     "sqlite3",
     "parquet",
     "arrow",
+    "pdf",
     "tsbuildinfo",
     "map",
 ];

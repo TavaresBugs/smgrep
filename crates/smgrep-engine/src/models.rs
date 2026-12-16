@@ -21,6 +21,11 @@ pub const NEMOTRON_Q8_0_SHA256: &str =
     "604ea36c087b51abd3e76f537fd2f302d3f154d0665332d644a3c06fb1102938";
 pub const NEMOTRON_Q8_0_URL: &str =
     "https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF/resolve/2629508ae2baf624c6450c6195535999919edf94/Nemotron-3.5-Embed-1B-Q8_0.gguf";
+pub const NEMOTRON_MMPROJ_FILENAME: &str = "mmproj-Nemotron-3.5-Embed-1B-BF16.gguf";
+pub const NEMOTRON_MMPROJ_SHA256: &str =
+    "fbd41e357248bdd4564228ffa0d661cfdeb913d5fb251e53dc1094c5b7b8cd09";
+pub const NEMOTRON_MMPROJ_URL: &str =
+    "https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF/resolve/2629508ae2baf624c6450c6195535999919edf94/mmproj-Nemotron-3.5-Embed-1B-BF16.gguf";
 
 pub const NEMOTRON_TOKENIZER_REPO: &str = "nvidia/Nemotron-3.5-Embed-1B-BF16";
 pub const NEMOTRON_TOKENIZER_REVISION: &str = "ab4d88adee8bd90a9435da5cc3c44088d9e9faa1";

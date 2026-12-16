@@ -47,7 +47,7 @@ def render_console_svg(data: dict[str, Any], out_path: Path, sample_id: str = "q
         ("rg", "ripgrep (-F)", "LOCAL", "#22C55E"),
         ("ck-hybrid", "ck --hybrid (CPU)", "LOCAL", "#22C55E"),
         ("mgrep-1shot", "mgrep (Cloud API)", "CLOUD", "#60A5FA"),
-        ("smgrep-rerank", "smgrep --rerank --snippet 5 (GPU)", "LOCAL GPU", "#FACC15"),
+        ("smgrep-gpu", "smgrep 1-shot (GPU · Nemotron-3.5)", "LOCAL GPU", "#10B981"),
     ]
 
     # Fall back gracefully if some tools aren't present
@@ -55,10 +55,6 @@ def render_console_svg(data: dict[str, Any], out_path: Path, sample_id: str = "q
     for key, title, badge, badge_color in card_specs:
         if key in results:
             active_cards.append((key, results[key], title, badge, badge_color))
-        elif key == "smgrep-rerank" and "smgrep-gpu" in results:
-            active_cards.append(
-                ("smgrep-gpu", results["smgrep-gpu"], "smgrep 1-shot (GPU)", "LOCAL GPU", "#FACC15")
-            )
 
     if not active_cards:
         raise RuntimeError("No matching tool results found for benchmark-console.svg")
@@ -178,7 +174,7 @@ def render_chart_svg(data: dict[str, Any], out_path: Path) -> None:
         ("smgrep-lex", "smgrep --lex (BM25)", "local", "#38BDF8"),
         ("smgrep-cpu", "smgrep 1-shot (CPU)", "local", "#22C55E"),
         ("smgrep-gpu", "smgrep 1-shot (GPU)", "local", "#10B981"),
-        ("smgrep-rerank", "smgrep --rerank (GPU)", "local", "#FACC15"),
+        ("smgrep-rerank", "smgrep --rerank (legacy)", "local", "#FACC15"),
         ("ck-hybrid", "ck --hybrid (CPU CLI)", "local", "#FB923C"),
         ("mgrep-1shot", "mgrep (Cloud 1-shot)", "cloud", "#60A5FA"),
         ("mgrep-agentic", "mgrep --agentic (Cloud)", "cloud", "#818CF8"),

@@ -1,4 +1,4 @@
-# SMGrep Architecture (`v1.0.0`)
+# SMGrep Architecture (`v1.1.0`)
 
 ## 1. Workspace Overview
 
@@ -15,14 +15,14 @@ The Rust workspace is organized into five crates:
 4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing a single `execute` tool and the `skill://smgrep/SKILL.md` resource.
 5. **`smgrep-cli`**: `smgrep` binary providing direct semantic/hybrid/lexical search (`smgrep "<query>"`, `--hybrid` / `--sem` / `--lex`, `--jsonl`), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B`), workspace scaffolding (`init`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`, `read-symbol`, `repo-map`, `verify`), `doctor`, `daemon`, `diff`, `recent`, and `mcp`.
 
-## 2. Two-Stage Retrieval Pipeline
+## 2. Retrieval Pipeline
 
-1. **Stage 1 — Hybrid Retrieval**:
-   - **GPU preset (`qwen3-emb-0.6b-gguf`)**: `LlamaServerEmbedder` manages a local `llama-server` child process (`--embedding --pooling last -ngl 99 -c 2048 -b 2048 -ub 512 --parallel 1`) with token-length sorted micro-batches.
-   - **CPU preset (`mxbai-xsmall`)**: `MixedbreadOnnxEmbedder` via `ort` (384d).
-   - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by pre-Top-40 hygiene multipliers (`.md` `0.55` unless scoped to docs; data files `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
-2. **Stage 2 — Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
-   - Cross-encoder `jinaai/jina-reranker-v2-base-multilingual` (`model_fp16.onnx`) via `ort` CUDA EP (automatic CPU fallback) with `RERANK_BATCH_SIZE = 8`, followed by hygiene re-application and `per_file` deduplication.
+1. **Default 1-Shot Hybrid Retrieval**:
+   - **GPU preset (`nemotron-3.5-embed-q6-1024`, `OpenMDW-1.1`)**: `LlamaServerEmbedder` manages a local `llama-server` child process (`--embedding --pooling mean -fa on -ngl 99 -c 4096 -b 4096 -ub 2048 --parallel 1`) with `query: ` / `passage: ` prefixes, token-length sorted packed micro-batches (`<= 1200` tokens / `<= 16` docs per request), Matryoshka `1024d` truncation, and L2 renormalization (plus compact `512d` and legacy `qwen3-emb-0.6b-gguf` presets).
+   - **CPU preset (`mxbai-xsmall`, `Apache-2.0`)**: `MixedbreadOnnxEmbedder` via `ort` (384d).
+   - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by hygiene multipliers (`.md` `0.55` unless scoped to docs; data files `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
+2. **Legacy Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
+   - Retained solely as an opt-in legacy flag (`jinaai/jina-reranker-v2-base-multilingual` FP16 ONNX) for workflows that explicitly pass `--rerank`; unnecessary under the default Nemotron-3.5 GPU pipeline.
 3. **Anchor Snippets (`--snippet N`)**:
    - Selects a sensitive anchor line by identifier/lexical overlap (skipping isolated braces) and renders a centered `N`-line window.
 

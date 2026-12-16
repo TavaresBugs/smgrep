@@ -474,7 +474,7 @@ def benchmark_smgrep_suite(
     else:
         work = ensure_isolated_copy(corpus, Path("/tmp/bench_whisper_gpu"))
         rt = Path("/tmp/bench_rt_gpu")
-        model = "qwen3-emb-0.6b-gguf"
+        model = "nemotron-3.5-embed-q6-1024"
 
     rt.mkdir(parents=True, exist_ok=True)
     run_cmd(["smgrep", "--runtime-dir", str(rt), "daemon", "stop"])
@@ -576,7 +576,7 @@ def benchmark_smgrep_suite(
     label_1shot = (
         "smgrep 1-shot CPU (mxbai-xsmall, Apache-2.0)"
         if mode == "cpu"
-        else "smgrep 1-shot GPU (Qwen3-0.6B Q8_0, Apache-2.0)"
+        else "smgrep 1-shot GPU (Nemotron-3.5-1B Q6_K 1024d, OpenMDW-1.1)"
     )
     out_results[key_1shot] = summarize_tool_records(
         key_1shot,
@@ -831,7 +831,7 @@ def main() -> None:
     parser.add_argument(
         "--tools",
         type=str,
-        default="rg,smgrep-regex,ck-hybrid,smgrep-cpu,smgrep-gpu,smgrep-rerank",
+        default="rg,smgrep-regex,ck-hybrid,smgrep-cpu,smgrep-gpu",
         help="Comma-separated tool keys to run and merge into output JSON.",
     )
     parser.add_argument("--ck-index-sec", type=float, default=None)

@@ -27,7 +27,7 @@
 
 **SMGrep** (`smgrep`) is a local-first code search, inspection, and editing CLI/MCP written in Rust. It runs without user accounts, cloud API keys, or telemetry, and operates completely offline after initial model weights are cached in `~/.cache/smgrep/`.
 
-> **Build & Offline Note:** Compiling `smgrep-engine` for the first time downloads prebuilt ONNX Runtime binaries via `ort-sys`. At runtime, weights are downloaded once from public Hugging Face repositories (with automatic SHA-256 verification on initial download of the Qwen3 GGUF and Jina FP16 ONNX files, plus optional cached re-verification via `SMGREP_VERIFY_GGUF_SHA256=1`) and run air-gapped thereafter.
+> **Build & Offline Note:** Compiling `smgrep-engine` for the first time downloads prebuilt ONNX Runtime binaries via `ort-sys`. At runtime, weights are downloaded once from pinned Hugging Face revisions (with automatic SHA-256 verification on download for the `Nemotron-3.5-Embed-1B` GGUF + `tokenizer.json`, legacy `Qwen3` GGUF, and optional `Jina` FP16 ONNX files, plus cached re-verification via `smgrep doctor` or `SMGREP_VERIFY_GGUF_SHA256=1`) and run air-gapped thereafter.
 
 ---
 
@@ -54,27 +54,26 @@ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 5
 
 ### 2. Optional GPU Upgrade (`--features cuda` + `llama-server`)
 
-Building with `--features cuda` switches the default preset to `qwen3-emb-0.6b-gguf` (`Qwen3-Embedding-0.6B-Q8_0.gguf`, 1024d, Apache-2.0) for multilingual PT/EN search:
+Building with `--features cuda` switches the default preset to `nemotron-3.5-embed-q6-1024` (`Nemotron-3.5-Embed-1B-Q6_K.gguf`, `1024d` Matryoshka, `OpenMDW-1.1`) using bidirectional mean pooling (`--pooling mean`) and Flash Attention (`-fa on`) for 1-shot multilingual PT/EN search without needing a reranker:
 
 1. Ensure [`llama-server`](https://github.com/ggml-org/llama.cpp) (built with CUDA) is in `PATH`, `~/.cache/smgrep/bin/llama-server`, or `SMGREP_LLAMA_SERVER`.
-2. Build and index with the CUDA GPU preset:
+2. Build, verify (`smgrep doctor`), and index with the CUDA GPU preset:
 
 ```bash
 cargo build --release -p smgrep-cli --features cuda
 install -m 755 target/release/smgrep ~/.local/bin/smgrep
 
+smgrep doctor
 smgrep index
-# Multilingual cross-language query (Portuguese query over an English codebase)
+# Multilingual cross-language 1-shot query (Portuguese query over an English codebase)
 smgrep "bloqueio de leitura fora da raiz" -m 5
 ```
 
-### 3. Optional Cross-Encoder Reranker (`--rerank`, Non-Commercial `CC-BY-NC-4.0`)
+> Compact `--model nemotron-3.5-embed-q6-512` (`512d` MRL, ~37% smaller vector indexes) and legacy `--model qwen3-emb-0.6b-gguf` presets remain selectable via `smgrep index --model <preset> --switch-model`.
 
-> **License Notice:** `--rerank` in CLI and `rerank: true` in MCP are **opt-in (`false` by default)**. Enabling reranking downloads and runs [`jinaai/jina-reranker-v2-base-multilingual`](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual), which is licensed under **CC-BY-NC-4.0 (non-commercial / research use only)**. Commercial deployments should omit `--rerank`.
+### 3. Legacy Opt-In Cross-Encoder Reranker (`--rerank`, Non-Commercial `CC-BY-NC-4.0`)
 
-```bash
-smgrep --rerank --snippet 5 -m 1 "contrastive calibration sigmoid match percentage"
-```
+> **Not Needed by Default:** 1-shot `nemotron-3.5-embed-q6-1024` achieves higher Recall@5 (`100.0%` vs `98.1%`) and MRR (`0.947` vs `0.916`) at **6.8x lower latency** (`28.0 ms` vs `189.1 ms` p50) and **half the VRAM** (`+1.55 GB` vs `+3.15 GB`) compared to the legacy `Qwen3 + Jina v2` reranked stack, without introducing `CC-BY-NC-4.0` weights. `--rerank` / `rerank: true` remains supported strictly as an optional legacy flag (`false` by default).
 
 ---
 
@@ -87,7 +86,7 @@ flowchart TB
   subgraph IDX["① Index · once, then incremental"]
     direction LR
     F["Repo files<br/>.gitignore · .smgrepignore"] --> C["Tree-sitter chunking<br/>~65 lines, symbol-aware"]
-    C --> E["Embed<br/>Qwen3-0.6B (GPU)<br/>or mxbai-xsmall (CPU)"]
+    C --> E["Embed<br/>Nemotron-3.5-1B Q6_K (GPU)<br/>or mxbai-xsmall (CPU)"]
     C --> B["BM25 terms<br/>camelCase / snake_case split"]
     E --> V[("arroy vectors")]
     B --> T[("tantivy index")]
@@ -97,7 +96,7 @@ flowchart TB
     U["CLI: smgrep query<br/>MCP: smg.search(...)"] --> H["Hybrid retrieve<br/>vectors + BM25"]
     H --> R["RRF fusion, k=60<br/>+ hygiene (.md, tests, data)"]
     R -->|"default · 1-shot"| O["Ranked hits<br/>path:lines · % score"]
-    R -->|"--rerank · top-40 (opt-in)"| X["Cross-encoder rerank<br/>jina-reranker-v2 (CC-BY-NC)"]
+    R -->|"legacy · --rerank (opt-in)"| X["Cross-encoder rerank<br/>jina-reranker-v2 (CC-BY-NC)"]
     X --> O
     O --> S["--snippet N<br/>or MCP execute (smg.*)"]
   end
@@ -131,11 +130,11 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Data & Auth** | 100% local; zero login; downloads HF weights once into `~/.cache/smgrep/` | Syncs files to Mixedbread store; requires login or `MXBAI_API_KEY` | 100% local; selectable models (`bge-small`, `mxbai-xsmall`, `nomic`, `jina-code`) |
 | **Installation** | `cargo build` (+ `llama-server` only for GPU preset) | `npm i -g @mixedbread/mgrep` | `cargo install ck-search` |
-| **Search Modes** | Hybrid vector + BM25 + RRF (`--hybrid`), `--sem`, `--lex`, built-in Rust regex (`-r` with `-w`/`-F`/`-l`/`-C`), opt-in `--rerank` | Semantic (server-side), `--no-rerank` | `--sem`, `--lex`, `--hybrid`, regex |
+| **Search Modes** | Hybrid vector + BM25 + RRF (`--hybrid`), `--sem`, `--lex`, built-in Rust regex (`-r` with `-w`/`-F`/`-l`/`-C`), legacy `--rerank` | Semantic (server-side), `--no-rerank` | `--sem`, `--lex`, `--hybrid`, regex |
 | **Agent Integration** | Single MCP tool (`execute`) with 18 `smg.*` JS helpers in QuickJS sandbox | Plugins for Claude Code, OpenCode, Codex, Droid | MCP server `ck --serve` (6 tools) |
 | **Edit, LSP & Git** | Built-in `patch`, AST `edit`/`readSymbol`/`repoMap`/`verify`, secret-redacted `diff`/`recent`, direct native LSP (`ts`/`rs`/`py`) + optional `serena` fallback | Not included | Not included |
-| **Published Benchmarks** | [104 queries on `openai/whisper`](docs/BENCHMARK.md): **24.3 ms p50** (`97.5%` semantic GPU), **19.4 ms** (`90.0%` CPU) | 50 QA tasks (self-reported); `1,238 ms` p50 on Whisper (cloud) | `benchmarks/` (SWE-bench); `565 ms` p50 on Whisper |
-| **License** | Apache-2.0 (`jina-reranker-v2` opt-in under `CC-BY-NC-4.0`) | Apache-2.0 | MIT / Apache-2.0 |
+| **Published Benchmarks** | [104 queries on `openai/whisper`](docs/BENCHMARK.md): **28.0 ms p50** (`100.0%` semantic GPU, `0.952` MRR), **19.4 ms** (`90.0%` CPU) | 50 QA tasks (self-reported); `1,238 ms` p50 on Whisper (cloud) | `benchmarks/` (SWE-bench); `565 ms` p50 on Whisper |
+| **License** | Apache-2.0 (`Nemotron-3.5-Embed-1B` GPU preset under `OpenMDW-1.1`; optional legacy `jina-reranker-v2` under `CC-BY-NC-4.0`) | Apache-2.0 | MIT / Apache-2.0 |
 
 ---
 
@@ -155,8 +154,8 @@ Side-by-side speed and retrieval benchmark on [`openai/whisper`](https://github.
 | **`smgrep -r -F`** (Local parallel Rust regex) | `0.0s` | `7.3 ms` | `0.0%` | `0.0%` | `0.0%` | **`100.0%`** | `0.221` |
 | **`smgrep --lex`** (Local BM25 only) | `(shared)` | `10.2 ms` | `86.3%` | `100.0%` | `72.5%` | **`100.0%`** | `0.851` |
 | **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`10.0s`** | **`19.4 ms`** | `90.0%` | **`100.0%`** | `80.0%` | `91.7%` | `0.714` |
-| **`smgrep` 1-shot GPU** (`Qwen3-0.6B`, Apache-2.0) | `54.7s` | **`24.3 ms`** | **`97.5%`** | **`100.0%`** | `95.0%` | **`100.0%`** | `0.910` |
-| **`smgrep --rerank --snippet 5`** (Local GPU, `CC-BY-NC`) | `54.7s` | `189.1 ms` | **`98.8%`** | **`100.0%`** | **`97.5%`** | `95.8%` | `0.916` |
+| **`smgrep` 1-shot GPU** (`Nemotron-3.5-1B Q6_K 1024d`, `OpenMDW-1.1`) | `75.7s` | **`28.0 ms`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.947`** |
+| **`smgrep --rerank --snippet 5`** (Legacy GPU `Qwen3 + Jina`, `CC-BY-NC`) | `54.7s` | `189.1 ms` | `98.8%` | **`100.0%`** | `97.5%` | `95.8%` | `0.916` |
 | **`ck --hybrid`** (Local CPU CLI, `bge-small`) | `722.8s` | `565.0 ms` | `71.3%` | `97.5%` | `45.0%` | **`100.0%`** | `0.706` |
 | **`mgrep` 1-shot** (Cloud API, Mixedbread) | `73.0s` sync | `1,238.4 ms` | **`98.8%`** | `97.5%` | **`100.0%`** | **`100.0%`** | **`0.986`** |
 
@@ -191,8 +190,8 @@ Side-by-side speed and retrieval benchmark on [`openai/whisper`](https://github.
 | `--hybrid` / `--sem` / `--lex` | Retrieval mode: RRF hybrid (default), vector-only (`--sem`), or BM25-only (`--lex`) |
 | `-r, --regex` | Run deterministic Rust regex instead of semantic search |
 | `-i`, `-w`, `-F`, `-l`, `-n`, `-C/-B/-A <N>`, `--glob <pat>` | `grep`/`rg`-compatible flags for `-r` (case-insensitive, whole-word, fixed-string, files-only, context lines, glob) |
-| `--rerank` | Opt-in cross-encoder rerank (`jina-reranker-v2-base-multilingual`, `CC-BY-NC-4.0`) |
-| `--rerank-top <N>` | RRF candidates sent to reranker (default: `40`) |
+| `--rerank` | Legacy opt-in cross-encoder rerank (`jina-reranker-v2-base-multilingual`, `CC-BY-NC-4.0`; unnecessary with default Nemotron-3.5 GPU) |
+| `--rerank-top <N>` | Legacy RRF candidates sent to reranker when `--rerank` is set (default: `40`) |
 | `--snippet <N>` | Centered `N`-line anchor window around the matching region |
 | `--strict` | Score cutoff (`>= 48%`), always preserving at least 1 hit |
 | `--path <prefix>` | Include (`src/`) or negate (`!docs/`) prefix (repeatable in semantic search; single prefix in `-r`) |
@@ -237,13 +236,15 @@ const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
 $ smgrep doctor
 smgrep doctor v1.1.0
   os/arch:      linux/x86_64
+  default model:nemotron-3.5-embed-q6-1024
   onnx ep:      cuda (auto-fallback to CPU if unavailable)
-  llama-server: ok (~/.cache/smgrep/bin/llama-server)
+  llama-server: ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok]
   daemon:       stopped (auto-start enabled)
   models (~/.cache/smgrep):
-    qwen3-emb-0.6b-gguf: present (tokenizer.json: present)
-    jina-v2-fp16:        present (optional CC-BY-NC-4.0)
-    mxbai-xsmall:        present (hf-hub)
+    nemotron-3.5-embed-q6-1024: present (sha256 ok) (tokenizer.json: present (sha256 ok))
+    mxbai-xsmall:               present (hf-hub CPU fallback)
+    qwen3-emb-0.6b-gguf:        present (legacy preset) (tokenizer.json: present)
+    jina-v2-fp16:               present (optional legacy --rerank, CC-BY-NC-4.0)
 
   lsp servers:
     ts       ~/.local/bin/typescript-language-server
@@ -252,10 +253,10 @@ smgrep doctor v1.1.0
   workspace:    stacks=[rust] .smgrepignore=true .smgrep.toml=false
 
 $ smgrep index --force
-{"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"files_indexed":46,"files_skipped":0,"files_removed":0,"chunks_added":308,"total_files":46,"total_chunks":308,"elapsed_ms":7373}
+{"model":"nemotron-3.5-embed-q6-1024","dimensions":1024,"files_indexed":46,"files_skipped":0,"files_removed":0,"chunks_added":308,"total_files":46,"total_chunks":308,"elapsed_ms":7373}
 
 $ smgrep status
-{"ready":true,"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"indexed_files":46,"indexed_chunks":308,"index_size_bytes":4074095}
+{"ready":true,"model":"nemotron-3.5-embed-q6-1024","dimensions":1024,"indexed_files":46,"indexed_chunks":308,"index_size_bytes":4074095}
 ```
 
 </details>
@@ -286,7 +287,7 @@ Exposed `smg.*` namespace inside `execute`: `search`, `regex`, `files`, `outline
 ```javascript
 const [st, hits, snippet] = await Promise.all([
   smg.status(),
-  smg.search("contrastive calibration sigmoid match percentage", { limit: 1, rerank: true }),
+  smg.search("contrastive calibration sigmoid match percentage", { limit: 1 }),
   smg.read("crates/smgrep-engine/src/reranker.rs", 19, 25)
 ]);
 return { st, hits, snippet };
@@ -319,7 +320,7 @@ crates/smgrep-engine/src/reranker.rs:19-25
 ```
 
 ## st
-ready | model=qwen3-emb-0.6b-gguf (1024d) | files=46 | chunks=308 | index=3.9MB
+ready | model=nemotron-3.5-embed-q6-1024 (1024d) | files=46 | chunks=308 | index=3.9MB
 ~~~~
 
 </details>
@@ -344,7 +345,7 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 
 ## When Not to Use / Limits
 
-- **Index size ceiling (`LMDB_MAP_SIZE`, default `512 MiB` virtual):** Empirically measured against `HybridStore` + Arroy ANN builds (~2 KB bincode-encoded ~60-line chunks), the default `512 MiB` LMDB map holds roughly **~53,625 chunks** with `384d` CPU embeddings (`mxbai-embed-xsmall-v1`) or **~29,875 chunks** with `1024d` GPU embeddings (`Qwen3-Embedding-0.6B`) before raising `MDB_MAP_FULL`. For massive monorepos above that ceiling, set `SMGREP_LMDB_MAP_MB=2048` (or higher) and run `smgrep index --force`.
+- **Index size ceiling (`LMDB_MAP_SIZE`, default `512 MiB` virtual):** Empirically measured against `HybridStore` + Arroy ANN builds (~2 KB bincode-encoded ~60-line chunks), the default `512 MiB` LMDB map holds roughly **~53,625 chunks** with `384d` CPU embeddings (`mxbai-embed-xsmall-v1`) or **~29,875 chunks** with `1024d` GPU embeddings (`nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf`) before raising `MDB_MAP_FULL`. For massive monorepos above that ceiling, set `SMGREP_LMDB_MAP_MB=2048` (or higher) and run `smgrep index --force`.
 - **Binary blobs, media assets, and minified vendor dumps:** SMGrep is built for navigable source code and docs, not large generated assets or binary archives; run `smgrep init` to generate `.smgrepignore` tailored to your repo.
 - **Native LSP language scope:** Direct native LSP (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) supports TypeScript/JavaScript, Rust, and Python out of the box when the language server binary is installed; other languages require configuring `SMGREP_LSP_COMMAND=serena` (or fall back to AST `outline`/`readSymbol`/`regex`).
 - **Large inline reads in MCP Mode:** QuickJS MCP responses are capped at **8 KB** per call and `smg.read` / `smg.readSymbol` default to a **150-line** window; dump-style inspection of giant generated files should be avoided in favor of targeted symbol/slice reads.
@@ -355,9 +356,10 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 
 | Component | Model / Crate | Format & Footprint | Official Source | License |
 | :--- | :--- | :--- | :--- | :--- |
-| **CPU Embedder** | `mxbai-embed-xsmall-v1` (384d) | ONNX INT8 (~23 MB), < 200 MB RAM | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1) | **Apache-2.0** |
-| **GPU Embedder** | `Qwen3-Embedding-0.6B` (`Q8_0`, 1024d) | GGUF (~610 MiB) + `tokenizer.json`, ~1 GB VRAM | [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) / [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | **Apache-2.0** |
-| **Opt-in Reranker** | `jina-reranker-v2-base-multilingual` | ONNX FP16 (~531 MiB), opt-in (`--rerank`) | [jinaai/jina-reranker-v2-base-multilingual](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **CC-BY-NC-4.0** |
+| **CPU Embedder (Default CPU)** | `mxbai-embed-xsmall-v1` (384d) | ONNX INT8 (~23 MB), < 200 MB RAM | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1) | **Apache-2.0** |
+| **GPU Embedder (Default GPU)** | `Nemotron-3.5-Embed-1B` (`Q6_K`, 1024d MRL) | GGUF (~900 MiB) + `tokenizer.json`, +1.55 GB VRAM | [maternion/Nemotron-3.5-Embed-1B-GGUF](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) / [nvidia/Nemotron-3.5-Embed-1B-BF16](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16) | **OpenMDW-1.1** |
+| **Legacy GPU Embedder** | `Qwen3-Embedding-0.6B` (`Q8_0`, 1024d) | GGUF (~610 MiB) + `tokenizer.json`, +1.03 GB VRAM | [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) / [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | **Apache-2.0** |
+| **Legacy Reranker (`--rerank`)** | `jina-reranker-v2-base-multilingual` | ONNX FP16 (~531 MiB), legacy opt-in only | [jinaai/jina-reranker-v2-base-multilingual](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **CC-BY-NC-4.0** |
 | **SMGrep Code** | All Rust workspace crates | Source & Binaries | [LICENSE](LICENSE) | **Apache-2.0** |
 
 ---
@@ -377,5 +379,5 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 - [BeaconBay/ck](https://github.com/BeaconBay/ck) — local semantic grep design and ignore/catalog conventions
 - [oraios/serena](https://github.com/oraios/serena) — optional external LSP bridge fallback (`SMGREP_LSP_COMMAND=serena`) for languages outside direct native LSP support
 - [Cloudflare Code Mode](https://blog.cloudflare.com/code-mode/) — single-tool QuickJS `execute` MCP architecture
-- [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B), [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1), and [jinaai/jina-reranker-v2-base-multilingual](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual)
+- [nvidia/Nemotron-3.5-Embed-1B-BF16](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16) ([GGUF quantizations](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF)), [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1), [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B), and [jinaai/jina-reranker-v2-base-multilingual](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual)
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), [ONNX Runtime](https://onnxruntime.ai/), [Tantivy](https://github.com/quickwit-oss/tantivy), [Arroy](https://github.com/meilisearch/arroy), and [Tree-sitter](https://tree-sitter.github.io/)

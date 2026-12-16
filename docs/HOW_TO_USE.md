@@ -1,23 +1,31 @@
 # How to Use & Adapt SMGrep to Any Repository
 
-SMGrep works out-of-the-box with zero configuration, and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
+SMGrep works out-of-the-box with zero configuration (defaulting to **`nemotron-3.5-embed-q6-1024`** 1-shot hybrid search on CUDA builds, or `mxbai-xsmall` on CPU builds), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
 
 ## 1. Quick Start (Any Repository)
 
 ```bash
-# 1. Inspect environment, GPU/ONNX, and detected native LSP servers
+# 1. Inspect environment, default model SHA-256 integrity, llama-server flags, and native LSP servers
 smgrep doctor
 smgrep doctor --json
 
 # 2. Detect stack + non-code asset floods and generate .smgrepignore & .smgrep.toml
 smgrep init
 
-# 3. Build semantic + BM25 index (respecting built-in noise guard + .smgrepignore)
+# 3. Build 1-shot semantic + BM25 index (respecting built-in noise guard + .smgrepignore)
 smgrep index
 
-# 4. Get a 1,500-token AST architectural map ranked by import centrality
+# 4. Run 1-shot multilingual semantic search (no --rerank needed) or inspect 1,500-token AST map
+smgrep "validate workspace path traversal" -m 5
 smgrep repo-map
 ```
+
+### Selecting Embedding Presets
+
+- **Default GPU (`nemotron-3.5-embed-q6-1024`, `--features cuda`):** 1024d MRL GGUF (`OpenMDW-1.1`), bidirectional mean pooling + Flash Attention (`-fa on`). Best multilingual accuracy with zero reranker overhead.
+- **Compact GPU (`nemotron-3.5-embed-q6-512`):** pass `smgrep index --model nemotron-3.5-embed-q6-512` for ~37% smaller vector indexes and faster query latency.
+- **CPU Fallback (`mxbai-xsmall`):** default on non-CUDA builds (or pass `smgrep index --model mxbai-xsmall`), zero external services required.
+- **Legacy GPU (`qwen3-emb-0.6b-gguf`):** preserved for backward compatibility via `smgrep index --model qwen3-emb-0.6b-gguf --switch-model`.
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
 

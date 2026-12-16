@@ -7,7 +7,7 @@ description: Local-first semantic code search, AST reading, safe editing, direct
 Always use the single MCP `execute` tool (`smg.*`) as your primary code interface — pick the right entry point instead of following a rigid sequence:
 
 1. **Do NOT fall back to native IDE file/search tools when `smg.*` covers it:** never use `read_file`/`view_file` or shell `rg`/`grep`/`find` to explore or inspect code; pass `{ root: "/other/repo" }` on any `smg.*` call for allowlisted sibling repos.
-2. **Lead with semantic intent (`smg.search`):** for bugs, symptoms, error traces, or PT/EN behavior questions, craft focused semantic queries in `smg.search` (combine 2–3 angles in `Promise.all`, enable `rerank: true` when nuance matters, scope via `path`). Use `smg.repoMap()` for unfamiliar subsystems, `smg.regex` for exact literals/codes, and `smg.files` for paths.
+2. **Lead with semantic intent (`smg.search`):** for bugs, symptoms, error traces, or PT/EN behavior questions, craft focused semantic queries in `smg.search` (combine 2–3 angles in `Promise.all` and scope via `path`; 1-shot hybrid search needs no `rerank: true`). Use `smg.repoMap()` for unfamiliar subsystems, `smg.regex` for exact literals/codes, and `smg.files` for paths.
 3. **Composite 1-turn recipes in QuickJS (`Promise.all`, 8 KB cap):**
    - *Discover + read in 1 turn:* `const hits = await smg.search("..."); const out = await smg.outline(hits[0].path); const sym = await smg.readSymbol(hits[0].path, hits[0].symbol); return { hits, out, sym };`
    - *Edit + validate in 1 turn:* `const edit = await smg.edit(p, sym, body); const diag = await smg.diag(p); return { edit, diag };`

@@ -7,7 +7,7 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 | Method | Category | Engine / Owner | Notes & Hard Caps |
 | :--- | :--- | :--- | :--- |
-| `smg.search` | Exposta | SMGrep (`search.rs`, `reranker.rs`) | Hybrid BM25 + vectors + RRF; default `limit=8`, `snippetLines=5`, optional ONNX rerank |
+| `smg.search` | Exposta | SMGrep (`search.rs`) | Hybrid BM25 + vectors + RRF; default `limit=8`, `snippetLines=5`, 1-shot (`rerank` optional legacy only) |
 | `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
 | `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing (`default limit=60`, `.gitignore`, `.smgrepignore`, noise guard) |
 | `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |

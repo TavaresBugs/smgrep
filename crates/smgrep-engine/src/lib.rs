@@ -583,6 +583,66 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
     }
 
     #[test]
+    fn same_dimension_model_mismatch_is_rejected_for_index_and_search() {
+        let dir = setup_fixture();
+        let _ = fs::remove_dir_all(dir.path().join(".smgrep"));
+
+        let engine = LocalEngine::new(dir.path()).unwrap();
+        let mut qwen = MockEmbedder::new("qwen3-emb-0.6b-gguf", 1024);
+        let r1 = engine
+            .index_with_embedder(&mut qwen, &IndexOptions::default())
+            .unwrap();
+        assert!(r1.total_chunks >= 4);
+
+        let mut nemotron = MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
+        let idx_err = engine.index_with_embedder(&mut nemotron, &IndexOptions::default());
+        assert!(idx_err.is_err());
+        let idx_msg = idx_err.unwrap_err().to_string();
+        assert!(
+            idx_msg.contains("Model mismatch"),
+            "unexpected error: {idx_msg}"
+        );
+
+        let search_err = engine.search_with_backends(
+            "verify_token secret session",
+            &SearchOptions::default(),
+            &mut nemotron,
+            None,
+        );
+        assert!(search_err.is_err());
+        let search_msg = search_err.unwrap_err().to_string();
+        assert!(
+            search_msg.contains("Model mismatch"),
+            "unexpected error: {search_msg}"
+        );
+
+        let r2 = engine
+            .index_with_embedder(
+                &mut nemotron,
+                &IndexOptions {
+                    force: false,
+                    switch_model: true,
+                },
+            )
+            .unwrap();
+        assert!(r2.total_chunks >= 4);
+
+        let st = engine.status_sync().unwrap();
+        assert_eq!(st.model, "nemotron-3.5-embed-q6-1024");
+        assert_eq!(st.dimensions, 1024);
+
+        let hits = engine
+            .search_with_backends(
+                "verify_token secret session",
+                &SearchOptions::default(),
+                &mut nemotron,
+                None,
+            )
+            .unwrap();
+        assert!(!hits.is_empty());
+    }
+
+    #[test]
     fn read_returns_exact_lines_and_blocks_traversal_and_symlinks() {
         let dir = setup_fixture();
         let outside = TempDir::new().unwrap();

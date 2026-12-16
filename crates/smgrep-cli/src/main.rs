@@ -9,10 +9,15 @@ use smgrep_engine::daemon::{
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
-use smgrep_engine::embedder::resolve_llama_server_embed_bin;
+use smgrep_engine::embedder::{
+    check_llama_server_capabilities, file_sha256_hex, resolve_llama_server_embed_bin,
+};
 use smgrep_engine::lsp::detected_native_lsp_servers;
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
-use smgrep_engine::models::{DEFAULT_MODEL_ID, NEMOTRON_35_EMBED_DEFAULT_ID};
+use smgrep_engine::models::{
+    DEFAULT_MODEL_ID, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME, NEMOTRON_Q6_K_SHA256,
+    NEMOTRON_TOKENIZER_SHA256,
+};
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::repo_map::RepoMapOptions;
 use smgrep_engine::store::IndexOptions;
@@ -32,7 +37,7 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// Enable local ONNX cross-encoder reranking (jina-reranker-v2-base-multilingual FP16, CC-BY-NC-4.0) over top RRF candidates
+    /// [Optional/legacy] Enable local ONNX cross-encoder reranking (jina-reranker-v2-base-multilingual FP16, CC-BY-NC-4.0); unnecessary with default Nemotron-3.5 GPU 1-shot
     #[arg(long)]
     rerank: bool,
     /// Number of RRF candidates passed to the neural reranker
@@ -116,10 +121,6 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// Model profile (`default` or experimental `nemotron-3.5`)
-    #[arg(long, global = true, env = "SMGREP_PROFILE")]
-    profile: Option<String>,
-
     /// Direct semantic search query (or regex pattern when combined with -r/--regex)
     #[arg(value_name = "QUERY")]
     query: Option<String>,
@@ -184,9 +185,9 @@ enum Commands {
     },
     /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Embedding preset (default: qwen3-emb-0.6b-gguf on CUDA, mxbai-xsmall on CPU; experimental: nemotron-3.5-embed-*)
-        #[arg(long)]
-        model: Option<String>,
+        /// Embedding preset (default: nemotron-3.5-embed-q6-1024 on CUDA, mxbai-xsmall on CPU)
+        #[arg(long, default_value = DEFAULT_MODEL_ID)]
+        model: String,
         /// Force full reindex ignoring incremental cache
         #[arg(long)]
         force: bool,
@@ -465,13 +466,6 @@ async fn resolve_daemon_client(runtime_dir: &std::path::Path) -> Result<DaemonCl
     Ok(client)
 }
 
-fn default_model_for_profile(profile: Option<&str>) -> &'static str {
-    match profile.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("nemotron-3.5" | "nemotron" | "nemotron3.5") => NEMOTRON_35_EMBED_DEFAULT_ID,
-        _ => DEFAULT_MODEL_ID,
-    }
-}
-
 fn build_search_options(args: &SearchArgs) -> SearchOptions {
     let mode = if args.lex {
         SearchMode::Lex
@@ -555,7 +549,6 @@ async fn execute_search(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let runtime_dir = cli.runtime_dir.clone().unwrap_or_else(default_runtime_dir);
-    let profile = cli.profile.clone();
 
     let Some(command) = cli.command else {
         if let Some(query) = cli.query {
@@ -655,10 +648,8 @@ fn main() -> Result<()> {
             switch_model,
         } if cli.no_daemon => {
             maybe_reexec_with_cuda_env();
-            let resolved_model =
-                model.unwrap_or_else(|| default_model_for_profile(profile.as_deref()).to_string());
             let report = LocalEngine::new(&cli.root)?.index_sync(
-                &resolved_model,
+                &model,
                 &IndexOptions {
                     force,
                     switch_model,
@@ -775,7 +766,6 @@ fn main() -> Result<()> {
                 cli.root,
                 cli.no_daemon,
                 runtime_dir,
-                profile,
                 other,
             ))?;
         }
@@ -788,7 +778,6 @@ async fn run_async_command(
     root_arg: PathBuf,
     no_daemon: bool,
     runtime_dir: PathBuf,
-    profile: Option<String>,
     command: Commands,
 ) -> Result<()> {
     match command {
@@ -906,13 +895,11 @@ async fn run_async_command(
             switch_model,
         } => {
             let root = root_arg.canonicalize()?;
-            let resolved_model =
-                model.unwrap_or_else(|| default_model_for_profile(profile.as_deref()).to_string());
             let report = resolve_daemon_client(&runtime_dir)
                 .await?
                 .index(&IndexRequest {
                     root,
-                    model: Some(resolved_model),
+                    model: Some(model),
                     force,
                     switch_model,
                 })
@@ -998,15 +985,45 @@ async fn run_async_command(
                 Some((info, _)) => format!("running at {} (pid {})", info.base_url(), info.pid),
                 None => "stopped (auto-start enabled)".to_string(),
             };
-            let llama_state = match resolve_llama_server_embed_bin() {
-                Ok(p) => format!("ok ({p})"),
-                Err(_) => "not found in PATH / ~/.cache/smgrep/bin (required for default qwen3-emb-0.6b-gguf GPU preset)".to_string(),
-            };
+            let (llama_state, llama_pooling_mean, llama_flash_attn) =
+                match resolve_llama_server_embed_bin() {
+                    Ok(p) => {
+                        let (pooling_ok, fa_ok) = check_llama_server_capabilities(&p);
+                        (
+                            format!(
+                                "ok ({p}) [--pooling mean: {}, -fa on: {}]",
+                                if pooling_ok { "ok" } else { "unsupported" },
+                                if fa_ok { "ok" } else { "unsupported" }
+                            ),
+                            pooling_ok,
+                            fa_ok,
+                        )
+                    }
+                    Err(_) => (
+                        "not found in PATH / ~/.cache/smgrep/bin (required for default nemotron-3.5-embed-q6-1024 GPU preset)".to_string(),
+                        false,
+                        false,
+                    ),
+                };
             let home_dir = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             let cache_root = home_dir.join(".cache/smgrep");
             let hf_hub_cache = home_dir.join(".cache/huggingface/hub");
+
+            let nemotron_dir = cache_root.join(NEMOTRON_CACHE_DIR);
+            let nemotron_gguf_path = nemotron_dir.join(NEMOTRON_Q6_K_FILENAME);
+            let nemotron_tok_path = nemotron_dir.join("tokenizer.json");
+            let nemotron_gguf_sha_ok = nemotron_gguf_path.is_file()
+                && file_sha256_hex(&nemotron_gguf_path)
+                    .map(|h| h == NEMOTRON_Q6_K_SHA256)
+                    .unwrap_or(false);
+            let nemotron_tok_sha_ok = nemotron_tok_path.is_file()
+                && file_sha256_hex(&nemotron_tok_path)
+                    .map(|h| h == NEMOTRON_TOKENIZER_SHA256)
+                    .unwrap_or(false);
+            let nemotron_ok = nemotron_gguf_sha_ok && nemotron_tok_sha_ok;
+
             let qwen_ok = cache_root
                 .join("qwen3_embedding_0.6b_gguf/Qwen3-Embedding-0.6B-Q8_0.gguf")
                 .is_file();
@@ -1034,10 +1051,16 @@ async fn run_async_command(
                     "version": env!("CARGO_PKG_VERSION"),
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
+                    "defaultModel": DEFAULT_MODEL_ID,
                     "onnxEp": gpu,
                     "llamaServer": llama_state,
+                    "llamaPoolingMean": llama_pooling_mean,
+                    "llamaFlashAttn": llama_flash_attn,
                     "daemon": daemon_state,
                     "models": {
+                        "nemotron35EmbedQ61024": nemotron_ok,
+                        "nemotronSha256Ok": nemotron_gguf_sha_ok,
+                        "nemotronTokenizerSha256Ok": nemotron_tok_sha_ok,
                         "qwen3Emb06bGguf": qwen_ok && qwen_tok_ok,
                         "jinaV2Fp16": jina_ok,
                         "mxbaiXsmall": mxbai_ok
@@ -1061,37 +1084,51 @@ async fn run_async_command(
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
+            println!("  default model:{DEFAULT_MODEL_ID}");
             println!("  onnx ep:      {gpu}");
             println!("  llama-server: {llama_state}");
             println!("  daemon:       {daemon_state}");
             println!("  models (~/.cache/smgrep):");
+            let gguf_status = if !nemotron_gguf_path.is_file() {
+                "missing (auto-downloaded on first index)"
+            } else if nemotron_gguf_sha_ok {
+                "present (sha256 ok)"
+            } else {
+                "corrupted (sha256 mismatch)"
+            };
+            let tok_status = if !nemotron_tok_path.is_file() {
+                "missing (auto-downloaded on first index)"
+            } else if nemotron_tok_sha_ok {
+                "present (sha256 ok)"
+            } else {
+                "corrupted (sha256 mismatch)"
+            };
             println!(
-                "    qwen3-emb-0.6b-gguf: {} (tokenizer.json: {})",
-                if qwen_ok {
-                    "present"
-                } else {
-                    "missing (auto-downloaded on first index)"
-                },
-                if qwen_tok_ok {
-                    "present"
-                } else {
-                    "missing (auto-downloaded on first index)"
-                }
+                "    nemotron-3.5-embed-q6-1024: {gguf_status} (tokenizer.json: {tok_status})"
             );
             println!(
-                "    jina-v2-fp16:        {}",
-                if jina_ok {
-                    "present (optional CC-BY-NC-4.0)"
-                } else {
-                    "missing (optional; downloaded only on --rerank)"
-                }
-            );
-            println!(
-                "    mxbai-xsmall:        {}",
+                "    mxbai-xsmall:               {}",
                 if mxbai_ok {
-                    "present (hf-hub)"
+                    "present (hf-hub CPU fallback)"
                 } else {
-                    "not cached (optional CPU-only preset)"
+                    "not cached (CPU fallback; auto-downloaded on CPU index)"
+                }
+            );
+            println!(
+                "    qwen3-emb-0.6b-gguf:        {} (tokenizer.json: {})",
+                if qwen_ok {
+                    "present (legacy preset)"
+                } else {
+                    "not cached (optional legacy preset)"
+                },
+                if qwen_tok_ok { "present" } else { "not cached" }
+            );
+            println!(
+                "    jina-v2-fp16:               {}",
+                if jina_ok {
+                    "present (optional legacy --rerank, CC-BY-NC-4.0)"
+                } else {
+                    "not cached (optional legacy --rerank only)"
                 }
             );
             println!("  lsp servers:");
@@ -1241,7 +1278,10 @@ mod tests {
         }
 
         let idx = Cli::try_parse_from(["smgrep", "--no-daemon", "--root", ".", "index"]).unwrap();
-        assert!(matches!(idx.command, Some(Commands::Index { .. })));
+        match idx.command {
+            Some(Commands::Index { ref model, .. }) => assert_eq!(model, DEFAULT_MODEL_ID),
+            _ => panic!("expected Commands::Index"),
+        }
         assert!(idx.query.is_none());
 
         let doc = Cli::try_parse_from(["smgrep", "doctor"]).unwrap();

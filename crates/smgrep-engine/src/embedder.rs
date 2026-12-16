@@ -472,7 +472,12 @@ impl LlamaServerEmbedder {
         let gguf_cfg = llama_gguf_config(spec.id).unwrap_or(LlamaGgufConfig {
             cache_dir: QWEN3_GGUF_CACHE_DIR,
             gguf_filename: QWEN3_GGUF_FILENAME,
+            gguf_revision: None,
+            gguf_pinned_url: None,
             tokenizer_repo: QWEN3_TOKENIZER_REPO,
+            tokenizer_revision: None,
+            tokenizer_pinned_url: None,
+            tokenizer_sha256: None,
             expected_sha256: Some(QWEN3_GGUF_SHA256),
             pooling: "last",
             flash_attn: None,
@@ -596,13 +601,8 @@ impl LlamaServerEmbedder {
         };
         // Pre-clip ultra-long strings before BPE tokenization (even 1 char/tok cannot exceed ~5x max tokens)
         let max_scan_bytes = max_doc_toks.saturating_mul(5).max(1024);
-        if full.len() > max_scan_bytes {
-            let mut end = max_scan_bytes;
-            while end > 0 && !full.is_char_boundary(end) {
-                end -= 1;
-            }
-            full.truncate(end);
-        }
+        let end = floor_char_boundary_utf8(&full, max_scan_bytes);
+        full.truncate(end);
         full
     }
 
@@ -621,10 +621,7 @@ impl LlamaServerEmbedder {
             return (decoded, max_doc_toks);
         }
         let max_chars = max_doc_toks.saturating_mul(3).max(512);
-        let mut end = full.len().min(max_chars);
-        while end > 0 && !full.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = floor_char_boundary_utf8(&full, max_chars);
         let est = (end / 3).clamp(1, max_doc_toks);
         (full[..end].to_string(), est)
     }
@@ -966,6 +963,44 @@ fn parse_embeddings_json(
     Ok(indexed.into_iter().map(|(_, v)| v).collect())
 }
 
+pub fn floor_char_boundary_utf8(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+pub fn check_llama_server_capabilities(bin: &str) -> (bool, bool) {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--help");
+    if let Some(parent) = Path::new(bin).parent() {
+        if !parent.as_os_str().is_empty() {
+            let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let joined = if prev.is_empty() {
+                parent.display().to_string()
+            } else {
+                format!("{}:{prev}", parent.display())
+            };
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    let Ok(out) = cmd.output() else {
+        return (false, false);
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let has_pooling = text.contains("--pooling");
+    let has_fa = text.contains("-fa,") || text.contains("--flash-attn");
+    (has_pooling, has_fa)
+}
+
 pub fn resolve_llama_server_embed_bin() -> Result<String> {
     for var in ["SMGREP_LLAMA_SERVER", "SMGREP_LLAMA_SERVER_BIN"] {
         if let Ok(explicit) = std::env::var(var) {
@@ -994,7 +1029,7 @@ pub fn resolve_llama_server_embed_bin() -> Result<String> {
         }
     }
     bail!(
-        "`llama-server` binary not found for qwen3-emb-0.6b-gguf (set SMGREP_LLAMA_SERVER or install at ~/.cache/smgrep/bin/llama-server)"
+        "`llama-server` binary not found for GPU GGUF embeddings (set SMGREP_LLAMA_SERVER or install at ~/.cache/smgrep/bin/llama-server)"
     )
 }
 
@@ -1008,7 +1043,22 @@ fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
     if let Some(dir) = &cache_dir {
         let tok = dir.join("tokenizer.json");
         if tok.is_file() {
-            return Some(tok);
+            let sha_ok = cfg
+                .tokenizer_sha256
+                .map(|expected| {
+                    file_sha256_hex(&tok)
+                        .map(|got| got == expected)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true);
+            if sha_ok {
+                return Some(tok);
+            }
+            tracing::warn!(
+                "Cached tokenizer.json at {} failed SHA256 verification; re-fetching pinned revision",
+                tok.display()
+            );
+            let _ = std::fs::remove_file(&tok);
         }
     }
 
@@ -1022,17 +1072,42 @@ fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
             return None;
         }
     };
-    let repo = api.repo(Repo::new(cfg.tokenizer_repo.to_string(), RepoType::Model));
+    let repo_handle = match cfg.tokenizer_revision {
+        Some(rev) => Repo::with_revision(
+            cfg.tokenizer_repo.to_string(),
+            RepoType::Model,
+            rev.to_string(),
+        ),
+        None => Repo::new(cfg.tokenizer_repo.to_string(), RepoType::Model),
+    };
+    let repo = api.repo(repo_handle);
     let downloaded = match repo.get("tokenizer.json") {
         Ok(p) => p,
         Err(err) => {
             tracing::warn!(
-                "Failed to download tokenizer.json from {}: {err}",
-                cfg.tokenizer_repo
+                "Failed to download tokenizer.json from {} (pinned={:?}): {err}",
+                cfg.tokenizer_repo,
+                cfg.tokenizer_pinned_url
             );
             return None;
         }
     };
+    if let Some(expected_sha) = cfg.tokenizer_sha256 {
+        match file_sha256_hex(&downloaded) {
+            Ok(got) if got == expected_sha => {}
+            Ok(got) => {
+                tracing::warn!(
+                    "Invalid SHA256 for downloaded tokenizer.json ({}): expected {expected_sha}, got {got}",
+                    cfg.tokenizer_repo
+                );
+                return None;
+            }
+            Err(err) => {
+                tracing::warn!("Failed to hash downloaded tokenizer.json: {err}");
+                return None;
+            }
+        }
+    }
 
     if let Some(dir) = &cache_dir {
         if std::fs::create_dir_all(dir).is_ok() {
@@ -1074,16 +1149,22 @@ fn resolve_gguf_and_tokenizer(
         }
     }
 
-    // Fallback via hf-hub
+    // Fallback via hf-hub pinned revision
     let api = ApiBuilder::new()
         .with_progress(false)
         .build()
         .context("Failed to initialize hf-hub for GGUF download")?;
-    let repo = api.repo(Repo::new(spec.hf_repo.to_string(), RepoType::Model));
+    let repo_handle = match cfg.gguf_revision {
+        Some(rev) => {
+            Repo::with_revision(spec.hf_repo.to_string(), RepoType::Model, rev.to_string())
+        }
+        None => Repo::new(spec.hf_repo.to_string(), RepoType::Model),
+    };
+    let repo = api.repo(repo_handle);
     let downloaded = repo.get(cfg.gguf_filename).with_context(|| {
         format!(
-            "Failed to fetch {} from {} (or place manually in ~/.cache/smgrep/{}/)",
-            cfg.gguf_filename, spec.hf_repo, cfg.cache_dir
+            "Failed to fetch {} from {} (pinned URL: {:?}, or place manually in ~/.cache/smgrep/{}/)",
+            cfg.gguf_filename, spec.hf_repo, cfg.gguf_pinned_url, cfg.cache_dir
         )
     })?;
     if let Some(expected_sha) = cfg.expected_sha256 {
@@ -1120,9 +1201,10 @@ fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Re
     if &magic != b"GGUF" {
         bail!("Invalid GGUF header in {}", path.display());
     }
-    if std::env::var("SMGREP_VERIFY_GGUF_SHA256")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    if !expected_sha.is_empty()
+        && std::env::var("SMGREP_VERIFY_GGUF_SHA256")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
     {
         let sha = file_sha256_hex(path)?;
         if sha != expected_sha {
@@ -1135,7 +1217,7 @@ fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Re
     Ok(())
 }
 
-pub(crate) fn file_sha256_hex(path: &Path) -> Result<String> {
+pub fn file_sha256_hex(path: &Path) -> Result<String> {
     let mut f = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
@@ -1295,5 +1377,24 @@ mod tests {
         assert!((vecs[0][1] - 1.0).abs() < 1e-5);
         assert!((vecs[1][0] - 0.6).abs() < 1e-5);
         assert!((vecs[1][1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn utf8_prefixed_clip_preserves_char_boundaries_for_accents_and_emojis() {
+        let base_ascii = "passage: ".len(); // 9 bytes
+        let pad_len = 2560 - base_ascii - 1; // 2560 = 512 * 5 max_scan_bytes
+        let s_accent = format!("passage: {}ação🚀🔥", "a".repeat(pad_len));
+        let end_accent = floor_char_boundary_utf8(&s_accent, 2560);
+        assert!(end_accent <= 2560);
+        assert!(s_accent.is_char_boundary(end_accent));
+        assert!(std::str::from_utf8(&s_accent.as_bytes()[..end_accent]).is_ok());
+
+        for offset in 0..=4 {
+            let s_emoji = format!("{}🚀🧪", "x".repeat(2560usize.saturating_sub(offset)));
+            let end_emoji = floor_char_boundary_utf8(&s_emoji, 2560);
+            assert!(end_emoji <= 2560);
+            assert!(s_emoji.is_char_boundary(end_emoji));
+            assert!(std::str::from_utf8(&s_emoji.as_bytes()[..end_emoji]).is_ok());
+        }
     }
 }

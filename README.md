@@ -353,7 +353,7 @@ Exposed `smg.*` namespace inside `execute`: `search`, `regex`, `files`, `outline
 ```javascript
 const [st, hits, snippet] = await Promise.all([
   smg.status(),
-  smg.search("verify sha256 checksum on nemotron gguf weights", { limit: 1 }),
+  smg.search("verify sha256 checksum on gguf weights", { limit: 1 }),
   smg.read("crates/smgrep-engine/src/models.rs", 11, 19)
 ]);
 return { st, hits, snippet };
@@ -362,15 +362,15 @@ return { st, hits, snippet };
 Rendered output:
 ~~~~markdown
 ## hits (1)
-./crates/smgrep-engine/src/embedder.rs:1185-1234 (99.4% match)
+./crates/smgrep-engine/src/embedder.rs:1727-1776 (97.9% match)
 ```rs
-  1195 | fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Result<()> {
+  1737 | fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Result<()> {
   ...
-  1205 |         && std::env::var("SMGREP_VERIFY_GGUF_SHA256")
-  1206 |             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-  1207 |             .unwrap_or(false)
-  1208 |     {
-  1209 |         let sha = file_sha256_hex(path)?;
+  1747 |         && std::env::var("SMGREP_VERIFY_GGUF_SHA256")
+  1748 |             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+  1749 |             .unwrap_or(false)
+  1750 |     {
+  1751 |         let sha = file_sha256_hex(path)?;
 ```
 
 ## snippet

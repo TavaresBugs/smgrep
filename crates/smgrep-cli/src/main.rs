@@ -12,7 +12,7 @@ use smgrep_engine::daemon::{
 use smgrep_engine::embedder::resolve_llama_server_embed_bin;
 use smgrep_engine::lsp::detected_native_lsp_servers;
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
-use smgrep_engine::models::DEFAULT_MODEL_ID;
+use smgrep_engine::models::{DEFAULT_MODEL_ID, NEMOTRON_35_EMBED_DEFAULT_ID};
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::repo_map::RepoMapOptions;
 use smgrep_engine::store::IndexOptions;
@@ -116,6 +116,10 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
+    /// Model profile (`default` or experimental `nemotron-3.5`)
+    #[arg(long, global = true, env = "SMGREP_PROFILE")]
+    profile: Option<String>,
+
     /// Direct semantic search query (or regex pattern when combined with -r/--regex)
     #[arg(value_name = "QUERY")]
     query: Option<String>,
@@ -180,9 +184,9 @@ enum Commands {
     },
     /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Embedding preset (default: qwen3-emb-0.6b-gguf on CUDA, mxbai-xsmall on CPU; also: bge-small, nomic-v1.5, jina-code)
-        #[arg(long, default_value = DEFAULT_MODEL_ID)]
-        model: String,
+        /// Embedding preset (default: qwen3-emb-0.6b-gguf on CUDA, mxbai-xsmall on CPU; experimental: nemotron-3.5-embed-*)
+        #[arg(long)]
+        model: Option<String>,
         /// Force full reindex ignoring incremental cache
         #[arg(long)]
         force: bool,
@@ -461,7 +465,14 @@ async fn resolve_daemon_client(runtime_dir: &std::path::Path) -> Result<DaemonCl
     Ok(client)
 }
 
-fn build_search_options(args: &SearchArgs) -> SearchOptions {
+fn default_model_for_profile(profile: Option<&str>) -> &'static str {
+    match profile.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("nemotron-3.5" | "nemotron" | "nemotron3.5") => NEMOTRON_35_EMBED_DEFAULT_ID,
+        _ => DEFAULT_MODEL_ID,
+    }
+}
+
+fn build_search_options(args: &SearchArgs, profile: Option<String>) -> SearchOptions {
     let mode = if args.lex {
         SearchMode::Lex
     } else if args.sem {
@@ -480,6 +491,7 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
         strict: args.strict,
         snippet_lines: args.snippet,
         snippet_terms: Vec::new(),
+        profile,
     }
 }
 
@@ -517,8 +529,13 @@ fn render_search_hits(hits: &[smgrep_core::SearchHit], json: bool, jsonl: bool) 
     Ok(())
 }
 
-fn execute_search_sync_fast(root: &std::path::Path, query: String, args: SearchArgs) -> Result<()> {
-    let opts = build_search_options(&args);
+fn execute_search_sync_fast(
+    root: &std::path::Path,
+    query: String,
+    args: SearchArgs,
+    profile: Option<String>,
+) -> Result<()> {
+    let opts = build_search_options(&args, profile);
     if opts.rerank {
         maybe_reexec_with_cuda_env();
     }
@@ -531,8 +548,9 @@ async fn execute_search(
     runtime_dir: &std::path::Path,
     query: String,
     args: SearchArgs,
+    profile: Option<String>,
 ) -> Result<()> {
-    let opts = build_search_options(&args);
+    let opts = build_search_options(&args, profile);
     let canon = root.canonicalize()?;
     let hits = resolve_daemon_client(runtime_dir)
         .await?
@@ -544,6 +562,7 @@ async fn execute_search(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let runtime_dir = cli.runtime_dir.clone().unwrap_or_else(default_runtime_dir);
+    let profile = cli.profile.clone();
 
     let Some(command) = cli.command else {
         if let Some(query) = cli.query {
@@ -562,9 +581,15 @@ fn main() -> Result<()> {
                 let matches = LocalEngine::new(&cli.root)?.regex_sync(&query, &opts)?;
                 render_regex_output(&matches, files_only, cli.search.json, cli.search.jsonl)?;
             } else if cli.no_daemon {
-                execute_search_sync_fast(&cli.root, query, cli.search)?;
+                execute_search_sync_fast(&cli.root, query, cli.search, profile)?;
             } else {
-                block_on_client(execute_search(&cli.root, &runtime_dir, query, cli.search))?;
+                block_on_client(execute_search(
+                    &cli.root,
+                    &runtime_dir,
+                    query,
+                    cli.search,
+                    profile,
+                ))?;
             }
         } else {
             Cli::command().print_help()?;
@@ -643,8 +668,10 @@ fn main() -> Result<()> {
             switch_model,
         } if cli.no_daemon => {
             maybe_reexec_with_cuda_env();
+            let resolved_model =
+                model.unwrap_or_else(|| default_model_for_profile(profile.as_deref()).to_string());
             let report = LocalEngine::new(&cli.root)?.index_sync(
-                &model,
+                &resolved_model,
                 &IndexOptions {
                     force,
                     switch_model,
@@ -707,7 +734,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Search { query, args } if cli.no_daemon => {
-            execute_search_sync_fast(&cli.root, query, args)?;
+            execute_search_sync_fast(&cli.root, query, args, profile)?;
         }
         Commands::Daemon {
             action:
@@ -761,6 +788,7 @@ fn main() -> Result<()> {
                 cli.root,
                 cli.no_daemon,
                 runtime_dir,
+                profile,
                 other,
             ))?;
         }
@@ -773,6 +801,7 @@ async fn run_async_command(
     root_arg: PathBuf,
     no_daemon: bool,
     runtime_dir: PathBuf,
+    profile: Option<String>,
     command: Commands,
 ) -> Result<()> {
     match command {
@@ -890,11 +919,13 @@ async fn run_async_command(
             switch_model,
         } => {
             let root = root_arg.canonicalize()?;
+            let resolved_model =
+                model.unwrap_or_else(|| default_model_for_profile(profile.as_deref()).to_string());
             let report = resolve_daemon_client(&runtime_dir)
                 .await?
                 .index(&IndexRequest {
                     root,
-                    model: Some(model),
+                    model: Some(resolved_model),
                     force,
                     switch_model,
                 })
@@ -920,7 +951,7 @@ async fn run_async_command(
             print_compact_json(&report)?;
         }
         Commands::Search { query, args } => {
-            execute_search(&root_arg, &runtime_dir, query, args).await?;
+            execute_search(&root_arg, &runtime_dir, query, args, profile).await?;
         }
         Commands::RepoMap {
             scope,

@@ -4,7 +4,9 @@
 //! - `FastEmbedProvider` (`bge-small`, `nomic-v1.5`, `jina-code`, `minilm`, `bge-small-q`)
 //! - `MockEmbedder` deterministic hasher for offline unit tests
 
-use crate::models::{resolve_model_spec, ModelProvider, ModelSpec};
+use crate::models::{
+    llama_gguf_config, resolve_model_spec, LlamaGgufConfig, ModelProvider, ModelSpec,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use hf_hub::api::sync::ApiBuilder;
@@ -306,9 +308,12 @@ fn build_ort_session(model_path: &std::path::Path) -> Result<Session> {
 }
 
 fn l2_normalize(slice: &[f32], target_dim: usize) -> Vec<f32> {
+    let take = slice.len().min(target_dim);
     let mut vec = Vec::with_capacity(target_dim);
-    vec.extend_from_slice(slice);
-    vec.resize(target_dim, 0.0);
+    vec.extend_from_slice(&slice[..take]);
+    if vec.len() < target_dim {
+        vec.resize(target_dim, 0.0);
+    }
     let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm > 0.0 {
         for v in &mut vec {
@@ -444,10 +449,12 @@ const QWEN3_MAX_DOC_TOKENS: usize = 500;
 const QWEN3_BATCH_TOKEN_BUDGET: usize = 1800;
 const QWEN3_MAX_BATCH_SIZE: usize = 16;
 
-/// Embedding provider backed by a managed `llama-server` (`--embedding --pooling last`) child process
-/// running `Qwen3-Embedding-0.6B-Q8_0.gguf` (1024d) on an ephemeral `127.0.0.1:0` port.
+/// Embedding provider backed by a managed `llama-server` child process
+/// supporting causal (`--pooling last`, e.g. Qwen3-Embedding-0.6B) and bidirectional mean-pooled
+/// (`--pooling mean`, e.g. Nemotron-3.5-Embed-1B) GGUF models on an ephemeral `127.0.0.1:0` port.
 pub struct LlamaServerEmbedder {
     spec: &'static ModelSpec,
+    gguf_cfg: LlamaGgufConfig,
     port: u16,
     child: Child,
     tokenizer: Option<Tokenizer>,
@@ -462,7 +469,18 @@ impl Drop for LlamaServerEmbedder {
 
 impl LlamaServerEmbedder {
     pub fn new(spec: &'static ModelSpec) -> Result<Self> {
-        let (gguf_path, tokenizer_path) = resolve_qwen3_gguf_and_tokenizer(spec)?;
+        let gguf_cfg = llama_gguf_config(spec.id).unwrap_or(LlamaGgufConfig {
+            cache_dir: QWEN3_GGUF_CACHE_DIR,
+            gguf_filename: QWEN3_GGUF_FILENAME,
+            tokenizer_repo: QWEN3_TOKENIZER_REPO,
+            expected_sha256: Some(QWEN3_GGUF_SHA256),
+            pooling: "last",
+            ubatch_size: 512,
+            ctx_size: 2048,
+            batch_token_budget: QWEN3_BATCH_TOKEN_BUDGET,
+            max_batch_size: QWEN3_MAX_BATCH_SIZE,
+        });
+        let (gguf_path, tokenizer_path) = resolve_gguf_and_tokenizer(spec, &gguf_cfg)?;
         let bin = resolve_llama_server_embed_bin()?;
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -470,7 +488,22 @@ impl LlamaServerEmbedder {
         let port = listener.local_addr()?.port();
         drop(listener);
 
-        let args = llama_server_embed_args(&gguf_path, port);
+        let mmproj_path = std::env::var("SMGREP_EMBED_MMPROJ")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_file());
+        let args = llama_server_embed_args_for(
+            &gguf_path,
+            port,
+            gguf_cfg.pooling,
+            if mmproj_path.is_some() {
+                gguf_cfg.ctx_size.max(8192)
+            } else {
+                gguf_cfg.ctx_size
+            },
+            gguf_cfg.ubatch_size,
+            mmproj_path.as_deref(),
+        );
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -493,7 +526,7 @@ impl LlamaServerEmbedder {
             .spawn()
             .with_context(|| format!("Failed to spawn llama-server embedder child ({bin})"))?;
 
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
@@ -526,19 +559,30 @@ impl LlamaServerEmbedder {
 
         let inst = Self {
             spec,
+            gguf_cfg,
             port,
             child,
             tokenizer,
         };
         tracing::info!(
-            "LlamaServerEmbedder active on 127.0.0.1:{} (model={}, bin={})",
+            "LlamaServerEmbedder active on 127.0.0.1:{} (model={}, pooling={}, dims={}, bin={})",
             inst.port,
             gguf_path.display(),
+            inst.gguf_cfg.pooling,
+            inst.spec.dimensions,
             bin
         );
         // Light warmup to stabilize buffers before first batch
         let _ = inst.request_embeddings(&[format!("{}warmup", spec.query_prefix)]);
         Ok(inst)
+    }
+
+    fn max_doc_tokens(&self) -> usize {
+        if self.spec.id == "qwen3-emb-0.6b-gguf" {
+            QWEN3_MAX_DOC_TOKENS
+        } else {
+            self.spec.max_tokens.min(self.gguf_cfg.ubatch_size)
+        }
     }
 
     fn prepare_doc_text(&self, text: &str) -> (String, usize) {
@@ -547,24 +591,60 @@ impl LlamaServerEmbedder {
         } else {
             format!("{}{text}", self.spec.doc_prefix)
         };
+        let max_doc_toks = self.max_doc_tokens();
         if let Some(ref tok) = self.tokenizer {
             if let Ok(enc) = tok.encode(full.as_str(), false) {
                 let len = enc.len();
-                if len <= QWEN3_MAX_DOC_TOKENS {
+                if len <= max_doc_toks {
                     return (full, len.max(1));
                 }
-                if let Ok(decoded) = tok.decode(&enc.get_ids()[..QWEN3_MAX_DOC_TOKENS], false) {
-                    return (decoded, QWEN3_MAX_DOC_TOKENS);
+                if let Ok(decoded) = tok.decode(&enc.get_ids()[..max_doc_toks], false) {
+                    return (decoded, max_doc_toks);
                 }
             }
         }
-        // Deterministic fallback when tokenizer.json is absent: ~1500 chars (~<= 500 tokens)
-        let mut end = full.len().min(1500);
+        // Deterministic fallback when tokenizer.json is absent
+        let max_chars = max_doc_toks.saturating_mul(3).max(512);
+        let mut end = full.len().min(max_chars);
         while end > 0 && !full.is_char_boundary(end) {
             end -= 1;
         }
-        let est = (end / 3).clamp(1, QWEN3_MAX_DOC_TOKENS);
+        let est = (end / 3).clamp(1, max_doc_toks);
         (full[..end].to_string(), est)
+    }
+
+    /// Embeds a text or multimodal (`image_url` + `text`) item using the active `llama-server`.
+    pub fn embed_multimodal_item(
+        &self,
+        text: &str,
+        image_data_url: Option<&str>,
+    ) -> Result<Vec<f32>> {
+        let input = match image_data_url {
+            Some(url) => json!([{
+                "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                    {"type": "text", "text": text}
+                ]
+            }]),
+            None => json!([text]),
+        };
+        let payload = json!({
+            "model": self.spec.id,
+            "input": input,
+        });
+        let (code, body) = http_request_json(
+            self.port,
+            "POST",
+            "/v1/embeddings",
+            Some(&payload),
+            Duration::from_secs(120),
+        )?;
+        if code != 200 {
+            bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
+        }
+        let mut res = parse_embeddings_json(&body, self.spec.dimensions, 1)?;
+        res.pop()
+            .ok_or_else(|| anyhow!("LlamaServerEmbedder returned empty multimodal embedding"))
     }
 
     fn request_embeddings(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -623,7 +703,11 @@ impl Embedder for LlamaServerEmbedder {
         let prepared: Vec<(String, usize)> =
             texts.iter().map(|t| self.prepare_doc_text(t)).collect();
         let lengths: Vec<usize> = prepared.iter().map(|(_, l)| *l).collect();
-        let batches = pack_ubatch_indices(&lengths, QWEN3_MAX_BATCH_SIZE, QWEN3_BATCH_TOKEN_BUDGET);
+        let batches = pack_ubatch_indices(
+            &lengths,
+            self.gguf_cfg.max_batch_size,
+            self.gguf_cfg.batch_token_budget,
+        );
 
         let mut out = vec![Vec::new(); texts.len()];
         for batch in batches {
@@ -652,21 +736,28 @@ impl Embedder for LlamaServerEmbedder {
     }
 }
 
-pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
-    vec![
+pub fn llama_server_embed_args_for(
+    gguf_path: &Path,
+    port: u16,
+    pooling: &str,
+    ctx_size: usize,
+    ubatch_size: usize,
+    mmproj_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
         "-m".to_string(),
         gguf_path.display().to_string(),
         "--embedding".to_string(),
         "--pooling".to_string(),
-        "last".to_string(),
+        pooling.to_string(),
         "-ngl".to_string(),
         "99".to_string(),
         "-c".to_string(),
-        "2048".to_string(),
+        ctx_size.to_string(),
         "-b".to_string(),
-        "2048".to_string(),
+        ctx_size.max(ubatch_size).to_string(),
         "-ub".to_string(),
-        "512".to_string(),
+        ubatch_size.to_string(),
         "--parallel".to_string(),
         "1".to_string(),
         "--host".to_string(),
@@ -674,7 +765,16 @@ pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
         "--port".to_string(),
         port.to_string(),
         "--log-disable".to_string(),
-    ]
+    ];
+    if let Some(mm) = mmproj_path {
+        args.push("-mm".to_string());
+        args.push(mm.display().to_string());
+    }
+    args
+}
+
+pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
+    llama_server_embed_args_for(gguf_path, port, "last", 2048, 512, None)
 }
 
 fn pack_ubatch_indices(
@@ -690,7 +790,7 @@ fn pack_ubatch_indices(
     let mut sum = 0usize;
 
     for idx in order {
-        let len = lengths[idx].clamp(1, QWEN3_MAX_DOC_TOKENS);
+        let len = lengths[idx].clamp(1, max_tokens_sum.max(1));
         if !cur.is_empty() && (cur.len() >= max_batch || sum + len > max_tokens_sum) {
             batches.push(cur);
             cur = Vec::new();
@@ -775,11 +875,11 @@ pub fn resolve_llama_server_embed_bin() -> Result<String> {
     )
 }
 
-fn ensure_qwen3_tokenizer_json() -> Option<PathBuf> {
+fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
     let cache_dir = std::env::var("HOME").ok().map(|home| {
         PathBuf::from(home)
             .join(".cache/smgrep")
-            .join(QWEN3_GGUF_CACHE_DIR)
+            .join(cfg.cache_dir)
     });
 
     if let Some(dir) = &cache_dir {
@@ -793,16 +893,20 @@ fn ensure_qwen3_tokenizer_json() -> Option<PathBuf> {
         Ok(api) => api,
         Err(err) => {
             tracing::warn!(
-                "Failed to initialize hf-hub for tokenizer.json from {QWEN3_TOKENIZER_REPO}: {err}"
+                "Failed to initialize hf-hub for tokenizer.json from {}: {err}",
+                cfg.tokenizer_repo
             );
             return None;
         }
     };
-    let repo = api.repo(Repo::new(QWEN3_TOKENIZER_REPO.to_string(), RepoType::Model));
+    let repo = api.repo(Repo::new(cfg.tokenizer_repo.to_string(), RepoType::Model));
     let downloaded = match repo.get("tokenizer.json") {
         Ok(p) => p,
         Err(err) => {
-            tracing::warn!("Failed to download tokenizer.json from {QWEN3_TOKENIZER_REPO}: {err}");
+            tracing::warn!(
+                "Failed to download tokenizer.json from {}: {err}",
+                cfg.tokenizer_repo
+            );
             return None;
         }
     };
@@ -822,8 +926,11 @@ fn ensure_qwen3_tokenizer_json() -> Option<PathBuf> {
     Some(downloaded)
 }
 
-fn resolve_qwen3_gguf_and_tokenizer(spec: &ModelSpec) -> Result<(PathBuf, Option<PathBuf>)> {
-    let tok_candidate = ensure_qwen3_tokenizer_json();
+fn resolve_gguf_and_tokenizer(
+    spec: &ModelSpec,
+    cfg: &LlamaGgufConfig,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let tok_candidate = ensure_tokenizer_json_for(cfg);
 
     if let Ok(explicit) = std::env::var("SMGREP_EMBED_GGUF") {
         let p = PathBuf::from(explicit.trim());
@@ -836,37 +943,42 @@ fn resolve_qwen3_gguf_and_tokenizer(spec: &ModelSpec) -> Result<(PathBuf, Option
     if let Ok(home) = std::env::var("HOME") {
         let dir = PathBuf::from(home)
             .join(".cache/smgrep")
-            .join(QWEN3_GGUF_CACHE_DIR);
-        let gguf = dir.join(QWEN3_GGUF_FILENAME);
+            .join(cfg.cache_dir);
+        let gguf = dir.join(cfg.gguf_filename);
         if gguf.is_file() {
-            verify_gguf_header_and_optional_sha256(&gguf, QWEN3_GGUF_SHA256)?;
+            verify_gguf_header_and_optional_sha256(&gguf, cfg.expected_sha256.unwrap_or_default())?;
             return Ok((gguf, tok_candidate));
         }
     }
 
-    // Fallback via hf-hub (`Qwen/Qwen3-Embedding-0.6B-GGUF`)
+    // Fallback via hf-hub
     let api = ApiBuilder::new()
         .with_progress(false)
         .build()
-        .context("Failed to initialize hf-hub for Qwen3 GGUF download")?;
+        .context("Failed to initialize hf-hub for GGUF download")?;
     let repo = api.repo(Repo::new(spec.hf_repo.to_string(), RepoType::Model));
-    let downloaded = repo.get(QWEN3_GGUF_FILENAME).with_context(|| {
+    let downloaded = repo.get(cfg.gguf_filename).with_context(|| {
         format!(
-            "Failed to fetch {QWEN3_GGUF_FILENAME} from {} (or place manually in ~/.cache/smgrep/{QWEN3_GGUF_CACHE_DIR}/)",
-            spec.hf_repo
+            "Failed to fetch {} from {} (or place manually in ~/.cache/smgrep/{}/)",
+            cfg.gguf_filename, spec.hf_repo, cfg.cache_dir
         )
     })?;
-    let sha = file_sha256_hex(&downloaded)?;
-    if sha != QWEN3_GGUF_SHA256 {
-        bail!("Invalid SHA256 for {QWEN3_GGUF_FILENAME}: expected {QWEN3_GGUF_SHA256}, got {sha}");
+    if let Some(expected_sha) = cfg.expected_sha256 {
+        let sha = file_sha256_hex(&downloaded)?;
+        if sha != expected_sha {
+            bail!(
+                "Invalid SHA256 for {}: expected {expected_sha}, got {sha}",
+                cfg.gguf_filename
+            );
+        }
     }
 
     if let Ok(home) = std::env::var("HOME") {
         let dir = PathBuf::from(home)
             .join(".cache/smgrep")
-            .join(QWEN3_GGUF_CACHE_DIR);
+            .join(cfg.cache_dir);
         if std::fs::create_dir_all(&dir).is_ok() {
-            let dest = dir.join(QWEN3_GGUF_FILENAME);
+            let dest = dir.join(cfg.gguf_filename);
             if !dest.exists() && std::fs::copy(&downloaded, &dest).is_ok() {
                 return Ok((dest, tok_candidate));
             }

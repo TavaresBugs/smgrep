@@ -30,7 +30,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use embedder::{create_embedder, Embedder, LexOnlyEmbedder};
 use models::DEFAULT_MODEL_ID;
-use reranker::{NeuralReranker, Reranker};
+use reranker::{NeuralReranker, Reranker, RerankerKind};
 use smgrep_core::{
     CleanReport, CodeEngine, FileEntry, FilesOptions, IndexStatus, RegexMatch, RegexOptions,
     SearchHit, SearchMode, SearchOptions, SymbolOutline,
@@ -150,7 +150,8 @@ impl LocalEngine {
             create_embedder(&model_id)?
         };
         if opts.rerank {
-            let mut rr = NeuralReranker::new()?;
+            let kind = RerankerKind::from_profile(opts.profile.as_deref());
+            let mut rr = NeuralReranker::with_kind(kind)?;
             search::hybrid_search(&self.root, query, opts, emb.as_mut(), Some(&mut rr))
         } else {
             search::hybrid_search(&self.root, query, opts, emb.as_mut(), None)

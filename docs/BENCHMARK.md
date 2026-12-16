@@ -28,7 +28,7 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
   - `C_flow` (24 queries: 12 EN + 12 PT): multi-module execution flows across 2–3 files
   - `D_exact` (24 queries: EN): exact identifiers, decorators, and literals (`N_FRAMES`, `SDPA_AVAILABLE`, `def exact_div`, `@triton.jit`, etc.)
 - **Methodology:**
-  - Each tool indexed/synced its own clean isolated copy of Whisper at the pinned commit so sidecars/indexes (`.smgrep/`, `.ckignore`) never interfered.
+  - Each tool indexed/synced its own clean isolated copy of Whisper at the pinned commit so sidecars/indexes (`.smgrep/`, `.ckignore`) never interfered. `smgrep`'s default noise guard skips BPE token tables (`*.tiktoken`), indexing **`155` focused source chunks** vs. `1,981` raw chunks indexed by unfiltered tools (`10,037` chunks in `ck`).
   - All timed query runs include 2 warmup queries beforehand (`smgrep` queries hit its warm local daemon; `ck` CLI runs in-process loading its ONNX embedder per command; `mgrep` calls the Mixedbread Cloud endpoint).
   - `Recall@5` counts a hit when at least one `expected_files` path appears in the Top-5 unique returned file paths.
 
@@ -41,10 +41,10 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 | Tool & Mode | Index Time | Query p50 | Query p95 | All 104 R@5 | Semantic (80) | EN (40) | PT (40) | Exact D (24) | MRR@5 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`rg -F`** (`ripgrep 16.0.0`, exact literal) | `0.0s` | **`6.47 ms`** | `7.01 ms` | `23.08%` | `0.00%` | `0.0%` | `0.0%` | **`100.0%`** | `0.2308` |
-| **`smgrep -r -F`** (parallel `grep-searcher`) | `0.0s` | `7.28 ms` | `8.44 ms` | `23.08%` | `0.00%` | `0.0%` | `0.0%` | **`100.0%`** | `0.2212` |
-| **`smgrep --lex`** (Tantivy BM25 only) | `(shared)` | `10.16 ms` | `12.26 ms` | `89.42%` | `86.25%` | `100.0%` | `72.5%` | **`100.0%`** | `0.8510` |
-| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`10.01s`** | **`19.41 ms`** | `24.70 ms` | `90.38%` | `90.00%` | **`100.0%`** | `80.0%` | `91.67%` | `0.7135` |
-| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`) | **`6.66s`** | **`19.87 ms`** | `26.30 ms` | **`100.00%`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
+| **`smgrep -r -F`** (parallel `grep-searcher`) | `0.0s` | `6.92 ms` | `7.98 ms` | `23.08%` | `0.00%` | `0.0%` | `0.0%` | **`100.0%`** | `0.2212` |
+| **`smgrep --lex`** (Tantivy BM25 only) | `(shared)` | `13.67 ms` | `15.47 ms` | `89.42%` | `86.25%` | `100.0%` | `72.5%` | **`100.0%`** | `0.7845` |
+| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`0.97s`** | **`19.62 ms`** | `20.54 ms` | `94.23%` | `93.75%` | **`100.0%`** | `87.5%` | `95.83%` | `0.7764` |
+| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`) | **`6.86s`** | **`21.41 ms`** | `29.12 ms` | **`100.00%`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
 | **`smgrep --rerank --snippet 5`** (Legacy `Qwen3 + Jina FP16`, **CC-BY-NC-4.0**) | `54.66s` | `189.13 ms` | `263.33 ms` | `98.08%` | `98.75%` | **`100.0%`** | `97.5%` | `95.83%` | `0.9159` |
 | **`ck --hybrid`** (`ck 0.8.1`, `bge-small` CPU) | `722.77s` | `565.03 ms` | `881.82 ms` | `77.88%` | `71.25%` | `97.5%` | `45.0%` | **`100.0%`** | `0.7059` |
 
@@ -65,7 +65,7 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 | `rg -F` | `0.00%` | `0.00%` | `0.00%` | **`100.0%`** | — |
 | `smgrep -r` | `0.00%` | `0.00%` | `0.00%` | **`100.0%`** | — |
 | `smgrep --lex` | `76.92%` | `90.00%` | `91.67%` | **`100.0%`** | — |
-| `smgrep` CPU (`mxbai-xsmall`) | `84.62%` | `90.00%` | `95.83%` | `91.67%` | — |
+| `smgrep` CPU (`mxbai-xsmall`) | `92.31%` | `90.00%` | **`100.0%`** | `95.83%` | — |
 | `smgrep` GPU (`embeddinggemma-2-q8-768`) | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | — |
 | `smgrep --rerank --snippet 5` (legacy) | `96.15%` | **`100.0%`** | **`100.0%`** | `95.83%` | `60.78%` |
 | `ck --hybrid` | `73.08%` | `70.00%` | `70.83%` | **`100.0%`** | — |
@@ -75,9 +75,9 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 ## Key Takeaways
 
-1. **100% Recall@5 in `6.66s` index and `19.87 ms` p50 (~62x lower latency than Cloud):** **1-shot GPU `smgrep`** (`EmbeddingGemma 2 Q8_0 768d`, **`Apache-2.0`**) hit **`100.00%` R@5** across **all 104 queries** (`89.42%` R@1 all, `91.25%` R@1 semantic, `100.0%` EN, `100.0%` PT, `100.0%` Exact, **`0.9359` MRR@5**, **`0.9437` semantic MRR@5**) in **`19.87 ms` p50** (`26.30 ms` p95, `6.66s` wall-clock / `4.34s` engine index time, **`+566 MiB`** system VRAM delta). Filtering `*.tiktoken` BPE tables in the default noise guard and penalizing `*.ipynb` notebooks (`0.45` hygiene) cut the Whisper index from `1,981` chunks (`59.99s`) down to `155` focused source chunks (`6.66s`) and eliminated all `66/104` `.tiktoken`/`.ipynb` Top-5 hits (`0/104`), outperforming both legacy `--rerank` (`98.08%` R@5, `0.9159` MRR@5, `189.13 ms` p50) and `mgrep` Cloud (`1,238.4 ms` p50) completely offline under `Apache-2.0`.
-2. **Portable CPU-only performance:** `smgrep` CPU (`mxbai-xsmall`, Apache-2.0) indexed Whisper in **`10.01s`** (`72x` faster than `ck`'s `722.77s`), served queries in **`19.41 ms` p50**, and reached **`100.0%` English Recall@5** (`90.0%` semantic overall vs. `ck`'s `71.25%`).
-3. **Why `ck --index` took `722.77s`:** `notebooks/Multilingual_ASR.ipynb` (5.8 MB, mostly embedded base64 PNG plots) produced 6,451 chunks in `ck`, plus 1,571 chunks per `.tiktoken` BPE table (`10,037` chunks total on CPU). `smgrep` skips files `> 2 MB` and `*.tiktoken` by default and applies `0.45` hygiene to data/notebook files, keeping its GPU index compact (`155` chunks) with zero vocabulary/notebook clutter in Top-5 hits.
+1. **100% Recall@5 in `6.86s` index and `21.41 ms` p50 (~58x lower latency than Cloud):** **1-shot GPU `smgrep`** (`EmbeddingGemma 2 Q8_0 768d`, **`Apache-2.0`**) hit **`100.00%` R@5** across **all 104 queries** (`89.42%` R@1 all, `91.25%` R@1 semantic, `100.0%` EN, `100.0%` PT, `100.0%` Exact, **`0.9359` MRR@5**, **`0.9437` semantic MRR@5**) in **`21.41 ms` p50** (`29.12 ms` p95, `6.86s` wall-clock / `4.33s` engine index time, **`+566 MiB`** system VRAM delta). Because `smgrep`'s default noise guard skips `*.tiktoken` BPE tables (`155` focused source chunks vs. `1,981` raw chunks indexed by unfiltered tools) and applies `0.45` hygiene to `*.ipynb`, GPU indexing sped up ~9x vs. raw indexing (`6.86s` vs. `59.99s`) and dropped `.tiktoken`/`.ipynb` Top-5 noise from `66/104` to **`0/104`**.
+2. **Sub-second portable CPU indexing (`0.97s`):** `smgrep` CPU (`mxbai-xsmall`, Apache-2.0) indexed Whisper in **`0.97s`** (**`745x` faster** than `ck`'s `722.77s`), served queries in **`19.62 ms` p50**, and jumped to **`94.23%` All R@5** / **`93.75%` Semantic R@5** (`100.0%` EN, `87.5%` PT, `0.7764` MRR@5 vs. `ck`'s `71.25%` semantic / `0.7059` MRR).
+3. **Why `ck --index` took `722.77s`:** `notebooks/Multilingual_ASR.ipynb` (5.8 MB, mostly embedded base64 PNG plots) produced 6,451 chunks in `ck`, plus 1,571 chunks per `.tiktoken` BPE table (`10,037` chunks total on CPU). `smgrep` skips files `> 2 MB` and `*.tiktoken` by default and applies `0.45` hygiene to data/notebook files, keeping its index compact (`155` chunks) with zero vocabulary/notebook clutter in Top-5 hits.
 4. **Score Calibration Note (`% match`):** Default 1-shot `% match` maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to candidates within the same query); legacy `--rerank` maps raw cross-encoder logits via `CALIBRATION_SIGMOID_A = 1.677` and `CALIBRATION_SIGMOID_B = 1.766`.
 5. **VRAM footprint (`nvidia-smi` delta):**
    - `smgrep` 1-shot GPU (`llama-server` EmbeddingGemma 2 `Q8_0`, `-c 8192 -b 8192 -ub 2048 -fa on`): `3270 MiB` total over `2704 MiB` idle (**`+566 MiB`** system delta on Whisper; `542 MiB` `llama-server` process / `+548 MiB` isolated resting delta)

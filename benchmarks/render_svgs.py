@@ -176,9 +176,12 @@ def render_console_svg(data: dict[str, Any], out_path: Path, sample_id: str = "q
             f'  <text x="{cx + 14}" y="{fy}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#71717A">This call: <tspan fill="#E4E4E7">{fmt_ms(q_ms)}</tspan>  |  Sem R@5: <tspan fill="{badge_color}">{round_half_up(r5_sem, 1)}%</tspan>  |  MRR: <tspan fill="#E4E4E7">{round_half_up(mrr_all, 3)}</tspan></text>'
         )
 
+    gpu_idx = results.get("smgrep-gpu", {}).get("index", {})
+    gpu_idx_s = round_half_up(float(gpu_idx.get("index_sec", 0.0)), 1)
+    gpu_chunks = gpu_idx.get("total_chunks", 155)
     footer_y = h - 10
     lines.append(
-        f'  <text x="20" y="{footer_y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#71717A">Verbatim CLI stdout &amp; timings from benchmarks/results.json (104 Whisper queries). GPU preset uses EmbeddingGemma 2 Q8_0 (768d, 6.7s index). Cloud tools require auth + remote sync.</text>'
+        f'  <text x="20" y="{footer_y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#71717A">Verbatim stdout from benchmarks/results.json (104 queries). GPU: EmbeddingGemma 2 (768d, {gpu_idx_s}s idx, {gpu_chunks} chunks; *.tiktoken skipped). Cloud requires auth.</text>'
     )
     lines.append("</svg>")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,7 +325,7 @@ def render_chart_svg(data: dict[str, Any], out_path: Path) -> None:
         f'  <text x="20" y="{h - 24}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#A1A1AA">{html.escape(footer_1)}</text>'
     )
     lines.append(
-        f'  <text x="20" y="{h - 9}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Latency bars use sqrt scale across 6 ms–1.2 s. Dashed line separates 100% local tools from cloud APIs. Legacy --rerank is in docs/BENCHMARK.md.</text>'
+        f'  <text x="20" y="{h - 9}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Latency bars use sqrt scale. Dashed line separates local tools from cloud APIs. Default smgrep noise guard skips *.tiktoken (155 vs. 1,981 raw chunks). Legacy --rerank is in docs/BENCHMARK.md.</text>'
     )
     lines.append("</svg>")
     out_path.parent.mkdir(parents=True, exist_ok=True)

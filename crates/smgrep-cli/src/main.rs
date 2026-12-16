@@ -1413,14 +1413,15 @@ async fn run_async_command(
 
             println!("smgrep doctor v{}", env!("CARGO_PKG_VERSION"));
             println!(
-                "  os/arch:      {}/{}",
+                "  {:<15} {}/{}",
+                "os/arch:",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
-            println!("  default model: {DEFAULT_MODEL_ID}");
-            println!("  onnx ep:      {gpu}");
-            println!("  llama-server: {llama_state}");
-            println!("  daemon:       {daemon_state}");
+            println!("  {:<15} {DEFAULT_MODEL_ID}", "default model:");
+            println!("  {:<15} {gpu}", "onnx ep:");
+            println!("  {:<15} {llama_state}", "llama-server:");
+            println!("  {:<15} {daemon_state}", "daemon:");
             println!("  models (~/.cache/smgrep):");
             let sha_label = |present: bool, sha_ok: bool| -> &'static str {
                 if !present {
@@ -1508,14 +1509,16 @@ async fn run_async_command(
                 }
             }
             println!(
-                "  workspace:    stacks=[{}] .smgrepignore={} .smgrep.toml={}",
+                "  {:<15} stacks=[{}] .smgrepignore={} .smgrep.toml={}",
+                "workspace:",
                 stacks.join(", "),
                 has_ignore,
                 has_config
             );
             if !legacy_ignores.is_empty() {
                 println!(
-                    "  warning:      legacy ignore file(s) detected ({}); prefer .smgrepignore",
+                    "  {:<15} legacy ignore file(s) detected ({}); prefer .smgrepignore",
+                    "warning:",
                     legacy_ignores.join(", ")
                 );
             }

@@ -47,17 +47,22 @@ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 5
 
 ### 2. Optional GPU Upgrade (`--features cuda` + `llama-server`)
 
-Building with `--features cuda` promotes `embeddinggemma-2-q8-768` (`EmbeddingGemma 2 Q8_0`, `768d`, `8k` context, `~296 MB`, **`Apache-2.0`**) as the 1-shot GPU default using `--pooling mean`, Flash Attention (`-fa on`), and native `title: {path} | text: ` formatting in `~566 MiB` VRAM — no cross-encoder reranker needed. Requires a CUDA [`llama-server`](https://github.com/ggml-org/llama.cpp) supporting `gemma-embedding2`, `--pooling mean`, `-fa on`, and `-mm` (verified on `b12969`) in `PATH`, `~/.cache/smgrep/bin/llama-server`, or `SMGREP_LLAMA_SERVER`:
+Uses **EmbeddingGemma 2** (`~296 MB`, `768d`, `Apache-2.0`, `~550 MiB` VRAM) for fast multilingual search and optional image, PDF, and audio indexing.
+
+1. Ensure a recent CUDA-enabled [`llama-server`](https://github.com/ggml-org/llama.cpp) (with `gemma-embedding2` support, e.g. `b12969+`) is in `PATH` or `~/.cache/smgrep/bin/llama-server`.
+2. Build and index:
 
 ```bash
 cargo build --release -p smgrep-cli --features cuda
 install -m 755 target/release/smgrep ~/.local/bin/smgrep
 
-smgrep doctor && smgrep index
+smgrep doctor
+smgrep index
 smgrep "bloqueio de leitura fora da raiz" -m 5
 ```
 
-> **Compact MRL presets:** `--model embeddinggemma-2-q8-512` (`512d`) and `--model embeddinggemma-2-q8-256` (`256d`) offer smaller vectors; legacy `nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf` remain selectable via `--switch-model` (also run `smgrep index --switch-model` when upgrading an existing `v1.1.x`/`v1.0.x` index).
+- **Smaller index on disk:** `smgrep index --model embeddinggemma-2-q8-512 --switch-model` (or `embeddinggemma-2-q8-256`).
+- **Upgrading from Nemotron-3.5 or Qwen3:** run `smgrep index --switch-model` once to rebuild `.smgrep/` cleanly in `768d`.
 
 ---
 
@@ -115,14 +120,14 @@ sequenceDiagram
 | **Multimodal (`768d`)** | Opt-in `[visual]` (images + PDFs via `pdftoppm`) & `[audio]` (16 kHz WAV via `ffmpeg`) | Cloud multimodal sync | Not included |
 | **Agent Integration** | Single MCP `execute` tool (18 `smg.*` JS helpers in QuickJS, `8 KB` cap) | IDE/CLI plugins | MCP server (`6` tools) |
 | **Edit, AST, LSP & Git** | `patch`, `edit`, `readSymbol`, `repoMap`, `verify`, secret-redacted `diff`/`recent`, 7 native LSPs + `[lsp.*]` | Not included | Not included |
-| **Whisper (104 Q)** | **`19.87 ms` p50** · **`6.66s` idx** (`100.00%` R@5, `0.9359` MRR@5 GPU); **`19.4 ms`** CPU | `1,238 ms` p50 (`98.8%` sem R@5, `0.986` MRR) | `565 ms` p50 (`71.3%` sem R@5, `722.8s` idx) |
+| **Whisper (104 Q)** | **`21.41 ms` p50** · **`6.86s` idx** (`100.00%` R@5, `0.9359` MRR@5 GPU); **`0.97s` / `19.62 ms`** CPU | `1,238 ms` p50 (`98.8%` sem R@5, `0.986` MRR) | `565 ms` p50 (`71.3%` sem R@5, `722.8s` idx) |
 | **License** | Apache-2.0 (`EmbeddingGemma 2` GPU & `mxbai-xsmall` CPU both `Apache-2.0`) | Apache-2.0 | MIT / Apache-2.0 |
 
 ---
 
 ## Benchmarks (`openai/whisper` · 104 Queries)
 
-Reproducible comparison on [`openai/whisper`](https://github.com/openai/whisper) (`8609812`, **80 cross-language PT/EN + 24 exact queries**) on an RTX 3070 Laptop GPU (`8 GiB` VRAM). Filtering `*.tiktoken` BPE tables and penalizing `.ipynb` notebooks cuts the Whisper GPU index from `1,981` chunks (`59.99s`) down to **`155` source chunks (`6.66s` — 9.0x faster)** with **zero** `.tiktoken`/`.ipynb` Top-5 hits (`0/104`). Full breakdown and score-calibration details live in [docs/BENCHMARK.md](docs/BENCHMARK.md) and [`benchmarks/`](benchmarks/).
+Reproducible comparison on [`openai/whisper`](https://github.com/openai/whisper) (`8609812`, **80 cross-language PT/EN + 24 exact queries**) on an RTX 3070 Laptop GPU (`8 GiB` VRAM). Filtering `*.tiktoken` BPE tables via the default noise guard and penalizing `.ipynb` notebooks cuts the Whisper index to **`155` focused source chunks** (vs. `1,981` raw chunks without the filter), yielding **`0.97s` CPU / `6.86s` GPU** indexing and **zero** `.tiktoken`/`.ipynb` Top-5 hits (`0/104`). Full breakdown and score-calibration details live in [docs/BENCHMARK.md](docs/BENCHMARK.md) and [`benchmarks/`](benchmarks/).
 
 <div align="center">
 <img src="assets/benchmark-console.svg" alt="Verbatim console comparison across ripgrep, ck, mgrep, and SMGrep on openai/whisper" width="100%" />
@@ -133,10 +138,10 @@ Reproducible comparison on [`openai/whisper`](https://github.com/openai/whisper)
 | Tool & Deployment | Index / Sync | Query p50 | Sem R@5 (80) | EN (40) | PT (40) | Exact D (24) | MRR@5 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`rg -F`** (Local exact baseline) | `0.0s` | **`6.5 ms`** | `0.0%` | `0.0%` | `0.0%` | **`100.0%`** | `0.231` |
-| **`smgrep -r -F`** (Local parallel Rust regex) | `0.0s` | `7.3 ms` | `0.0%` | `0.0%` | `0.0%` | **`100.0%`** | `0.221` |
-| **`smgrep --lex`** (Local BM25 only) | `(shared)` | `10.2 ms` | `86.3%` | `100.0%` | `72.5%` | **`100.0%`** | `0.851` |
-| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`10.0s`** | **`19.4 ms`** | `90.0%` | **`100.0%`** | `80.0%` | `91.7%` | `0.714` |
-| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`) | **`6.66s`** | **`19.87 ms`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
+| **`smgrep -r -F`** (Local parallel Rust regex) | `0.0s` | `6.9 ms` | `0.0%` | `0.0%` | `0.0%` | **`100.0%`** | `0.221` |
+| **`smgrep --lex`** (Local BM25 only) | `(shared)` | `13.7 ms` | `86.3%` | `100.0%` | `72.5%` | **`100.0%`** | `0.785` |
+| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0) | **`0.97s`** | **`19.6 ms`** | `93.8%` | **`100.0%`** | `87.5%` | `95.8%` | `0.776` |
+| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`) | **`6.86s`** | **`21.41 ms`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
 | **`smgrep --rerank --snippet 5`** (Legacy `Qwen3 + Jina`, `CC-BY-NC`) | `54.7s` | `189.1 ms` | `98.8%` | **`100.0%`** | `97.5%` | `95.8%` | `0.916` |
 | **`ck --hybrid`** (Local CPU CLI, `bge-small`) | `722.8s` | `565.0 ms` | `71.3%` | `97.5%` | `45.0%` | **`100.0%`** | `0.706` |
 | **`mgrep` 1-shot** (Cloud API, Mixedbread) | `73.0s` sync | `1,238.4 ms` | `98.8%` | `97.5%` | **`100.0%`** | **`100.0%`** | **`0.986`** |

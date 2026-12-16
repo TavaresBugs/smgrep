@@ -18,8 +18,8 @@
   <text x="1000" y="113.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#A1A1AA">0 index / CPU</text>
   <text x="20" y="150" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">smgrep -r -F (exact only)</text>
   <rect x="220" y="138" width="160" height="15" rx="3" fill="#18181B"/>
-  <rect x="220" y="138" width="12.3" height="15" rx="3" fill="#A1A1AA"/>
-  <text x="388" y="149.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">7.3 ms</text>
+  <rect x="220" y="138" width="12.0" height="15" rx="3" fill="#A1A1AA"/>
+  <text x="388" y="149.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">6.9 ms</text>
   <rect x="456" y="138" width="178" height="15" rx="3" fill="#18181B"/>
   <rect x="456" y="138" width="2.0" height="15" rx="3" fill="#A1A1AA"/>
   <text x="642" y="149.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#E4E4E7">0.0% sem (100% exact)</text>
@@ -27,27 +27,27 @@
   <text x="1000" y="149.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#A1A1AA">0 index / CPU</text>
   <text x="20" y="186" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">smgrep --lex (BM25)</text>
   <rect x="220" y="174" width="160" height="15" rx="3" fill="#18181B"/>
-  <rect x="220" y="174" width="14.5" height="15" rx="3" fill="#38BDF8"/>
-  <text x="388" y="185.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">10.2 ms</text>
+  <rect x="220" y="174" width="16.8" height="15" rx="3" fill="#38BDF8"/>
+  <text x="388" y="185.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">13.7 ms</text>
   <rect x="456" y="174" width="178" height="15" rx="3" fill="#18181B"/>
   <rect x="456" y="174" width="153.5" height="15" rx="3" fill="#38BDF8"/>
   <text x="642" y="185.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#E4E4E7">86.3% (EN 100% / PT 73%)</text>
-  <text x="890" y="185.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">0.851</text>
+  <text x="890" y="185.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">0.785</text>
   <text x="1000" y="185.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#A1A1AA">CPU RAM only</text>
   <text x="20" y="222" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">smgrep 1-shot (CPU)</text>
   <rect x="220" y="210" width="160" height="15" rx="3" fill="#18181B"/>
-  <rect x="220" y="210" width="20.0" height="15" rx="3" fill="#3B82F6"/>
-  <text x="388" y="221.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">19.4 ms</text>
+  <rect x="220" y="210" width="20.1" height="15" rx="3" fill="#3B82F6"/>
+  <text x="388" y="221.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">19.6 ms</text>
   <rect x="456" y="210" width="178" height="15" rx="3" fill="#18181B"/>
-  <rect x="456" y="210" width="160.2" height="15" rx="3" fill="#3B82F6"/>
-  <text x="642" y="221.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#E4E4E7">90.0% (EN 100% / PT 80%)</text>
-  <text x="890" y="221.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">0.714</text>
+  <rect x="456" y="210" width="166.9" height="15" rx="3" fill="#3B82F6"/>
+  <text x="642" y="221.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#E4E4E7">93.8% (EN 100% / PT 88%)</text>
+  <text x="890" y="221.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">0.776</text>
   <text x="1000" y="221.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#A1A1AA">CPU RAM only</text>
   <rect x="12" y="239" width="996" height="29" rx="6" fill="#10B981" fill-opacity="0.10" stroke="#10B981" stroke-opacity="0.45" stroke-width="1"/>
   <text x="20" y="258" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="700" fill="#6EE7B7">smgrep 1-shot (GPU · 768d)</text>
   <rect x="220" y="246" width="160" height="15" rx="3" fill="#18181B"/>
-  <rect x="220" y="246" width="20.3" height="15" rx="3" fill="#10B981"/>
-  <text x="388" y="257.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#6EE7B7">19.9 ms</text>
+  <rect x="220" y="246" width="21.0" height="15" rx="3" fill="#10B981"/>
+  <text x="388" y="257.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#6EE7B7">21.4 ms</text>
   <rect x="456" y="246" width="178" height="15" rx="3" fill="#18181B"/>
   <rect x="456" y="246" width="178.0" height="15" rx="3" fill="#10B981"/>
   <text x="642" y="257.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#6EE7B7">100.0% (EN 100% / PT 100%)</text>
@@ -73,6 +73,6 @@
   <text x="890" y="329.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#E4E4E7">0.986</text>
   <text x="1000" y="329.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="#A1A1AA">Cloud API</text>
   <line x1="20" y1="368" x2="1000" y2="368" stroke="#27272A" stroke-width="1"/>
-  <text x="20" y="386" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#A1A1AA">Full Index / Sync Time -&gt; smgrep GPU: 6.7s  |  smgrep CPU: 10.0s  |  ck: 722.8s  |  mgrep cloud: 73.0s</text>
-  <text x="20" y="401" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Latency bars use sqrt scale across 6 ms–1.2 s. Dashed line separates 100% local tools from cloud APIs. Legacy --rerank is in docs/BENCHMARK.md.</text>
+  <text x="20" y="386" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#A1A1AA">Full Index / Sync Time -&gt; smgrep GPU: 6.9s  |  smgrep CPU: 1.0s  |  ck: 722.8s  |  mgrep cloud: 73.0s</text>
+  <text x="20" y="401" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Latency bars use sqrt scale. Dashed line separates local tools from cloud APIs. Default smgrep noise guard skips *.tiktoken (155 vs. 1,981 raw chunks). Legacy --rerank is in docs/BENCHMARK.md.</text>
 </svg>

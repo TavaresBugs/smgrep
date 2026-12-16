@@ -179,11 +179,11 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 ```bash
 $ smgrep doctor
 smgrep doctor v1.2.1
-  os/arch:      linux/x86_64
-  default model: embeddinggemma-2-q8-768
-  onnx ep:      cuda (auto-fallback to CPU if unavailable)
-  llama-server: ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok, -mm: ok]
-  daemon:       stopped (auto-start enabled)
+  os/arch:        linux/x86_64
+  default model:  embeddinggemma-2-q8-768
+  onnx ep:        cuda (auto-fallback to CPU if unavailable)
+  llama-server:   ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok, -mm: ok]
+  daemon:         stopped (auto-start enabled)
   models (~/.cache/smgrep):
     embeddinggemma-2-q8-768:     present (sha256 ok) (tokenizer.json: present (sha256 ok))
     embeddinggemma-2-mmproj:     cached (sha256 ok, opt-in [visual]/[audio])

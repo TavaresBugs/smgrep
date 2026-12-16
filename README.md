@@ -235,7 +235,7 @@ const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
 
 ```bash
 $ smgrep doctor
-smgrep doctor v1.0.0
+smgrep doctor v1.1.0
   os/arch:      linux/x86_64
   onnx ep:      cuda (auto-fallback to CPU if unavailable)
   llama-server: ok (~/.cache/smgrep/bin/llama-server)
@@ -333,11 +333,21 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 - `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
 - `SMGREP_EMBED_GGUF` / `SMGREP_RERANKER_DIR`: local model paths for air-gapped environments
 - `SMGREP_VERIFY_GGUF_SHA256`: set to `1`/`true` to re-verify SHA-256 of cached GGUF weights on every startup (initial Hugging Face downloads always verify SHA-256)
-- `SMGREP_HOST` / `SMGREP_PORT` / `SMGREP_RUNTIME_DIR`: HTTP daemon bind host (`127.0.0.1`), port (`4444`), and `daemon.json` directory (`~/.cache/smgrep/`)
+- `SMGREP_HOST` / `SMGREP_PORT` / `SMGREP_RUNTIME_DIR` / `SMGREP_ALLOW_NON_LOOPBACK`: HTTP daemon bind host (`127.0.0.1` loopback by default; set `SMGREP_ALLOW_NON_LOOPBACK=1` only when intentionally exposing non-loopback interfaces), port (`4444`), and `daemon.json` directory (`~/.cache/smgrep/`)
+- `SMGREP_LMDB_MAP_MB`: virtual LMDB map size in MiB for `.smgrep/vectors.mdb/` (default `512` MiB)
 - `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
 - `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*` and `.git`/`.smgrep` always remain blocked)
 - `SMGREP_ALLOWED_ROOTS` / `SMGREP_MAX_OUTPUT_BYTES` / `SMGREP_SANDBOX_TIMEOUT_MS`: MCP workspace allowlist and QuickJS sandbox budget overrides
 - `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS`: override native direct LSP (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`) with an optional external bridge (e.g. `SMGREP_LSP_COMMAND=serena`)
+
+---
+
+## When Not to Use / Limits
+
+- **Index size ceiling (`LMDB_MAP_SIZE`, default `512 MiB` virtual):** Empirically measured against `HybridStore` + Arroy ANN builds (~2 KB bincode-encoded ~60-line chunks), the default `512 MiB` LMDB map holds roughly **~53,625 chunks** with `384d` CPU embeddings (`mxbai-embed-xsmall-v1`) or **~29,875 chunks** with `1024d` GPU embeddings (`Qwen3-Embedding-0.6B`) before raising `MDB_MAP_FULL`. For massive monorepos above that ceiling, set `SMGREP_LMDB_MAP_MB=2048` (or higher) and run `smgrep index --force`.
+- **Binary blobs, media assets, and minified vendor dumps:** SMGrep is built for navigable source code and docs, not large generated assets or binary archives; run `smgrep init` to generate `.smgrepignore` tailored to your repo.
+- **Native LSP language scope:** Direct native LSP (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) supports TypeScript/JavaScript, Rust, and Python out of the box when the language server binary is installed; other languages require configuring `SMGREP_LSP_COMMAND=serena` (or fall back to AST `outline`/`readSymbol`/`regex`).
+- **Large inline reads in MCP Mode:** QuickJS MCP responses are capped at **8 KB** per call and `smg.read` / `smg.readSymbol` default to a **150-line** window; dump-style inspection of giant generated files should be avoided in favor of targeted symbol/slice reads.
 
 ---
 

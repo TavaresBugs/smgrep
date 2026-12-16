@@ -3086,7 +3086,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smgrep-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3102,17 +3102,18 @@ dependencies = [
 
 [[package]]
 name = "smgrep-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "smgrep-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arroy",
@@ -3160,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "smgrep-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3179,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "smgrep-sandbox"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",

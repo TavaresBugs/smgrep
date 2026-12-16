@@ -30,7 +30,42 @@ use tantivy::{Index, IndexSettings, TantivyDocument, Term};
 
 pub const INDEX_DIR_NAME: &str = ".smgrep";
 pub const MANIFEST_VERSION: u32 = 2;
-const LMDB_MAP_SIZE: usize = 512 * 1024 * 1024; // 512 MB virtual (sparse on disk)
+pub const DEFAULT_LMDB_MAP_MB: usize = 512;
+
+fn parse_lmdb_map_size_bytes(raw: Option<&str>) -> usize {
+    let mb = raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_LMDB_MAP_MB);
+    mb.saturating_mul(1024 * 1024)
+}
+
+/// Returns the configured LMDB virtual map size in bytes (`SMGREP_LMDB_MAP_MB`, default `512` MiB).
+pub fn lmdb_map_size_bytes() -> usize {
+    parse_lmdb_map_size_bytes(std::env::var("SMGREP_LMDB_MAP_MB").ok().as_deref())
+}
+
+fn map_lmdb_write_error(
+    err: impl std::fmt::Display,
+    map_size_bytes: usize,
+    context: &str,
+) -> anyhow::Error {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("mdb_map_full")
+        || lower.contains("mapsize limit")
+        || lower.contains("environment mapsize")
+    {
+        let cur_mb = (map_size_bytes / (1024 * 1024)).max(1);
+        let suggested_mb = cur_mb.saturating_mul(2).max(1024);
+        anyhow!(
+            "LMDB index map size ({cur_mb} MiB) exceeded (MDB_MAP_FULL) during {context}. \
+             Set SMGREP_LMDB_MAP_MB={suggested_mb} (or exclude generated/large files in .smgrepignore) and re-run `smgrep index --force`."
+        )
+    } else {
+        anyhow!("Failed during {context}: {msg}")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileRecord {
@@ -110,6 +145,7 @@ pub struct IndexReport {
 
 pub struct HybridStore {
     index_dir: PathBuf,
+    map_size_bytes: usize,
     env: Env,
     vectors: ArroyDatabase<Cosine>,
     chunks_db: Database<U32<BigEndian>, Bytes>,
@@ -124,6 +160,10 @@ pub struct HybridStore {
 
 impl HybridStore {
     pub fn open(index_dir: &Path) -> Result<Self> {
+        Self::open_with_map_size(index_dir, lmdb_map_size_bytes())
+    }
+
+    pub fn open_with_map_size(index_dir: &Path, map_size_bytes: usize) -> Result<Self> {
         fs::create_dir_all(index_dir)?;
         let lmdb_dir = index_dir.join("vectors.mdb");
         let fts_dir = index_dir.join("fts");
@@ -132,7 +172,7 @@ impl HybridStore {
 
         let env = unsafe {
             EnvOpenOptions::new()
-                .map_size(LMDB_MAP_SIZE)
+                .map_size(map_size_bytes)
                 .max_dbs(4)
                 .open(&lmdb_dir)
                 .with_context(|| format!("Failed to open LMDB at {}", lmdb_dir.display()))?
@@ -183,6 +223,7 @@ impl HybridStore {
 
         Ok(Self {
             index_dir: index_dir.to_path_buf(),
+            map_size_bytes,
             env,
             vectors,
             chunks_db,
@@ -695,11 +736,13 @@ pub fn index_workspace(
         }
 
         for ((id, ch), vec) in staged_chunks.iter().zip(embeddings.iter()) {
-            writer
-                .add_item(&mut wtxn, *id, vec)
-                .map_err(|e| anyhow!("Failed to write vector to Arroy: {e}"))?;
+            writer.add_item(&mut wtxn, *id, vec).map_err(|e| {
+                map_lmdb_write_error(e, store.map_size_bytes, "Arroy vector insert")
+            })?;
             let encoded = bincode::serialize(ch)?;
-            store.chunks_db.put(&mut wtxn, id, &encoded)?;
+            store.chunks_db.put(&mut wtxn, id, &encoded).map_err(|e| {
+                map_lmdb_write_error(e, store.map_size_bytes, "chunk metadata write")
+            })?;
         }
 
         // Rebuild Arroy ANN trees when at least 1 chunk remains in the index
@@ -712,9 +755,10 @@ pub fn index_workspace(
             writer
                 .builder(&mut rng)
                 .build(&mut wtxn)
-                .map_err(|e| anyhow!("Failed to build Arroy index: {e}"))?;
+                .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "Arroy tree build"))?;
         }
-        wtxn.commit()?;
+        wtxn.commit()
+            .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "LMDB commit"))?;
     }
 
     manifest.save(&index_dir)?;
@@ -954,4 +998,83 @@ fn dir_size_bytes(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn lmdb_map_size_parsing_handles_valid_and_invalid_values() {
+        assert_eq!(parse_lmdb_map_size_bytes(None), 512 * 1024 * 1024);
+        assert_eq!(parse_lmdb_map_size_bytes(Some("2048")), 2048 * 1024 * 1024);
+        assert_eq!(parse_lmdb_map_size_bytes(Some("0")), 512 * 1024 * 1024);
+        assert_eq!(
+            parse_lmdb_map_size_bytes(Some("invalid")),
+            512 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn lmdb_map_full_emits_clear_actionable_error() {
+        let dir = TempDir::new().unwrap();
+        let store = HybridStore::open_with_map_size(dir.path(), 1024 * 1024).unwrap();
+        let vec_384 = vec![0.05_f32; 384];
+        let payload_body = "fn sample_handler() -> usize { 42 }\n".repeat(45); // ~1620 bytes
+
+        let mut err_msg = None;
+        let mut wtxn = store.env.write_txn().unwrap();
+        let writer = Writer::<Cosine>::new(store.vectors, 0, 384);
+        for id in 1_u32..5000 {
+            let chunk = CodeChunk {
+                path: format!("src/mod_{}.rs", id / 10),
+                start_line: 1,
+                end_line: 45,
+                kind: Some("function".into()),
+                symbol: Some(format!("sample_handler_{id}")),
+                signature: Some(format!("fn sample_handler_{id}() -> usize")),
+                content: payload_body.clone(),
+            };
+            if let Err(e) = writer
+                .add_item(&mut wtxn, id, &vec_384)
+                .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "Arroy vector insert"))
+            {
+                err_msg = Some(e.to_string());
+                break;
+            }
+            let encoded = bincode::serialize(&chunk).unwrap();
+            if let Err(e) = store
+                .chunks_db
+                .put(&mut wtxn, &id, &encoded)
+                .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "chunk metadata write"))
+            {
+                err_msg = Some(e.to_string());
+                break;
+            }
+            if id % 100 == 0 {
+                let mut rng = StdRng::seed_from_u64(42);
+                let build_res = writer
+                    .builder(&mut rng)
+                    .build(&mut wtxn)
+                    .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "Arroy tree build"));
+                if let Err(e) = build_res {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if err_msg.is_none() {
+            let commit_res = wtxn
+                .commit()
+                .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "LMDB commit"));
+            if let Err(e) = commit_res {
+                err_msg = Some(e.to_string());
+            }
+        }
+
+        let msg = err_msg.expect("expected 1 MiB LMDB map to overflow within 5000 chunks");
+        assert!(msg.contains("MDB_MAP_FULL"), "got: {msg}");
+        assert!(msg.contains("SMGREP_LMDB_MAP_MB="), "got: {msg}");
+    }
 }

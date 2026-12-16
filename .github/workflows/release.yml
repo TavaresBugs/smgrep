@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_os: linux-x86_64
+            archive_ext: tar.gz
+            bin_name: smgrep
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_os: macos-aarch64
+            archive_ext: tar.gz
+            bin_name: smgrep
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_os: windows-x86_64
+            archive_ext: zip
+            bin_name: smgrep.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CPU release binary
+        run: cargo build --release --locked -p smgrep-cli --target ${{ matrix.target }}
+
+      - name: Package Unix tarball and SHA-256
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist/pkg
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/${{ matrix.bin_name }}"
+          cp LICENSE README.md CAPABILITIES.md dist/pkg/
+          archive="smgrep-${GITHUB_REF_NAME}-${{ matrix.asset_os }}.tar.gz"
+          tar -C dist/pkg -czf "dist/${archive}" "${{ matrix.bin_name }}" LICENSE README.md CAPABILITIES.md
+          (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
+          rm -rf dist/pkg
+
+      - name: Package Windows zip and SHA-256
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/${{ matrix.bin_name }}"
+          Copy-Item LICENSE, README.md, CAPABILITIES.md dist/pkg/
+          $archive = "smgrep-${env:GITHUB_REF_NAME}-${{ matrix.asset_os }}.zip"
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Set-Content -Path "dist/$archive.sha256" -NoNewline
+          Remove-Item -Recurse -Force dist/pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_os }}
+          path: |
+            dist/smgrep-*.tar.gz
+            dist/smgrep-*.zip
+            dist/*.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine SHA-256 checksums
+        shell: bash
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/*.sha256
+            artifacts/SHA256SUMS.txt

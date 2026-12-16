@@ -1,12 +1,30 @@
 # Changelog
 
+## v1.1.0
+
+Changes after `v1.0.1` (`f74e570`):
+
+- **Index Storage & Limits (`SMGREP_LMDB_MAP_MB`)**: Made LMDB virtual map size configurable via `SMGREP_LMDB_MAP_MB` (default `512` MiB), added clear `MDB_MAP_FULL` error guidance across Arroy/LMDB writes and commits, empirically measured default `512 MiB` chunk ceilings (~`53,625` chunks at `384d`, ~`29,875` chunks at `1024d` with ~2 KB chunks), and added the **When not to use / limits** section to `README.md`.
+- **Security & Daemon Hardening**: Enforced loopback-only daemon host validation (`127.0.0.1`, `localhost`, `::1`, or any loopback IP) prior to `TcpListener::bind` unless `SMGREP_ALLOW_NON_LOOPBACK=1` is set; stopped swallowing `0700` `runtime_dir` permission errors in `write_discovery_atomic` (aborting before writing the token); updated `SECURITY.md`; added daemon unit and integration tests for non-loopback rejection/override.
+- **Path Guard Coverage (`smgrep-core`)**: Added offline unit test coverage for `validate_rel_path_lexical` and `resolve_workspace_path_checked` (including `..`, `a/../b`, valid `a..b.rs`, `/etc/passwd`, `\srv\x`, `C:\x`, `D:bar`, NUL bytes, blank strings, internal/external/broken Unix symlinks preserving oracle-free `Escape`, and in-workspace `NotFound`).
+- **MCP Schema, Sandbox & Skill Alignment (`7f39c84`, `55d5256`)**: Added `{ root?: string }` and `verify({ filter })` to the QuickJS `smg.*` TypeScript declarations in `tools/list`, enforced a 150-line default cap on `smg.read`, tightened default `files`/`refs`/`diag` limits (`60`/`25`/`25`), added single-turn compound `execute` recipes in `configs/antigravity.skill.md`, and asserted `root` + `verify.filter` in `mcp_stdio_e2e` alongside synchronized `CAPABILITIES.md` and `docs/HOW_TO_USE.md`.
+- **CI, Release & Code Quality**: Formatted the entire workspace with `cargo fmt --all`, fixed all Clippy `-D warnings` diagnostics without suppression attributes, added multi-OS CI (`ubuntu-latest`, `macos-latest`, `windows-latest`), `cargo-audit`, and deterministic `benchmarks/render_svgs.py` verification in `.github/workflows/ci.yml` (fixing Windows `PATH` separator and `verify` test quoting), and added tag-triggered CPU release builds (`.github/workflows/release.yml`) for `linux-x86_64`, `macos-aarch64`, and `windows-x86_64`.
+
+## v1.0.1
+
+Incremental fixes and documentation alignment between `v1.0.0` (`7e58a91`) and tag `v1.0.1` (`f74e570`):
+
+- **Documentation & Contract Alignment (`f74e570`)**: Synchronized `README.md` (mermaid diagram for `readSymbol`/`hover`, fenced Markdown output examples with path headers, and `smgrep doctor` LSP server status), `CONTRIBUTING.md` (`CAPABILITIES.md` contract parity note), `CHANGELOG.md`, and `configs/antigravity.skill.md` (`repoMap`, `hover`, `verify`).
+- **Direct Native LSP, AST Ergonomics & Noise Guard (`3299db8`, `5457edf`, `194d553`, `b6eac1d`)**: Added direct native LSP JSON-RPC 2.0 (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright` with optional `SMGREP_LSP_COMMAND=serena` fallback, cold-start readiness, and `edit_symbol` naming), `smg.readSymbol`, AST `repoMap` / `smgrep repo-map`, `.smgrep.toml`-driven `verify`, `smgrep init`, built-in noise guard, Antigravity MCP notification sanitizer, deleted-executable daemon re-spawn handling, unified extension-aware Markdown rendering, `CAPABILITIES.md`, `docs/HOW_TO_USE.md`, and `docs/BENCHMARK.md`.
+- **CPU Default & Consistency Fixes (`c65626f`)**: Standardized CLI/engine user strings to English and made the portable CPU embedder (`mxbai-embed-xsmall-v1`) the default build preset (`--features cuda` opt-in).
+
 ## v1.0.0
 
-Initial public release of **SMGrep** (`smgrep`):
+Initial public release of **SMGrep** (`smgrep`) (`7e58a91`):
 
 - Local hybrid code search engine combining `Qwen3-Embedding-0.6B-GGUF` (via managed `llama-server`) or CPU-only `mxbai-embed-xsmall-v1` with Tantivy BM25 and Weighted RRF (`k = 60`).
-- Coherent Tree-sitter chunking (~65 lines), built-in noise guard (skipping framework caches, minified bundles, and media/binary assets), and code-first pre/post hygiene filters.
+- Coherent Tree-sitter chunking (~65 lines) and code-first pre/post hygiene filters.
 - Optional opt-in cross-encoder reranking (`jina-reranker-v2-base-multilingual` FP16 ONNX, CUDA EP with CPU fallback; `CC-BY-NC-4.0`) and sensitive `--snippet N` anchor windows.
-- `mgrep`-style direct CLI (`smgrep "<query>"`), built-in deterministic regex (`smgrep -r "<pattern>"`), workspace setup (`smgrep init` generating `.smgrepignore` + `.smgrep.toml`), AST `repo-map`, and `.smgrep.toml`-driven `verify`.
-- Single-tool QuickJS Code Mode MCP server (`smgrep mcp`, `execute` tool with 18 `smg.*` helpers including `readSymbol`, `hover`, `repoMap`, and `verify`), extension-aware Markdown rendering, and direct native LSP JSON-RPC 2.0 (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`) with optional `SMGREP_LSP_COMMAND=serena` fallback.
+- `mgrep`-style direct CLI (`smgrep "<query>"`) and built-in deterministic regex mode (`smgrep -r "<pattern>"`).
+- Single-tool QuickJS Code Mode MCP server (`smgrep mcp`, `execute` tool with `smg.*` namespace) and on-demand `serena` LSP bridge.
 - Multi-workspace loopback daemon with `0600` bearer token auth, idle shutdown timers, secret redaction, and path traversal protection.

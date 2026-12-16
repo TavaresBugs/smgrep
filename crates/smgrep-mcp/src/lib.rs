@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    AnnotateAble, CallToolResult, Content, Implementation, ListResourcesResult, Meta,
-    PaginatedRequestParam, RawResource, ReadResourceRequestParam, ReadResourceResult,
-    ResourceContents, ServerCapabilities, ServerInfo,
+    CallToolResult, ContentBlock, Implementation, ListResourcesResult, MetaObject,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Resource, ResourceContents, ServerCapabilities, ServerConfig,
 };
 use rmcp::schemars::JsonSchema;
 use rmcp::service::{RequestContext, RoleServer};
@@ -311,57 +311,50 @@ impl SmgrepMcpService {
         Parameters(req): Parameters<ExecuteRequest>,
     ) -> Result<CallToolResult, McpError> {
         match self.runner.execute(&req.code).await {
-            Ok(rendered) => Ok(CallToolResult::success(vec![Content::text(rendered)])),
-            Err(err) => Ok(CallToolResult::error(vec![Content::text(format!("{err}"))])),
+            Ok(rendered) => Ok(CallToolResult::success(vec![ContentBlock::text(rendered)])),
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "{err}"
+            ))])),
         }
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for SmgrepMcpService {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            server_info: Implementation {
-                name: "smgrep".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                title: Some("smgrep".into()),
-                icons: None,
-                website_url: None,
-            },
-            capabilities: ServerCapabilities::builder()
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .build(),
-            instructions: None,
-            ..Default::default()
-        }
+        )
+        .with_server_info(
+            Implementation::new("smgrep", env!("CARGO_PKG_VERSION")).with_title("smgrep"),
+        )
     }
 
     async fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourcesResult, McpError> {
         let digest = skill_sha256_hex();
         let byte_len = EMBEDDED_SKILL_MD.len();
-        let mut raw = RawResource::new(SKILL_RESOURCE_URI, "smgrep");
-        raw.title = Some("smgrep Workflow Skill (SEP-2640)".into());
-        raw.description = Some(format!(
-            "Anti-grep workflow skill for smgrep execute (smg.*); bytes={byte_len}; sha256:{digest}"
-        ));
-        raw.mime_type = Some("text/markdown".into());
-        raw.size = Some(byte_len as u32);
-        Ok(ListResourcesResult {
-            resources: vec![raw.no_annotation()],
-            next_cursor: None,
-        })
+        let res = Resource::new(SKILL_RESOURCE_URI, "smgrep")
+            .with_title("smgrep Workflow Skill (SEP-2640)")
+            .with_description(format!(
+                "Anti-grep workflow skill for smgrep execute (smg.*); bytes={byte_len}; sha256:{digest}"
+            ))
+            .with_mime_type("text/markdown")
+            .with_size(byte_len as u64);
+        Ok(ListResourcesResult::with_all_items(vec![res]))
     }
 
     async fn read_resource(
         &self,
-        request: ReadResourceRequestParam,
+        request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> std::result::Result<ReadResourceResult, McpError> {
+    ) -> std::result::Result<ReadResourceResponse, McpError> {
         if request.uri != SKILL_RESOURCE_URI {
             return Err(McpError::resource_not_found(
                 format!("Resource not found: {}", request.uri),
@@ -379,14 +372,13 @@ impl ServerHandler for SmgrepMcpService {
             "spec".into(),
             serde_json::json!("io.modelcontextprotocol/skills"),
         );
-        Ok(ReadResourceResult {
-            contents: vec![ResourceContents::TextResourceContents {
-                uri: SKILL_RESOURCE_URI.into(),
-                mime_type: Some("text/markdown".into()),
-                text: EMBEDDED_SKILL_MD.to_string(),
-                meta: Some(Meta(meta_map)),
-            }],
-        })
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(
+            EMBEDDED_SKILL_MD,
+            SKILL_RESOURCE_URI,
+        )
+        .with_mime_type("text/markdown")
+        .with_meta(MetaObject(meta_map))])
+        .into())
     }
 }
 
@@ -424,15 +416,29 @@ enum IncomingAction {
     Drop,
 }
 
-/// Normalizes incoming MCP JSON-RPC lines and validates them against `rmcp::model::ClientJsonRpcMessage`.
-/// Unrecognized client requests (e.g., Antigravity's pre-flight `server/discover`) receive a clean
-/// JSON-RPC `-32601 Method not found` reply instead of crashing `rmcp::transport::async_rw`.
+fn is_known_client_jsonrpc_message(raw: &str) -> bool {
+    match serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(raw) {
+        Ok(rmcp::model::JsonRpcMessage::Request(req)) => {
+            !matches!(req.request, rmcp::model::ClientRequest::CustomRequest(_))
+        }
+        Ok(rmcp::model::JsonRpcMessage::Notification(notif)) => !matches!(
+            notif.notification,
+            rmcp::model::ClientNotification::CustomNotification(_)
+        ),
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Normalizes incoming MCP JSON-RPC lines and validates them against known `rmcp::model::ClientJsonRpcMessage` variants.
+/// Unrecognized client requests (outside built-in `rmcp` requests) receive a clean
+/// JSON-RPC `-32601 Method not found` reply instead of falling through or crashing `rmcp::transport::async_rw`.
 fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return IncomingAction::Drop;
     }
-    if serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(trimmed).is_ok() {
+    if is_known_client_jsonrpc_message(trimmed) {
         return IncomingAction::Forward(trimmed.to_string());
     }
 
@@ -532,7 +538,7 @@ fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
             }
         });
         let s = serde_json::to_string(&candidate).unwrap_or_default();
-        if serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&s).is_ok() {
+        if is_known_client_jsonrpc_message(&s) {
             return IncomingAction::Forward(s);
         }
         let minimal = serde_json::json!({
@@ -551,7 +557,7 @@ fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
     if method.starts_with("notifications/") {
         obj.remove("params");
         if let Ok(s) = serde_json::to_string(&val) {
-            if serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&s).is_ok() {
+            if is_known_client_jsonrpc_message(&s) {
                 return IncomingAction::Forward(s);
             }
         }
@@ -677,19 +683,27 @@ mod tests {
         let raw = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{}},"experimental":{"antigravity":true},"tasks":{}},"clientInfo":{"name":"agy","version":"1.0"}}}"#;
         match classify_incoming_jsonrpc_line(raw) {
             IncomingAction::Forward(clean) => {
-                assert!(serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&clean).is_ok());
+                assert!(is_known_client_jsonrpc_message(&clean));
             }
             _ => panic!("expected Forward for initialize"),
         }
 
         let discover = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
         match classify_incoming_jsonrpc_line(discover) {
+            IncomingAction::Forward(clean) => {
+                assert!(is_known_client_jsonrpc_message(&clean));
+            }
+            _ => panic!("expected Forward for native rmcp server/discover"),
+        }
+
+        let unknown_req = r#"{"jsonrpc":"2.0","id":2,"method":"custom/discover","params":{}}"#;
+        match classify_incoming_jsonrpc_line(unknown_req) {
             IncomingAction::DirectReply(reply) => {
                 let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
-                assert_eq!(v["id"], 1);
+                assert_eq!(v["id"], 2);
                 assert_eq!(v["error"]["code"], -32601);
             }
-            _ => panic!("expected DirectReply for server/discover"),
+            _ => panic!("expected DirectReply for unknown request"),
         }
 
         let unknown_notif = r#"{"jsonrpc":"2.0","method":"notifications/custom","params":{"x":1}}"#;

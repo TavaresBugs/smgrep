@@ -38,7 +38,7 @@ num_cpus = "1.16"
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["download-binaries", "tls-native", "std"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
-rmcp = { version = "0.9.1", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.15", features = ["server", "transport-io", "macros"] }
 rquickjs = { version = "0.9", features = ["futures", "loader"] }
 schemars = { version = "1.1.0", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -404,9 +404,6 @@ pub struct SearchOptions {
     /// Extra terms/symbols used to center the sliding `--snippet` window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snippet_terms: Vec<String>,
-    /// Optional experimental profile selector (e.g. `nemotron-3.5`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
 }
 
 impl Default for SearchOptions {
@@ -422,7 +419,6 @@ impl Default for SearchOptions {
             strict: false,
             snippet_lines: None,
             snippet_terms: Vec::new(),
-            profile: None,
         }
     }
 }

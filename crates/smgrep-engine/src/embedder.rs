@@ -475,8 +475,10 @@ impl LlamaServerEmbedder {
             tokenizer_repo: QWEN3_TOKENIZER_REPO,
             expected_sha256: Some(QWEN3_GGUF_SHA256),
             pooling: "last",
+            flash_attn: None,
             ubatch_size: 512,
             ctx_size: 2048,
+            parallel_slots: 1,
             batch_token_budget: QWEN3_BATCH_TOKEN_BUDGET,
             max_batch_size: QWEN3_MAX_BATCH_SIZE,
         });
@@ -492,18 +494,7 @@ impl LlamaServerEmbedder {
             .ok()
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| p.is_file());
-        let args = llama_server_embed_args_for(
-            &gguf_path,
-            port,
-            gguf_cfg.pooling,
-            if mmproj_path.is_some() {
-                gguf_cfg.ctx_size.max(8192)
-            } else {
-                gguf_cfg.ctx_size
-            },
-            gguf_cfg.ubatch_size,
-            mmproj_path.as_deref(),
-        );
+        let args = llama_server_embed_args_for(&gguf_path, port, &gguf_cfg, mmproj_path.as_deref());
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -586,24 +577,49 @@ impl LlamaServerEmbedder {
     }
 
     fn prepare_doc_text(&self, text: &str) -> (String, usize) {
-        let full = if self.spec.doc_prefix.is_empty() {
+        let max_doc_toks = self.max_doc_tokens();
+        let full = self.prefixed_clipped_doc(text, max_doc_toks);
+        if let Some(ref tok) = self.tokenizer {
+            if let Ok(enc) = tok.encode(full.as_str(), false) {
+                return self.finalize_prepared_encoding(full, &enc, max_doc_toks, tok);
+            }
+        }
+        let est = (full.len() / 3).clamp(1, max_doc_toks);
+        (full, est)
+    }
+
+    fn prefixed_clipped_doc(&self, text: &str, max_doc_toks: usize) -> String {
+        let mut full = if self.spec.doc_prefix.is_empty() {
             text.to_string()
         } else {
             format!("{}{text}", self.spec.doc_prefix)
         };
-        let max_doc_toks = self.max_doc_tokens();
-        if let Some(ref tok) = self.tokenizer {
-            if let Ok(enc) = tok.encode(full.as_str(), false) {
-                let len = enc.len();
-                if len <= max_doc_toks {
-                    return (full, len.max(1));
-                }
-                if let Ok(decoded) = tok.decode(&enc.get_ids()[..max_doc_toks], false) {
-                    return (decoded, max_doc_toks);
-                }
+        // Pre-clip ultra-long strings before BPE tokenization (even 1 char/tok cannot exceed ~5x max tokens)
+        let max_scan_bytes = max_doc_toks.saturating_mul(5).max(1024);
+        if full.len() > max_scan_bytes {
+            let mut end = max_scan_bytes;
+            while end > 0 && !full.is_char_boundary(end) {
+                end -= 1;
             }
+            full.truncate(end);
         }
-        // Deterministic fallback when tokenizer.json is absent
+        full
+    }
+
+    fn finalize_prepared_encoding(
+        &self,
+        full: String,
+        enc: &tokenizers::Encoding,
+        max_doc_toks: usize,
+        tok: &Tokenizer,
+    ) -> (String, usize) {
+        let len = enc.len();
+        if len <= max_doc_toks {
+            return (full, len.max(1));
+        }
+        if let Ok(decoded) = tok.decode(&enc.get_ids()[..max_doc_toks], false) {
+            return (decoded, max_doc_toks);
+        }
         let max_chars = max_doc_toks.saturating_mul(3).max(512);
         let mut end = full.len().min(max_chars);
         while end > 0 && !full.is_char_boundary(end) {
@@ -611,6 +627,42 @@ impl LlamaServerEmbedder {
         }
         let est = (end / 3).clamp(1, max_doc_toks);
         (full[..end].to_string(), est)
+    }
+
+    fn prepare_docs_batch(&self, texts: &[String]) -> Vec<(String, usize)> {
+        let max_doc_toks = self.max_doc_tokens();
+        let Some(ref tok) = self.tokenizer else {
+            return texts
+                .iter()
+                .map(|t| {
+                    let s = self.prefixed_clipped_doc(t, max_doc_toks);
+                    let est = (s.len() / 3).clamp(1, max_doc_toks);
+                    (s, est)
+                })
+                .collect();
+        };
+
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(256) {
+            let clipped: Vec<String> = chunk
+                .iter()
+                .map(|t| self.prefixed_clipped_doc(t, max_doc_toks))
+                .collect();
+            let refs: Vec<&str> = clipped.iter().map(String::as_str).collect();
+            match tok.encode_batch(refs, false) {
+                Ok(encs) => {
+                    for (full, enc) in clipped.into_iter().zip(encs.iter()) {
+                        out.push(self.finalize_prepared_encoding(full, enc, max_doc_toks, tok));
+                    }
+                }
+                Err(_) => {
+                    for t in chunk {
+                        out.push(self.prepare_doc_text(t));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Embeds a text or multimodal (`image_url` + `text`) item using the active `llama-server`.
@@ -700,31 +752,94 @@ impl Embedder for LlamaServerEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let prepared: Vec<(String, usize)> =
-            texts.iter().map(|t| self.prepare_doc_text(t)).collect();
+        let t_prep = Instant::now();
+        let prepared = self.prepare_docs_batch(texts);
+        let prep_ms = t_prep.elapsed().as_millis();
         let lengths: Vec<usize> = prepared.iter().map(|(_, l)| *l).collect();
+        let total_tokens: usize = lengths.iter().sum();
         let batches = pack_ubatch_indices(
             &lengths,
             self.gguf_cfg.max_batch_size,
             self.gguf_cfg.batch_token_budget,
         );
+        let num_batches = batches.len();
 
+        let t_http = Instant::now();
+        let workers = self.gguf_cfg.parallel_slots.clamp(1, 8).min(batches.len());
         let mut out = vec![Vec::new(); texts.len()];
-        for batch in batches {
-            let batch_texts: Vec<String> =
-                batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
-            let vecs = self.request_embeddings_resilient(&batch_texts)?;
-            if vecs.len() != batch.len() {
-                bail!(
-                    "Vector count ({}) mismatched batch size ({})",
-                    vecs.len(),
-                    batch.len()
-                );
+
+        if workers <= 1 {
+            for batch in batches {
+                let batch_texts: Vec<String> =
+                    batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
+                let vecs = self.request_embeddings_resilient(&batch_texts)?;
+                if vecs.len() != batch.len() {
+                    bail!(
+                        "Vector count ({}) mismatched batch size ({})",
+                        vecs.len(),
+                        batch.len()
+                    );
+                }
+                for (orig_idx, vec) in batch.into_iter().zip(vecs) {
+                    out[orig_idx] = vec;
+                }
             }
-            for (orig_idx, vec) in batch.into_iter().zip(vecs) {
-                out[orig_idx] = vec;
+        } else {
+            type WorkerBatchOut = Result<Vec<(usize, Vec<f32>)>>;
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let mut results: Vec<WorkerBatchOut> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(s.spawn(|| -> WorkerBatchOut {
+                        let mut local = Vec::new();
+                        loop {
+                            let b_idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if b_idx >= batches.len() {
+                                break;
+                            }
+                            let batch = &batches[b_idx];
+                            let batch_texts: Vec<String> =
+                                batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
+                            let vecs = self.request_embeddings_resilient(&batch_texts)?;
+                            if vecs.len() != batch.len() {
+                                bail!(
+                                    "Vector count ({}) mismatched batch size ({})",
+                                    vecs.len(),
+                                    batch.len()
+                                );
+                            }
+                            for (&orig_idx, vec) in batch.iter().zip(vecs) {
+                                local.push((orig_idx, vec));
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(anyhow!("Embedding worker thread panicked")))
+                    })
+                    .collect()
+            });
+            for res in results.drain(..) {
+                for (orig_idx, vec) in res? {
+                    out[orig_idx] = vec;
+                }
             }
         }
+
+        let http_ms = t_http.elapsed().as_millis();
+        tracing::info!(
+            "LlamaServerEmbedder embedded {} chunks ({} tokens, {} batches, workers={}): prep={}ms http={}ms",
+            texts.len(),
+            total_tokens,
+            num_batches,
+            workers,
+            prep_ms,
+            http_ms
+        );
         Ok(out)
     }
 
@@ -739,33 +854,40 @@ impl Embedder for LlamaServerEmbedder {
 pub fn llama_server_embed_args_for(
     gguf_path: &Path,
     port: u16,
-    pooling: &str,
-    ctx_size: usize,
-    ubatch_size: usize,
+    cfg: &LlamaGgufConfig,
     mmproj_path: Option<&Path>,
 ) -> Vec<String> {
+    let ctx_size = if mmproj_path.is_some() {
+        cfg.ctx_size.max(8192)
+    } else {
+        cfg.ctx_size
+    };
     let mut args = vec![
         "-m".to_string(),
         gguf_path.display().to_string(),
         "--embedding".to_string(),
         "--pooling".to_string(),
-        pooling.to_string(),
+        cfg.pooling.to_string(),
         "-ngl".to_string(),
         "99".to_string(),
         "-c".to_string(),
         ctx_size.to_string(),
         "-b".to_string(),
-        ctx_size.max(ubatch_size).to_string(),
+        ctx_size.max(cfg.ubatch_size).to_string(),
         "-ub".to_string(),
-        ubatch_size.to_string(),
+        cfg.ubatch_size.to_string(),
         "--parallel".to_string(),
-        "1".to_string(),
+        cfg.parallel_slots.max(1).to_string(),
         "--host".to_string(),
         "127.0.0.1".to_string(),
         "--port".to_string(),
         port.to_string(),
         "--log-disable".to_string(),
     ];
+    if let Some(fa) = cfg.flash_attn {
+        args.push("-fa".to_string());
+        args.push(fa.to_string());
+    }
     if let Some(mm) = mmproj_path {
         args.push("-mm".to_string());
         args.push(mm.display().to_string());
@@ -774,7 +896,8 @@ pub fn llama_server_embed_args_for(
 }
 
 pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
-    llama_server_embed_args_for(gguf_path, port, "last", 2048, 512, None)
+    let qwen_cfg = llama_gguf_config("qwen3-emb-0.6b-gguf").expect("qwen3 preset exists");
+    llama_server_embed_args_for(gguf_path, port, &qwen_cfg, None)
 }
 
 fn pack_ubatch_indices(

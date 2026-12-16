@@ -472,7 +472,7 @@ fn default_model_for_profile(profile: Option<&str>) -> &'static str {
     }
 }
 
-fn build_search_options(args: &SearchArgs, profile: Option<String>) -> SearchOptions {
+fn build_search_options(args: &SearchArgs) -> SearchOptions {
     let mode = if args.lex {
         SearchMode::Lex
     } else if args.sem {
@@ -491,7 +491,6 @@ fn build_search_options(args: &SearchArgs, profile: Option<String>) -> SearchOpt
         strict: args.strict,
         snippet_lines: args.snippet,
         snippet_terms: Vec::new(),
-        profile,
     }
 }
 
@@ -529,13 +528,8 @@ fn render_search_hits(hits: &[smgrep_core::SearchHit], json: bool, jsonl: bool) 
     Ok(())
 }
 
-fn execute_search_sync_fast(
-    root: &std::path::Path,
-    query: String,
-    args: SearchArgs,
-    profile: Option<String>,
-) -> Result<()> {
-    let opts = build_search_options(&args, profile);
+fn execute_search_sync_fast(root: &std::path::Path, query: String, args: SearchArgs) -> Result<()> {
+    let opts = build_search_options(&args);
     if opts.rerank {
         maybe_reexec_with_cuda_env();
     }
@@ -548,9 +542,8 @@ async fn execute_search(
     runtime_dir: &std::path::Path,
     query: String,
     args: SearchArgs,
-    profile: Option<String>,
 ) -> Result<()> {
-    let opts = build_search_options(&args, profile);
+    let opts = build_search_options(&args);
     let canon = root.canonicalize()?;
     let hits = resolve_daemon_client(runtime_dir)
         .await?
@@ -581,15 +574,9 @@ fn main() -> Result<()> {
                 let matches = LocalEngine::new(&cli.root)?.regex_sync(&query, &opts)?;
                 render_regex_output(&matches, files_only, cli.search.json, cli.search.jsonl)?;
             } else if cli.no_daemon {
-                execute_search_sync_fast(&cli.root, query, cli.search, profile)?;
+                execute_search_sync_fast(&cli.root, query, cli.search)?;
             } else {
-                block_on_client(execute_search(
-                    &cli.root,
-                    &runtime_dir,
-                    query,
-                    cli.search,
-                    profile,
-                ))?;
+                block_on_client(execute_search(&cli.root, &runtime_dir, query, cli.search))?;
             }
         } else {
             Cli::command().print_help()?;
@@ -734,7 +721,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Search { query, args } if cli.no_daemon => {
-            execute_search_sync_fast(&cli.root, query, args, profile)?;
+            execute_search_sync_fast(&cli.root, query, args)?;
         }
         Commands::Daemon {
             action:
@@ -951,7 +938,7 @@ async fn run_async_command(
             print_compact_json(&report)?;
         }
         Commands::Search { query, args } => {
-            execute_search(&root_arg, &runtime_dir, query, args, profile).await?;
+            execute_search(&root_arg, &runtime_dir, query, args).await?;
         }
         Commands::RepoMap {
             scope,

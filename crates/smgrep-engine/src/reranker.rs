@@ -25,67 +25,9 @@ const JINA_RERANK_REPO: &str = "jinaai/jina-reranker-v2-base-multilingual";
 const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
 pub const JINA_FP16_SHA256: &str =
     "4ad94bcc1d7313ec5f76e18de8ffa7469e3f34b76810b8fd7206619b9cde1bc4";
-const NEMOTRON_RERANK_REPO: &str = "christianengel/Nemotron-3.5-Rerank-1B-ONNX";
-const NEMOTRON_RERANK_CACHE_DIR: &str = "nemotron_3_5_exp/rerank";
-const NEMOTRON_RERANK_ONNX_FILE: &str = "onnx/model_q8_w8a32.onnx";
-const NEMOTRON_RERANK_LOCAL_FILE: &str = "model_q8_w8a32.onnx";
 const RERANK_BATCH_SIZE: usize = 8;
 const MAX_LEN_CUDA: usize = 512;
 const MAX_LEN_CPU: usize = 256;
-const MAX_LEN_NEMOTRON: usize = 512;
-
-/// Selects which ONNX reranker backbone `NeuralReranker` loads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum RerankerKind {
-    #[default]
-    JinaV2,
-    Nemotron35Onnx,
-}
-
-impl RerankerKind {
-    /// Resolves reranker selection from an optional `--profile` flag, allowing
-    /// `SMGREP_RERANK_PROFILE` (`jina` | `nemotron-3.5`) to override cleanly for ablation runs.
-    pub fn from_profile(profile: Option<&str>) -> Self {
-        if let Ok(ovr) = std::env::var("SMGREP_RERANK_PROFILE") {
-            let k = ovr.trim().to_ascii_lowercase();
-            if matches!(k.as_str(), "nemotron-3.5" | "nemotron" | "nemotron3.5") {
-                return Self::Nemotron35Onnx;
-            }
-            if matches!(k.as_str(), "jina" | "jina-v2" | "default") {
-                return Self::JinaV2;
-            }
-        }
-        match profile.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("nemotron-3.5" | "nemotron" | "nemotron3.5") => Self::Nemotron35Onnx,
-            _ => Self::JinaV2,
-        }
-    }
-}
-
-/// Formats a query-document pair for `Nemotron-3.5-Rerank-1B`.
-/// Defaults to the model's trained `chat_template.jinja` format (`query: ...\n\npassage: ...`,
-/// with `[` and `<` ZWNJ-escaped to match the checkpoint tokenizer), or
-/// `question: ...\ndocument: ...` when `SMGREP_NEMOTRON_PROMPT=qd` is set.
-pub fn nemotron_rerank_prompt(query: &str, doc: &str) -> String {
-    let use_qd = std::env::var("SMGREP_NEMOTRON_PROMPT")
-        .ok()
-        .map(|v| v.trim().eq_ignore_ascii_case("qd"))
-        .unwrap_or(false);
-    if use_qd {
-        format!("question: {query}\ndocument: {doc}")
-    } else {
-        let escape = |s: &str| s.replace('[', "[\u{200c}").replace('<', "<\u{200c}");
-        format!("query: {}\n\npassage: {}", escape(query), escape(doc))
-    }
-}
-
-fn configured_rerank_batch_size() -> usize {
-    std::env::var("SMGREP_RERANK_BATCH_SIZE")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| (1..=64).contains(&n))
-        .unwrap_or(RERANK_BATCH_SIZE)
-}
 
 #[derive(Debug, Clone)]
 pub struct FusedCandidate {
@@ -176,24 +118,24 @@ pub fn fuse_and_calibrate_rerank(
         return Vec::new();
     }
 
-    let mut out: Vec<(usize, f32, f32, f32, f32)> = rerank_scores
+    let mut out: Vec<(usize, f32, f32, f32)> = rerank_scores
         .iter()
         .map(|&(idx, logit)| {
             let prob = sigmoid(CALIBRATION_SIGMOID_A * logit + CALIBRATION_SIGMOID_B);
             let pct = calibrate_match_pct(logit);
             let tie_rrf = rrf_scores.get(idx).copied().unwrap_or(0.0);
-            (idx, prob, pct, tie_rrf, logit)
+            (idx, prob, pct, tie_rrf)
         })
         .collect();
 
     out.sort_by(|a, b| {
-        b.4.total_cmp(&a.4)
+        b.1.total_cmp(&a.1)
             .then_with(|| b.3.total_cmp(&a.3))
             .then_with(|| a.0.cmp(&b.0))
     });
 
     out.into_iter()
-        .map(|(idx, prob, pct, _, _)| (idx, prob, pct))
+        .map(|(idx, prob, pct, _)| (idx, prob, pct))
         .collect()
 }
 
@@ -216,22 +158,16 @@ pub trait Reranker: Send + Sync {
 /// Default local ONNX neural reranker (`jinaai/jina-reranker-v2-base-multilingual` FP16) via `ort`.
 /// Uses CUDA EP automatically when built with `--features cuda` (max_len=512), falling back to CPU (max_len=256).
 pub struct NeuralReranker {
-    kind: RerankerKind,
     session: Session,
     tokenizer: Tokenizer,
     requires_token_type_ids: bool,
     pad_token_id: i64,
     max_length: usize,
-    batch_size: usize,
 }
 
 impl NeuralReranker {
     pub fn new() -> Result<Self> {
-        Self::with_kind(RerankerKind::JinaV2)
-    }
-
-    pub fn with_kind(kind: RerankerKind) -> Result<Self> {
-        let (model_path, tokenizer_path) = resolve_reranker_files_for(kind)?;
+        let (model_path, tokenizer_path) = resolve_reranker_files()?;
         let (session, using_cuda) = build_ort_session_with_ep(&model_path)?;
         let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
             anyhow!(
@@ -247,48 +183,28 @@ impl NeuralReranker {
             .token_to_id("<pad>")
             .or_else(|| tokenizer.token_to_id("[PAD]"))
             .unwrap_or(1) as i64;
-        let max_length = match kind {
-            RerankerKind::Nemotron35Onnx => MAX_LEN_NEMOTRON,
-            RerankerKind::JinaV2 => {
-                if using_cuda {
-                    MAX_LEN_CUDA
-                } else {
-                    MAX_LEN_CPU
-                }
-            }
+        let max_length = if using_cuda {
+            MAX_LEN_CUDA
+        } else {
+            MAX_LEN_CPU
         };
-        let batch_size = configured_rerank_batch_size();
-        tracing::info!(
-            "NeuralReranker initialized (kind={kind:?}, cuda={using_cuda}, max_len={max_length}, batch_size={batch_size}, model={})",
-            model_path.display()
-        );
 
         Ok(Self {
-            kind,
             session,
             tokenizer,
             requires_token_type_ids,
             pad_token_id,
             max_length,
-            batch_size,
         })
     }
 
     fn score_batch(&mut self, query: &str, docs: &[String]) -> Result<Vec<f32>> {
         let mut encodings = Vec::with_capacity(docs.len());
         for doc in docs {
-            let enc = match self.kind {
-                RerankerKind::JinaV2 => self
-                    .tokenizer
-                    .encode((query, doc.as_str()), true)
-                    .map_err(|e| anyhow!("Failed to tokenize reranker pair: {e}"))?,
-                RerankerKind::Nemotron35Onnx => {
-                    let formatted = nemotron_rerank_prompt(query, doc);
-                    self.tokenizer
-                        .encode(formatted.as_str(), false)
-                        .map_err(|e| anyhow!("Failed to tokenize Nemotron reranker prompt: {e}"))?
-                }
-            };
+            let enc = self
+                .tokenizer
+                .encode((query, doc.as_str()), true)
+                .map_err(|e| anyhow!("Failed to tokenize reranker pair: {e}"))?;
             encodings.push(enc);
         }
 
@@ -371,52 +287,7 @@ impl NeuralReranker {
     }
 }
 
-fn resolve_reranker_files_for(kind: RerankerKind) -> Result<(PathBuf, PathBuf)> {
-    match kind {
-        RerankerKind::JinaV2 => resolve_jina_reranker_files(),
-        RerankerKind::Nemotron35Onnx => resolve_nemotron_reranker_files(),
-    }
-}
-
-fn resolve_nemotron_reranker_files() -> Result<(PathBuf, PathBuf)> {
-    if let Ok(dir) = std::env::var("SMGREP_RERANKER_DIR") {
-        let dir_p = PathBuf::from(dir.trim());
-        let tok = dir_p.join("tokenizer.json");
-        let model = dir_p.join(NEMOTRON_RERANK_LOCAL_FILE);
-        if model.is_file() && tok.is_file() {
-            return Ok((model, tok));
-        }
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        let dir_p = PathBuf::from(home)
-            .join(".cache")
-            .join("smgrep")
-            .join(NEMOTRON_RERANK_CACHE_DIR);
-        let tok = dir_p.join("tokenizer.json");
-        let model = dir_p.join(NEMOTRON_RERANK_LOCAL_FILE);
-        if model.is_file() && tok.is_file() {
-            return Ok((model, tok));
-        }
-    }
-
-    let api = ApiBuilder::new()
-        .with_progress(false)
-        .build()
-        .context("Failed to initialize hf-hub client for Nemotron reranker")?;
-    let repo = api.repo(Repo::new(NEMOTRON_RERANK_REPO.to_string(), RepoType::Model));
-    let model_path = repo.get(NEMOTRON_RERANK_ONNX_FILE).with_context(|| {
-        format!(
-            "Failed to fetch {NEMOTRON_RERANK_ONNX_FILE} from {NEMOTRON_RERANK_REPO} (or place {NEMOTRON_RERANK_LOCAL_FILE} + tokenizer.json in ~/.cache/smgrep/{NEMOTRON_RERANK_CACHE_DIR}/)"
-        )
-    })?;
-    let tokenizer_path = repo
-        .get("tokenizer.json")
-        .with_context(|| format!("Failed to fetch tokenizer.json from {NEMOTRON_RERANK_REPO}"))?;
-    Ok((model_path, tokenizer_path))
-}
-
-fn resolve_jina_reranker_files() -> Result<(PathBuf, PathBuf)> {
+fn resolve_reranker_files() -> Result<(PathBuf, PathBuf)> {
     // 1. Explicit directory via `SMGREP_RERANKER_DIR`
     if let Ok(dir) = std::env::var("SMGREP_RERANKER_DIR") {
         let dir_p = PathBuf::from(dir.trim());
@@ -530,10 +401,9 @@ impl Reranker for NeuralReranker {
             return Ok(Vec::new());
         }
 
-        let batch_size = self.batch_size.max(1);
         let mut results = Vec::with_capacity(documents.len());
-        for (chunk_idx, batch_docs) in documents.chunks(batch_size).enumerate() {
-            let base_idx = chunk_idx * batch_size;
+        for (chunk_idx, batch_docs) in documents.chunks(RERANK_BATCH_SIZE).enumerate() {
+            let base_idx = chunk_idx * RERANK_BATCH_SIZE;
             let logits = self.score_batch(query, batch_docs)?;
             for (offset, logit) in logits.into_iter().enumerate() {
                 results.push((base_idx + offset, logit));

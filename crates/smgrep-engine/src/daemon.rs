@@ -11,7 +11,7 @@ use crate::patch::{edit_symbol_native, patch_file};
 use crate::read::{read_lines, read_symbol};
 use crate::regex_search::regex_search;
 use crate::repo_map::{build_repo_map, RepoMapOptions, RepoMapResult};
-use crate::reranker::{NeuralReranker, Reranker, RerankerKind};
+use crate::reranker::{NeuralReranker, Reranker};
 use crate::search::hybrid_search;
 use crate::store::{
     clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
@@ -429,7 +429,6 @@ pub struct PatchRequest {
 // ---------- Pool compartilhado de modelos + Workspaces ----------
 
 struct LoadedReranker {
-    kind: RerankerKind,
     instance: Box<dyn Reranker>,
     last_used: Instant,
 }
@@ -531,34 +530,15 @@ impl ModelPool {
         self.reranker.lock().await.is_some()
     }
 
-    /// Runs rerank, lazily loading the requested `RerankerKind` on demand and updating `last_used`.
+    /// Runs rerank, lazily loading `NeuralReranker` on demand and updating `last_used`.
     pub async fn rerank_docs(&self, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
-        self.rerank_docs_with_kind(RerankerKind::from_profile(None), query, docs)
-            .await
-    }
-
-    pub async fn rerank_docs_with_kind(
-        &self,
-        kind: RerankerKind,
-        query: &str,
-        docs: &[String],
-    ) -> Result<Vec<(usize, f32)>> {
         let mut guard = self.reranker.lock().await;
-        let needs_reload = guard.as_ref().map(|e| e.kind != kind).unwrap_or(true);
-        if needs_reload {
-            *guard = None;
+        if guard.is_none() {
             let factory = Arc::clone(&self.reranker_factory);
-            let loaded = tokio::task::spawn_blocking(move || match kind {
-                RerankerKind::JinaV2 => factory(),
-                RerankerKind::Nemotron35Onnx => {
-                    let r = NeuralReranker::with_kind(kind)?;
-                    Ok(Box::new(r) as Box<dyn Reranker>)
-                }
-            })
-            .await
-            .map_err(|e| anyhow!("Failed to initialize reranker: {e}"))??;
+            let loaded = tokio::task::spawn_blocking(move || factory())
+                .await
+                .map_err(|e| anyhow!("Failed to initialize reranker: {e}"))??;
             *guard = Some(LoadedReranker {
-                kind,
                 instance: loaded,
                 last_used: Instant::now(),
             });
@@ -1079,15 +1059,12 @@ async fn handle_read_symbol(
 
 struct PoolRerankerAdapter {
     pool: Arc<ModelPool>,
-    kind: RerankerKind,
 }
 
 impl Reranker for PoolRerankerAdapter {
     fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
-        let kind = self.kind;
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(self.pool.rerank_docs_with_kind(kind, query, documents))
+            tokio::runtime::Handle::current().block_on(self.pool.rerank_docs(query, documents))
         })
     }
 }
@@ -1112,7 +1089,6 @@ async fn handle_search(
 
     let mut adapter = PoolRerankerAdapter {
         pool: Arc::clone(&state.models),
-        kind: RerankerKind::from_profile(req.opts.profile.as_deref()),
     };
     let rr_opt: Option<&mut dyn Reranker> = if req.opts.rerank {
         Some(&mut adapter)

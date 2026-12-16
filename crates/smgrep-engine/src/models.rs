@@ -8,7 +8,7 @@ pub const DEFAULT_MODEL_ID: &str = "qwen3-emb-0.6b-gguf";
 #[cfg(not(feature = "cuda"))]
 pub const DEFAULT_MODEL_ID: &str = "mxbai-xsmall";
 
-pub const NEMOTRON_35_EMBED_DEFAULT_ID: &str = "nemotron-3.5-embed-q8-1024";
+pub const NEMOTRON_35_EMBED_DEFAULT_ID: &str = "nemotron-3.5-embed-q6-1024";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlamaGgufConfig {
@@ -17,8 +17,10 @@ pub struct LlamaGgufConfig {
     pub tokenizer_repo: &'static str,
     pub expected_sha256: Option<&'static str>,
     pub pooling: &'static str,
+    pub flash_attn: Option<&'static str>,
     pub ubatch_size: usize,
     pub ctx_size: usize,
+    pub parallel_slots: usize,
     pub batch_token_budget: usize,
     pub max_batch_size: usize,
 }
@@ -33,8 +35,10 @@ pub fn llama_gguf_config(model_id: &str) -> Option<LlamaGgufConfig> {
                 "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
             ),
             pooling: "last",
+            flash_attn: None,
             ubatch_size: 512,
             ctx_size: 2048,
+            parallel_slots: 1,
             batch_token_budget: 1800,
             max_batch_size: 16,
         }),
@@ -46,10 +50,12 @@ pub fn llama_gguf_config(model_id: &str) -> Option<LlamaGgufConfig> {
             tokenizer_repo: "nvidia/Nemotron-3.5-Embed-1B-BF16",
             expected_sha256: None,
             pooling: "mean",
+            flash_attn: Some("on"),
             ubatch_size: 2048,
-            ctx_size: 2048,
-            batch_token_budget: 2048,
-            max_batch_size: 16,
+            ctx_size: 4096,
+            parallel_slots: 4,
+            batch_token_budget: 4096,
+            max_batch_size: 32,
         }),
         "nemotron-3.5-embed-q6-1024" | "nemotron-3.5-embed-q6-512" => Some(LlamaGgufConfig {
             cache_dir: "nemotron_3_5_exp/embed",
@@ -57,10 +63,12 @@ pub fn llama_gguf_config(model_id: &str) -> Option<LlamaGgufConfig> {
             tokenizer_repo: "nvidia/Nemotron-3.5-Embed-1B-BF16",
             expected_sha256: None,
             pooling: "mean",
+            flash_attn: Some("on"),
             ubatch_size: 2048,
-            ctx_size: 2048,
-            batch_token_budget: 2048,
-            max_batch_size: 16,
+            ctx_size: 4096,
+            parallel_slots: 4,
+            batch_token_budget: 4096,
+            max_batch_size: 32,
         }),
         _ => None,
     }
@@ -166,7 +174,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         hf_repo: "maternion/Nemotron-3.5-Embed-1B-GGUF",
         provider: ModelProvider::LlamaServerGguf,
         dimensions: 2048,
-        max_tokens: 1024,
+        max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Experimental Nemotron-3.5-Embed-1B Q8_0 GGUF (2048d full, mean pooling via llama-server)",
@@ -176,7 +184,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         hf_repo: "maternion/Nemotron-3.5-Embed-1B-GGUF",
         provider: ModelProvider::LlamaServerGguf,
         dimensions: 1024,
-        max_tokens: 1024,
+        max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Experimental Nemotron-3.5-Embed-1B Q8_0 GGUF (1024d Matryoshka + L2 renorm)",
@@ -186,7 +194,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         hf_repo: "maternion/Nemotron-3.5-Embed-1B-GGUF",
         provider: ModelProvider::LlamaServerGguf,
         dimensions: 512,
-        max_tokens: 1024,
+        max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Experimental Nemotron-3.5-Embed-1B Q8_0 GGUF (512d Matryoshka + L2 renorm)",
@@ -196,7 +204,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         hf_repo: "maternion/Nemotron-3.5-Embed-1B-GGUF",
         provider: ModelProvider::LlamaServerGguf,
         dimensions: 1024,
-        max_tokens: 1024,
+        max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Experimental Nemotron-3.5-Embed-1B Q6_K GGUF (1024d Matryoshka + L2 renorm)",
@@ -206,7 +214,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         hf_repo: "maternion/Nemotron-3.5-Embed-1B-GGUF",
         provider: ModelProvider::LlamaServerGguf,
         dimensions: 512,
-        max_tokens: 1024,
+        max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Experimental Nemotron-3.5-Embed-1B Q6_K GGUF (512d Matryoshka + L2 renorm)",

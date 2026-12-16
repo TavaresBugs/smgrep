@@ -43,13 +43,53 @@ pub const DEFAULT_NOISE_DIRS: &[&str] = &[
 
 /// Binary, media, font, archive, database, and source-map extensions skipped by default.
 pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "svg", "ico", "webp", "tiff",
-    "woff", "woff2", "ttf", "otf", "eot",
-    "mp4", "avi", "mov", "mkv", "webm", "mp3", "wav", "flac", "ogg", "m4a",
-    "exe", "dll", "so", "dylib", "a", "lib", "o", "obj", "wasm",
-    "zip", "tar", "gz", "tgz", "rar", "7z", "bz2",
-    "db", "sqlite", "sqlite3", "parquet", "arrow",
-    "tsbuildinfo", "map",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "bmp",
+    "svg",
+    "ico",
+    "webp",
+    "tiff",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "eot",
+    "mp4",
+    "avi",
+    "mov",
+    "mkv",
+    "webm",
+    "mp3",
+    "wav",
+    "flac",
+    "ogg",
+    "m4a",
+    "exe",
+    "dll",
+    "so",
+    "dylib",
+    "a",
+    "lib",
+    "o",
+    "obj",
+    "wasm",
+    "zip",
+    "tar",
+    "gz",
+    "tgz",
+    "rar",
+    "7z",
+    "bz2",
+    "db",
+    "sqlite",
+    "sqlite3",
+    "parquet",
+    "arrow",
+    "tsbuildinfo",
+    "map",
 ];
 
 /// Returns true if a directory or file entry is non-code noise (framework caches,
@@ -147,8 +187,7 @@ pub fn is_ignored_by_watcher(
     if let Ok(rel) = path.strip_prefix(workspace_root) {
         for comp in rel.components() {
             let s = comp.as_os_str().to_string_lossy();
-            if ALWAYS_IGNORED_DIRS.contains(&s.as_ref())
-                || DEFAULT_NOISE_DIRS.contains(&s.as_ref())
+            if ALWAYS_IGNORED_DIRS.contains(&s.as_ref()) || DEFAULT_NOISE_DIRS.contains(&s.as_ref())
             {
                 return true;
             }
@@ -333,7 +372,13 @@ mod tests {
             .build()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-            .map(|e| e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|e| {
+                e.path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect();
         assert_eq!(files, vec!["src/app.ts"]);
     }

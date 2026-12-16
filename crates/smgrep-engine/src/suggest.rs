@@ -47,7 +47,11 @@ pub fn resolve_workspace_path_with_suggestions(
 
 /// Finds up to `max_suggestions` closest relative paths inside the workspace
 /// honoring `.gitignore`, `.ckignore`, and `.smgrepignore`.
-pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestions: usize) -> Vec<String> {
+pub fn suggest_closest_files(
+    canon_root: &Path,
+    missing_rel: &str,
+    max_suggestions: usize,
+) -> Vec<String> {
     let opts = FilesOptions {
         glob: None,
         path: None,
@@ -60,7 +64,10 @@ pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestio
         return Vec::new();
     }
 
-    let needle = missing_rel.replace('\\', "/").trim_start_matches("./").to_lowercase();
+    let needle = missing_rel
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_lowercase();
     let needle_base = Path::new(&needle)
         .file_name()
         .and_then(|s| s.to_str())
@@ -174,7 +181,11 @@ pub fn suggest_symbol_not_found(canon_root: &Path, rel_path: &str, symbol: &str)
 /// Quickly checks via local Tree-sitter whether `symbol` appears to exist in `rel_path`.
 /// Returns `Some(false)` only when the file has extracted AST symbols and none
 /// matches the requested name (avoids spawning Serena on obvious typos like `readLines`).
-pub fn check_symbol_in_local_outline(canon_root: &Path, rel_path: &str, symbol: &str) -> Option<bool> {
+pub fn check_symbol_in_local_outline(
+    canon_root: &Path,
+    rel_path: &str,
+    symbol: &str,
+) -> Option<bool> {
     // Hierarchical Serena path (`Struct/method`) or wildcard delegates to Serena
     if symbol.contains('/') || symbol.contains('*') {
         return None;
@@ -217,9 +228,7 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=n {
             let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }

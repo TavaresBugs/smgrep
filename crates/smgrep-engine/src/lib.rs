@@ -19,22 +19,22 @@ pub mod read;
 pub mod regex_search;
 pub mod repo_config;
 pub mod repo_map;
-pub mod verify;
 pub mod reranker;
 pub mod search;
 pub mod store;
 pub mod suggest;
+pub mod verify;
 pub mod watch;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use embedder::{create_embedder, Embedder, LexOnlyEmbedder};
+use models::DEFAULT_MODEL_ID;
+use reranker::{NeuralReranker, Reranker};
 use smgrep_core::{
     CleanReport, CodeEngine, FileEntry, FilesOptions, IndexStatus, RegexMatch, RegexOptions,
     SearchHit, SearchMode, SearchOptions, SymbolOutline,
 };
-use embedder::{create_embedder, Embedder, LexOnlyEmbedder};
-use models::DEFAULT_MODEL_ID;
-use reranker::{NeuralReranker, Reranker};
 use std::path::{Path, PathBuf};
 use store::{
     clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
@@ -87,7 +87,10 @@ impl LocalEngine {
         repo_config::init_workspace(&self.root, force)
     }
 
-    pub fn repo_map_sync(&self, opts: &repo_map::RepoMapOptions) -> Result<repo_map::RepoMapResult> {
+    pub fn repo_map_sync(
+        &self,
+        opts: &repo_map::RepoMapOptions,
+    ) -> Result<repo_map::RepoMapResult> {
         repo_map::build_repo_map(&self.root, opts)
     }
 
@@ -215,11 +218,7 @@ mod tests {
         fs::write(root.join(".ckignore"), "secret_ck.txt\n").unwrap();
         fs::write(root.join(".smgrepignore"), "secret_demon.txt\n").unwrap();
 
-        fs::write(
-            root.join(".smgrep/internal.txt"),
-            "needle inside smgrep",
-        )
-        .unwrap();
+        fs::write(root.join(".smgrep/internal.txt"), "needle inside smgrep").unwrap();
         fs::write(root.join("ignored_dir/skip.rs"), "fn should_not_match() {}").unwrap();
         fs::write(root.join("debug.log"), "needle in log").unwrap();
         fs::write(root.join("secret_ck.txt"), "needle in ckignore").unwrap();
@@ -538,10 +537,7 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
         let mut other_emb = MockEmbedder::new("other-model", 64);
         let mismatch = engine.index_with_embedder(&mut other_emb, &IndexOptions::default());
         assert!(mismatch.is_err());
-        assert!(mismatch
-            .unwrap_err()
-            .to_string()
-            .contains("Model mismatch"));
+        assert!(mismatch.unwrap_err().to_string().contains("Model mismatch"));
 
         // 5. Skim-first search (`content: false` by default) + `per_file: 1` cap
         let hits_skim = engine

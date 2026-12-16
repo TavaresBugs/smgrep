@@ -11,13 +11,13 @@ use crate::patch::{edit_symbol_native, patch_file};
 use crate::read::{read_lines, read_symbol};
 use crate::regex_search::regex_search;
 use crate::repo_map::{build_repo_map, RepoMapOptions, RepoMapResult};
-use crate::verify::{run_verify, VerifyOptions, VerifyResult};
 use crate::reranker::{NeuralReranker, Reranker};
 use crate::search::hybrid_search;
 use crate::store::{
     clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
     INDEX_DIR_NAME,
 };
+use crate::verify::{run_verify, VerifyOptions, VerifyResult};
 use crate::watch::FileWatcher;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::State;
@@ -25,13 +25,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use smgrep_core::{
     CleanReport, DaemonDiscoveryInfo, DaemonHealthResponse, DiagOptions, DiagnosticItem, FileEntry,
     FilesOptions, GitCommitEntry, GitDiffOptions, GitDiffResult, GitRecentOptions, IndexStatus,
-    LspEditResult, LspRenameResult, PatchOptions, PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit,
-    SearchMode, SearchOptions, SymbolOutline,
+    LspEditResult, LspRenameResult, PatchOptions, PatchResult, ReadSymbolResult, RegexMatch,
+    RegexOptions, SearchHit, SearchMode, SearchOptions, SymbolOutline,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -689,10 +689,7 @@ impl DaemonState {
             .canonicalize()
             .with_context(|| format!("Invalid workspace: {}", raw_root.display()))?;
         if !canonical.is_dir() {
-            anyhow::bail!(
-                "Workspace path is not a directory: {}",
-                canonical.display()
-            );
+            anyhow::bail!("Workspace path is not a directory: {}", canonical.display());
         }
 
         let entry = {
@@ -1104,14 +1101,8 @@ async fn handle_search(
             .await
             .map_err(ApiError::internal)?;
         let mut emb_guard = emb_arc.lock().await;
-        hybrid_search(
-            &ws.root,
-            &req.query,
-            &req.opts,
-            emb_guard.as_mut(),
-            rr_opt,
-        )
-        .map_err(ApiError::internal)?
+        hybrid_search(&ws.root, &req.query, &req.opts, emb_guard.as_mut(), rr_opt)
+            .map_err(ApiError::internal)?
     };
 
     Ok(Json(hits))
@@ -1393,9 +1384,7 @@ async fn auth_and_host_middleware(
     if !auth_ok {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(
-                serde_json::json!({ "error": "Missing or invalid Bearer auth token" }),
-            ),
+            Json(serde_json::json!({ "error": "Missing or invalid Bearer auth token" })),
         )
             .into_response();
     }
@@ -1944,12 +1933,7 @@ impl DaemonClient {
         .await
     }
 
-    pub async fn lsp_hover(
-        &self,
-        root: &Path,
-        path: &str,
-        symbol: &str,
-    ) -> Result<Option<String>> {
+    pub async fn lsp_hover(&self, root: &Path, path: &str, symbol: &str) -> Result<Option<String>> {
         let resp: LspHoverResponse = self
             .post_json(
                 "/v1/lsp/hover",

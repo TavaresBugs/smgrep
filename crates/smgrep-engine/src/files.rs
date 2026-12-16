@@ -3,8 +3,8 @@
 use crate::ignore_rules::build_walker;
 use crate::language::Language;
 use anyhow::{Context, Result};
-use smgrep_core::{normalize_rel_path, resolve_workspace_path, FileEntry, FilesOptions};
 use globset::{Glob, GlobMatcher};
+use smgrep_core::{normalize_rel_path, resolve_workspace_path, FileEntry, FilesOptions};
 use std::path::Path;
 
 pub fn list_files(workspace_root: &Path, opts: &FilesOptions) -> Result<Vec<FileEntry>> {
@@ -18,9 +18,11 @@ pub fn list_files(workspace_root: &Path, opts: &FilesOptions) -> Result<Vec<File
     };
 
     let glob_matcher: Option<GlobMatcher> = match opts.glob.as_deref() {
-        Some(pattern) if !pattern.is_empty() => {
-            Some(Glob::new(pattern).context("Invalid glob pattern")?.compile_matcher())
-        }
+        Some(pattern) if !pattern.is_empty() => Some(
+            Glob::new(pattern)
+                .context("Invalid glob pattern")?
+                .compile_matcher(),
+        ),
         _ => None,
     };
 

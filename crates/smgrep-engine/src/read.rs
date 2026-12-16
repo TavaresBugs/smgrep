@@ -85,14 +85,18 @@ pub fn read_symbol(
         bail!("Path is not a regular file: {path}");
     }
     let rel = smgrep_core::normalize_rel_path(&canon_root, &resolved)?;
-    let raw_bytes = std::fs::read(&resolved).with_context(|| format!("Failed to read file: {path}"))?;
+    let raw_bytes =
+        std::fs::read(&resolved).with_context(|| format!("Failed to read file: {path}"))?;
     let source = String::from_utf8_lossy(&raw_bytes);
     let language = crate::language::Language::from_path(&resolved);
     let syms = crate::outline::extract_outline_from_str(language, &source)
         .with_context(|| format!("Tree-sitter symbol read unsupported for {rel}"))?;
-    let chosen = crate::outline::resolve_symbol_outline(&canon_root, &rel, &syms, symbol, start_line)?;
+    let chosen =
+        crate::outline::resolve_symbol_outline(&canon_root, &rel, &syms, symbol, start_line)?;
 
-    let cap = max_lines.unwrap_or(DEFAULT_READ_SYMBOL_MAX_LINES).clamp(1, DEFAULT_READ_SYMBOL_MAX_LINES);
+    let cap = max_lines
+        .unwrap_or(DEFAULT_READ_SYMBOL_MAX_LINES)
+        .clamp(1, DEFAULT_READ_SYMBOL_MAX_LINES);
     let total_lines = chosen.end_line.saturating_sub(chosen.start_line) + 1;
     let capped_end = chosen.end_line.min(chosen.start_line + cap - 1);
     let truncated = capped_end < chosen.end_line;

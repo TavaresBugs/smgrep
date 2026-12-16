@@ -72,7 +72,9 @@ impl Embedder for HashEmbedder {
 struct DummyReranker;
 impl Reranker for DummyReranker {
     fn rerank(&mut self, _query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
-        Ok((0..docs.len()).map(|i| (i, 1.0 - i as f32 * 0.01)).collect())
+        Ok((0..docs.len())
+            .map(|i| (i, 1.0 - i as f32 * 0.01))
+            .collect())
     }
 }
 
@@ -133,7 +135,13 @@ async fn patch_single_ambiguous_replace_all_missing_traversal_and_immediate_rein
 
     // 1. Ambiguous match (>1) sem replaceAll -> lista números de linha (2, 3)
     let err_amb = client
-        .patch(&ws, file_rel, "= 1;", "= 2;", PatchOptions { replace_all: false })
+        .patch(
+            &ws,
+            file_rel,
+            "= 1;",
+            "= 2;",
+            PatchOptions { replace_all: false },
+        )
         .await
         .unwrap_err();
     let msg_amb = err_amb.to_string();
@@ -144,7 +152,13 @@ async fn patch_single_ambiguous_replace_all_missing_traversal_and_immediate_rein
 
     // 2. replaceAll: true -> substitui todas as ocorrências atomicamente
     let res_all = client
-        .patch(&ws, file_rel, "= 1;", "= 42;", PatchOptions { replace_all: true })
+        .patch(
+            &ws,
+            file_rel,
+            "= 1;",
+            "= 42;",
+            PatchOptions { replace_all: true },
+        )
         .await
         .unwrap();
     assert!(res_all.ok);
@@ -172,7 +186,13 @@ async fn patch_single_ambiguous_replace_all_missing_traversal_and_immediate_rein
 
     // 4. Path traversal -> recusa seca SEM sugestões (nunca "Closest:")
     let err_trav = client
-        .patch(&ws, "../secret.txt", "OUTSIDE", "HACKED", PatchOptions::default())
+        .patch(
+            &ws,
+            "../secret.txt",
+            "OUTSIDE",
+            "HACKED",
+            PatchOptions::default(),
+        )
         .await
         .unwrap_err();
     let msg_trav = err_trav.to_string();
@@ -261,11 +281,23 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
 
     // .gitignore ignorando ignored_dir/
     std::fs::write(ws.path().join(".gitignore"), "ignored_dir/\n").unwrap();
-    std::fs::write(ws.path().join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        ws.path().join(".git/hooks/pre-commit"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
     std::fs::write(ws.path().join(".smgrep/manifest.json"), "{\"v\":1}\n").unwrap();
     std::fs::write(ws.path().join(".env"), "API_KEY=super_secret\n").unwrap();
-    std::fs::write(ws.path().join("ignored_dir/secret_notes.rs"), "fn hidden() {}\n").unwrap();
-    std::fs::write(ws.path().join("src/visible.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+    std::fs::write(
+        ws.path().join("ignored_dir/secret_notes.rs"),
+        "fn hidden() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("src/visible.rs"),
+        "pub fn ok() -> usize { 1 }\n",
+    )
+    .unwrap();
 
     // Arquivo com UTF-8 BOM + CRLF (\r\n)
     let crlf_path = ws.path().join("src/win.rs");
@@ -291,13 +323,15 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     let client = DaemonClient::from_info(&running.info);
 
     // 1. Bloqueio rígido de escrita em .git/**, .smgrep/** e .env
-    for protected in [
-        ".git/hooks/pre-commit",
-        ".smgrep/manifest.json",
-        ".env",
-    ] {
+    for protected in [".git/hooks/pre-commit", ".smgrep/manifest.json", ".env"] {
         let err = client
-            .patch(ws.path(), protected, "e", "x", PatchOptions { replace_all: true })
+            .patch(
+                ws.path(),
+                protected,
+                "e",
+                "x",
+                PatchOptions { replace_all: true },
+            )
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -327,8 +361,7 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     );
     let after_str = std::str::from_utf8(&after_bytes[3..]).unwrap();
     assert_eq!(
-        after_str,
-        "pub fn greet() -> &'static str {\r\n    \"world\"\r\n}\r\n",
+        after_str, "pub fn greet() -> &'static str {\r\n    \"world\"\r\n}\r\n",
         "CRLF deveria ser preservado intacto"
     );
 
@@ -347,8 +380,15 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755, "Permissão executável 0o755 deveria ser preservada");
+        let mode = std::fs::metadata(&script_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "Permissão executável 0o755 deveria ser preservada"
+        );
     }
 
     // 4. Detecção de modificação concorrente (anti-TOCTOU) via patch_file_with_hook
@@ -472,9 +512,16 @@ pub fn standalone() -> i32 {
         .unwrap();
     assert!(edit_ok.ok);
     assert_eq!(edit_ok.syntax_errors_delta, 0);
-    assert!(edit_ok.diff.contains("+pub fn standalone_v2_unique() -> i32 {"));
+    assert!(edit_ok
+        .diff
+        .contains("+pub fn standalone_v2_unique() -> i32 {"));
     // Zero sessão LSP foi aberta!
-    assert!(client.health().await.unwrap().active_lsp_sessions.is_empty());
+    assert!(client
+        .health()
+        .await
+        .unwrap()
+        .active_lsp_sessions
+        .is_empty());
 
     // Reindexação incremental imediata após smg.edit nativo
     let hits = client
@@ -530,12 +577,24 @@ pub fn standalone() -> i32 {
         .unwrap();
     assert!(edit_beta.ok);
     let content = std::fs::read_to_string(ws.path().join("src/models.rs")).unwrap();
-    assert!(content.contains("10"), "Alpha::build não deveria ter sido alterado");
-    assert!(content.contains("200"), "Beta::build deveria ter sido alterado para 200");
+    assert!(
+        content.contains("10"),
+        "Alpha::build não deveria ter sido alterado"
+    );
+    assert!(
+        content.contains("200"),
+        "Beta::build deveria ter sido alterado para 200"
+    );
 
     // 4. Símbolo inexistente -> erro autocorretivo com Available: ...
     let err_missing = client
-        .edit_symbol(ws.path(), "src/models.rs", "nonExistentFn", "fn x() {}", None)
+        .edit_symbol(
+            ws.path(),
+            "src/models.rs",
+            "nonExistentFn",
+            "fn x() {}",
+            None,
+        )
         .await
         .unwrap_err();
     let msg_missing = err_missing.to_string();
@@ -663,7 +722,11 @@ async fn serena_diag_rename_zero_onboarding_leak_and_idle_shutdown() {
 
     // 1. smg.diag com diagnósticos + filtro de severidade
     let diags = client
-        .lsp_diag(ws.path(), vec!["src/broken.rs".into()], DiagOptions::default())
+        .lsp_diag(
+            ws.path(),
+            vec!["src/broken.rs".into()],
+            DiagOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(diags.len(), 2);
@@ -689,7 +752,11 @@ async fn serena_diag_rename_zero_onboarding_leak_and_idle_shutdown() {
 
     // 2. smg.diag limpo -> 0 diagnostics
     let clean_diags = client
-        .lsp_diag(ws.path(), vec!["src/clean.rs".into()], DiagOptions::default())
+        .lsp_diag(
+            ws.path(),
+            vec!["src/clean.rs".into()],
+            DiagOptions::default(),
+        )
         .await
         .unwrap();
     assert!(clean_diags.is_empty());
@@ -718,7 +785,10 @@ async fn serena_diag_rename_zero_onboarding_leak_and_idle_shutdown() {
         running.state.lsp_manager().active_pids().await.is_empty(),
         "Sessão LSP deveria expirar após lsp_idle_secs"
     );
-    assert!(!is_pid_alive(serena_pid), "PID do Serena deveria estar morto");
+    assert!(
+        !is_pid_alive(serena_pid),
+        "PID do Serena deveria estar morto"
+    );
 
     running.trigger_shutdown();
     let _ = running.join_handle.await;

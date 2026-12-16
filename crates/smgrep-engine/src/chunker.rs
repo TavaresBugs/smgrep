@@ -4,8 +4,8 @@
 
 use crate::language::Language;
 use crate::outline::extract_outline_from_str;
-use smgrep_core::SymbolOutline;
 use serde::{Deserialize, Serialize};
+use smgrep_core::SymbolOutline;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -54,11 +54,7 @@ impl Default for ChunkerConfig {
 
 /// Splits a file into coherent ~65-line chunks (`min_lines=30..max_lines=100`, `overlap=10`),
 /// grouping small adjacent definitions and preserving AST/structural boundaries whenever possible.
-pub fn chunk_file_content(
-    rel_path: &str,
-    source: &str,
-    cfg: ChunkerConfig,
-) -> Vec<CodeChunk> {
+pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> Vec<CodeChunk> {
     if source.trim().is_empty() {
         return Vec::new();
     }

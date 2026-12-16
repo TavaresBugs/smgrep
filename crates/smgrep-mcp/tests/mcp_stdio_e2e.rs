@@ -6,6 +6,8 @@
 //! 5. tools/call chaining `smg.regex` + `smg.search` + `smg.outline`
 //! 6. tools/call chaining `smg.diff()` + `smg.recent()` + `smg.outline()` in one script.
 
+use rmcp::ServiceExt;
+use serde_json::{json, Value};
 use smgrep_engine::daemon::{
     start_daemon, DaemonClient, DaemonConfig, EmbedderFactory, IndexRequest, ModelPool,
     RerankerFactory,
@@ -13,12 +15,9 @@ use smgrep_engine::daemon::{
 use smgrep_engine::embedder::{Embedder, MockEmbedder};
 use smgrep_engine::reranker::{MockReranker, Reranker};
 use smgrep_mcp::{
-    skill_sha256_hex, DaemonSandboxBackend, SmgrepMcpService, EMBEDDED_SKILL_MD,
-    SKILL_RESOURCE_URI,
+    skill_sha256_hex, DaemonSandboxBackend, SmgrepMcpService, EMBEDDED_SKILL_MD, SKILL_RESOURCE_URI,
 };
 use smgrep_sandbox::SandboxConfig;
-use rmcp::ServiceExt;
-use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -178,7 +177,10 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1, "MCP deve expor exatamente 1 tool");
     assert_eq!(tools[0]["name"], "execute");
-    assert_eq!(tools[0]["description"], smgrep_mcp::EXECUTE_TOOL_DESCRIPTION);
+    assert_eq!(
+        tools[0]["description"],
+        smgrep_mcp::EXECUTE_TOOL_DESCRIPTION
+    );
     let desc_text = tools[0]["description"].as_str().unwrap();
     assert!(desc_text.contains("type O={root?:string};"));
     assert!(desc_text.contains("outline(p:string,o?:O)"));
@@ -252,7 +254,9 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("## rx (1)\n```text\nsrc/auth.rs:2:"));
     assert!(text.contains("## hits (1)\n./src/auth.rs:") && text.contains("% match)"));
-    assert!(text.contains("## syms (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"));
+    assert!(text.contains(
+        "## syms (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"
+    ));
     assert!(!text.contains("## logs"));
 
     // 6. tools/call chaining smg.diff() + smg.recent() + smg.outline() in a single script
@@ -286,7 +290,9 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
             && git_text.contains("E2E Dev | feat: add session token validator"),
         "Unexpected smg.recent rendering: {git_text}"
     );
-    assert!(git_text.contains("## outline (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"));
+    assert!(git_text.contains(
+        "## outline (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"
+    ));
 
     // Cleanly shut down transport and daemon
     drop(writer);
@@ -301,7 +307,9 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
     let desc = smgrep_mcp::EXECUTE_TOOL_DESCRIPTION;
 
     // Parse every declared method inside `declare const smg:{ ... };`
-    let start = desc.find("declare const smg:{").expect("smg declaration missing");
+    let start = desc
+        .find("declare const smg:{")
+        .expect("smg declaration missing");
     let block = &desc[start..];
     let mut declared = Vec::new();
     for line in block.lines().skip(1) {
@@ -317,7 +325,10 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
         }
     }
 
-    assert!(!declared.is_empty(), "No smg.* methods parsed from EXECUTE_TOOL_DESCRIPTION");
+    assert!(
+        !declared.is_empty(),
+        "No smg.* methods parsed from EXECUTE_TOOL_DESCRIPTION"
+    );
     for method in &declared {
         let needle = format!("`smg.{method}`");
         assert!(

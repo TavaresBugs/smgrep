@@ -9,7 +9,6 @@ use crate::ignore_rules::build_walker;
 use anyhow::{anyhow, bail, Context, Result};
 use arroy::distances::Cosine;
 use arroy::{Database as ArroyDatabase, Reader, Writer};
-use smgrep_core::{normalize_rel_path, CleanReport, IndexStatus};
 use heed::byteorder::BigEndian;
 use heed::types::{Bytes, U32};
 use heed::{Database, Env, EnvOpenOptions};
@@ -17,6 +16,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use smgrep_core::{normalize_rel_path, CleanReport, IndexStatus};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::num::NonZeroUsize;
@@ -173,14 +173,21 @@ impl HybridStore {
         };
 
         let active_schema = fts_index.schema();
-        let chunk_id_field = active_schema.get_field("chunk_id").unwrap_or(chunk_id_field);
+        let chunk_id_field = active_schema
+            .get_field("chunk_id")
+            .unwrap_or(chunk_id_field);
         let path_field = active_schema.get_field("path").unwrap_or(path_field);
-        let path_tokens_field = active_schema
-            .get_field("path_tokens")
-            .ok()
-            .or_else(|| if fts_dir.join("meta.json").exists() { None } else { Some(path_tokens_field_default) });
+        let path_tokens_field = active_schema.get_field("path_tokens").ok().or_else(|| {
+            if fts_dir.join("meta.json").exists() {
+                None
+            } else {
+                Some(path_tokens_field_default)
+            }
+        });
         let symbol_field = active_schema.get_field("symbol").unwrap_or(symbol_field);
-        let signature_field = active_schema.get_field("signature").unwrap_or(signature_field);
+        let signature_field = active_schema
+            .get_field("signature")
+            .unwrap_or(signature_field);
         let content_field = active_schema.get_field("content").unwrap_or(content_field);
 
         Ok(Self {
@@ -229,10 +236,7 @@ impl HybridStore {
         let mut hits = Vec::with_capacity(top_docs.len());
         for (score, doc_addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(doc_addr)?;
-            if let Some(id) = doc
-                .get_first(self.chunk_id_field)
-                .and_then(|v| v.as_u64())
-            {
+            if let Some(id) = doc.get_first(self.chunk_id_field).and_then(|v| v.as_u64()) {
                 hits.push((id as u32, score));
             }
         }
@@ -302,7 +306,10 @@ impl HybridStore {
     }
 
     /// Returns the set of `chunk_id`s whose `path` matches the given prefix.
-    pub fn chunk_ids_matching_prefix(&self, prefix: &str) -> Result<std::collections::HashSet<u32>> {
+    pub fn chunk_ids_matching_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::HashSet<u32>> {
         let mut matched = std::collections::HashSet::new();
         let trimmed = prefix.trim_end_matches('/');
         if trimmed.is_empty() {
@@ -461,10 +468,7 @@ impl HybridStore {
         let mut hits = Vec::with_capacity(top_k);
         for (score, doc_addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(doc_addr)?;
-            if let Some(id) = doc
-                .get_first(self.chunk_id_field)
-                .and_then(|v| v.as_u64())
-            {
+            if let Some(id) = doc.get_first(self.chunk_id_field).and_then(|v| v.as_u64()) {
                 let cid = id as u32;
                 if allowed.contains(&cid) {
                     hits.push((cid, score));
@@ -507,7 +511,8 @@ pub fn index_workspace(
     let needs_rebuild = opts.force || opts.switch_model;
 
     if let Some(ref existing) = existing_manifest {
-        if (existing.model_id != embedder.model_id() || existing.dimensions != embedder.dimensions())
+        if (existing.model_id != embedder.model_id()
+            || existing.dimensions != embedder.dimensions())
             && !needs_rebuild
         {
             bail!(
@@ -800,10 +805,9 @@ fn sha256_hex(data: &[u8]) -> String {
 
 const BM25_STOPWORDS: &[&str] = &[
     // Portuguese
-    "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "na", "no", "nas",
-    "nos", "para", "pra", "por", "com", "sem", "um", "uma", "uns", "umas", "que", "se", "ao",
-    "aos", "pelo", "pela", "como", "mais", "entre", "sobre", "quando", "onde",
-    // English
+    "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos",
+    "para", "pra", "por", "com", "sem", "um", "uma", "uns", "umas", "que", "se", "ao", "aos",
+    "pelo", "pela", "como", "mais", "entre", "sobre", "quando", "onde", // English
     "the", "and", "or", "of", "to", "in", "for", "with", "on", "at", "by", "from", "is", "are",
     "was", "were", "be", "an", "as", "it", "this", "that", "how", "what", "where",
 ];

@@ -39,7 +39,8 @@ fn search_single_file(
         rel_cached = Some(rel);
     }
 
-    let need_context = !opts.files_with_matches && (opts.before_context > 0 || opts.after_context > 0);
+    let need_context =
+        !opts.files_with_matches && (opts.before_context > 0 || opts.after_context > 0);
     let start_idx = out.len();
     let _ = searcher.search_path(
         matcher,
@@ -152,9 +153,11 @@ pub fn regex_search(
         .with_context(|| format!("Invalid regex pattern: {pattern}"))?;
 
     let glob_matcher: Option<GlobMatcher> = match opts.glob.as_deref() {
-        Some(g) if !g.is_empty() => {
-            Some(Glob::new(g).context("Invalid glob pattern")?.compile_matcher())
-        }
+        Some(g) if !g.is_empty() => Some(
+            Glob::new(g)
+                .context("Invalid glob pattern")?
+                .compile_matcher(),
+        ),
         _ => None,
     };
 

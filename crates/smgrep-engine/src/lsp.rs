@@ -10,7 +10,6 @@
 //!   strictly over stdio JSON-RPC (`Apache-2.0` <-> `GPL-3.0-or-later` isolation).
 //! - 100% lazy per-workspace startup + mandatory idle shutdown (`lsp_idle_secs`, default `600 s`).
 
-use anyhow::{anyhow, bail, Context, Result};
 use crate::language::Language;
 use crate::outline::{extract_outline, extract_outline_from_str, resolve_symbol_outline};
 use crate::patch::{
@@ -21,6 +20,7 @@ use crate::suggest::{
     check_symbol_in_local_outline, resolve_workspace_path_with_suggestions,
     suggest_symbol_not_found,
 };
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use smgrep_core::{
     normalize_rel_path, DiagOptions, DiagnosticItem, LspRenameResult, RegexMatch, RenameFileEdit,
@@ -200,7 +200,11 @@ impl NativeServerKind {
 /// Reports detected native LSP server binaries for `smgrep doctor`.
 pub fn detected_native_lsp_servers(workspace_root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for kind in [NativeServerKind::TypeScript, NativeServerKind::Rust, NativeServerKind::Python] {
+    for kind in [
+        NativeServerKind::TypeScript,
+        NativeServerKind::Rust,
+        NativeServerKind::Python,
+    ] {
         match kind.resolve_binary(workspace_root) {
             Ok((bin, _)) => out.push((kind.label().to_string(), bin.display().to_string())),
             Err(_) => out.push((kind.label().to_string(), "missing".to_string())),
@@ -375,7 +379,10 @@ impl NativeLspSession {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 match tail {
-                    Some(t) => anyhow!("Native LSP '{}' initialize failed ({err}): {t}", kind.label()),
+                    Some(t) => anyhow!(
+                        "Native LSP '{}' initialize failed ({err}): {t}",
+                        kind.label()
+                    ),
                     None => anyhow!("Native LSP '{}' initialize failed: {err}", kind.label()),
                 }
             })?;
@@ -556,7 +563,8 @@ impl NativeLspSession {
                     }),
                 )
                 .await?;
-                self.opened_docs.insert(canon_target.to_path_buf(), (1, hash));
+                self.opened_docs
+                    .insert(canon_target.to_path_buf(), (1, hash));
             }
             Some((ver, prev_hash)) if prev_hash != hash => {
                 let next_ver = ver + 1;
@@ -737,7 +745,12 @@ impl SerenaSession {
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    async fn call_tool(&mut self, name: &str, arguments: Value, timeout: Duration) -> Result<Value> {
+    async fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let result = self
             .rpc_call(
                 "tools/call",
@@ -751,7 +764,10 @@ impl SerenaSession {
 
         if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
             let text = extract_mcp_text(&result);
-            bail!("External LSP ({name}): {}", truncate_single_line(&text, 240));
+            bail!(
+                "External LSP ({name}): {}",
+                truncate_single_line(&text, 240)
+            );
         }
         Ok(result)
     }
@@ -846,7 +862,8 @@ impl LspManager {
             }
         }
 
-        let spawned = NativeLspSession::spawn(canon_root, kind, self.config.call_timeout_secs).await?;
+        let spawned =
+            NativeLspSession::spawn(canon_root, kind, self.config.call_timeout_secs).await?;
         let arc = Arc::new(Mutex::new(spawned));
         let mut map = self.native_sessions.write().await;
         if let Some(existing) = map.get(&key).cloned() {
@@ -971,7 +988,8 @@ impl LspManager {
             let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
                 anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
             })?;
-            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let (line0, char0) =
+                locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
             let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
@@ -981,11 +999,12 @@ impl LspManager {
                     .await;
             }
             let mut matches = Vec::new();
-            let attempts = if !sess.workspace_ready || sess.spawned_at.elapsed() < Duration::from_secs(6) {
-                3
-            } else {
-                1
-            };
+            let attempts =
+                if !sess.workspace_ready || sess.spawned_at.elapsed() < Duration::from_secs(6) {
+                    3
+                } else {
+                    1
+                };
             for attempt in 0..attempts {
                 let raw = sess
                     .lsp_call(
@@ -1051,7 +1070,8 @@ impl LspManager {
             let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
                 anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
             })?;
-            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let (line0, char0) =
+                locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
             let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
@@ -1125,7 +1145,8 @@ impl LspManager {
             let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
                 anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
             })?;
-            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let (line0, char0) =
+                locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
             let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
@@ -1290,7 +1311,8 @@ impl LspManager {
             let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
                 anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
             })?;
-            let (line0, char0) = locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let (line0, char0) =
+                locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
             let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let workspace_edit = {
@@ -1338,7 +1360,13 @@ impl LspManager {
             }
         };
 
-        Ok(parse_serena_rename(&canon_root, &rel, symbol, new_name, &raw))
+        Ok(parse_serena_rename(
+            &canon_root,
+            &rel,
+            symbol,
+            new_name,
+            &raw,
+        ))
     }
 }
 
@@ -1363,12 +1391,7 @@ fn locate_symbol_cursor_utf16(
     let start_idx = chosen.start_line.saturating_sub(1);
     let end_idx = chosen.end_line.min(lines.len());
 
-    for (idx, line) in lines
-        .iter()
-        .enumerate()
-        .take(end_idx)
-        .skip(start_idx)
-    {
+    for (idx, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
         if let Some(byte_col) = find_identifier_byte_offset(line, leaf) {
             let utf16_col: usize = line[..byte_col].encode_utf16().count();
             return Ok((idx, utf16_col));
@@ -1406,15 +1429,9 @@ fn path_to_file_uri(path: &Path) -> String {
     }
     for b in raw.as_bytes() {
         match *b {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'/'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'~'
-            | b':' => encoded.push(*b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                encoded.push(*b as char)
+            }
             _ => encoded.push_str(&format!("%{:02X}", b)),
         }
     }
@@ -1597,7 +1614,11 @@ fn read_single_line_text(abs_path: &Path, one_idx_line: usize) -> String {
         .unwrap_or_default()
 }
 
-fn parse_lsp_locations_as_matches(canon_root: &Path, result: &Value, limit: usize) -> Vec<RegexMatch> {
+fn parse_lsp_locations_as_matches(
+    canon_root: &Path,
+    result: &Value,
+    limit: usize,
+) -> Vec<RegexMatch> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
     for (abs_path, line, _end, col) in extract_lsp_location_items(result) {
@@ -1820,7 +1841,13 @@ fn apply_workspace_edit(
         }
 
         let final_bytes = encode_preserving_format(&content, loaded.has_bom, loaded.uses_crlf);
-        commit_atomic_edit(&canon_target, &rel, &loaded.raw_sha256, &final_bytes, |_| {})?;
+        commit_atomic_edit(
+            &canon_target,
+            &rel,
+            &loaded.raw_sha256,
+            &final_bytes,
+            |_| {},
+        )?;
         file_edits.push(RenameFileEdit {
             path: rel,
             count: spans.len(),
@@ -1972,7 +1999,8 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
                             .get("content_around_reference")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let (line, text) = if let Some((ln, txt)) = parse_serena_ref_snippet(snippet)
+                        let (line, text) = if let Some((ln, txt)) =
+                            parse_serena_ref_snippet(snippet)
                         {
                             (ln, txt)
                         } else {
@@ -1982,10 +2010,7 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
                                 .and_then(|v| v.as_u64())
                                 .map(|n| n as usize + 1)
                                 .unwrap_or(1);
-                            let txt = obj
-                                .get("name_path")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let txt = obj.get("name_path").and_then(|v| v.as_str()).unwrap_or("");
                             (ln, truncate_single_line(txt, 200))
                         };
                         out.push(RegexMatch {
@@ -2094,27 +2119,28 @@ fn parse_serena_defs(
                 .or_else(|| obj.get("path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_rel);
-            let (start, end) = if let Some(bl) = obj.get("body_location").and_then(|b| b.as_object()) {
-                let s = bl.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
-                let e = bl
-                    .get("end_line")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(s.saturating_sub(1) as u64) as usize
-                    + 1;
-                (s, e)
-            } else {
-                let s = obj
-                    .get("start_line")
-                    .or_else(|| obj.get("start"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1) as usize;
-                let e = obj
-                    .get("end_line")
-                    .or_else(|| obj.get("end"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(s as u64) as usize;
-                (s, e)
-            };
+            let (start, end) =
+                if let Some(bl) = obj.get("body_location").and_then(|b| b.as_object()) {
+                    let s = bl.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
+                    let e = bl
+                        .get("end_line")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(s.saturating_sub(1) as u64) as usize
+                        + 1;
+                    (s, e)
+                } else {
+                    let s = obj
+                        .get("start_line")
+                        .or_else(|| obj.get("start"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as usize;
+                    let e = obj
+                        .get("end_line")
+                        .or_else(|| obj.get("end"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(s as u64) as usize;
+                    (s, e)
+                };
             let sym = obj
                 .get("name_path")
                 .or_else(|| obj.get("name"))

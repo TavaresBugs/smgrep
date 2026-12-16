@@ -68,7 +68,12 @@ pub fn build_repo_map(workspace_root: &Path, opts: &RepoMapOptions) -> Result<Re
     let scope_norm = opts
         .scope
         .as_deref()
-        .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/').to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string()
+        })
         .filter(|s| !s.is_empty());
 
     let mut all_files: Vec<(String, Language)> = Vec::new();
@@ -202,7 +207,10 @@ pub fn build_repo_map(workspace_root: &Path, opts: &RepoMapOptions) -> Result<Re
             };
             format!(" | {}{extra}", item.signatures.join("; "))
         };
-        let row = format!("{} [refs:{} L:{}]{sig_part}", item.path, item.refs, item.lines);
+        let row = format!(
+            "{} [refs:{} L:{}]{sig_part}",
+            item.path, item.refs, item.lines
+        );
         if used_chars + row.len() + 1 > char_budget {
             break;
         }
@@ -354,7 +362,9 @@ fn resolve_ts_import(from_rel: &str, spec: &str, file_set: &HashSet<String>) -> 
             format!("src/{rest}")
         }
     } else if spec.starts_with('.') {
-        let dir = Path::new(from_rel).parent().unwrap_or_else(|| Path::new(""));
+        let dir = Path::new(from_rel)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
         normalize_posix_join(dir, spec)
     } else {
         return None;
@@ -372,7 +382,17 @@ fn resolve_ts_import(from_rel: &str, spec: &str, file_set: &HashSet<String>) -> 
     } else {
         vec![base.as_str(), stripped]
     } {
-        for ext in ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", "/index.ts", "/index.tsx"] {
+        for ext in [
+            "",
+            ".ts",
+            ".tsx",
+            ".mts",
+            ".cts",
+            ".js",
+            ".jsx",
+            "/index.ts",
+            "/index.tsx",
+        ] {
             let cand = format!("{b}{ext}");
             if file_set.contains(&cand) {
                 return Some(cand);

@@ -3,8 +3,8 @@
 //! Converts QuickJS (`smg.*`) script return values directly into readable compact text
 //! for AI agent context windows and user output, without JSON envelopes or repeated keys.
 
-use smgrep_core::strip_empty_json;
 use serde_json::{Map, Value};
+use smgrep_core::strip_empty_json;
 
 /// Renders a QuickJS script value plus optional logs as compact text,
 /// enforcing the `max_bytes` guardrail **after** rendering.
@@ -39,7 +39,11 @@ fn render_value(value: &Value) -> String {
 /// JSX/generic angle brackets (`<span ...>`, `<T>`) are never mangled by UI renderers.
 pub(crate) fn fence_block(lang: &str, body: &str) -> String {
     let trimmed = body.trim_end_matches('\n');
-    let fence = if trimmed.contains("```") { "````" } else { "```" };
+    let fence = if trimmed.contains("```") {
+        "````"
+    } else {
+        "```"
+    };
     format!("{fence}{lang}\n{trimmed}\n{fence}")
 }
 
@@ -257,8 +261,14 @@ fn format_read_symbol(map: &Map<String, Value>) -> String {
     let kind = map.get("kind").and_then(|v| v.as_str()).unwrap_or("symbol");
     let start = map.get("start").and_then(|v| v.as_u64()).unwrap_or(1);
     let end = map.get("end").and_then(|v| v.as_u64()).unwrap_or(start);
-    let total = map.get("totalLines").and_then(|v| v.as_u64()).unwrap_or(end.saturating_sub(start) + 1);
-    let truncated = map.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+    let total = map
+        .get("totalLines")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(end.saturating_sub(start) + 1);
+    let truncated = map
+        .get("truncated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let content = map.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let suffix = if truncated {
         format!(" (truncated, total {total} lines)")
@@ -269,7 +279,10 @@ fn format_read_symbol(map: &Map<String, Value>) -> String {
         format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}")
     } else {
         let lang = fence_lang_from_path(path);
-        format!("{path}:{start}-{end} [{kind} {symbol}]{suffix}\n{}", fence_block(lang, content))
+        format!(
+            "{path}:{start}-{end} [{kind} {symbol}]{suffix}\n{}",
+            fence_block(lang, content)
+        )
     }
 }
 
@@ -552,7 +565,11 @@ fn format_sym_list(items: &[Value]) -> String {
         let Some(m) = item.as_object() else {
             continue;
         };
-        if let Some(p) = m.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(p) = m
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             match single_path {
                 None => single_path = Some(p),
                 Some(prev) if prev != p => mixed_paths = true,
@@ -589,9 +606,17 @@ fn format_sym_list(items: &[Value]) -> String {
 
     let (header, lang) = match (single_path, mixed_paths) {
         (Some(p), false) => {
-            let noun = if items.len() == 1 { "symbol" } else { "symbols" };
+            let noun = if items.len() == 1 {
+                "symbol"
+            } else {
+                "symbols"
+            };
             let inferred = fence_lang_from_path(p);
-            let lang = if inferred.is_empty() { "text" } else { inferred };
+            let lang = if inferred.is_empty() {
+                "text"
+            } else {
+                inferred
+            };
             (Some(format!("{p} ({} {noun})", items.len())), lang)
         }
         _ => (None, "text"),
@@ -775,7 +800,8 @@ mod tests {
             "emptyList": []
         });
         let rendered = render_compact_output(&grouped, &[], 8192);
-        assert!(rendered.contains("## daemon (1)\n```text\nsrc/daemon.rs:42: pub async fn start_daemon"));
+        assert!(rendered
+            .contains("## daemon (1)\n```text\nsrc/daemon.rs:42: pub async fn start_daemon"));
         assert!(rendered.contains("## emptyList (0)\n(empty)"));
         assert!(!rendered.contains("## logs"));
 
@@ -817,7 +843,10 @@ mod tests {
     fn infers_fence_language_from_extension() {
         assert_eq!(fence_lang_from_path("apps/web/src/lib/utils.ts"), "ts");
         assert_eq!(fence_lang_from_path("apps/web/src/app/page.tsx"), "tsx");
-        assert_eq!(fence_lang_from_path("crates/smgrep-engine/src/lsp.rs"), "rs");
+        assert_eq!(
+            fence_lang_from_path("crates/smgrep-engine/src/lsp.rs"),
+            "rs"
+        );
         assert_eq!(fence_lang_from_path("scripts/run.py"), "py");
         assert_eq!(fence_lang_from_path("README"), "");
     }

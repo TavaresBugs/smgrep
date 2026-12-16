@@ -14,12 +14,10 @@
 use crate::ignore_rules::{is_secret_filename, ALWAYS_IGNORED_DIRS};
 use crate::language::Language;
 use crate::outline::{extract_outline_from_str, load_ts_language, resolve_symbol_outline};
-use crate::suggest::{
-    levenshtein, resolve_workspace_path_with_suggestions,
-};
+use crate::suggest::{levenshtein, resolve_workspace_path_with_suggestions};
 use anyhow::{bail, Context, Result};
-use smgrep_core::{normalize_rel_path, LspEditResult, PatchOptions, PatchResult};
 use sha2::{Digest, Sha256};
+use smgrep_core::{normalize_rel_path, LspEditResult, PatchOptions, PatchResult};
 use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
@@ -30,7 +28,9 @@ const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 /// Strict write block on internal directories (`.git/**`, `.smgrep/**`) and secret files,
 /// enforced unconditionally regardless of `allow_ignored_read`.
 pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> Result<()> {
-    let rel_path = canon_target.strip_prefix(canon_root).unwrap_or(canon_target);
+    let rel_path = canon_target
+        .strip_prefix(canon_root)
+        .unwrap_or(canon_target);
     let rel_display = normalize_rel_path(canon_root, canon_target)?;
 
     for comp in rel_path.components() {
@@ -116,11 +116,15 @@ pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 pub(crate) fn load_file_preserving_format(path: &Path, rel: &str) -> Result<LoadedFile> {
-    let raw = std::fs::read(path)
-        .with_context(|| format!("Failed to read file '{rel}' for editing"))?;
+    let raw =
+        std::fs::read(path).with_context(|| format!("Failed to read file '{rel}' for editing"))?;
     let raw_sha256 = sha256_bytes(&raw);
     let has_bom = raw.starts_with(UTF8_BOM);
-    let body_bytes = if has_bom { &raw[UTF8_BOM.len()..] } else { &raw };
+    let body_bytes = if has_bom {
+        &raw[UTF8_BOM.len()..]
+    } else {
+        &raw
+    };
     let text = String::from_utf8(body_bytes.to_vec())
         .with_context(|| format!("File '{rel}' is not valid UTF-8"))?;
 
@@ -304,10 +308,7 @@ where
     }
 
     let (after_lf, replacements) = if opts.replace_all {
-        (
-            loaded.text_lf.replace(&old_lf, &new_lf),
-            match_lines.len(),
-        )
+        (loaded.text_lf.replace(&old_lf, &new_lf), match_lines.len())
     } else {
         (loaded.text_lf.replacen(&old_lf, &new_lf, 1), 1)
     };

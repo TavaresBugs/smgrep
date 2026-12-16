@@ -80,7 +80,10 @@ fn validate_git_path_filter(path: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
@@ -185,10 +188,7 @@ fn check_git_repo_error(stderr: &str) -> Option<anyhow::Error> {
 async fn resolve_branch_and_verify_repo(canon_root: &Path) -> Result<String> {
     let inside = run_git_defensive(
         canon_root,
-        &[
-            "rev-parse".into(),
-            "--is-inside-work-tree".into(),
-        ],
+        &["rev-parse".into(), "--is-inside-work-tree".into()],
     )
     .await?;
 
@@ -204,11 +204,7 @@ async fn resolve_branch_and_verify_repo(canon_root: &Path) -> Result<String> {
 
     let branch_out = run_git_defensive(
         canon_root,
-        &[
-            "symbolic-ref".into(),
-            "--short".into(),
-            "HEAD".into(),
-        ],
+        &["symbolic-ref".into(), "--short".into(), "HEAD".into()],
     )
     .await?;
     if branch_out.success {
@@ -250,8 +246,14 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
         if line.starts_with("diff --git ") {
             // Format: diff --git a/<path> b/<path>
             let parts: Vec<&str> = line.trim_end().split_whitespace().collect();
-            let path_a = parts.get(2).map(|s| s.trim_start_matches("a/")).unwrap_or("");
-            let path_b = parts.get(3).map(|s| s.trim_start_matches("b/")).unwrap_or("");
+            let path_a = parts
+                .get(2)
+                .map(|s| s.trim_start_matches("a/"))
+                .unwrap_or("");
+            let path_b = parts
+                .get(3)
+                .map(|s| s.trim_start_matches("b/"))
+                .unwrap_or("");
             current_secret = is_secret_rel_path(path_a) || is_secret_rel_path(path_b);
             out.push_str(line);
             if current_secret {
@@ -270,7 +272,12 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
-    let base = match opts.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let base = match opts
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(r) => Some(validate_git_ref(r)?.to_string()),
         None => None,
     };
@@ -395,7 +402,11 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
             for line in st_out.stdout.lines() {
                 if let Some(rest) = line.strip_prefix("?? ") {
                     let p = rest.trim().trim_matches('"').replace('\\', "/");
-                    if !p.is_empty() && !p.starts_with(".smgrep/") && p != ".smgrep" && !files_map.contains_key(&p) {
+                    if !p.is_empty()
+                        && !p.starts_with(".smgrep/")
+                        && p != ".smgrep"
+                        && !files_map.contains_key(&p)
+                    {
                         files_map.insert(
                             p.clone(),
                             GitDiffFile {

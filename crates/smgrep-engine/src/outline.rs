@@ -211,7 +211,10 @@ fn classify_definition(node: Node, lang: Language) -> Option<&'static str> {
             "function_declaration" => Some("function"),
             "variable_declarator" => {
                 let val_kind = node.child_by_field_name("value").map(|v| v.kind());
-                if matches!(val_kind, Some("arrow_function" | "function_expression" | "function")) {
+                if matches!(
+                    val_kind,
+                    Some("arrow_function" | "function_expression" | "function")
+                ) {
                     Some("function")
                 } else {
                     None
@@ -392,7 +395,10 @@ pub fn resolve_symbol_outline(
         .collect();
 
     if matching.is_empty() {
-        bail!("{}", crate::suggest::suggest_symbol_not_found(canon_root, rel, trimmed_sym));
+        bail!(
+            "{}",
+            crate::suggest::suggest_symbol_not_found(canon_root, rel, trimmed_sym)
+        );
     }
 
     if matching.len() == 1 {

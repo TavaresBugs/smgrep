@@ -252,7 +252,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert_eq!(call_resp["id"], 5);
     assert_ne!(call_resp["result"]["isError"], json!(true));
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("## rx (1)\n```text\nsrc/auth.rs:2:"));
+    assert!(text.contains("## rx (1)\nsrc/auth.rs (1 match)\n```rs\n2 |"));
     assert!(text.contains("## hits (1)\n./src/auth.rs:") && text.contains("% match)"));
     assert!(text.contains(
         "## syms (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"

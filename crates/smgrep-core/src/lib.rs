@@ -478,7 +478,7 @@ pub fn format_visual_hit_header(
     };
     match kind {
         Some("visual:pdf_page") => Some(format!(
-            "{display_path} [page {start_line}, visual {score_label}]"
+            "{display_path} [page {start_line}, visual] ({score_label})"
         )),
         Some("visual:image") => {
             let dims = signature
@@ -486,8 +486,8 @@ pub fn format_visual_hit_header(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match dims {
-                Some(d) => Some(format!("{display_path} [visual {d}, {score_label}]")),
-                None => Some(format!("{display_path} [visual {score_label}]")),
+                Some(d) => Some(format!("{display_path} [visual {d}] ({score_label})")),
+                None => Some(format!("{display_path} [visual] ({score_label})")),
             }
         }
         _ => None,

@@ -682,10 +682,12 @@ fn resolve_target_root(
 
 fn format_numbered_lines(content: &str, start_line: usize) -> String {
     let base = start_line.max(1);
-    content
-        .lines()
+    let lines: Vec<&str> = content.lines().collect();
+    let max_width = (base + lines.len().saturating_sub(1)).to_string().len();
+    lines
+        .into_iter()
         .enumerate()
-        .map(|(i, line)| format!("{}| {}", base + i, line))
+        .map(|(i, line)| format!("{:>max_width$} | {}", base + i, line))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1558,12 +1560,12 @@ mod tests {
             "## st\nready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
         ));
         assert!(out.contains("## hits (1)\nsrc/read.rs:10-25 [function read_lines] (0.912)"));
-        assert!(out.contains("## rx (1)\n```text\nsrc/lib.rs:42: matched foo"));
+        assert!(out.contains("## rx (1)\nsrc/lib.rs (1 match)\n```rs\n42 | matched foo"));
         assert!(out.contains("## files (2)\n```text\nsrc/lib.rs\nsrc/read.rs"));
         assert!(
             out.contains("## syms (1)\nsrc/read.rs (1 symbol)\n```rs\n10-25 | pub fn read_lines()")
         );
-        assert!(out.contains("## code\nsrc/read.rs:10-11\n```rs\n10| fn a() {}\n11| fn b() {}"));
+        assert!(out.contains("## code\nsrc/read.rs:10-11\n```rs\n10 | fn a() {}\n11 | fn b() {}"));
         assert!(!out.contains("## logs"));
     }
 
@@ -1689,7 +1691,7 @@ mod tests {
             ))
             .await
             .expect("explicit allowed_root should be permitted");
-        assert!(ok.contains("1|"));
+        assert!(ok.contains("1 |"));
 
         let err2 = runner_multi
             .execute(r#"return await smg.read("etc/hostname", 1, 5, { root: "/" });"#)

@@ -116,7 +116,7 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
         diag_hit.match_pct,
     )
     .expect("visual hit formats via shared visual formatter");
-    assert!(header.starts_with("./assets/diagram.png [visual 1120x560, "));
+    assert!(header.starts_with("./assets/diagram.png [visual 1120x560] ("));
 
     // 4. Disabling `[visual]` prunes visual chunks incrementally while preserving code index
     fs::write(root.join(".smgrep.toml"), "[visual]\nenabled = false\n").unwrap();

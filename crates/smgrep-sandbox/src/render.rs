@@ -120,15 +120,9 @@ fn render_array(items: &[Value]) -> String {
         return fence_block("text", &body);
     }
 
-    // 2. Match[] (ex.: smg.regex, smg.refs)
+    // 2. Match[] (ex.: smg.regex, smg.refs) -> grouped by file with extension syntax highlight
     if items.iter().all(is_match_obj) {
-        let body = items
-            .iter()
-            .filter_map(|v| v.as_object())
-            .map(format_match)
-            .collect::<Vec<_>>()
-            .join("\n");
-        return fence_block("text", &body);
+        return format_match_list(items);
     }
 
     // 3. Hit[] (ex.: smg.search, smg.def)
@@ -191,9 +185,11 @@ fn render_object(map: &Map<String, Value>) -> String {
         return format_git_diff(map);
     }
 
-    // 2. Grouping object combining multiple searches/results (e.g. return { daemon, traversal })
+    // 2. Grouping object combining multiple results (arrays, structured objects, or multiline code reads)
     let looks_grouped = map.values().any(|v| {
         v.is_array()
+            || v.as_str()
+                .is_some_and(|s| s.contains('\n') || s.contains("```"))
             || v.as_object().is_some_and(|o| {
                 is_status_obj(o)
                     || is_git_diff_obj(o)
@@ -219,10 +215,12 @@ fn render_object(map: &Map<String, Value>) -> String {
         return sections.join("\n\n");
     }
 
-    // 3. Objeto plano simples -> chave: valor (omitindo nulos/vazios)
-    let all_scalar = map
-        .values()
-        .all(|v| v.is_null() || v.is_boolean() || v.is_number() || v.is_string());
+    // 3. Flat single-line scalar object -> `key: value` (omitting null/empty)
+    let all_scalar = map.values().all(|v| match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => !s.contains('\n') && !s.contains("```"),
+        _ => false,
+    });
     if all_scalar {
         let lines: Vec<String> = map
             .iter()
@@ -461,11 +459,56 @@ fn is_match_obj(v: &Value) -> bool {
         && m.get("text").is_some_and(|x| x.is_string())
 }
 
-fn format_match(m: &Map<String, Value>) -> String {
-    let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
-    let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    format!("{path}:{line}: {text}")
+fn format_match_list(items: &[Value]) -> String {
+    let mut groups: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+    for item in items {
+        let Some(m) = item.as_object() else {
+            continue;
+        };
+        let path = m
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+        let text = m
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_end()
+            .to_string();
+        if let Some((_, rows)) = groups.iter_mut().find(|(p, _)| *p == path) {
+            rows.push((line, text));
+        } else {
+            groups.push((path, vec![(line, text)]));
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(path, rows)| {
+            let count = rows.len();
+            let noun = if count == 1 { "match" } else { "matches" };
+            let max_width = rows
+                .iter()
+                .map(|(line, _)| line.to_string().len())
+                .max()
+                .unwrap_or(1);
+            let body = rows
+                .into_iter()
+                .map(|(line, text)| format!("{line:>max_width$} | {text}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let inferred = fence_lang_from_path(&path);
+            let lang = if inferred.is_empty() {
+                "text"
+            } else {
+                inferred
+            };
+            format!("{path} ({count} {noun})\n{}", fence_block(lang, &body))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn is_hit_obj(v: &Value) -> bool {
@@ -752,7 +795,7 @@ mod tests {
         ]);
         assert_eq!(
             render_compact_output(&matches, &[], 8192),
-            "```text\nsrc/a.rs:12: pub fn foo()\n```"
+            "src/a.rs (1 match)\n```rs\n12 | pub fn foo()\n```"
         );
 
         // Hit[] skim-first (sem content)
@@ -812,8 +855,9 @@ mod tests {
             "emptyList": []
         });
         let rendered = render_compact_output(&grouped, &[], 8192);
-        assert!(rendered
-            .contains("## daemon (1)\n```text\nsrc/daemon.rs:42: pub async fn start_daemon"));
+        assert!(rendered.contains(
+            "## daemon (1)\nsrc/daemon.rs (1 match)\n```rs\n42 | pub async fn start_daemon"
+        ));
         assert!(rendered.contains("## emptyList (0)\n(empty)"));
         assert!(!rendered.contains("## logs"));
 
@@ -890,7 +934,18 @@ mod tests {
         let rendered = render_compact_output(&hits, &[], 8192);
         assert_eq!(
             rendered,
-            "./docs/architecture.pdf [page 2, visual 84.2% match]\n\n./assets/diagram.png [visual 1120x487, 89.1% match]"
+            "./docs/architecture.pdf [page 2, visual] (84.2% match)\n\n./assets/diagram.png [visual 1120x487] (89.1% match)"
         );
+
+        // Object containing only multiline read strings uses `## key` sections consistently
+        let reads_only = json!({
+            "hygiene": "crates/smgrep-engine/src/search.rs:360-362\n```rs\n360 | pub fn hygiene()\n```",
+            "other": "crates/smgrep-engine/src/models.rs:1-2\n```rs\n1 | pub const X: usize = 1;\n```"
+        });
+        let reads_rendered = render_compact_output(&reads_only, &[], 8192);
+        assert!(
+            reads_rendered.starts_with("## hygiene\ncrates/smgrep-engine/src/search.rs:360-362\n")
+        );
+        assert!(reads_rendered.contains("## other\ncrates/smgrep-engine/src/models.rs:1-2\n"));
     }
 }

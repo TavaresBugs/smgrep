@@ -10,13 +10,13 @@ use smgrep_engine::daemon::{
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::embedder::resolve_llama_server_embed_bin;
-use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::lsp::detected_native_lsp_servers;
+use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::models::DEFAULT_MODEL_ID;
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::repo_map::RepoMapOptions;
-use smgrep_engine::verify::VerifyOptions;
 use smgrep_engine::store::IndexOptions;
+use smgrep_engine::verify::VerifyOptions;
 use smgrep_engine::LocalEngine;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -136,7 +136,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// List workspace files respecting .gitignore, .ckignore, and .smgrepignore
+    /// List workspace files respecting .gitignore and .smgrepignore (plus legacy .ckignore/.osgrepignore)
     Files {
         #[arg(long)]
         glob: Option<String>,
@@ -996,6 +996,10 @@ async fn run_async_command(
             let stacks = detect_stacks(&ws_canon);
             let has_ignore = ws_canon.join(IGNORE_FILENAME).is_file();
             let has_config = ws_canon.join(CONFIG_FILENAME).is_file();
+            let legacy_ignores: Vec<&str> = [".ckignore", ".osgrepignore"]
+                .into_iter()
+                .filter(|f| ws_canon.join(f).is_file())
+                .collect();
             if json {
                 let payload = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
@@ -1014,7 +1018,8 @@ async fn run_async_command(
                         "root": ws_canon,
                         "stacks": stacks,
                         "hasSmgrepIgnore": has_ignore,
-                        "hasSmgrepToml": has_config
+                        "hasSmgrepToml": has_config,
+                        "legacyIgnores": legacy_ignores
                     }
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
@@ -1070,6 +1075,12 @@ async fn run_async_command(
                 has_ignore,
                 has_config
             );
+            if !legacy_ignores.is_empty() {
+                println!(
+                    "  warning:      legacy ignore file(s) detected ({}); prefer .smgrepignore",
+                    legacy_ignores.join(", ")
+                );
+            }
             if !cfg!(feature = "cuda") {
                 println!("  CPU-only tip: pass `--model mxbai-xsmall` when indexing without GPU");
             }

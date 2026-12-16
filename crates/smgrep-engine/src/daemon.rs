@@ -1151,7 +1151,7 @@ async fn handle_lsp_def(
     Ok(Json(hits))
 }
 
-async fn handle_lsp_edit(
+async fn handle_edit_symbol(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<LspEditRequest>,
 ) -> std::result::Result<Json<LspEditResult>, ApiError> {
@@ -1527,7 +1527,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         .route("/v1/read-symbol", post(handle_read_symbol))
         .route("/v1/lsp/refs", post(handle_lsp_refs))
         .route("/v1/lsp/def", post(handle_lsp_def))
-        .route("/v1/lsp/edit", post(handle_lsp_edit))
+        .route("/v1/edit-symbol", post(handle_edit_symbol))
         .route("/v1/lsp/diag", post(handle_lsp_diag))
         .route("/v1/lsp/rename", post(handle_lsp_rename))
         .route("/v1/lsp/hover", post(handle_lsp_hover))
@@ -1661,8 +1661,23 @@ impl DaemonClient {
             return Ok(found);
         }
 
-        let exe = std::env::current_exe()
+        let exe_raw = std::env::current_exe()
             .context("Could not locate current smgrep binary for auto-start")?;
+        let exe = if !exe_raw.exists() {
+            let s = exe_raw.to_string_lossy();
+            if let Some(clean) = s.strip_suffix(" (deleted)") {
+                let candidate = PathBuf::from(clean);
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    exe_raw
+                }
+            } else {
+                exe_raw
+            }
+        } else {
+            exe_raw
+        };
         let mut cmd = std::process::Command::new(&exe);
         cmd.args([
             "--runtime-dir",
@@ -1891,7 +1906,7 @@ impl DaemonClient {
         .await
     }
 
-    pub async fn lsp_edit(
+    pub async fn edit_symbol(
         &self,
         root: &Path,
         path: &str,
@@ -1900,7 +1915,7 @@ impl DaemonClient {
         start_line: Option<usize>,
     ) -> Result<LspEditResult> {
         self.post_json(
-            "/v1/lsp/edit",
+            "/v1/edit-symbol",
             &LspEditRequest {
                 root: root.to_path_buf(),
                 path: path.to_string(),

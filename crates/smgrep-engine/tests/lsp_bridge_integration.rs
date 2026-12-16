@@ -219,7 +219,7 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
 
     // 5. smg.edit -> aplica edição e gera diff compacto sem vazamento de onboarding
     let edit_res = client
-        .lsp_edit(
+        .edit_symbol(
             ws.path(),
             "src/auth.rs",
             "verify_token",

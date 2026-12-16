@@ -176,14 +176,18 @@ impl NativeServerKind {
         }
 
         for (path, args) in candidates {
-            if path.is_file() {
-                return Ok((path, args));
+            if !path.is_file() {
+                continue;
             }
+            if matches!(self, Self::Rust) && is_uninstalled_rustup_shim(&path) {
+                continue;
+            }
+            return Ok((path, args));
         }
 
         let missing = match self {
             Self::TypeScript => "typescript-language-server",
-            Self::Rust => "rust-analyzer",
+            Self::Rust => "rust-analyzer (install via `rustup component add rust-analyzer`)",
             Self::Python => "basedpyright-langserver / pyright-langserver",
         };
         bail!(
@@ -203,6 +207,27 @@ pub fn detected_native_lsp_servers(workspace_root: &Path) -> Vec<(String, String
         }
     }
     out
+}
+
+fn is_uninstalled_rustup_shim(path: &Path) -> bool {
+    let in_cargo_bin = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "bin")
+        && path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == ".cargo");
+    if !in_cargo_bin {
+        return false;
+    }
+    !std::process::Command::new(path)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -233,6 +258,7 @@ struct NativeLspSession {
     next_id: u64,
     spawned_at: Instant,
     last_used: Instant,
+    workspace_ready: bool,
     opened_docs: HashMap<PathBuf, (i64, [u8; 32])>,
     diagnostics_by_uri: HashMap<String, Vec<Value>>,
 }
@@ -249,7 +275,7 @@ impl NativeLspSession {
             .current_dir(canon_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -269,6 +295,33 @@ impl NativeLspSession {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("Failed to open stdout for native LSP"))?;
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_buf = std::sync::Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut reader = stderr;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = reader.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let txt = String::from_utf8_lossy(&chunk[..n]);
+                    if let Ok(mut guard) = tail_buf.lock() {
+                        guard.push_str(&txt);
+                        if guard.len() > 2048 {
+                            let drop_to = guard.len() - 1536;
+                            let safe = guard
+                                .char_indices()
+                                .find(|&(i, _)| i >= drop_to)
+                                .map(|(i, _)| i)
+                                .unwrap_or(guard.len());
+                            guard.drain(..safe);
+                        }
+                    }
+                }
+            });
+        }
 
         let mut session = Self {
             child,
@@ -278,6 +331,7 @@ impl NativeLspSession {
             next_id: 1,
             spawned_at: Instant::now(),
             last_used: Instant::now(),
+            workspace_ready: false,
             opened_docs: HashMap::new(),
             diagnostics_by_uri: HashMap::new(),
         };
@@ -299,6 +353,7 @@ impl NativeLspSession {
                     "rootUri": root_uri,
                     "workspaceFolders": [{ "uri": root_uri, "name": root_name }],
                     "capabilities": {
+                        "window": { "workDoneProgress": true },
                         "workspace": { "workspaceEdit": { "documentChanges": true } },
                         "textDocument": {
                             "synchronization": { "didSave": true },
@@ -313,7 +368,17 @@ impl NativeLspSession {
                 timeout,
             )
             .await
-            .with_context(|| format!("Native LSP '{}' initialize failed", kind.label()))?;
+            .map_err(|err| {
+                let tail = stderr_tail
+                    .lock()
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match tail {
+                    Some(t) => anyhow!("Native LSP '{}' initialize failed ({err}): {t}", kind.label()),
+                    None => anyhow!("Native LSP '{}' initialize failed: {err}", kind.label()),
+                }
+            })?;
 
         session.lsp_notify("initialized", json!({})).await?;
         session.last_used = Instant::now();
@@ -382,6 +447,7 @@ impl NativeLspSession {
         }
 
         if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics") {
+            self.workspace_ready = true;
             if let Some(params) = msg.get("params") {
                 if let Some(uri) = params.get("uri").and_then(|u| u.as_str()) {
                     let diags = params
@@ -443,19 +509,28 @@ impl NativeLspSession {
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    async fn pump_notifications_until(&mut self, target_uri: &str, max_wait: Duration) {
+    async fn pump_notifications_until(
+        &mut self,
+        target_uri: &str,
+        stop_on_workspace_ready: bool,
+        max_wait: Duration,
+    ) {
         let deadline = Instant::now() + max_wait;
         while Instant::now() < deadline {
-            if self.diagnostics_by_uri.contains_key(target_uri) {
+            if self.diagnostics_by_uri.contains_key(target_uri)
+                || (stop_on_workspace_ready && self.workspace_ready)
+            {
                 break;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
-            let step = rem.min(Duration::from_millis(250));
-            match tokio::time::timeout(step, self.read_frame()).await {
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.read_frame()).await {
                 Ok(Ok(msg)) => {
                     let _ = self.handle_server_message(&msg).await;
                 }
-                _ => break,
+                Ok(Err(_)) | Err(_) => break,
             }
         }
     }
@@ -901,8 +976,12 @@ impl LspManager {
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
             let uri = sess.ensure_open(&canon_target).await?;
+            if !sess.workspace_ready && !sess.diagnostics_by_uri.contains_key(&uri) {
+                sess.pump_notifications_until(&uri, true, Duration::from_secs(10))
+                    .await;
+            }
             let mut matches = Vec::new();
-            let attempts = if sess.spawned_at.elapsed() < Duration::from_secs(6) {
+            let attempts = if !sess.workspace_ready || sess.spawned_at.elapsed() < Duration::from_secs(6) {
                 3
             } else {
                 1
@@ -1128,7 +1207,7 @@ impl LspManager {
 
                 if file_diags.is_empty() {
                     if !sess.diagnostics_by_uri.contains_key(&uri) {
-                        sess.pump_notifications_until(&uri, Duration::from_millis(1500))
+                        sess.pump_notifications_until(&uri, false, Duration::from_secs(6))
                             .await;
                     }
                     if let Some(raw_arr) = sess.diagnostics_by_uri.get(&uri) {
@@ -1217,6 +1296,10 @@ impl LspManager {
             let workspace_edit = {
                 let mut sess = sess_arc.lock().await;
                 let uri = sess.ensure_open(&canon_target).await?;
+                if !sess.workspace_ready && !sess.diagnostics_by_uri.contains_key(&uri) {
+                    sess.pump_notifications_until(&uri, true, Duration::from_secs(10))
+                        .await;
+                }
                 sess.lsp_call(
                     "textDocument/rename",
                     json!({

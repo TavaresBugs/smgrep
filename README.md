@@ -132,8 +132,8 @@ sequenceDiagram
 | **Data & Auth** | 100% local; zero login; downloads HF weights once into `~/.cache/smgrep/` | Syncs files to Mixedbread store; requires login or `MXBAI_API_KEY` | 100% local; selectable models (`bge-small`, `mxbai-xsmall`, `nomic`, `jina-code`) |
 | **Installation** | `cargo build` (+ `llama-server` only for GPU preset) | `npm i -g @mixedbread/mgrep` | `cargo install ck-search` |
 | **Search Modes** | Hybrid vector + BM25 + RRF (`--hybrid`), `--sem`, `--lex`, built-in Rust regex (`-r` with `-w`/`-F`/`-l`/`-C`), opt-in `--rerank` | Semantic (server-side), `--no-rerank` | `--sem`, `--lex`, `--hybrid`, regex |
-| **Agent Integration** | Single MCP tool (`execute`) with 14 `smg.*` JS helpers in QuickJS sandbox | Plugins for Claude Code, OpenCode, Codex, Droid | MCP server `ck --serve` (6 tools) |
-| **Edit, LSP & Git** | Built-in `patch`, AST `edit`, secret-redacted `diff`/`recent`, on-demand `serena` LSP | Not included | Not included |
+| **Agent Integration** | Single MCP tool (`execute`) with 18 `smg.*` JS helpers in QuickJS sandbox | Plugins for Claude Code, OpenCode, Codex, Droid | MCP server `ck --serve` (6 tools) |
+| **Edit, LSP & Git** | Built-in `patch`, AST `edit`/`readSymbol`/`repoMap`/`verify`, secret-redacted `diff`/`recent`, direct native LSP (`ts`/`rs`/`py`) + optional `serena` fallback | Not included | Not included |
 | **Published Benchmarks** | [104 queries on `openai/whisper`](docs/BENCHMARK.md): **24.3 ms p50** (`97.5%` semantic GPU), **19.4 ms** (`90.0%` CPU) | 50 QA tasks (self-reported); `1,238 ms` p50 on Whisper (cloud) | `benchmarks/` (SWE-bench); `565 ms` p50 on Whisper |
 | **License** | Apache-2.0 (`jina-reranker-v2` opt-in under `CC-BY-NC-4.0`) | Apache-2.0 | MIT / Apache-2.0 |
 
@@ -176,7 +176,9 @@ Side-by-side speed and retrieval benchmark on [`openai/whisper`](https://github.
 | `smgrep status` | Show active index metadata (`model`, `dimensions`, `indexed_files`, `indexed_chunks`, `index_size_bytes`) |
 | `smgrep clean` | Remove `.smgrep/` cleanly (stops active workspace watcher if daemon is running) |
 | `smgrep doctor` | Inspect OS/arch, compiled ONNX EP, `llama-server`, daemon, and cached models |
-| `smgrep files / regex / outline / read` | Skim-first inspection respecting `.gitignore`/`.smgrepignore` and `.env*` blocks |
+| `smgrep init [--force]` | Detect repo stacks and bulky asset/vendor dirs, generating `.smgrepignore` + `.smgrep.toml` |
+| `smgrep files / regex / outline / read / read-symbol` | Skim-first inspection respecting `.gitignore`/`.smgrepignore` and `.env*` blocks |
+| `smgrep repo-map / verify` | Tree-sitter import-centrality repo map and filtered `[verify].commands` execution |
 | `smgrep diff / recent` | Secret-redacted Git summary/hunks and commit log |
 | `smgrep daemon <start\|stop\|status>` | Manage loopback HTTP daemon |
 | `smgrep mcp` | Start `stdio` MCP server exposing `execute` + `skill://smgrep/SKILL.md` |
@@ -270,7 +272,7 @@ Configure your MCP client with [`configs/antigravity.mcp_config.json`](configs/a
 }
 ```
 
-Exposed `smg.*` namespace inside `execute`: `search`, `regex`, `files`, `outline`, `read`, `status`, `edit`, `patch`, `refs`, `def`, `diag`, `rename`, `diff`, `recent` (`smg.search` defaults to `snippetLines: 5`, `rerank: false`).
+Exposed `smg.*` namespace inside `execute`: `search`, `regex`, `files`, `outline`, `read`, `readSymbol`, `status`, `refs`, `def`, `hover`, `edit`, `rename`, `diag`, `patch`, `diff`, `recent`, `repoMap`, `verify` (`smg.search` defaults to `snippetLines: 5`, `rerank: false`). See [CAPABILITIES.md](CAPABILITIES.md) for the verified runtime contract.
 
 <details>
 <summary><strong>Real MCP <code>execute</code> call &amp; rendered output</strong></summary>
@@ -315,7 +317,7 @@ ready | model=qwen3-emb-0.6b-gguf (1024d) | files=46 | chunks=308 | index=3.9MB
 
 ## Configuration
 
-SMGrep is configured directly via CLI flags and environment variables (no external TOML config file needed):
+SMGrep works zero-config out of the box (with a built-in noise guard skipping framework caches, minified bundles, and media/binary assets) and supports optional per-repo tuning via `smgrep init` (`.smgrepignore` + `.smgrep.toml`, documented in [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md)), CLI flags, and environment variables:
 
 - `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
 - `SMGREP_EMBED_GGUF` / `SMGREP_RERANKER_DIR`: local model paths for air-gapped environments
@@ -324,7 +326,7 @@ SMGrep is configured directly via CLI flags and environment variables (no extern
 - `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
 - `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*` and `.git`/`.smgrep` always remain blocked)
 - `SMGREP_ALLOWED_ROOTS` / `SMGREP_MAX_OUTPUT_BYTES` / `SMGREP_SANDBOX_TIMEOUT_MS`: MCP workspace allowlist and QuickJS sandbox budget overrides
-- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS`: override optional on-demand Serena LSP bridge
+- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS`: override native direct LSP (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`) with an optional external bridge (e.g. `SMGREP_LSP_COMMAND=serena`)
 
 ---
 
@@ -341,6 +343,8 @@ SMGrep is configured directly via CLI flags and environment variables (no extern
 
 ## Architecture & Security
 
+- **How-To & Per-Repo Adaptation**: [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md)
+- **Capabilities Contract**: [CAPABILITIES.md](CAPABILITIES.md)
 - **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Security & Guardrails**: [SECURITY.md](SECURITY.md)
 - **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -350,7 +354,7 @@ SMGrep is configured directly via CLI flags and environment variables (no extern
 
 - [mixedbread-ai/mgrep](https://github.com/mixedbread-ai/mgrep) — CLI UX and skim-first `% match` presentation
 - [BeaconBay/ck](https://github.com/BeaconBay/ck) — local semantic grep design and ignore/catalog conventions
-- [oraios/serena](https://github.com/oraios/serena) — optional on-demand LSP bridge (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`)
+- [oraios/serena](https://github.com/oraios/serena) — optional external LSP bridge fallback (`SMGREP_LSP_COMMAND=serena`) for languages outside direct native LSP support
 - [Cloudflare Code Mode](https://blog.cloudflare.com/code-mode/) — single-tool QuickJS `execute` MCP architecture
 - [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B), [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1), and [jinaai/jina-reranker-v2-base-multilingual](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual)
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), [ONNX Runtime](https://onnxruntime.ai/), [Tantivy](https://github.com/quickwit-oss/tantivy), [Arroy](https://github.com/meilisearch/arroy), and [Tree-sitter](https://tree-sitter.github.io/)

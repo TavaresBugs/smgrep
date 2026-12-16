@@ -163,8 +163,8 @@ fn render_object(map: &Map<String, Value>) -> String {
     }
 
     // 1b. Symbolic edit result (e.g. smg.edit)
-    if is_lsp_edit_obj(map) {
-        return format_lsp_edit(map);
+    if is_edit_symbol_obj(map) {
+        return format_edit_symbol(map);
     }
 
     // 1c. Empty diagnostics (smg.diag with zero errors/warnings)
@@ -194,7 +194,7 @@ fn render_object(map: &Map<String, Value>) -> String {
                 is_status_obj(o)
                     || is_git_diff_obj(o)
                     || is_patch_result_obj(o)
-                    || is_lsp_edit_obj(o)
+                    || is_edit_symbol_obj(o)
                     || is_read_symbol_obj(o)
             })
     });
@@ -273,14 +273,14 @@ fn format_read_symbol(map: &Map<String, Value>) -> String {
     }
 }
 
-fn is_lsp_edit_obj(map: &Map<String, Value>) -> bool {
+fn is_edit_symbol_obj(map: &Map<String, Value>) -> bool {
     map.get("ok").is_some_and(|v| v.is_boolean())
         && map.get("path").is_some_and(|v| v.is_string())
         && map.get("symbol").is_some_and(|v| v.is_string())
         && map.get("linesChanged").is_some_and(|v| v.is_number())
 }
 
-fn format_lsp_edit(map: &Map<String, Value>) -> String {
+fn format_edit_symbol(map: &Map<String, Value>) -> String {
     let ok = map.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let path = map.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let symbol = map.get("symbol").and_then(|v| v.as_str()).unwrap_or("");

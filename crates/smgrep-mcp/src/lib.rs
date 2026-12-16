@@ -21,14 +21,15 @@ use sha2::{Digest, Sha256};
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions, SymbolOutline,
+    PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions,
+    SymbolOutline,
 };
-use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
-use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_engine::daemon::{
     DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
+use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_sandbox::{SandboxBackend, SandboxConfig, SandboxRunner};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -208,7 +209,7 @@ impl SandboxBackend for DaemonSandboxBackend {
     ) -> Result<LspEditResult> {
         self.client()
             .await?
-            .lsp_edit(root, path, symbol, new_body, start_line)
+            .edit_symbol(root, path, symbol, new_body, start_line)
             .await
     }
 
@@ -234,12 +235,7 @@ impl SandboxBackend for DaemonSandboxBackend {
             .await
     }
 
-    async fn lsp_hover(
-        &self,
-        root: &Path,
-        path: &str,
-        symbol: &str,
-    ) -> Result<Option<String>> {
+    async fn lsp_hover(&self, root: &Path, path: &str, symbol: &str) -> Result<Option<String>> {
         self.client().await?.lsp_hover(root, path, symbol).await
     }
 
@@ -457,13 +453,18 @@ fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
         .to_string();
 
     if method == "initialize" {
-        let id = obj.get("id").cloned().unwrap_or_else(|| serde_json::json!(1));
+        let id = obj
+            .get("id")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(1));
         let p_obj = obj.get("params").and_then(|v| v.as_object());
         let proto = p_obj
             .and_then(|p| p.get("protocolVersion"))
             .and_then(|v| v.as_str())
             .unwrap_or("2025-03-26");
-        let ci = p_obj.and_then(|p| p.get("clientInfo")).and_then(|v| v.as_object());
+        let ci = p_obj
+            .and_then(|p| p.get("clientInfo"))
+            .and_then(|v| v.as_object());
         let ci_name = ci
             .and_then(|c| c.get("name"))
             .and_then(|v| v.as_str())
@@ -476,7 +477,10 @@ fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
             .unwrap_or("1.0");
 
         let mut clean_caps = serde_json::Map::new();
-        if let Some(c_obj) = p_obj.and_then(|p| p.get("capabilities")).and_then(|v| v.as_object()) {
+        if let Some(c_obj) = p_obj
+            .and_then(|p| p.get("capabilities"))
+            .and_then(|v| v.as_object())
+        {
             for (k, v) in c_obj {
                 match k.as_str() {
                     "roots" if v.is_object() => {
@@ -503,11 +507,13 @@ fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
                                 if ev.is_object() {
                                     exp_clean.insert(ek.clone(), ev.clone());
                                 } else {
-                                    exp_clean.insert(ek.clone(), serde_json::json!({ "value": ev }));
+                                    exp_clean
+                                        .insert(ek.clone(), serde_json::json!({ "value": ev }));
                                 }
                             }
                         }
-                        clean_caps.insert("experimental".into(), serde_json::Value::Object(exp_clean));
+                        clean_caps
+                            .insert("experimental".into(), serde_json::Value::Object(exp_clean));
                     }
                     _ => {}
                 }
@@ -608,8 +614,14 @@ fn sanitizing_stdio_transport() -> (tokio::io::DuplexStream, tokio::io::DuplexSt
             if rmcp_in_writer.write_all(clean.as_bytes()).await.is_err() {
                 break;
             }
-            if rmcp_in_writer.write_all(b"
-").await.is_err() {
+            if rmcp_in_writer
+                .write_all(
+                    b"
+",
+                )
+                .await
+                .is_err()
+            {
                 break;
             }
             if rmcp_in_writer.flush().await.is_err() {
@@ -637,8 +649,13 @@ fn sanitizing_stdio_transport() -> (tokio::io::DuplexStream, tokio::io::DuplexSt
             if handle.write_all(line.as_bytes()).is_err() {
                 break;
             }
-            if handle.write_all(b"
-").is_err() {
+            if handle
+                .write_all(
+                    b"
+",
+                )
+                .is_err()
+            {
                 break;
             }
             if handle.flush().is_err() {
@@ -675,6 +692,9 @@ mod tests {
         }
 
         let unknown_notif = r#"{"jsonrpc":"2.0","method":"notifications/custom","params":{"x":1}}"#;
-        assert!(matches!(classify_incoming_jsonrpc_line(unknown_notif), IncomingAction::Drop));
+        assert!(matches!(
+            classify_incoming_jsonrpc_line(unknown_notif),
+            IncomingAction::Drop
+        ));
     }
 }

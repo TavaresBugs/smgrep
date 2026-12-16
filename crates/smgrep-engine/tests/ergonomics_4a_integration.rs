@@ -461,7 +461,7 @@ pub fn standalone() -> i32 {
 
     // 1. Símbolo único substituído nativamente sem Serena
     let edit_ok = client
-        .lsp_edit(
+        .edit_symbol(
             ws.path(),
             "src/models.rs",
             "standalone",
@@ -502,7 +502,7 @@ pub fn standalone() -> i32 {
 
     // 2. Símbolo homônimo (`build`) sem startLine -> erro claro listando linhas
     let err_amb = client
-        .lsp_edit(
+        .edit_symbol(
             ws.path(),
             "src/models.rs",
             "build",
@@ -519,7 +519,7 @@ pub fn standalone() -> i32 {
 
     // 3. Desambiguação por startLine (Beta::build começa na linha 10)
     let edit_beta = client
-        .lsp_edit(
+        .edit_symbol(
             ws.path(),
             "src/models.rs",
             "build",
@@ -535,7 +535,7 @@ pub fn standalone() -> i32 {
 
     // 4. Símbolo inexistente -> erro autocorretivo com Available: ...
     let err_missing = client
-        .lsp_edit(ws.path(), "src/models.rs", "nonExistentFn", "fn x() {}", None)
+        .edit_symbol(ws.path(), "src/models.rs", "nonExistentFn", "fn x() {}", None)
         .await
         .unwrap_err();
     let msg_missing = err_missing.to_string();
@@ -548,7 +548,7 @@ pub fn standalone() -> i32 {
 
     // 5. Novo corpo com erro de sintaxe -> syntax_errors_delta > 0
     let edit_broken = client
-        .lsp_edit(
+        .edit_symbol(
             ws.path(),
             "src/models.rs",
             "standalone_v2_unique",

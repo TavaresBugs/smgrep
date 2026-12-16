@@ -6,8 +6,9 @@
 
 use crate::models::{
     llama_gguf_config, resolve_model_spec, LlamaGgufConfig, ModelProvider, ModelSpec,
-    NEMOTRON_CACHE_DIR, NEMOTRON_GGUF_REPO, NEMOTRON_GGUF_REVISION, NEMOTRON_MMPROJ_FILENAME,
-    NEMOTRON_MMPROJ_SHA256, NEMOTRON_MMPROJ_URL,
+    GEMMA2_CACHE_DIR, GEMMA2_GGUF_REPO, GEMMA2_GGUF_REVISION, GEMMA2_MMPROJ_FILENAME,
+    GEMMA2_MMPROJ_SHA256, GEMMA2_MMPROJ_URL, NEMOTRON_CACHE_DIR, NEMOTRON_GGUF_REPO,
+    NEMOTRON_GGUF_REVISION, NEMOTRON_MMPROJ_FILENAME, NEMOTRON_MMPROJ_SHA256, NEMOTRON_MMPROJ_URL,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
@@ -674,7 +675,9 @@ impl LlamaServerEmbedder {
         if self.spec.id == "qwen3-emb-0.6b-gguf" {
             QWEN3_MAX_DOC_TOKENS
         } else {
-            self.spec.max_tokens.min(self.gguf_cfg.ubatch_size)
+            // Reserve headroom for BOS/EOS special tokens & BPE decode roundtrip inside `-ub`.
+            let safe_ub = self.gguf_cfg.ubatch_size.saturating_sub(16).max(1);
+            self.spec.max_tokens.min(safe_ub)
         }
     }
 
@@ -691,7 +694,9 @@ impl LlamaServerEmbedder {
     }
 
     fn prefixed_clipped_doc(&self, text: &str, max_doc_toks: usize) -> String {
-        let mut full = if self.spec.doc_prefix.is_empty() {
+        let mut full = if self.spec.doc_prefix.is_empty()
+            || (self.spec.id.starts_with("embeddinggemma-2") && text.starts_with("title: "))
+        {
             text.to_string()
         } else {
             format!("{}{text}", self.spec.doc_prefix)
@@ -766,25 +771,30 @@ impl LlamaServerEmbedder {
         image_data_url: Option<&str>,
     ) -> Result<Vec<f32>> {
         let port = self.ensure_server_port()?;
-        embed_multimodal_on_port(port, self.spec, text, image_data_url)
+        embed_multimodal_on_port(port, self.spec, Some(text), image_data_url)
+    }
+}
+
+fn multimodal_embedding_input(text: Option<&str>, image_data_url: Option<&str>) -> JsonValue {
+    match image_data_url {
+        Some(url) => {
+            let mut parts = vec![json!({"type": "image_url", "image_url": {"url": url}})];
+            if let Some(t) = text.filter(|s| !s.is_empty()) {
+                parts.push(json!({"type": "text", "text": t}));
+            }
+            json!([{"content": parts}])
+        }
+        None => json!([text.unwrap_or_default()]),
     }
 }
 
 fn embed_multimodal_on_port(
     port: u16,
     spec: &ModelSpec,
-    text: &str,
+    text: Option<&str>,
     image_data_url: Option<&str>,
 ) -> Result<Vec<f32>> {
-    let input = match image_data_url {
-        Some(url) => json!([{
-            "content": [
-                {"type": "image_url", "image_url": {"url": url}},
-                {"type": "text", "text": text}
-            ]
-        }]),
-        None => json!([text]),
-    };
+    let input = multimodal_embedding_input(text, image_data_url);
     let payload = json!({
         "model": spec.id,
         "input": input,
@@ -862,6 +872,7 @@ impl Embedder for LlamaServerEmbedder {
 
     fn supports_visual(&self) -> bool {
         self.spec.id.starts_with("nemotron-3.5-embed")
+            || self.spec.id.starts_with("embeddinggemma-2")
     }
 
     fn embed_visual_items(&mut self, items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
@@ -870,11 +881,11 @@ impl Embedder for LlamaServerEmbedder {
         }
         if !self.supports_visual() {
             bail!(
-                "Visual indexing via mmproj is supported only by nemotron-3.5-embed presets (active: {})",
+                "Visual indexing via mmproj is supported only by nemotron-3.5-embed or embeddinggemma-2 presets (active: {})",
                 self.spec.id
             );
         }
-        let mmproj_path = resolve_nemotron_mmproj_path()?;
+        let mmproj_path = resolve_mmproj_for_model(self.spec.id)?;
         // Release text-only llama-server VRAM before spawning the temporary mmproj worker.
         self.server.take();
 
@@ -887,12 +898,18 @@ impl Embedder for LlamaServerEmbedder {
         )?;
         let port = vis_srv.port;
         let t_vis = Instant::now();
+        // EmbeddingGemma 2 specifies passing images without any text prefix.
+        let visual_text = if self.spec.id.starts_with("embeddinggemma-2") {
+            None
+        } else {
+            Some(self.spec.doc_prefix)
+        };
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             out.push(embed_multimodal_on_port(
                 port,
                 self.spec,
-                self.spec.doc_prefix,
+                visual_text,
                 Some(&item.data_url),
             )?);
         }
@@ -1023,6 +1040,11 @@ pub fn llama_server_embed_args_for(
     } else {
         cfg.ctx_size
     };
+    let ngl = std::env::var("SMGREP_LLAMA_NGL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "99".to_string());
     let mut args = vec![
         "-m".to_string(),
         gguf_path.display().to_string(),
@@ -1030,7 +1052,7 @@ pub fn llama_server_embed_args_for(
         "--pooling".to_string(),
         cfg.pooling.to_string(),
         "-ngl".to_string(),
-        "99".to_string(),
+        ngl,
         "-c".to_string(),
         ctx_size.to_string(),
         "-b".to_string(),
@@ -1455,29 +1477,66 @@ pub fn inspect_nemotron_mmproj_status() -> MmprojCacheStatus {
 /// Resolves and SHA-256 validates `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` strictly on demand.
 /// Reuses `~/.cache/smgrep/visual_staging/` if already validated before fetching from Hugging Face.
 pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
+    resolve_mmproj_with_spec(
+        NEMOTRON_CACHE_DIR,
+        NEMOTRON_GGUF_REPO,
+        NEMOTRON_GGUF_REVISION,
+        NEMOTRON_MMPROJ_FILENAME,
+        NEMOTRON_MMPROJ_SHA256,
+        NEMOTRON_MMPROJ_URL,
+    )
+}
+
+pub fn resolve_gemma2_mmproj_path() -> Result<PathBuf> {
+    resolve_mmproj_with_spec(
+        GEMMA2_CACHE_DIR,
+        GEMMA2_GGUF_REPO,
+        GEMMA2_GGUF_REVISION,
+        GEMMA2_MMPROJ_FILENAME,
+        GEMMA2_MMPROJ_SHA256,
+        GEMMA2_MMPROJ_URL,
+    )
+}
+
+fn resolve_mmproj_for_model(model_id: &str) -> Result<PathBuf> {
+    if model_id.starts_with("embeddinggemma-2") {
+        resolve_gemma2_mmproj_path()
+    } else if model_id.starts_with("nemotron-3.5-embed") {
+        resolve_nemotron_mmproj_path()
+    } else {
+        bail!("Model '{model_id}' does not support visual mmproj projection")
+    }
+}
+
+fn resolve_mmproj_with_spec(
+    cache_dir: &str,
+    repo_id: &str,
+    revision: &str,
+    filename: &str,
+    expected_sha256: &str,
+    pinned_url: &str,
+) -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("SMGREP_EMBED_MMPROJ") {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
-            verify_gguf_header_and_optional_sha256(&p, NEMOTRON_MMPROJ_SHA256)?;
+            verify_gguf_header_and_optional_sha256(&p, expected_sha256)?;
             return Ok(p);
         }
         bail!("SMGREP_EMBED_MMPROJ not found: {}", p.display());
     }
 
     if let Some(cache_root) = smgrep_cache_root() {
-        let official_dir = cache_root.join(NEMOTRON_CACHE_DIR);
-        let official = official_dir.join(NEMOTRON_MMPROJ_FILENAME);
+        let official_dir = cache_root.join(cache_dir);
+        let official = official_dir.join(filename);
         if official.is_file() {
-            verify_gguf_header_and_optional_sha256(&official, NEMOTRON_MMPROJ_SHA256)?;
+            verify_gguf_header_and_optional_sha256(&official, expected_sha256)?;
             return Ok(official);
         }
 
-        let staged = cache_root
-            .join("visual_staging")
-            .join(NEMOTRON_MMPROJ_FILENAME);
+        let staged = cache_root.join("visual_staging").join(filename);
         if staged.is_file() {
             let sha = file_sha256_hex(&staged)?;
-            if sha == NEMOTRON_MMPROJ_SHA256 {
+            if sha == expected_sha256 {
                 std::fs::create_dir_all(&official_dir)?;
                 if std::fs::hard_link(&staged, &official).is_ok() {
                     return Ok(official);
@@ -1489,7 +1548,7 @@ pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
                 return Ok(official);
             }
             tracing::warn!(
-                "Staged mmproj at {} failed SHA256 ({sha} != {NEMOTRON_MMPROJ_SHA256}); fetching pinned revision",
+                "Staged mmproj at {} failed SHA256 ({sha} != {expected_sha256}); fetching pinned revision",
                 staged.display()
             );
         }
@@ -1498,26 +1557,24 @@ pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
     let api = ApiBuilder::new()
         .with_progress(false)
         .build()
-        .context("Failed to initialize hf-hub for Nemotron mmproj download")?;
+        .with_context(|| format!("Failed to initialize hf-hub for {filename} download"))?;
     let repo = api.repo(Repo::with_revision(
-        NEMOTRON_GGUF_REPO.to_string(),
+        repo_id.to_string(),
         RepoType::Model,
-        NEMOTRON_GGUF_REVISION.to_string(),
+        revision.to_string(),
     ));
-    let downloaded = repo.get(NEMOTRON_MMPROJ_FILENAME).with_context(|| {
-        format!("Failed to fetch {NEMOTRON_MMPROJ_FILENAME} from pinned URL {NEMOTRON_MMPROJ_URL}")
-    })?;
+    let downloaded = repo
+        .get(filename)
+        .with_context(|| format!("Failed to fetch {filename} from pinned URL {pinned_url}"))?;
     let sha = file_sha256_hex(&downloaded)?;
-    if sha != NEMOTRON_MMPROJ_SHA256 {
-        bail!(
-            "Invalid SHA256 for {NEMOTRON_MMPROJ_FILENAME}: expected {NEMOTRON_MMPROJ_SHA256}, got {sha}"
-        );
+    if sha != expected_sha256 {
+        bail!("Invalid SHA256 for {filename}: expected {expected_sha256}, got {sha}");
     }
 
     if let Some(cache_root) = smgrep_cache_root() {
-        let dir = cache_root.join(NEMOTRON_CACHE_DIR);
+        let dir = cache_root.join(cache_dir);
         if std::fs::create_dir_all(&dir).is_ok() {
-            let dest = dir.join(NEMOTRON_MMPROJ_FILENAME);
+            let dest = dir.join(filename);
             if !dest.exists() && std::fs::copy(&downloaded, &dest).is_ok() {
                 return Ok(dest);
             }
@@ -1782,5 +1839,34 @@ mod tests {
         let caps_old = parse_llama_server_capabilities("  --pooling mean\n  -fa, --flash-attn\n");
         assert!(caps_old.pooling_mean && caps_old.flash_attn);
         assert!(!caps_old.mmproj);
+    }
+
+    #[test]
+    fn embeddinggemma2_presets_and_multimodal_payload_respect_no_text_prefix() {
+        let s768 = resolve_model_spec("embeddinggemma-2-q8-768").unwrap();
+        let s512 = resolve_model_spec("embeddinggemma-2-q8-512").unwrap();
+        let s256 = resolve_model_spec("embeddinggemma-2-q8-256").unwrap();
+        assert_eq!(
+            (s768.dimensions, s512.dimensions, s256.dimensions),
+            (768, 512, 256)
+        );
+        assert_eq!(s768.query_prefix, "task: code retrieval | query: ");
+        assert_eq!(s768.doc_prefix, "title: none | text: ");
+
+        let cfg = llama_gguf_config("embeddinggemma-2-q8-768").unwrap();
+        let args = llama_server_embed_args_for(Path::new("gemma2.gguf"), 8100, &cfg, None);
+        assert!(args.windows(2).any(|w| w == ["--pooling", "mean"]));
+        assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
+        assert!(args.windows(2).any(|w| w == ["-ub", "2048"]));
+
+        let img_only = multimodal_embedding_input(None, Some("data:image/png;base64,AAA"));
+        let arr = img_only[0]["content"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["type"], "image_url");
+
+        let img_and_text =
+            multimodal_embedding_input(Some("passage: "), Some("data:image/png;base64,AAA"));
+        assert_eq!(img_and_text[0]["content"].as_array().unwrap().len(), 2);
     }
 }

@@ -701,9 +701,19 @@ pub fn index_workspace(
         ));
     }
 
+    let use_gemma2_title_doc = embedder.model_id().starts_with("embeddinggemma-2")
+        && std::env::var("SMGREP_GEMMA2_TITLE_DOC")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
     let texts_to_embed: Vec<String> = staged_chunks
         .iter()
-        .map(|(_, ch)| format_chunk_for_embedding(ch))
+        .map(|(_, ch)| {
+            if use_gemma2_title_doc {
+                format!("title: {} | text: {}", ch.path, ch.content)
+            } else {
+                format_chunk_for_embedding(ch)
+            }
+        })
         .collect();
     let mut embeddings = if texts_to_embed.is_empty() {
         Vec::new()

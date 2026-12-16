@@ -34,6 +34,27 @@ pub const NEMOTRON_TOKENIZER_SHA256: &str =
 pub const NEMOTRON_TOKENIZER_URL: &str =
     "https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16/resolve/ab4d88adee8bd90a9435da5cc3c44088d9e9faa1/tokenizer.json";
 
+pub const GEMMA2_CACHE_DIR: &str = "gemma2_exp";
+pub const GEMMA2_GGUF_REPO: &str = "unsloth/embeddinggemma-2-GGUF";
+pub const GEMMA2_GGUF_REVISION: &str = "031f0d4b35536f69ab3509d4893c923264fcf253";
+pub const GEMMA2_Q8_0_FILENAME: &str = "embeddinggemma-2-Q8_0.gguf";
+pub const GEMMA2_Q8_0_SHA256: &str =
+    "6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc";
+pub const GEMMA2_Q8_0_URL: &str =
+    "https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/embeddinggemma-2-Q8_0.gguf";
+pub const GEMMA2_MMPROJ_FILENAME: &str = "mmproj-BF16.gguf";
+pub const GEMMA2_MMPROJ_SHA256: &str =
+    "995aaa56e88b9b631f651861d659b728a625ccc02a238be37cff56cf11dc0032";
+pub const GEMMA2_MMPROJ_URL: &str =
+    "https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/031f0d4b35536f69ab3509d4893c923264fcf253/mmproj-BF16.gguf";
+
+pub const GEMMA2_TOKENIZER_REPO: &str = "google/embeddinggemma-2";
+pub const GEMMA2_TOKENIZER_REVISION: &str = "f9972ac22e696a105c482202646979e33e4b5a1e";
+pub const GEMMA2_TOKENIZER_SHA256: &str =
+    "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4";
+pub const GEMMA2_TOKENIZER_URL: &str =
+    "https://huggingface.co/google/embeddinggemma-2/resolve/f9972ac22e696a105c482202646979e33e4b5a1e/tokenizer.json";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlamaGgufConfig {
     pub cache_dir: &'static str,
@@ -114,6 +135,26 @@ pub fn llama_gguf_config(model_id: &str) -> Option<LlamaGgufConfig> {
             batch_token_budget: 4096,
             max_batch_size: 32,
         }),
+        "embeddinggemma-2-q8-768" | "embeddinggemma-2-q8-512" | "embeddinggemma-2-q8-256" => {
+            Some(LlamaGgufConfig {
+                cache_dir: GEMMA2_CACHE_DIR,
+                gguf_filename: GEMMA2_Q8_0_FILENAME,
+                gguf_revision: Some(GEMMA2_GGUF_REVISION),
+                gguf_pinned_url: Some(GEMMA2_Q8_0_URL),
+                tokenizer_repo: GEMMA2_TOKENIZER_REPO,
+                tokenizer_revision: Some(GEMMA2_TOKENIZER_REVISION),
+                tokenizer_pinned_url: Some(GEMMA2_TOKENIZER_URL),
+                tokenizer_sha256: Some(GEMMA2_TOKENIZER_SHA256),
+                expected_sha256: Some(GEMMA2_Q8_0_SHA256),
+                pooling: "mean",
+                flash_attn: Some("on"),
+                ubatch_size: 2048,
+                ctx_size: 8192,
+                parallel_slots: 4,
+                batch_token_budget: 4096,
+                max_batch_size: 32,
+            })
+        }
         _ => None,
     }
 }
@@ -262,6 +303,37 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Nemotron-3.5-Embed-1B Q8_0 GGUF (512d MRL + L2 renorm)",
+    },
+    // Experimental EmbeddingGemma 2 presets (Apache-2.0, GGUF Q8_0 + mmproj)
+    ModelSpec {
+        id: "embeddinggemma-2-q8-768",
+        hf_repo: GEMMA2_GGUF_REPO,
+        provider: ModelProvider::LlamaServerGguf,
+        dimensions: 768,
+        max_tokens: 2048,
+        query_prefix: "task: code retrieval | query: ",
+        doc_prefix: "title: none | text: ",
+        description: "Experimental: EmbeddingGemma 2 Q8_0 GGUF (768d full, mean pooling, Apache-2.0)",
+    },
+    ModelSpec {
+        id: "embeddinggemma-2-q8-512",
+        hf_repo: GEMMA2_GGUF_REPO,
+        provider: ModelProvider::LlamaServerGguf,
+        dimensions: 512,
+        max_tokens: 2048,
+        query_prefix: "task: code retrieval | query: ",
+        doc_prefix: "title: none | text: ",
+        description: "Experimental: EmbeddingGemma 2 Q8_0 GGUF (512d MRL + L2 renorm, Apache-2.0)",
+    },
+    ModelSpec {
+        id: "embeddinggemma-2-q8-256",
+        hf_repo: GEMMA2_GGUF_REPO,
+        provider: ModelProvider::LlamaServerGguf,
+        dimensions: 256,
+        max_tokens: 2048,
+        query_prefix: "task: code retrieval | query: ",
+        doc_prefix: "title: none | text: ",
+        description: "Experimental: EmbeddingGemma 2 Q8_0 GGUF (256d MRL + L2 renorm, Apache-2.0)",
     },
 ];
 

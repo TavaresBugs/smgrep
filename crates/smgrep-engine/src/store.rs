@@ -3,8 +3,12 @@
 //! - `fts/` (Tantivy BM25)
 //! - `vectors.mdb/` (Arroy + Heed LMDB for cosine vectors and chunk metadata)
 
+use crate::audio::{
+    discover_audio_files, find_blocked_audio_extensions_in_smgrepignore, prepare_audio_file,
+    AudioPrepareOutcome, AUDIO_KIND_CLIP,
+};
 use crate::chunker::{chunk_file_content, ChunkerConfig, CodeChunk, DEFAULT_MAX_CHUNK_CHARS};
-use crate::embedder::{Embedder, VisualEmbedRequest};
+use crate::embedder::{AudioEmbedRequest, Embedder, VisualEmbedRequest};
 use crate::ignore_rules::build_walker;
 use crate::repo_config::RepoConfig;
 use crate::visual::{
@@ -595,6 +599,13 @@ pub fn index_workspace(
     };
     let visual_rel_set: HashSet<String> = visual_files.iter().map(|(r, _)| r.clone()).collect();
 
+    let audio_files = if repo_cfg.audio.enabled {
+        discover_audio_files(&canon_root, &repo_cfg.audio)
+    } else {
+        Vec::new()
+    };
+    let audio_rel_set: HashSet<String> = audio_files.iter().map(|(r, _)| r.clone()).collect();
+
     let walker = build_walker(&canon_root, &canon_root).build();
     let mut current_files: HashMap<String, PathBuf> = HashMap::new();
     for dent in walker.flatten() {
@@ -606,17 +617,21 @@ pub fn index_workspace(
         }
         let path = dent.path();
         if let Ok(rel) = normalize_rel_path(&canon_root, path) {
-            if !rel.is_empty() && !visual_rel_set.contains(&rel) {
+            if !rel.is_empty() && !visual_rel_set.contains(&rel) && !audio_rel_set.contains(&rel) {
                 current_files.insert(rel, path.to_path_buf());
             }
         }
     }
 
-    // 2. Identify removed files (including visual files removed or toggled off)
+    // 2. Identify removed files (including visual/audio files removed or toggled off)
     let removed_paths: Vec<String> = manifest
         .files
         .keys()
-        .filter(|p| !current_files.contains_key(*p) && !visual_rel_set.contains(*p))
+        .filter(|p| {
+            !current_files.contains_key(*p)
+                && !visual_rel_set.contains(*p)
+                && !audio_rel_set.contains(*p)
+        })
         .cloned()
         .collect();
 
@@ -701,10 +716,7 @@ pub fn index_workspace(
         ));
     }
 
-    let use_gemma2_title_doc = embedder.model_id().starts_with("embeddinggemma-2")
-        && std::env::var("SMGREP_GEMMA2_TITLE_DOC")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let use_gemma2_title_doc = embedder.model_id().starts_with("embeddinggemma-2");
     let texts_to_embed: Vec<String> = staged_chunks
         .iter()
         .map(|(_, ch)| {
@@ -752,7 +764,7 @@ pub fn index_workspace(
     if !visual_files.is_empty() {
         if !embedder.supports_visual() {
             let msg = format!(
-                "Skipped {} visual file(s): active model '{}' does not support multimodal visual indexing (switch to default GPU preset nemotron-3.5-embed-q6-1024).",
+                "Skipped {} visual file(s): active model '{}' does not support multimodal visual indexing (switch to default GPU preset embeddinggemma-2-q8-768).",
                 visual_files.len(),
                 embedder.model_id()
             );
@@ -927,6 +939,183 @@ pub fn index_workspace(
         }
     }
 
+    // 4c. Opt-in audio indexing (`[audio].enabled = true`): 16 kHz mono WAV windows via ffmpeg + mmproj
+    if repo_cfg.audio.enabled {
+        let blocked_exts =
+            find_blocked_audio_extensions_in_smgrepignore(&canon_root, &repo_cfg.audio);
+        if !blocked_exts.is_empty() {
+            let msg = format!(
+                ".smgrepignore blocks configured [audio] extension(s) ({}); remove those rules or add `!path/*.ext` if you want them indexed.",
+                blocked_exts
+                    .iter()
+                    .map(|e| format!("*.{e}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            tracing::warn!("{msg}");
+            warnings.push(msg);
+        }
+    }
+
+    let mut audio_files_indexed = 0usize;
+    if !audio_files.is_empty() {
+        if !embedder.supports_audio() {
+            let msg = format!(
+                "Skipped {} audio file(s): active model '{}' does not support multimodal audio indexing (switch to default GPU preset embeddinggemma-2-q8-768).",
+                audio_files.len(),
+                embedder.model_id()
+            );
+            tracing::warn!("{msg}");
+            warnings.push(msg);
+        } else {
+            const MAX_AUDIO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+            let mut staged_audio_chunks: Vec<(u32, CodeChunk)> = Vec::new();
+            let mut audio_requests: Vec<AudioEmbedRequest> = Vec::new();
+            let mut audio_records: Vec<(String, FileRecord)> = Vec::new();
+            let mut audio_ids_to_delete: Vec<u32> = Vec::new();
+            let mut skipped_missing_ffmpeg: Vec<String> = Vec::new();
+
+            for (rel, abs_path) in &audio_files {
+                let Ok(meta) = fs::metadata(abs_path) else {
+                    continue;
+                };
+                let size_bytes = meta.len();
+                if size_bytes == 0 || size_bytes > MAX_AUDIO_FILE_BYTES {
+                    continue;
+                }
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let Ok(raw_bytes) = fs::read(abs_path) else {
+                    continue;
+                };
+                let sha = sha256_hex(&raw_bytes);
+                if let Some(prev) = manifest.files.get(rel) {
+                    if prev.sha256 == sha {
+                        files_skipped += 1;
+                        continue;
+                    }
+                }
+
+                match prepare_audio_file(abs_path, &repo_cfg.audio) {
+                    Ok(AudioPrepareOutcome::Ready {
+                        windows,
+                        truncated_total_seconds,
+                    }) => {
+                        if let Some(total) = truncated_total_seconds {
+                            let detail = if total > 0 {
+                                format!(
+                                    "Audio '{rel}' truncated: indexed first {}s of {total}s (capped by [audio].max_audio_seconds = {}).",
+                                    repo_cfg.audio.max_audio_seconds,
+                                    repo_cfg.audio.max_audio_seconds
+                                )
+                            } else {
+                                format!(
+                                    "Audio '{rel}' truncated at {}s (capped by [audio].max_audio_seconds).",
+                                    repo_cfg.audio.max_audio_seconds
+                                )
+                            };
+                            tracing::warn!("{detail}");
+                            warnings.push(detail);
+                        }
+                        if let Some(prev) = manifest.files.get(rel) {
+                            audio_ids_to_delete.extend(prev.chunk_ids.iter().copied());
+                        }
+                        let mut chunk_ids = Vec::with_capacity(windows.len());
+                        for w in windows {
+                            let id = manifest.next_chunk_id;
+                            manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
+                            chunk_ids.push(id);
+                            let span_label = format!("{}-{}", w.start_sec, w.end_sec);
+                            staged_audio_chunks.push((
+                                id,
+                                CodeChunk {
+                                    path: rel.clone(),
+                                    start_line: w.start_sec as usize,
+                                    end_line: w.end_sec as usize,
+                                    symbol: Some(span_label),
+                                    kind: Some(AUDIO_KIND_CLIP.to_string()),
+                                    signature: Some(format!("{}Hz", repo_cfg.audio.sample_rate)),
+                                    content: String::new(),
+                                },
+                            ));
+                            audio_requests.push(AudioEmbedRequest {
+                                descriptor: format!("{rel} {}-{}s", w.start_sec, w.end_sec),
+                                wav_base64: w.base64_wav,
+                            });
+                        }
+                        audio_records.push((
+                            rel.clone(),
+                            FileRecord {
+                                sha256: sha,
+                                mtime_secs,
+                                size_bytes,
+                                chunk_ids,
+                            },
+                        ));
+                    }
+                    Ok(AudioPrepareOutcome::SkippedMissingFfmpeg) => {
+                        skipped_missing_ffmpeg.push(rel.clone());
+                    }
+                    Ok(AudioPrepareOutcome::SkippedEmpty) => {}
+                    Err(err) => {
+                        let msg = format!("Skipped corrupted/unreadable audio file '{rel}': {err}");
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                    }
+                }
+            }
+
+            if !skipped_missing_ffmpeg.is_empty() {
+                let sample = skipped_missing_ffmpeg
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let msg = format!(
+                    "Skipped {} audio file(s) because `ffmpeg` is not installed; install ffmpeg to index audio files (e.g. {sample}).",
+                    skipped_missing_ffmpeg.len()
+                );
+                tracing::warn!("{msg}");
+                warnings.push(msg);
+            }
+
+            if !audio_requests.is_empty() {
+                match embedder.embed_audio_items(&audio_requests) {
+                    Ok(audio_vecs) if audio_vecs.len() == staged_audio_chunks.len() => {
+                        audio_files_indexed = audio_records.len();
+                        ids_to_delete.extend(audio_ids_to_delete);
+                        new_records.extend(audio_records);
+                        staged_chunks.extend(staged_audio_chunks);
+                        embeddings.extend(audio_vecs);
+                    }
+                    Ok(audio_vecs) => {
+                        let msg = format!(
+                            "Skipped {} audio file(s): audio embedding count ({}) mismatched audio chunk count ({})",
+                            audio_records.len(),
+                            audio_vecs.len(),
+                            staged_audio_chunks.len()
+                        );
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Skipped {} audio file(s): multimodal audio embedding failed ({err}); code index was preserved.",
+                            audio_records.len()
+                        );
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                    }
+                }
+            }
+        }
+    }
+
     let mutated = !ids_to_delete.is_empty() || !staged_chunks.is_empty() || needs_rebuild;
 
     if mutated {
@@ -996,7 +1185,7 @@ pub fn index_workspace(
     Ok(IndexReport {
         model: manifest.model_id.clone(),
         dimensions: manifest.dimensions,
-        files_indexed: files_to_process.len() + visual_files_indexed,
+        files_indexed: files_to_process.len() + visual_files_indexed + audio_files_indexed,
         files_skipped,
         files_removed,
         chunks_added: staged_chunks.len(),

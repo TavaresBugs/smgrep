@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
-pub const DEFAULT_MODEL_ID: &str = "nemotron-3.5-embed-q6-1024";
+pub const DEFAULT_MODEL_ID: &str = "embeddinggemma-2-q8-768";
 #[cfg(not(feature = "cuda"))]
 pub const DEFAULT_MODEL_ID: &str = "mxbai-xsmall";
 
@@ -34,7 +34,8 @@ pub const NEMOTRON_TOKENIZER_SHA256: &str =
 pub const NEMOTRON_TOKENIZER_URL: &str =
     "https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16/resolve/ab4d88adee8bd90a9435da5cc3c44088d9e9faa1/tokenizer.json";
 
-pub const GEMMA2_CACHE_DIR: &str = "gemma2_exp";
+pub const GEMMA2_CACHE_DIR: &str = "embeddinggemma_2_gguf";
+pub const GEMMA2_STAGING_CACHE_DIR: &str = "gemma2_exp";
 pub const GEMMA2_GGUF_REPO: &str = "unsloth/embeddinggemma-2-GGUF";
 pub const GEMMA2_GGUF_REVISION: &str = "031f0d4b35536f69ab3509d4893c923264fcf253";
 pub const GEMMA2_Q8_0_FILENAME: &str = "embeddinggemma-2-Q8_0.gguf";
@@ -183,6 +184,36 @@ pub struct ModelSpec {
 
 pub const MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
+        id: "embeddinggemma-2-q8-768",
+        hf_repo: GEMMA2_GGUF_REPO,
+        provider: ModelProvider::LlamaServerGguf,
+        dimensions: 768,
+        max_tokens: 2048,
+        query_prefix: "task: code retrieval | query: ",
+        doc_prefix: "title: none | text: ",
+        description: "Default GPU preset: EmbeddingGemma 2 Q8_0 GGUF (768d, 8k ctx, mean pooling, Apache-2.0)",
+    },
+    ModelSpec {
+        id: "embeddinggemma-2-q8-512",
+        hf_repo: GEMMA2_GGUF_REPO,
+        provider: ModelProvider::LlamaServerGguf,
+        dimensions: 512,
+        max_tokens: 2048,
+        query_prefix: "task: code retrieval | query: ",
+        doc_prefix: "title: none | text: ",
+        description: "Compact GPU preset: EmbeddingGemma 2 Q8_0 GGUF (512d MRL + L2 renorm, Apache-2.0)",
+    },
+    ModelSpec {
+        id: "embeddinggemma-2-q8-256",
+        hf_repo: GEMMA2_GGUF_REPO,
+        provider: ModelProvider::LlamaServerGguf,
+        dimensions: 256,
+        max_tokens: 2048,
+        query_prefix: "task: code retrieval | query: ",
+        doc_prefix: "title: none | text: ",
+        description: "Ultra-compact GPU preset: EmbeddingGemma 2 Q8_0 GGUF (256d MRL + L2 renorm, -56% index disk, Apache-2.0)",
+    },
+    ModelSpec {
         id: "nemotron-3.5-embed-q6-1024",
         hf_repo: NEMOTRON_GGUF_REPO,
         provider: ModelProvider::LlamaServerGguf,
@@ -190,7 +221,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
-        description: "Default GPU preset: Nemotron-3.5-Embed-1B Q6_K GGUF (1024d MRL + L2 renorm, mean pooling, OpenMDW-1.1)",
+        description: "Legacy GPU preset: Nemotron-3.5-Embed-1B Q6_K GGUF (1024d MRL + L2 renorm, OpenMDW-1.1)",
     },
     ModelSpec {
         id: "nemotron-3.5-embed-q6-512",
@@ -200,7 +231,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 512,
         query_prefix: "query: ",
         doc_prefix: "passage: ",
-        description: "Compact GPU preset: Nemotron-3.5-Embed-1B Q6_K GGUF (512d MRL + L2 renorm, -37% index disk)",
+        description: "Compact Nemotron-3.5-Embed-1B Q6_K GGUF (512d MRL + L2 renorm)",
     },
     ModelSpec {
         id: "qwen3-emb-0.6b-gguf",
@@ -303,37 +334,6 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         query_prefix: "query: ",
         doc_prefix: "passage: ",
         description: "Nemotron-3.5-Embed-1B Q8_0 GGUF (512d MRL + L2 renorm)",
-    },
-    // Experimental EmbeddingGemma 2 presets (Apache-2.0, GGUF Q8_0 + mmproj)
-    ModelSpec {
-        id: "embeddinggemma-2-q8-768",
-        hf_repo: GEMMA2_GGUF_REPO,
-        provider: ModelProvider::LlamaServerGguf,
-        dimensions: 768,
-        max_tokens: 2048,
-        query_prefix: "task: code retrieval | query: ",
-        doc_prefix: "title: none | text: ",
-        description: "Experimental: EmbeddingGemma 2 Q8_0 GGUF (768d full, mean pooling, Apache-2.0)",
-    },
-    ModelSpec {
-        id: "embeddinggemma-2-q8-512",
-        hf_repo: GEMMA2_GGUF_REPO,
-        provider: ModelProvider::LlamaServerGguf,
-        dimensions: 512,
-        max_tokens: 2048,
-        query_prefix: "task: code retrieval | query: ",
-        doc_prefix: "title: none | text: ",
-        description: "Experimental: EmbeddingGemma 2 Q8_0 GGUF (512d MRL + L2 renorm, Apache-2.0)",
-    },
-    ModelSpec {
-        id: "embeddinggemma-2-q8-256",
-        hf_repo: GEMMA2_GGUF_REPO,
-        provider: ModelProvider::LlamaServerGguf,
-        dimensions: 256,
-        max_tokens: 2048,
-        query_prefix: "task: code retrieval | query: ",
-        doc_prefix: "title: none | text: ",
-        description: "Experimental: EmbeddingGemma 2 Q8_0 GGUF (256d MRL + L2 renorm, Apache-2.0)",
     },
 ];
 

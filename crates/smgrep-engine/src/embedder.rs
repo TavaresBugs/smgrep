@@ -7,8 +7,9 @@
 use crate::models::{
     llama_gguf_config, resolve_model_spec, LlamaGgufConfig, ModelProvider, ModelSpec,
     GEMMA2_CACHE_DIR, GEMMA2_GGUF_REPO, GEMMA2_GGUF_REVISION, GEMMA2_MMPROJ_FILENAME,
-    GEMMA2_MMPROJ_SHA256, GEMMA2_MMPROJ_URL, NEMOTRON_CACHE_DIR, NEMOTRON_GGUF_REPO,
-    NEMOTRON_GGUF_REVISION, NEMOTRON_MMPROJ_FILENAME, NEMOTRON_MMPROJ_SHA256, NEMOTRON_MMPROJ_URL,
+    GEMMA2_MMPROJ_SHA256, GEMMA2_MMPROJ_URL, GEMMA2_STAGING_CACHE_DIR, NEMOTRON_CACHE_DIR,
+    NEMOTRON_GGUF_REPO, NEMOTRON_GGUF_REVISION, NEMOTRON_MMPROJ_FILENAME, NEMOTRON_MMPROJ_SHA256,
+    NEMOTRON_MMPROJ_URL,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
@@ -36,6 +37,13 @@ pub struct VisualEmbedRequest {
     pub data_url: String,
 }
 
+/// Input item for multimodal audio embedding (`16 kHz` mono WAV base64 + deterministic offline descriptor).
+#[derive(Debug, Clone)]
+pub struct AudioEmbedRequest {
+    pub descriptor: String,
+    pub wav_base64: String,
+}
+
 /// Unified embedding interface (allows deterministic mock injection in tests).
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
@@ -52,6 +60,19 @@ pub trait Embedder: Send + Sync {
     fn embed_visual_items(&mut self, _items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
         bail!(
             "Visual indexing is not supported by embedding model '{}'",
+            self.model_id()
+        )
+    }
+
+    /// Whether this embedder supports indexing audio clips (`audio:clip` 16 kHz mono WAV).
+    fn supports_audio(&self) -> bool {
+        false
+    }
+
+    /// Embeds base64-encoded 16 kHz mono WAV clips into the same vector space (`dimensions()`).
+    fn embed_audio_items(&mut self, _items: &[AudioEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        bail!(
+            "Audio indexing is not supported by embedding model '{}'",
             self.model_id()
         )
     }
@@ -472,6 +493,17 @@ impl Embedder for MockEmbedder {
             .map(|item| self.hash_embed(&item.descriptor))
             .collect())
     }
+
+    fn supports_audio(&self) -> bool {
+        true
+    }
+
+    fn embed_audio_items(&mut self, items: &[AudioEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        Ok(items
+            .iter()
+            .map(|item| self.hash_embed(&item.descriptor))
+            .collect())
+    }
 }
 
 const QWEN3_GGUF_CACHE_DIR: &str = "qwen3_embedding_0.6b_gguf";
@@ -788,13 +820,19 @@ fn multimodal_embedding_input(text: Option<&str>, image_data_url: Option<&str>) 
     }
 }
 
-fn embed_multimodal_on_port(
+fn multimodal_audio_input(wav_base64: &str) -> JsonValue {
+    json!([{
+        "content": [
+            {"type": "input_audio", "input_audio": {"data": wav_base64, "format": "wav"}}
+        ]
+    }])
+}
+
+fn post_embedding_input_on_port(
     port: u16,
     spec: &ModelSpec,
-    text: Option<&str>,
-    image_data_url: Option<&str>,
+    input: &JsonValue,
 ) -> Result<Vec<f32>> {
-    let input = multimodal_embedding_input(text, image_data_url);
     let payload = json!({
         "model": spec.id,
         "input": input,
@@ -812,6 +850,16 @@ fn embed_multimodal_on_port(
     let mut res = parse_embeddings_json(&body, spec.dimensions, 1)?;
     res.pop()
         .ok_or_else(|| anyhow!("LlamaServerEmbedder returned empty multimodal embedding"))
+}
+
+fn embed_multimodal_on_port(
+    port: u16,
+    spec: &ModelSpec,
+    text: Option<&str>,
+    image_data_url: Option<&str>,
+) -> Result<Vec<f32>> {
+    let input = multimodal_embedding_input(text, image_data_url);
+    post_embedding_input_on_port(port, spec, &input)
 }
 
 fn request_embeddings_on_port(
@@ -861,6 +909,47 @@ fn request_embeddings_resilient_on_port(
     }
 }
 
+impl LlamaServerEmbedder {
+    fn embed_mmproj_items<T, F>(
+        &mut self,
+        modality_label: &str,
+        items: &[T],
+        make_input: F,
+    ) -> Result<Vec<Vec<f32>>>
+    where
+        F: Fn(&T) -> JsonValue,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mmproj_path = resolve_mmproj_for_model(self.spec.id)?;
+        // Release text-only llama-server VRAM before spawning the temporary mmproj worker.
+        self.server.take();
+
+        let vis_srv = LlamaServerProcess::spawn(
+            &self.bin,
+            &self.gguf_path,
+            &self.gguf_cfg,
+            self.spec,
+            Some(&mmproj_path),
+        )?;
+        let port = vis_srv.port;
+        let t_vis = Instant::now();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let input = make_input(item);
+            out.push(post_embedding_input_on_port(port, self.spec, &input)?);
+        }
+        tracing::info!(
+            "LlamaServerEmbedder embedded {} {modality_label} item(s) with mmproj in {}ms (unloading mmproj worker)",
+            items.len(),
+            t_vis.elapsed().as_millis()
+        );
+        // `vis_srv` drops right here, immediately unloading `--mmproj` from VRAM.
+        Ok(out)
+    }
+}
+
 impl Embedder for LlamaServerEmbedder {
     fn model_id(&self) -> &str {
         self.spec.id
@@ -881,45 +970,36 @@ impl Embedder for LlamaServerEmbedder {
         }
         if !self.supports_visual() {
             bail!(
-                "Visual indexing via mmproj is supported only by nemotron-3.5-embed or embeddinggemma-2 presets (active: {})",
+                "Visual indexing via mmproj is supported only by embeddinggemma-2 or nemotron-3.5-embed presets (active: {})",
                 self.spec.id
             );
         }
-        let mmproj_path = resolve_mmproj_for_model(self.spec.id)?;
-        // Release text-only llama-server VRAM before spawning the temporary mmproj worker.
-        self.server.take();
-
-        let vis_srv = LlamaServerProcess::spawn(
-            &self.bin,
-            &self.gguf_path,
-            &self.gguf_cfg,
-            self.spec,
-            Some(&mmproj_path),
-        )?;
-        let port = vis_srv.port;
-        let t_vis = Instant::now();
+        let doc_prefix = self.spec.doc_prefix;
+        let gemma2 = self.spec.id.starts_with("embeddinggemma-2");
         // EmbeddingGemma 2 specifies passing images without any text prefix.
-        let visual_text = if self.spec.id.starts_with("embeddinggemma-2") {
-            None
-        } else {
-            Some(self.spec.doc_prefix)
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(embed_multimodal_on_port(
-                port,
-                self.spec,
-                visual_text,
-                Some(&item.data_url),
-            )?);
+        let visual_text = if gemma2 { None } else { Some(doc_prefix) };
+        self.embed_mmproj_items("visual", items, |item| {
+            multimodal_embedding_input(visual_text, Some(&item.data_url))
+        })
+    }
+
+    fn supports_audio(&self) -> bool {
+        self.spec.id.starts_with("embeddinggemma-2")
+    }
+
+    fn embed_audio_items(&mut self, items: &[AudioEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
         }
-        tracing::info!(
-            "LlamaServerEmbedder embedded {} visual item(s) with mmproj in {}ms (unloading mmproj worker)",
-            items.len(),
-            t_vis.elapsed().as_millis()
-        );
-        // `vis_srv` drops right here, immediately unloading `--mmproj` from VRAM.
-        Ok(out)
+        if !self.supports_audio() {
+            bail!(
+                "Audio indexing via mmproj is supported only by embeddinggemma-2 presets (active: {})",
+                self.spec.id
+            );
+        }
+        self.embed_mmproj_items("audio", items, |item| {
+            multimodal_audio_input(&item.wav_base64)
+        })
     }
 
     fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -1284,10 +1364,48 @@ pub fn resolve_llama_server_embed_bin() -> Result<String> {
     )
 }
 
-fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
-    let cache_dir = smgrep_cache_root().map(|root| root.join(cfg.cache_dir));
+fn try_promote_staged_file(
+    cache_root: &Path,
+    official_dir: &Path,
+    filename: &str,
+    expected_sha: Option<&str>,
+    staging_dirs: &[&str],
+) -> Option<PathBuf> {
+    let dest = official_dir.join(filename);
+    for stage in staging_dirs {
+        let staged = cache_root.join(stage).join(filename);
+        if !staged.is_file() {
+            continue;
+        }
+        if let Some(expected) = expected_sha {
+            let Ok(got) = file_sha256_hex(&staged) else {
+                continue;
+            };
+            if got != expected {
+                tracing::warn!(
+                    "Staged file at {} failed SHA256 ({got} != {expected}); skipping promotion",
+                    staged.display()
+                );
+                continue;
+            }
+        }
+        if std::fs::create_dir_all(official_dir).is_ok()
+            && (std::fs::hard_link(&staged, &dest).is_ok()
+                || std::fs::rename(&staged, &dest).is_ok()
+                || std::fs::copy(&staged, &dest).is_ok())
+        {
+            return Some(dest);
+        }
+        return Some(staged);
+    }
+    None
+}
 
-    if let Some(dir) = &cache_dir {
+fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
+    let cache_root = smgrep_cache_root();
+    let cache_dir = cache_root.as_ref().map(|root| root.join(cfg.cache_dir));
+
+    if let (Some(root), Some(dir)) = (&cache_root, &cache_dir) {
         let tok = dir.join("tokenizer.json");
         if tok.is_file() {
             let sha_ok = cfg
@@ -1306,6 +1424,17 @@ fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
                 tok.display()
             );
             let _ = std::fs::remove_file(&tok);
+        }
+        if cfg.cache_dir == GEMMA2_CACHE_DIR {
+            if let Some(promoted) = try_promote_staged_file(
+                root,
+                dir,
+                "tokenizer.json",
+                cfg.tokenizer_sha256,
+                &[GEMMA2_STAGING_CACHE_DIR],
+            ) {
+                return Some(promoted);
+            }
         }
     }
 
@@ -1392,6 +1521,17 @@ fn resolve_gguf_and_tokenizer(
             verify_gguf_header_and_optional_sha256(&gguf, cfg.expected_sha256.unwrap_or_default())?;
             return Ok((gguf, tok_candidate));
         }
+        if cfg.cache_dir == GEMMA2_CACHE_DIR {
+            if let Some(promoted) = try_promote_staged_file(
+                &cache_root,
+                &dir,
+                cfg.gguf_filename,
+                cfg.expected_sha256,
+                &[GEMMA2_STAGING_CACHE_DIR],
+            ) {
+                return Ok((promoted, tok_candidate));
+            }
+        }
     }
 
     // Fallback via hf-hub pinned revision
@@ -1442,36 +1582,55 @@ pub enum MmprojCacheStatus {
     Missing,
 }
 
-/// Inspects the cached status of the opt-in Nemotron-3.5 `mmproj` weight without downloading it.
-pub fn inspect_nemotron_mmproj_status() -> MmprojCacheStatus {
+/// Inspects the cached status of a model's opt-in `mmproj` weight without downloading it.
+pub fn inspect_mmproj_status_for_model(model_id: &str) -> MmprojCacheStatus {
     let Some(cache_root) = smgrep_cache_root() else {
         return MmprojCacheStatus::Missing;
     };
-    let official = cache_root
-        .join(NEMOTRON_CACHE_DIR)
-        .join(NEMOTRON_MMPROJ_FILENAME);
+    let (cache_dir, filename, expected_sha, staging_dirs): (&str, &str, &str, &[&str]) =
+        if model_id.starts_with("embeddinggemma-2") {
+            (
+                GEMMA2_CACHE_DIR,
+                GEMMA2_MMPROJ_FILENAME,
+                GEMMA2_MMPROJ_SHA256,
+                &[GEMMA2_STAGING_CACHE_DIR, "visual_staging"],
+            )
+        } else {
+            (
+                NEMOTRON_CACHE_DIR,
+                NEMOTRON_MMPROJ_FILENAME,
+                NEMOTRON_MMPROJ_SHA256,
+                &["visual_staging"],
+            )
+        };
+    let official = cache_root.join(cache_dir).join(filename);
     if official.is_file() {
         let sha_ok = file_sha256_hex(&official)
-            .map(|h| h == NEMOTRON_MMPROJ_SHA256)
+            .map(|h| h == expected_sha)
             .unwrap_or(false);
         return MmprojCacheStatus::Cached {
             path: official,
             sha_ok,
         };
     }
-    let staged = cache_root
-        .join("visual_staging")
-        .join(NEMOTRON_MMPROJ_FILENAME);
-    if staged.is_file() {
-        let sha_ok = file_sha256_hex(&staged)
-            .map(|h| h == NEMOTRON_MMPROJ_SHA256)
-            .unwrap_or(false);
-        return MmprojCacheStatus::Staged {
-            path: staged,
-            sha_ok,
-        };
+    for stage in staging_dirs {
+        let staged = cache_root.join(stage).join(filename);
+        if staged.is_file() {
+            let sha_ok = file_sha256_hex(&staged)
+                .map(|h| h == expected_sha)
+                .unwrap_or(false);
+            return MmprojCacheStatus::Staged {
+                path: staged,
+                sha_ok,
+            };
+        }
     }
     MmprojCacheStatus::Missing
+}
+
+/// Inspects the cached status of the opt-in Nemotron-3.5 `mmproj` weight without downloading it.
+pub fn inspect_nemotron_mmproj_status() -> MmprojCacheStatus {
+    inspect_mmproj_status_for_model("nemotron-3.5-embed-q6-1024")
 }
 
 /// Resolves and SHA-256 validates `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` strictly on demand.
@@ -1484,6 +1643,7 @@ pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
         NEMOTRON_MMPROJ_FILENAME,
         NEMOTRON_MMPROJ_SHA256,
         NEMOTRON_MMPROJ_URL,
+        &["visual_staging"],
     )
 }
 
@@ -1495,6 +1655,7 @@ pub fn resolve_gemma2_mmproj_path() -> Result<PathBuf> {
         GEMMA2_MMPROJ_FILENAME,
         GEMMA2_MMPROJ_SHA256,
         GEMMA2_MMPROJ_URL,
+        &[GEMMA2_STAGING_CACHE_DIR, "visual_staging"],
     )
 }
 
@@ -1504,7 +1665,7 @@ fn resolve_mmproj_for_model(model_id: &str) -> Result<PathBuf> {
     } else if model_id.starts_with("nemotron-3.5-embed") {
         resolve_nemotron_mmproj_path()
     } else {
-        bail!("Model '{model_id}' does not support visual mmproj projection")
+        bail!("Model '{model_id}' does not support visual/audio mmproj projection")
     }
 }
 
@@ -1515,6 +1676,7 @@ fn resolve_mmproj_with_spec(
     filename: &str,
     expected_sha256: &str,
     pinned_url: &str,
+    staging_dirs: &[&str],
 ) -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("SMGREP_EMBED_MMPROJ") {
         let p = PathBuf::from(explicit.trim());
@@ -1532,25 +1694,14 @@ fn resolve_mmproj_with_spec(
             verify_gguf_header_and_optional_sha256(&official, expected_sha256)?;
             return Ok(official);
         }
-
-        let staged = cache_root.join("visual_staging").join(filename);
-        if staged.is_file() {
-            let sha = file_sha256_hex(&staged)?;
-            if sha == expected_sha256 {
-                std::fs::create_dir_all(&official_dir)?;
-                if std::fs::hard_link(&staged, &official).is_ok() {
-                    return Ok(official);
-                }
-                if std::fs::rename(&staged, &official).is_ok() {
-                    return Ok(official);
-                }
-                std::fs::copy(&staged, &official)?;
-                return Ok(official);
-            }
-            tracing::warn!(
-                "Staged mmproj at {} failed SHA256 ({sha} != {expected_sha256}); fetching pinned revision",
-                staged.display()
-            );
+        if let Some(promoted) = try_promote_staged_file(
+            &cache_root,
+            &official_dir,
+            filename,
+            Some(expected_sha256),
+            staging_dirs,
+        ) {
+            return Ok(promoted);
         }
     }
 
@@ -1868,5 +2019,11 @@ mod tests {
         let img_and_text =
             multimodal_embedding_input(Some("passage: "), Some("data:image/png;base64,AAA"));
         assert_eq!(img_and_text[0]["content"].as_array().unwrap().len(), 2);
+
+        let audio = multimodal_audio_input("AAAA");
+        let audio_arr = audio[0]["content"].as_array().unwrap();
+        assert_eq!(audio_arr.len(), 1);
+        assert_eq!(audio_arr[0]["type"], "input_audio");
+        assert_eq!(audio_arr[0]["input_audio"]["format"], "wav");
     }
 }

@@ -4,13 +4,14 @@ use smgrep_core::{
     FilesOptions, GitDiffOptions, GitRecentOptions, PathFilter, RegexOptions, SearchMode,
     SearchOptions,
 };
+use smgrep_engine::audio::detect_ffmpeg_bin;
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::embedder::{
-    check_llama_server_capabilities, file_sha256_hex, inspect_nemotron_mmproj_status,
+    check_llama_server_capabilities, file_sha256_hex, inspect_mmproj_status_for_model,
     resolve_llama_server_embed_bin, resolve_user_home_dir, LlamaServerCapabilities,
     MmprojCacheStatus,
 };
@@ -18,8 +19,9 @@ use smgrep_engine::lsp::{
     detected_custom_lsp_servers, detected_native_lsp_servers, DEFAULT_LSP_IDLE_SECS,
 };
 use smgrep_engine::models::{
-    DEFAULT_MODEL_ID, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME, NEMOTRON_Q6_K_SHA256,
-    NEMOTRON_TOKENIZER_SHA256,
+    DEFAULT_MODEL_ID, GEMMA2_CACHE_DIR, GEMMA2_Q8_0_FILENAME, GEMMA2_Q8_0_SHA256,
+    GEMMA2_STAGING_CACHE_DIR, GEMMA2_TOKENIZER_SHA256, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME,
+    NEMOTRON_Q6_K_SHA256, NEMOTRON_TOKENIZER_SHA256,
 };
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::repo_map::RepoMapOptions;
@@ -41,7 +43,7 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// [Optional/legacy] Enable local ONNX cross-encoder reranking (jina-reranker-v2-base-multilingual FP16, CC-BY-NC-4.0); unnecessary with default Nemotron-3.5 GPU 1-shot
+    /// [Optional/legacy] Enable local ONNX cross-encoder reranking (jina-reranker-v2-base-multilingual FP16, CC-BY-NC-4.0); unnecessary with default EmbeddingGemma 2 GPU 1-shot
     #[arg(long)]
     rerank: bool,
     /// Number of RRF candidates passed to the neural reranker
@@ -65,7 +67,7 @@ struct SearchArgs {
     /// Filter results by relative path prefix (repeatable on semantic search; supports !prefix exclusion)
     #[arg(long)]
     path: Vec<String>,
-    /// Emit compact JSON array output (default: ./path:start-end (XX.X% match) or ./path [visual ...])
+    /// Emit compact JSON array output (default: ./path:start-end (XX.X% match), ./path [visual ...], or ./path [MM:SS-MM:SS, audio])
     #[arg(long, conflicts_with = "jsonl")]
     json: bool,
     /// Emit streaming JSONL (one JSON object per line)
@@ -189,7 +191,7 @@ enum Commands {
     },
     /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Embedding preset (default: nemotron-3.5-embed-q6-1024 on CUDA, mxbai-xsmall on CPU)
+        /// Embedding preset (default: embeddinggemma-2-q8-768 on CUDA, mxbai-xsmall on CPU)
         #[arg(long, default_value = DEFAULT_MODEL_ID)]
         model: String,
         /// Force full reindex ignoring incremental cache
@@ -209,7 +211,7 @@ enum Commands {
         #[command(flatten)]
         args: SearchArgs,
     },
-    /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, mmproj/pdftoppm visual tools, LSP servers, models)
+    /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, mmproj/pdftoppm/ffmpeg media tools, LSP servers, models)
     Doctor {
         #[arg(long)]
         json: bool,
@@ -1034,7 +1036,9 @@ async fn run_async_command(
                         )
                     }
                     Err(_) => (
-                        "not found in PATH / ~/.cache/smgrep/bin (required for default nemotron-3.5-embed-q6-1024 GPU preset)".to_string(),
+                        format!(
+                            "not found in PATH / ~/.cache/smgrep/bin (required for default {DEFAULT_MODEL_ID} GPU preset)"
+                        ),
                         false,
                         false,
                         false,
@@ -1044,39 +1048,96 @@ async fn run_async_command(
             let cache_root = home_dir.join(".cache/smgrep");
             let hf_hub_cache = home_dir.join(".cache/huggingface/hub");
 
-            let nemotron_dir = cache_root.join(NEMOTRON_CACHE_DIR);
-            let nemotron_gguf_path = nemotron_dir.join(NEMOTRON_Q6_K_FILENAME);
-            let nemotron_tok_path = nemotron_dir.join("tokenizer.json");
-            let nemotron_gguf_sha_ok = nemotron_gguf_path.is_file()
-                && file_sha256_hex(&nemotron_gguf_path)
-                    .map(|h| h == NEMOTRON_Q6_K_SHA256)
-                    .unwrap_or(false);
-            let nemotron_tok_sha_ok = nemotron_tok_path.is_file()
-                && file_sha256_hex(&nemotron_tok_path)
-                    .map(|h| h == NEMOTRON_TOKENIZER_SHA256)
-                    .unwrap_or(false);
-            let nemotron_ok = nemotron_gguf_sha_ok && nemotron_tok_sha_ok;
-            let mmproj_status = inspect_nemotron_mmproj_status();
-            let (mmproj_json_status, mmproj_label) = match &mmproj_status {
-                MmprojCacheStatus::Cached { sha_ok: true, .. } => {
-                    ("cached", "cached (sha256 ok, opt-in visual)")
+            let resolve_cached_sha = |primary_dir: &str,
+                                      staging_dir: Option<&str>,
+                                      file: &str,
+                                      expected_sha: &str|
+             -> (bool, bool) {
+                let official = cache_root.join(primary_dir).join(file);
+                let candidate = if official.is_file() {
+                    Some(official)
+                } else {
+                    staging_dir
+                        .map(|s| cache_root.join(s).join(file))
+                        .filter(|p| p.is_file())
+                };
+                match candidate {
+                    Some(p) => {
+                        let ok = file_sha256_hex(&p)
+                            .map(|h| h == expected_sha)
+                            .unwrap_or(false);
+                        (true, ok)
+                    }
+                    None => (false, false),
                 }
+            };
+
+            let (gemma_gguf_present, gemma_gguf_sha_ok) = resolve_cached_sha(
+                GEMMA2_CACHE_DIR,
+                Some(GEMMA2_STAGING_CACHE_DIR),
+                GEMMA2_Q8_0_FILENAME,
+                GEMMA2_Q8_0_SHA256,
+            );
+            let (gemma_tok_present, gemma_tok_sha_ok) = resolve_cached_sha(
+                GEMMA2_CACHE_DIR,
+                Some(GEMMA2_STAGING_CACHE_DIR),
+                "tokenizer.json",
+                GEMMA2_TOKENIZER_SHA256,
+            );
+            let gemma_ok = gemma_gguf_sha_ok && gemma_tok_sha_ok;
+
+            let (nemotron_gguf_present, nemotron_gguf_sha_ok) = resolve_cached_sha(
+                NEMOTRON_CACHE_DIR,
+                None,
+                NEMOTRON_Q6_K_FILENAME,
+                NEMOTRON_Q6_K_SHA256,
+            );
+            let (nemotron_tok_present, nemotron_tok_sha_ok) = resolve_cached_sha(
+                NEMOTRON_CACHE_DIR,
+                None,
+                "tokenizer.json",
+                NEMOTRON_TOKENIZER_SHA256,
+            );
+            let nemotron_ok = nemotron_gguf_sha_ok && nemotron_tok_sha_ok;
+
+            let format_mmproj = |status: &MmprojCacheStatus, opt_in_hint: &str| match status {
+                MmprojCacheStatus::Cached { sha_ok: true, .. } => (
+                    "cached",
+                    format!("cached (sha256 ok, opt-in {opt_in_hint})"),
+                ),
                 MmprojCacheStatus::Cached { sha_ok: false, .. } => {
-                    ("corrupted", "corrupted (sha256 mismatch)")
+                    ("corrupted", "corrupted (sha256 mismatch)".to_string())
                 }
                 MmprojCacheStatus::Staged { sha_ok: true, .. } => (
                     "staged",
-                    "staged (reused on demand when [visual].enabled = true)",
+                    format!("staged (reused on demand when {opt_in_hint} is enabled)"),
                 ),
-                MmprojCacheStatus::Staged { sha_ok: false, .. } => {
-                    ("corrupted", "staged corrupted (sha256 mismatch)")
-                }
+                MmprojCacheStatus::Staged { sha_ok: false, .. } => (
+                    "corrupted",
+                    "staged corrupted (sha256 mismatch)".to_string(),
+                ),
                 MmprojCacheStatus::Missing => (
                     "not_downloaded",
-                    "not downloaded (opt-in via [visual].enabled = true)",
+                    format!("not downloaded (opt-in via {opt_in_hint})"),
                 ),
             };
+
+            let active_mmproj_model = if cfg!(feature = "cuda") {
+                DEFAULT_MODEL_ID
+            } else {
+                "embeddinggemma-2-q8-768"
+            };
+            let gemma_mmproj_status = inspect_mmproj_status_for_model("embeddinggemma-2-q8-768");
+            let nemotron_mmproj_status =
+                inspect_mmproj_status_for_model("nemotron-3.5-embed-q6-1024");
+            let active_mmproj_status = inspect_mmproj_status_for_model(active_mmproj_model);
+            let (gemma_mmproj_json, gemma_mmproj_label) =
+                format_mmproj(&gemma_mmproj_status, "[visual]/[audio]");
+            let (nemotron_mmproj_json, _) =
+                format_mmproj(&nemotron_mmproj_status, "[visual].enabled = true");
+            let (active_mmproj_json, _) = format_mmproj(&active_mmproj_status, "[visual]/[audio]");
             let pdftoppm_bin = detect_pdftoppm_bin();
+            let ffmpeg_bin = detect_ffmpeg_bin();
 
             let qwen_ok = cache_root
                 .join("qwen3_embedding_0.6b_gguf/Qwen3-Embedding-0.6B-Q8_0.gguf")
@@ -1123,15 +1184,21 @@ async fn run_async_command(
                     "llamaMmproj": llama_mmproj,
                     "daemon": daemon_state,
                     "models": {
+                        "embeddinggemma2Q8768": gemma_ok,
+                        "embeddinggemma2Sha256Ok": gemma_gguf_sha_ok,
+                        "embeddinggemma2TokenizerSha256Ok": gemma_tok_sha_ok,
+                        "embeddinggemma2Mmproj": gemma_mmproj_json,
+                        "mmproj": active_mmproj_json,
                         "nemotron35EmbedQ61024": nemotron_ok,
                         "nemotronSha256Ok": nemotron_gguf_sha_ok,
                         "nemotronTokenizerSha256Ok": nemotron_tok_sha_ok,
-                        "nemotronMmproj": mmproj_json_status,
+                        "nemotronMmproj": nemotron_mmproj_json,
                         "qwen3Emb06bGguf": qwen_ok && qwen_tok_ok,
                         "jinaV2Fp16": jina_ok,
                         "mxbaiXsmall": mxbai_ok
                     },
                     "pdftoppm": pdftoppm_bin,
+                    "ffmpeg": ffmpeg_bin,
                     "lspServers": lsp_servers.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>(),
                     "customLspServers": custom_lsp_json,
                     "workspace": {
@@ -1157,24 +1224,21 @@ async fn run_async_command(
             println!("  llama-server: {llama_state}");
             println!("  daemon:       {daemon_state}");
             println!("  models (~/.cache/smgrep):");
-            let gguf_status = if !nemotron_gguf_path.is_file() {
-                "missing (auto-downloaded on first index)"
-            } else if nemotron_gguf_sha_ok {
-                "present (sha256 ok)"
-            } else {
-                "corrupted (sha256 mismatch)"
-            };
-            let tok_status = if !nemotron_tok_path.is_file() {
-                "missing (auto-downloaded on first index)"
-            } else if nemotron_tok_sha_ok {
-                "present (sha256 ok)"
-            } else {
-                "corrupted (sha256 mismatch)"
+            let sha_label = |present: bool, sha_ok: bool| -> &'static str {
+                if !present {
+                    "missing (auto-downloaded on first index)"
+                } else if sha_ok {
+                    "present (sha256 ok)"
+                } else {
+                    "corrupted (sha256 mismatch)"
+                }
             };
             println!(
-                "    nemotron-3.5-embed-q6-1024: {gguf_status} (tokenizer.json: {tok_status})"
+                "    embeddinggemma-2-q8-768:     {} (tokenizer.json: {})",
+                sha_label(gemma_gguf_present, gemma_gguf_sha_ok),
+                sha_label(gemma_tok_present, gemma_tok_sha_ok)
             );
-            println!("    nemotron-3.5-mmproj:        {mmproj_label}");
+            println!("    embeddinggemma-2-mmproj:    {gemma_mmproj_label}");
             println!(
                 "    pdftoppm (PDF visual):      {}",
                 match &pdftoppm_bin {
@@ -1184,11 +1248,28 @@ async fn run_async_command(
                 }
             );
             println!(
+                "    ffmpeg (audio opt-in):      {}",
+                match &ffmpeg_bin {
+                    Some(bin) => format!("ok ({bin})"),
+                    None => "missing (optional; install ffmpeg for [audio] indexing)".to_string(),
+                }
+            );
+            println!(
                 "    mxbai-xsmall:               {}",
                 if mxbai_ok {
                     "present (hf-hub CPU fallback)"
                 } else {
                     "not cached (CPU fallback; auto-downloaded on CPU index)"
+                }
+            );
+            println!(
+                "    nemotron-3.5-embed-q6-1024: {} (legacy GPU preset)",
+                if nemotron_ok {
+                    "present (sha256 ok)"
+                } else if nemotron_gguf_present || nemotron_tok_present {
+                    "incomplete/corrupted"
+                } else {
+                    "not cached"
                 }
             );
             println!(

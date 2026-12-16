@@ -67,6 +67,8 @@ pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
     "flac",
     "ogg",
     "m4a",
+    "aac",
+    "opus",
     "exe",
     "dll",
     "so",

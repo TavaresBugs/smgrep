@@ -328,8 +328,8 @@ pub fn hybrid_search_multi(
 
     let mut hits = Vec::with_capacity(final_items.len());
     for (chunk, score, match_pct) in final_items {
-        let is_visual = crate::visual::is_visual_kind(chunk.kind.as_deref());
-        let snippet = if is_visual {
+        let is_media = is_non_text_media_kind(chunk.kind.as_deref());
+        let snippet = if is_media {
             None
         } else {
             opts.snippet_lines.and_then(|n| {
@@ -358,7 +358,7 @@ pub fn hybrid_search_multi(
             score: (score * 10_000.0).round() / 10_000.0,
             match_pct: Some(match_pct),
             snippet,
-            content: if opts.content && !is_visual {
+            content: if opts.content && !is_media {
                 Some(chunk.content)
             } else {
                 None
@@ -483,11 +483,14 @@ fn normalize_filter_prefix(raw: &str) -> String {
         .to_string()
 }
 
-/// Balances hybrid RRF scores for visual chunks (which have empty text bodies and lack BM25 hits)
+fn is_non_text_media_kind(kind: Option<&str>) -> bool {
+    crate::visual::is_visual_kind(kind) || crate::audio::is_audio_kind(kind)
+}
+
+/// Balances hybrid RRF scores for visual/audio chunks (which have empty text bodies and lack BM25 hits)
 /// against dual-channel code chunks without altering pure semantic (`--sem`) or lexical hits.
 pub fn visual_rrf_multiplier(ch: &CodeChunk, has_bm25_hit: bool, mode: SearchMode) -> f32 {
-    if mode != SearchMode::Sem && crate::visual::is_visual_kind(ch.kind.as_deref()) && !has_bm25_hit
-    {
+    if mode != SearchMode::Sem && is_non_text_media_kind(ch.kind.as_deref()) && !has_bm25_hit {
         1.95
     } else {
         1.0
@@ -497,7 +500,7 @@ pub fn visual_rrf_multiplier(ch: &CodeChunk, has_bm25_hit: bool, mode: SearchMod
 /// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`)
 /// so they do not outrank full functions unless the query explicitly names the symbol.
 pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
-    if exact_symbol_match || crate::visual::is_visual_kind(ch.kind.as_deref()) {
+    if exact_symbol_match || is_non_text_media_kind(ch.kind.as_deref()) {
         return 1.0;
     }
     let line_span = ch.end_line.saturating_sub(ch.start_line) + 1;
@@ -976,5 +979,10 @@ mod tests {
         assert!((visual_rrf_multiplier(&img, true, SearchMode::Hybrid) - 1.0).abs() < 1e-6);
         assert!((visual_rrf_multiplier(&img, false, SearchMode::Sem) - 1.0).abs() < 1e-6);
         assert!((visual_rrf_multiplier(&code, false, SearchMode::Hybrid) - 1.0).abs() < 1e-6);
+
+        let audio = dummy_chunk("calls/reuniao.mp3", "audio:clip", 30, 60, Some("30-60"), "");
+        assert!((micro_chunk_multiplier(&audio, false) - 1.0).abs() < 1e-6);
+        assert!((visual_rrf_multiplier(&audio, false, SearchMode::Hybrid) - 1.95).abs() < 1e-6);
+        assert!((visual_rrf_multiplier(&audio, false, SearchMode::Sem) - 1.0).abs() < 1e-6);
     }
 }

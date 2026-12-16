@@ -47,9 +47,13 @@ pub fn is_visual_kind(kind: Option<&str>) -> bool {
     matches!(kind, Some(VISUAL_KIND_IMAGE | VISUAL_KIND_PDF_PAGE))
 }
 
-/// Detects the Poppler `pdftoppm` binary (allowing `SMGREP_PDFTOPPM_BIN` override; empty disables it).
-pub fn detect_pdftoppm_bin() -> Option<String> {
-    if let Ok(explicit) = std::env::var("SMGREP_PDFTOPPM_BIN") {
+/// Detects a binary by environment override (`env_var`, empty disables lookup) or `PATH`.
+pub(crate) fn detect_bin_with_env(
+    env_var: &str,
+    unix_name: &str,
+    win_name: &str,
+) -> Option<String> {
+    if let Ok(explicit) = std::env::var(env_var) {
         let trimmed = explicit.trim();
         if trimmed.is_empty() {
             return None;
@@ -61,11 +65,7 @@ pub fn detect_pdftoppm_bin() -> Option<String> {
         return None;
     }
 
-    let bin_name = if cfg!(windows) {
-        "pdftoppm.exe"
-    } else {
-        "pdftoppm"
-    };
+    let bin_name = if cfg!(windows) { win_name } else { unix_name };
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin_name);
@@ -76,10 +76,35 @@ pub fn detect_pdftoppm_bin() -> Option<String> {
     None
 }
 
-/// Discovers visual candidate files matching `[visual].extensions` while respecting `.gitignore`,
+pub(crate) fn find_sibling_or_path_bin(
+    primary_bin: &str,
+    unix_name: &str,
+    win_name: &str,
+) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { win_name } else { unix_name };
+    let sibling = Path::new(primary_bin).parent().map(|d| d.join(bin_name));
+    sibling.filter(|p| p.is_file()).or_else(|| {
+        std::env::var_os("PATH").and_then(|pv| {
+            std::env::split_paths(&pv)
+                .map(|d| d.join(bin_name))
+                .find(|p| p.is_file())
+        })
+    })
+}
+
+/// Detects the Poppler `pdftoppm` binary (allowing `SMGREP_PDFTOPPM_BIN` override; empty disables it).
+pub fn detect_pdftoppm_bin() -> Option<String> {
+    detect_bin_with_env("SMGREP_PDFTOPPM_BIN", "pdftoppm", "pdftoppm.exe")
+}
+
+/// Discovers candidate files matching `extensions` while respecting `.gitignore`,
 /// `.smgrepignore`, and framework noise directories (`node_modules`, `target`, `.next`, ...).
-pub fn discover_visual_files(workspace_root: &Path, cfg: &VisualConfig) -> Vec<(String, PathBuf)> {
-    if !cfg.enabled || cfg.extensions.is_empty() {
+pub(crate) fn discover_files_by_extensions(
+    workspace_root: &Path,
+    enabled: bool,
+    extensions: &[String],
+) -> Vec<(String, PathBuf)> {
+    if !enabled || extensions.is_empty() {
         return Vec::new();
     }
 
@@ -112,7 +137,12 @@ pub fn discover_visual_files(workspace_root: &Path, cfg: &VisualConfig) -> Vec<(
             continue;
         }
         let path = dent.path();
-        if !cfg.matches_path(path) {
+        let matches = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .is_some_and(|ext| extensions.iter().any(|allowed| allowed == &ext));
+        if !matches {
             continue;
         }
         if let Ok(rel) = normalize_rel_path(workspace_root, path) {
@@ -122,6 +152,12 @@ pub fn discover_visual_files(workspace_root: &Path, cfg: &VisualConfig) -> Vec<(
         }
     }
     out
+}
+
+/// Discovers visual candidate files matching `[visual].extensions` while respecting `.gitignore`,
+/// `.smgrepignore`, and framework noise directories (`node_modules`, `target`, `.next`, ...).
+pub fn discover_visual_files(workspace_root: &Path, cfg: &VisualConfig) -> Vec<(String, PathBuf)> {
+    discover_files_by_extensions(workspace_root, cfg.enabled, &cfg.extensions)
 }
 
 /// Prepares either an image file or PDF document into resized PNG `data:image/png;base64,...` items.
@@ -158,19 +194,7 @@ pub fn prepare_image_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepa
 }
 
 fn detect_pdf_total_pages(pdftoppm_bin: &str, pdf_path: &Path) -> Option<usize> {
-    let bin_name = if cfg!(windows) {
-        "pdfinfo.exe"
-    } else {
-        "pdfinfo"
-    };
-    let sibling = Path::new(pdftoppm_bin).parent().map(|d| d.join(bin_name));
-    let pdfinfo_cmd = sibling.filter(|p| p.is_file()).or_else(|| {
-        std::env::var_os("PATH").and_then(|pv| {
-            std::env::split_paths(&pv)
-                .map(|d| d.join(bin_name))
-                .find(|p| p.is_file())
-        })
-    })?;
+    let pdfinfo_cmd = find_sibling_or_path_bin(pdftoppm_bin, "pdfinfo", "pdfinfo.exe")?;
     let out = Command::new(pdfinfo_cmd).arg(pdf_path).output().ok()?;
     if !out.status.success() {
         return None;
@@ -186,12 +210,13 @@ fn detect_pdf_total_pages(pdftoppm_bin: &str, pdf_path: &Path) -> Option<usize> 
     None
 }
 
-/// Detects configured `[visual].extensions` that are blocked by positive glob rules in `.smgrepignore`.
-pub fn find_blocked_visual_extensions_in_smgrepignore(
+/// Detects configured `extensions` that are blocked by positive glob rules in `.smgrepignore`.
+pub(crate) fn find_blocked_extensions_in_smgrepignore(
     workspace_root: &Path,
-    cfg: &VisualConfig,
+    enabled: bool,
+    extensions: &[String],
 ) -> Vec<String> {
-    if !cfg.enabled || cfg.extensions.is_empty() {
+    if !enabled || extensions.is_empty() {
         return Vec::new();
     }
     let Ok(raw) = fs::read_to_string(workspace_root.join(crate::repo_config::IGNORE_FILENAME))
@@ -207,14 +232,14 @@ pub fn find_blocked_visual_extensions_in_smgrepignore(
         }
         let lower = trimmed.to_ascii_lowercase();
         if let Some(neg) = lower.strip_prefix('!') {
-            for ext in &cfg.extensions {
+            for ext in extensions {
                 if neg.contains(&format!(".{ext}")) || neg == *ext {
                     unblocked.insert(ext.clone());
                 }
             }
             continue;
         }
-        for ext in &cfg.extensions {
+        for ext in extensions {
             if (lower == format!("*.{ext}")
                 || lower == format!(".{ext}")
                 || lower == format!("**/*.{ext}"))
@@ -226,6 +251,14 @@ pub fn find_blocked_visual_extensions_in_smgrepignore(
     }
     blocked.retain(|ext| !unblocked.contains(ext));
     blocked
+}
+
+/// Detects configured `[visual].extensions` that are blocked by positive glob rules in `.smgrepignore`.
+pub fn find_blocked_visual_extensions_in_smgrepignore(
+    workspace_root: &Path,
+    cfg: &VisualConfig,
+) -> Vec<String> {
+    find_blocked_extensions_in_smgrepignore(workspace_root, cfg.enabled, &cfg.extensions)
 }
 
 pub fn prepare_pdf_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepareOutcome> {
@@ -339,7 +372,7 @@ fn encode_resized_png_from_path(path: &Path, max_edge: u32) -> Result<(u32, u32,
     Ok((out_w, out_h, buf.into_inner()))
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

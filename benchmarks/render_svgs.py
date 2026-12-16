@@ -47,7 +47,7 @@ def render_console_svg(data: dict[str, Any], out_path: Path, sample_id: str = "q
         ("rg", "ripgrep (-F)", "LOCAL", "#22C55E"),
         ("ck-hybrid", "ck --hybrid (CPU)", "LOCAL", "#22C55E"),
         ("mgrep-1shot", "mgrep (Cloud API)", "CLOUD", "#60A5FA"),
-        ("smgrep-gpu", "smgrep 1-shot (GPU · Nemotron-3.5)", "LOCAL GPU", "#10B981"),
+        ("smgrep-gpu", "smgrep 1-shot (GPU · EmbeddingGemma 2)", "LOCAL GPU", "#10B981"),
     ]
 
     # Fall back gracefully if some tools aren't present

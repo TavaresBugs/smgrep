@@ -1,9 +1,10 @@
 //! `smgrep-engine` — Unified local code search engine:
 //! - Lexical (`regex`, `files`)
 //! - AST (`outline` across 12 languages + Markdown via `tree-sitter-md`, coherent AST chunker)
-//! - Semantic + Hybrid (Tantivy BM25 + Arroy/Heed LMDB + `qwen3-emb-0.6b-gguf` / `mxbai-xsmall` + lazy `NeuralReranker`)
+//! - Semantic + Hybrid (Tantivy BM25 + Arroy/Heed LMDB + `embeddinggemma-2-q8-768` / `mxbai-xsmall` + opt-in visual & audio)
 //! - Secure surgical reads (`read`) and cross-platform `FileWatcher` (`watch`)
 
+pub mod audio;
 pub mod chunker;
 pub mod daemon;
 pub mod embedder;

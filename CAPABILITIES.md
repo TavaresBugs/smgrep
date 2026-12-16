@@ -7,11 +7,11 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 | Method | Category | Engine / Owner | Notes & Hard Caps |
 | :--- | :--- | :--- | :--- |
-| `smg.search` | Exposta | SMGrep (`search.rs`) | Hybrid BM25 + vectors + RRF (`visual_rrf_mult = 1.95` for opt-in visual hits); default `limit=8`, `snippetLines=5`, 1-shot (`rerank` optional legacy only) |
+| `smg.search` | Exposta | SMGrep (`search.rs`) | Hybrid BM25 + vectors + RRF (`visual_rrf_mult = 1.95` for opt-in visual/audio hits); default `limit=8`, `snippetLines=5`, 1-shot (`rerank` optional legacy only) |
 | `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
 | `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing (`default limit=60`, `.gitignore`, `.smgrepignore`, noise guard) |
 | `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |
-| `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read (`150`-line cap, traversal guard, blocks binary/visual files) |
+| `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read (`150`-line cap, traversal guard, blocks binary/visual/audio files) |
 | `smg.readSymbol` | Exposta | SMGrep (`read.rs`, `outline.rs`) | Native Tree-sitter symbol body read, hard cap `150` lines |
 | `smg.status` | Exposta | SMGrep (`store.rs`) | Index readiness, model, dims, chunk & byte counts |
 | `smg.refs` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`, `default limit=25`) with cold-start readiness |
@@ -32,8 +32,9 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 ## 3. Internal Engine Modules (Not Exposed as Tools)
 
-- `ignore_rules.rs`: built-in noise guard skipping `.next/`, `node_modules/`, `target/`, `.venv/`, media/PDF/font/binary assets by default (images/PDFs are only discovered when `.smgrep.toml` `[visual].enabled = true`), and minified bundles.
+- `ignore_rules.rs`: built-in noise guard skipping `.next/`, `node_modules/`, `target/`, `.venv/`, media/PDF/audio/font/binary assets by default (images/PDFs are only discovered when `.smgrep.toml` `[visual].enabled = true`; audio files only when `[audio].enabled = true`), and minified bundles.
 - `visual.rs`: opt-in visual preprocessor filtering icons below `min_width`/`min_height`, resizing images (`max_edge`), and rasterizing PDF pages via `pdftoppm`.
+- `audio.rs`: opt-in audio preprocessor converting/slicing audio via `ffmpeg` into `16 kHz` mono PCM WAV windows bounded by `window_seconds` and `max_audio_seconds`.
 - `chunker.rs`, `embedder.rs`, `reranker.rs`, `suggest.rs`, `watch.rs`, `repo_config.rs`.
 
 ## 4. External Fallback Boundary (`serena`)

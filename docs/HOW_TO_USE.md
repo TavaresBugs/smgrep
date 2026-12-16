@@ -1,6 +1,6 @@
 # How to Use & Adapt SMGrep to Any Repository
 
-SMGrep works out-of-the-box with zero configuration (defaulting to **`nemotron-3.5-embed-q6-1024`** 1-shot hybrid search on CUDA builds, or `mxbai-xsmall` on CPU builds), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
+SMGrep works out-of-the-box with zero configuration (defaulting to **`embeddinggemma-2-q8-768`** 1-shot hybrid search on CUDA builds, or `mxbai-xsmall` on CPU builds), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
 
 ## 1. Quick Start (Any Repository)
 
@@ -22,10 +22,10 @@ smgrep repo-map
 
 ### Selecting Embedding Presets
 
-- **Default GPU (`nemotron-3.5-embed-q6-1024`, `--features cuda`):** 1024d MRL GGUF (`OpenMDW-1.1`), bidirectional mean pooling + Flash Attention (`-fa on`). Best multilingual accuracy with zero reranker overhead.
-- **Compact GPU (`nemotron-3.5-embed-q6-512`):** pass `smgrep index --model nemotron-3.5-embed-q6-512` for ~37% smaller vector indexes and faster query latency.
+- **Default GPU (`embeddinggemma-2-q8-768`, `--features cuda`):** 768d GGUF (`296 MB`, `8k` context, `Apache-2.0`), bidirectional mean pooling + Flash Attention (`-fa on`) + native `title: {path} | text: ` formatting (`~550 MiB` VRAM). Best multilingual accuracy and unified multimodal (`[visual]` + `[audio]`) support with zero reranker overhead.
+- **Compact GPU (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (~56% smaller Whisper index on disk).
 - **CPU Fallback (`mxbai-xsmall`):** default on non-CUDA builds (or pass `smgrep index --model mxbai-xsmall`), zero external services required.
-- **Legacy GPU (`qwen3-emb-0.6b-gguf`):** preserved for backward compatibility via `smgrep index --model qwen3-emb-0.6b-gguf --switch-model`. If you are upgrading an existing `Qwen3-0.6B` index to the new default `nemotron-3.5-embed-q6-1024`, run `smgrep index --switch-model`.
+- **Legacy GPU (`nemotron-3.5-embed-q6-1024`, `qwen3-emb-0.6b-gguf`):** preserved for backward compatibility via `smgrep index --model <preset> --switch-model`. If you are upgrading an existing `v1.1.x` (`Nemotron-3.5`) or `v1.0.x` (`Qwen3-0.6B`) index to the new default `embeddinggemma-2-q8-768`, run `smgrep index --switch-model`.
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
 
@@ -127,11 +127,11 @@ Add `smgrep` to your MCP client (`mcp_config.json` / `.claude.json` / `.codex/co
 }
 ```
 
-## 6. Opt-In Visual Search (Images & PDFs)
+## 6. Opt-In Multimodal Search (`[visual]` Images/PDFs & `[audio]` Recordings)
 
-Visual indexing is **disabled by default** (`enabled = false`) so code-only repositories pay zero download or indexing overhead. When enabled with `nemotron-3.5-embed-q6-1024`, `smgrep` embeds PNG/JPEG/WEBP images and PDF pages into the same shared `1024d` vector space and unloads `--mmproj` right after indexing so the search daemon remains lightweight in text mode.
+Visual and audio indexing are **disabled by default** (`enabled = false`) so code-only repositories pay zero download or indexing overhead. When enabled with `embeddinggemma-2-q8-768`, `smgrep` embeds PNG/JPEG/WEBP images, PDF pages, and `16 kHz` mono WAV audio windows into the same shared `768d` vector space using the unified `mmproj-BF16.gguf` projector (unloaded immediately after indexing so the search daemon rests in lightweight `~550 MiB` text mode; `nemotron-3.5-embed-q6-1024` also supports `[visual]`).
 
-Enable `[visual]` in `.smgrep.toml`:
+Enable `[visual]` and/or `[audio]` in `.smgrep.toml`:
 
 ```toml
 [visual]
@@ -142,8 +142,16 @@ min_height = 128
 max_edge = 1120
 max_pdf_pages = 30
 pdf_dpi = 150
+
+[audio]
+enabled = true
+extensions = ["wav", "mp3", "m4a", "ogg", "flac"]
+window_seconds = 30
+max_audio_seconds = 600
+sample_rate = 16000
 ```
 
-- PDF page rasterization requires Poppler (`pdftoppm` in `PATH`); if `pdftoppm` is absent, PDFs are skipped with a warning while code and images still index cleanly.
-- If `smgrep init` previously added `*.png` / `*.jpg` / `*.pdf` rules to `.smgrepignore`, remove those lines (or scope `!docs/*.pdf`) so `discover_visual_files` can include the visual assets you want indexed.
-- Check `smgrep doctor` for `nemotron-3.5-mmproj` and `pdftoppm` status.
+- PDF page rasterization requires Poppler (`pdftoppm` in `PATH`, or `SMGREP_PDFTOPPM_BIN`); if `pdftoppm` is absent, PDFs are skipped with a warning while code and images still index cleanly.
+- Audio transcoding/slicing requires `ffmpeg` in `PATH` (or `SMGREP_FFMPEG_BIN`); if `ffmpeg` is absent, audio files are skipped with a warning while code and visuals still index cleanly.
+- If `smgrep init` previously added `*.png` / `*.pdf` / `*.mp3` / `*.wav` rules to `.smgrepignore`, remove those lines (or scope `!docs/*.pdf` / `!calls/*.mp3`) so `smgrep` can discover the media assets you want indexed.
+- Check `smgrep doctor` for `embeddinggemma-2-mmproj`, `pdftoppm`, and `ffmpeg` status.

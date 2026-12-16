@@ -10,17 +10,24 @@ const BINARY_VISUAL_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "pdf",
 ];
 
-fn has_binary_or_visual_extension(path: &Path) -> bool {
+const BINARY_AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "ogg", "flac", "aac", "opus"];
+
+fn has_extension_in(path: &Path, allow: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.trim().to_ascii_lowercase())
-        .is_some_and(|ext| BINARY_VISUAL_EXTENSIONS.contains(&ext.as_str()))
+        .is_some_and(|ext| allow.contains(&ext.as_str()))
 }
 
 fn ensure_readable_text_file(resolved: &Path, display_path: &str) -> Result<()> {
-    if has_binary_or_visual_extension(resolved) {
+    if has_extension_in(resolved, BINARY_VISUAL_EXTENSIONS) {
         bail!(
             "Cannot read binary/visual file '{display_path}'; inspect the file or matching page directly instead of calling read."
+        );
+    }
+    if has_extension_in(resolved, BINARY_AUDIO_EXTENSIONS) {
+        bail!(
+            "Cannot read binary/audio file '{display_path}'; play or inspect the matching timestamp range instead of calling read."
         );
     }
     let mut f =
@@ -201,6 +208,17 @@ mod tests {
             let err = read_lines(root, name, 1, 10).unwrap_err().to_string();
             assert!(
                 err.contains("Cannot read binary/visual file"),
+                "unexpected error for {name}: {err}"
+            );
+            assert!(err.contains(name), "error should mention '{name}': {err}");
+        }
+
+        std::fs::write(root.join("call.mp3"), b"ID3\x03\x00\x00").unwrap();
+        std::fs::write(root.join("voice.wav"), b"RIFF\x24\x00\x00\x00WAVE").unwrap();
+        for name in ["call.mp3", "voice.wav"] {
+            let err = read_lines(root, name, 1, 10).unwrap_err().to_string();
+            assert!(
+                err.contains("Cannot read binary/audio file"),
                 "unexpected error for {name}: {err}"
             );
             assert!(err.contains(name), "error should mention '{name}': {err}");

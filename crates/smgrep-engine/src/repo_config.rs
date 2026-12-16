@@ -57,18 +57,7 @@ impl Default for VisualConfig {
 impl VisualConfig {
     /// Returns true if `enabled` and the file's lowercase extension is listed in `extensions`.
     pub fn matches_path(&self, path: &Path) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        let Some(ext) = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.trim().to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-        else {
-            return false;
-        };
-        self.extensions.iter().any(|allowed| allowed == &ext)
+        path_matches_extensions(self.enabled, &self.extensions, path)
     }
 
     pub fn is_pdf(path: &Path) -> bool {
@@ -76,6 +65,56 @@ impl VisualConfig {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioConfig {
+    pub enabled: bool,
+    pub extensions: Vec<String>,
+    pub window_seconds: u32,
+    pub max_audio_seconds: u32,
+    pub sample_rate: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            extensions: vec![
+                "wav".into(),
+                "mp3".into(),
+                "m4a".into(),
+                "ogg".into(),
+                "flac".into(),
+            ],
+            window_seconds: 30,
+            max_audio_seconds: 600,
+            sample_rate: 16000,
+        }
+    }
+}
+
+impl AudioConfig {
+    /// Returns true if `enabled` and the file's lowercase extension is listed in `extensions`.
+    pub fn matches_path(&self, path: &Path) -> bool {
+        path_matches_extensions(self.enabled, &self.extensions, path)
+    }
+}
+
+fn path_matches_extensions(enabled: bool, extensions: &[String], path: &Path) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+    else {
+        return false;
+    };
+    extensions.iter().any(|allowed| allowed == &ext)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +126,7 @@ pub struct RepoConfig {
     pub verify_commands: Vec<String>,
     pub lsp_servers: BTreeMap<String, CustomLspConfig>,
     pub visual: VisualConfig,
+    pub audio: AudioConfig,
 }
 
 impl Default for RepoConfig {
@@ -98,6 +138,7 @@ impl Default for RepoConfig {
             verify_commands: Vec::new(),
             lsp_servers: BTreeMap::new(),
             visual: VisualConfig::default(),
+            audio: AudioConfig::default(),
         }
     }
 }
@@ -544,6 +585,32 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
             }
             continue;
         }
+        if section == "audio" {
+            match key {
+                "enabled" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.audio.enabled = b;
+                    }
+                }
+                "window_seconds" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.audio.window_seconds = n.clamp(5, 120);
+                    }
+                }
+                "max_audio_seconds" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.audio.max_audio_seconds = n.clamp(5, 7200);
+                    }
+                }
+                "sample_rate" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        cfg.audio.sample_rate = n.clamp(8000, 48000);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if let Ok(num) = val.parse::<usize>() {
             match (section.as_str(), key) {
                 ("repo_map", "max_tokens") if num >= 100 => cfg.repo_map_max_tokens = num,
@@ -565,6 +632,10 @@ fn apply_array(cfg: &mut RepoConfig, section: &str, key: &str, items: &[String])
     }
     if section == "visual" && key == "extensions" {
         cfg.visual.extensions = normalize_extensions(items);
+        return;
+    }
+    if section == "audio" && key == "extensions" {
+        cfg.audio.extensions = normalize_extensions(items);
         return;
     }
     if let Some(lsp_name) = lsp_section_name(section) {
@@ -745,5 +816,41 @@ pdf_dpi = 200
             .matches_path(Path::new("assets/architecture.PNG")));
         assert!(cfg.visual.matches_path(Path::new("docs/manual.pdf")));
         assert!(!cfg.visual.matches_path(Path::new("photo.jpg")));
+    }
+
+    #[test]
+    fn parses_audio_config_defaults_and_overrides() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let defaults = RepoConfig::load(root);
+        assert!(!defaults.audio.enabled);
+        assert_eq!(defaults.audio.window_seconds, 30);
+        assert_eq!(defaults.audio.max_audio_seconds, 600);
+        assert_eq!(defaults.audio.sample_rate, 16000);
+        assert!(!defaults.audio.matches_path(Path::new("calls/demo.wav")));
+
+        fs::write(
+            root.join(".smgrep.toml"),
+            r#"
+[audio]
+enabled = true
+extensions = [".WAV", "mp3"]
+window_seconds = 15
+max_audio_seconds = 120
+sample_rate = 16000
+"#,
+        )
+        .unwrap();
+
+        let cfg = RepoConfig::load(root);
+        assert!(cfg.audio.enabled);
+        assert_eq!(cfg.audio.extensions, vec!["wav", "mp3"]);
+        assert_eq!(cfg.audio.window_seconds, 15);
+        assert_eq!(cfg.audio.max_audio_seconds, 120);
+        assert_eq!(cfg.audio.sample_rate, 16000);
+        assert!(cfg.audio.matches_path(Path::new("calls/demo.WAV")));
+        assert!(cfg.audio.matches_path(Path::new("calls/meeting.mp3")));
+        assert!(!cfg.audio.matches_path(Path::new("calls/voice.ogg")));
     }
 }

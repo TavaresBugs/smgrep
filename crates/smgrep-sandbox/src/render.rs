@@ -929,12 +929,22 @@ mod tests {
                 "sig": "1120x487",
                 "score": 0.88,
                 "matchPct": 89.1
+            },
+            {
+                "path": "calls/reuniao.mp3",
+                "start": 30,
+                "end": 60,
+                "symbol": "30-60",
+                "kind": "audio:clip",
+                "sig": "16000Hz",
+                "score": 0.88,
+                "matchPct": 89.1
             }
         ]);
         let rendered = render_compact_output(&hits, &[], 8192);
         assert_eq!(
             rendered,
-            "./docs/architecture.pdf [page 2, visual] (84.2% match)\n\n./assets/diagram.png [visual 1120x487] (89.1% match)"
+            "./docs/architecture.pdf [page 2, visual] (84.2% match)\n\n./assets/diagram.png [visual 1120x487] (89.1% match)\n\n./calls/reuniao.mp3 [00:30-01:00, audio] (89.1% match)"
         );
 
         // Object containing only multiline read strings uses `## key` sections consistently

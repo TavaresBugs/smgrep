@@ -455,7 +455,7 @@ pub struct SearchHit {
     pub content: Option<String>,
 }
 
-/// Formats visual hits (`visual:image` / `visual:pdf_page`) without emitting binary snippets.
+/// Formats visual (`visual:image` / `visual:pdf_page`) or audio (`audio:clip`) hits without emitting binary snippets.
 /// Returns `None` for normal text/code hits.
 pub fn format_visual_hit_header(
     path: &str,
@@ -490,8 +490,24 @@ pub fn format_visual_hit_header(
                 None => Some(format!("{display_path} [visual] ({score_label})")),
             }
         }
+        Some("audio:clip") => {
+            let start_min = start_line / 60;
+            let start_sec = start_line % 60;
+            let end_min = match_line_end_or_start(symbol, start_line) / 60;
+            let end_sec = match_line_end_or_start(symbol, start_line) % 60;
+            Some(format!(
+                "{display_path} [{start_min:02}:{start_sec:02}-{end_min:02}:{end_sec:02}, audio] ({score_label})"
+            ))
+        }
         _ => None,
     }
+}
+
+fn match_line_end_or_start(symbol: Option<&str>, fallback: usize) -> usize {
+    symbol
+        .and_then(|s| s.rsplit('-').next())
+        .and_then(|end| end.trim().parse::<usize>().ok())
+        .unwrap_or(fallback)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -755,6 +771,24 @@ mod tests {
         let big = serde_json::json!({ "data": "x".repeat(2000) });
         let truncated = apply_output_guard(big, 300);
         assert!(truncated.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn formats_audio_hit_headers_as_mmss_spans() {
+        let out = format_visual_hit_header(
+            "calls/reuniao.mp3",
+            30,
+            Some("30-60"),
+            Some("16000Hz"),
+            Some("audio:clip"),
+            0.91,
+            Some(89.1),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "./calls/reuniao.mp3 [00:30-01:00, audio] (89.1% match)"
+        );
     }
 
     #[test]

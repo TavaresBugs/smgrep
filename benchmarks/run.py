@@ -474,7 +474,7 @@ def benchmark_smgrep_suite(
     else:
         work = ensure_isolated_copy(corpus, Path("/tmp/bench_whisper_gpu"))
         rt = Path("/tmp/bench_rt_gpu")
-        model = "nemotron-3.5-embed-q6-1024"
+        model = "embeddinggemma-2-q8-768"
 
     rt.mkdir(parents=True, exist_ok=True)
     run_cmd(["smgrep", "--runtime-dir", str(rt), "daemon", "stop"])
@@ -576,7 +576,7 @@ def benchmark_smgrep_suite(
     label_1shot = (
         "smgrep 1-shot CPU (mxbai-xsmall, Apache-2.0)"
         if mode == "cpu"
-        else "smgrep 1-shot GPU (Nemotron-3.5-1B Q6_K 1024d, OpenMDW-1.1)"
+        else "smgrep 1-shot GPU (EmbeddingGemma 2 Q8_0 768d, Apache-2.0)"
     )
     out_results[key_1shot] = summarize_tool_records(
         key_1shot,

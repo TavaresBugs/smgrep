@@ -139,13 +139,7 @@ fn render_array(items: &[Value]) -> String {
 
     // 4. Sym[] (ex.: smg.outline)
     if items.iter().all(is_sym_obj) {
-        let body = items
-            .iter()
-            .filter_map(|v| v.as_object())
-            .map(format_sym)
-            .collect::<Vec<_>>()
-            .join("\n");
-        return fence_block("text", &body);
+        return format_sym_list(items);
     }
 
     // Fallback: minified JSON without nulls/empties
@@ -543,22 +537,70 @@ fn is_sym_obj(v: &Value) -> bool {
         && m.get("name").is_some_and(|x| x.is_string())
         && m.get("start").is_some_and(|x| x.is_number())
         && m.get("end").is_some_and(|x| x.is_number())
-        && !m.contains_key("path")
         && !m.contains_key("score")
+        && !m.contains_key("symbol")
+        && !m.contains_key("content")
 }
 
-fn format_sym(m: &Map<String, Value>) -> String {
-    let start = m.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
-    let end = m.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
-    let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let sig = m
-        .get("sig")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-    match sig {
-        Some(s) => format!("{start}-{end} [{kind} {name}] {s}"),
-        None => format!("{start}-{end} [{kind} {name}]"),
+fn format_sym_list(items: &[Value]) -> String {
+    let mut single_path: Option<&str> = None;
+    let mut mixed_paths = false;
+    let mut max_range_width = 1usize;
+    let mut rows = Vec::with_capacity(items.len());
+
+    for item in items {
+        let Some(m) = item.as_object() else {
+            continue;
+        };
+        if let Some(p) = m.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            match single_path {
+                None => single_path = Some(p),
+                Some(prev) if prev != p => mixed_paths = true,
+                _ => {}
+            }
+        }
+        let start = m.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
+        let end = m.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
+        let range = format!("{start}-{end}");
+        max_range_width = max_range_width.max(range.len());
+
+        let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let sig = m
+            .get("sig")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let text = match sig {
+            Some(s) => s.to_string(),
+            None if !kind.is_empty() && !name.is_empty() => format!("{kind} {name}"),
+            None if !name.is_empty() => name.to_string(),
+            None => kind.to_string(),
+        };
+        rows.push((range, text));
+    }
+
+    let body = rows
+        .into_iter()
+        .map(|(range, text)| format!("{range:>max_range_width$} | {text}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let (header, lang) = match (single_path, mixed_paths) {
+        (Some(p), false) => {
+            let noun = if items.len() == 1 { "symbol" } else { "symbols" };
+            let inferred = fence_lang_from_path(p);
+            let lang = if inferred.is_empty() { "text" } else { inferred };
+            (Some(format!("{p} ({} {noun})", items.len())), lang)
+        }
+        _ => (None, "text"),
+    };
+
+    let fenced = fence_block(lang, &body);
+    match header {
+        Some(h) => format!("{h}\n{fenced}"),
+        None => fenced,
     }
 }
 
@@ -692,13 +734,21 @@ mod tests {
         assert!(render_compact_output(&hits_content, &[], 8192)
             .contains("```rs\npub fn read_lines() {}\n```"));
 
-        // Sym[]
-        let syms = json!([
+        // Sym[] (sem e com path)
+        let syms_no_path = json!([
             {"kind": "function", "name": "read_lines", "start": 10, "end": 28, "sig": "pub fn read_lines()"}
         ]);
         assert_eq!(
-            render_compact_output(&syms, &[], 8192),
-            "```text\n10-28 [function read_lines] pub fn read_lines()\n```"
+            render_compact_output(&syms_no_path, &[], 8192),
+            "```text\n10-28 | pub fn read_lines()\n```"
+        );
+        let syms_with_path = json!([
+            {"path": "src/read.rs", "kind": "function", "name": "read_lines", "start": 9, "end": 28, "sig": "pub fn read_lines()"},
+            {"path": "src/read.rs", "kind": "module", "name": "tests", "start": 100, "end": 120}
+        ]);
+        assert_eq!(
+            render_compact_output(&syms_with_path, &[], 8192),
+            "src/read.rs (2 symbols)\n```rs\n   9-28 | pub fn read_lines()\n100-120 | module tests\n```"
         );
 
         // string[]

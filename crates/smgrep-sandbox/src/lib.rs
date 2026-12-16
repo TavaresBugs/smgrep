@@ -14,14 +14,14 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
-use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions, SymbolOutline,
-    DEFAULT_MAX_OUTPUT_BYTES,
+    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions,
+    SymbolOutline, DEFAULT_MAX_OUTPUT_BYTES,
 };
+use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -176,12 +176,7 @@ pub trait SandboxBackend: Send + Sync {
         symbol: &str,
         new_name: &str,
     ) -> Result<LspRenameResult>;
-    async fn lsp_hover(
-        &self,
-        root: &Path,
-        path: &str,
-        symbol: &str,
-    ) -> Result<Option<String>>;
+    async fn lsp_hover(&self, root: &Path, path: &str, symbol: &str) -> Result<Option<String>>;
     async fn repo_map(&self, root: &Path, opts: RepoMapOptions) -> Result<RepoMapResult>;
     async fn verify(&self, root: &Path, opts: VerifyOptions) -> Result<VerifyResult>;
     async fn patch(
@@ -230,6 +225,8 @@ struct FlatMatch {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FlatSym {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     kind: String,
     name: String,
     start: usize,
@@ -820,6 +817,7 @@ async fn dispatch_smg_call(
             let flat: Vec<FlatSym> = syms
                 .into_iter()
                 .map(|s| FlatSym {
+                    path: Some(path.to_string()),
                     kind: s.kind,
                     name: s.name,
                     start: s.start_line,
@@ -852,17 +850,42 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let raw = backend.read(&root, path, start, end).await?;
-            Ok(JsonValue::String(render::fence_block(render::fence_lang_from_path(path), &format_numbered_lines(&raw, start))))
+            let line_count = raw.lines().count();
+            let actual_end = if line_count == 0 {
+                start
+            } else {
+                start + line_count - 1
+            };
+            let header = format!("{path}:{start}-{actual_end}");
+            let rendered = if raw.is_empty() {
+                format!("{header}\n(empty)")
+            } else {
+                let inferred = render::fence_lang_from_path(path);
+                let lang = if inferred.is_empty() {
+                    "text"
+                } else {
+                    inferred
+                };
+                format!(
+                    "{header}\n{}",
+                    render::fence_block(lang, &format_numbered_lines(&raw, start))
+                )
+            };
+            Ok(JsonValue::String(rendered))
         }
         "read_symbol" => {
             let path = payload
                 .get("path")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.readSymbol(path, symbol, opts?): `path` deve ser string"))?;
+                .ok_or_else(|| {
+                    anyhow!("smg.readSymbol(path, symbol, opts?): `path` deve ser string")
+                })?;
             let symbol = payload
                 .get("symbol")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.readSymbol(path, symbol, opts?): `symbol` deve ser string"))?;
+                .ok_or_else(|| {
+                    anyhow!("smg.readSymbol(path, symbol, opts?): `symbol` deve ser string")
+                })?;
             let opts: JsReadSymbolOpts = payload
                 .get("opts")
                 .cloned()
@@ -1053,7 +1076,9 @@ async fn dispatch_smg_call(
             let symbol = payload
                 .get("symbol")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.hover(path, symbol, opts?): `symbol` deve ser string"))?;
+                .ok_or_else(|| {
+                    anyhow!("smg.hover(path, symbol, opts?): `symbol` deve ser string")
+                })?;
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -1511,8 +1536,10 @@ mod tests {
         assert!(out.contains("## hits (1)\nsrc/read.rs:10-25 [function read_lines] (0.912)"));
         assert!(out.contains("## rx (1)\n```text\nsrc/lib.rs:42: matched foo"));
         assert!(out.contains("## files (2)\n```text\nsrc/lib.rs\nsrc/read.rs"));
-        assert!(out.contains("## syms (1)\n```text\n10-25 [function read_lines] pub fn read_lines()"));
-        assert!(out.contains("## code\n```rs\n10| fn a() {}\n11| fn b() {}"));
+        assert!(
+            out.contains("## syms (1)\nsrc/read.rs (1 symbol)\n```rs\n10-25 | pub fn read_lines()")
+        );
+        assert!(out.contains("## code\nsrc/read.rs:10-11\n```rs\n10| fn a() {}\n11| fn b() {}"));
         assert!(!out.contains("## logs"));
     }
 
@@ -1578,7 +1605,10 @@ mod tests {
             .execute("return await smg.diag('src/lib.rs');")
             .await
             .unwrap();
-        assert_eq!(dirty, "```text\nsrc/lib.rs:12 [error] (E0308) mismatched types\n```");
+        assert_eq!(
+            dirty,
+            "```text\nsrc/lib.rs:12 [error] (E0308) mismatched types\n```"
+        );
 
         let ren = runner
             .execute("return await smg.rename('src/lib.rs', 'old_fn', 'new_fn');")

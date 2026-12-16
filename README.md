@@ -115,7 +115,7 @@ sequenceDiagram
   participant D as Daemon 127.0.0.1 (bearer token)
   A->>M: execute(js)
   M->>J: run script (32 MB RAM, 15 s CPU)
-  J->>D: smg.search / outline / read (Promise.all)
+  J->>D: smg.search / outline / readSymbol / hover (Promise.all)
   D-->>J: flat JSON
   J-->>M: value rendered as compact text
   M-->>A: result, capped at 8 KB
@@ -216,7 +216,7 @@ $ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 3
 ./crates/smgrep-engine/src/search.rs:392: hygiene_multiplier(ch, query, explicit_docs_scope, explicit_data_scope)
 
 $ smgrep outline crates/smgrep-engine/src/read.rs
-[{"name":"read_lines","kind":"function","start_line":13,"end_line":65,"signature":"pub fn read_lines( workspace_root: &Path, path: &str, start_line: usize, end_line: usize, ) -> Result<String>"}]
+[{"name":"read_lines","kind":"function","start_line":13,"end_line":65,"signature":"pub fn read_lines( workspace_root: &Path, path: &str, start_line: usize, end_line: usize, ) -> Result<String>"},{"name":"DEFAULT_READ_SYMBOL_MAX_LINES","kind":"const","start_line":67,"end_line":67,"signature":"pub const DEFAULT_READ_SYMBOL_MAX_LINES: usize = 150;"},{"name":"read_symbol","kind":"function","start_line":70,"end_line":115,"signature":"pub fn read_symbol( workspace_root: &Path, path: &str, symbol: &str, start_line: Option<usize>, max_lines: Option<usize>, ) -> Result<smgrep_core::ReadSymbol..."},{"name":"tests","kind":"module","start_line":118,"end_line":145,"signature":"mod tests"},{"name":"read_symbol_extracts_body_and_enforces_150_line_cap","kind":"function","start_line":123,"end_line":144,"signature":"fn read_symbol_extracts_body_and_enforces_150_line_cap()"}]
 
 $ smgrep read crates/smgrep-engine/src/reranker.rs 19 25
 /// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
@@ -244,6 +244,12 @@ smgrep doctor v1.0.0
     qwen3-emb-0.6b-gguf: present (tokenizer.json: present)
     jina-v2-fp16:        present (optional CC-BY-NC-4.0)
     mxbai-xsmall:        present (hf-hub)
+
+  lsp servers:
+    ts       ~/.local/bin/typescript-language-server
+    rust     ~/.cargo/bin/rust-analyzer
+    python   missing
+  workspace:    stacks=[rust] .smgrepignore=true .smgrep.toml=false
 
 $ smgrep index --force
 {"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"files_indexed":46,"files_skipped":0,"files_removed":0,"chunks_added":308,"total_files":46,"total_chunks":308,"elapsed_ms":7373}
@@ -287,9 +293,10 @@ return { st, hits, snippet };
 ```
 
 Rendered output:
-```text
+~~~~markdown
 ## hits (1)
 ./crates/smgrep-engine/src/reranker.rs:103-167 (99.3% match)
+```rs
   113 | pub fn fuse_and_calibrate_rerank(
   ...
   121 |     let mut out: Vec<(usize, f32, f32, f32)> = rerank_scores
@@ -297,8 +304,11 @@ Rendered output:
   123 |         .map(|&(idx, logit)| {
   124 |             let prob = sigmoid(CALIBRATION_SIGMOID_A * logit + CALIBRATION_SIGMOID_B);
   125 |             let pct = calibrate_match_pct(logit);
+```
 
 ## snippet
+crates/smgrep-engine/src/reranker.rs:19-25
+```rs
 19| /// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
 20| pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
 21| pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
@@ -306,10 +316,11 @@ Rendered output:
 23| 
 24| const JINA_RERANK_REPO: &str = "jinaai/jina-reranker-v2-base-multilingual";
 25| const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
+```
 
 ## st
 ready | model=qwen3-emb-0.6b-gguf (1024d) | files=46 | chunks=308 | index=3.9MB
-```
+~~~~
 
 </details>
 

@@ -122,6 +122,19 @@ fn mock_model_pool() -> Arc<ModelPool> {
     Arc::new(ModelPool::with_factories(emb_factory, rerank_factory))
 }
 
+fn python_cmd() -> String {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        "python3".into()
+    } else {
+        "python".into()
+    }
+}
+
 fn write_mock_serena(dir: &Path) -> std::path::PathBuf {
     let script = dir.join("mock_serena.py");
     fs::write(&script, MOCK_SERENA_PY).unwrap();
@@ -152,7 +165,7 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
             workspace_idle_secs: 0,
             idle_check_interval_ms: 100,
             lsp: LspBridgeConfig {
-                command: "python3".into(),
+                command: python_cmd(),
                 args: vec!["-u".into(), mock_script.to_string_lossy().into()],
                 idle_secs: 1,
                 call_timeout_secs: 10,

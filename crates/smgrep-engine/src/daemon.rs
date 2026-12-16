@@ -2099,7 +2099,15 @@ fn prepend_env_paths(var: &str, dirs: &[PathBuf]) -> Option<String> {
             parts.push(existing);
         }
     }
-    Some(parts.join(":"))
+    #[cfg(windows)]
+    let sep = if var.eq_ignore_ascii_case("PATH") {
+        ";"
+    } else {
+        ":"
+    };
+    #[cfg(not(windows))]
+    let sep = ":";
+    Some(parts.join(sep))
 }
 
 fn apply_runtime_env_to_command(cmd: &mut std::process::Command, exe_dir: Option<&Path>) {

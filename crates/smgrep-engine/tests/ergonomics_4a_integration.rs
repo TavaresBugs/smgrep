@@ -711,13 +711,24 @@ async fn serena_diag_rename_zero_onboarding_leak_and_idle_shutdown() {
     let mock_py = rt.path().join("mock_serena_4a.py");
     std::fs::write(&mock_py, MOCK_SERENA_4A_PY).unwrap();
 
+    let py_cmd = if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        "python3"
+    } else {
+        "python"
+    };
+
     let cfg = DaemonConfig {
         port: 0,
         runtime_dir: rt.path().to_path_buf(),
         daemon_idle_secs: 0,
         idle_check_interval_ms: 100,
         lsp: LspBridgeConfig {
-            command: "python3".into(),
+            command: py_cmd.into(),
             args: vec!["-u".into(), mock_py.to_string_lossy().to_string()],
             idle_secs: 1,
             call_timeout_secs: 15,

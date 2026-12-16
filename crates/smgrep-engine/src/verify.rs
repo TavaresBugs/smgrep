@@ -267,7 +267,7 @@ mod tests {
         let fail = run_verify(
             root,
             &VerifyOptions {
-                command: Some("echo 'error TS2322: bad type' && exit 1".into()),
+                command: Some("echo error TS2322: bad type && exit 1".into()),
                 ..VerifyOptions::default()
             },
         )

@@ -1,11 +1,14 @@
+use anyhow::Result;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use smgrep_core::{format_visual_hit_header, SearchMode, SearchOptions};
-use smgrep_engine::embedder::MockEmbedder;
+use smgrep_engine::embedder::{Embedder, MockEmbedder, VisualEmbedRequest};
 use smgrep_engine::search::hybrid_search;
 use smgrep_engine::store::{index_status, index_workspace, IndexOptions};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+
+static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 fn write_png(path: &Path, w: u32, h: u32) {
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -15,7 +18,6 @@ fn write_png(path: &Path, w: u32, h: u32) {
 
 #[test]
 fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
-    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     let _guard = ENV_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -60,6 +62,10 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
         None => std::env::remove_var("SMGREP_PDFTOPPM_BIN"),
     }
 
+    assert!(r2
+        .warnings
+        .iter()
+        .any(|w| w.contains("pdftoppm") && w.contains("docs/manual.pdf")));
     assert_eq!(r2.files_indexed, 1, "only assets/diagram.png should index");
     assert_eq!(
         r2.total_chunks,
@@ -123,4 +129,134 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
     let r3 = index_workspace(root, &mut embedder, &IndexOptions::default()).unwrap();
     assert_eq!(r3.files_removed, 1);
     assert_eq!(r3.total_chunks, baseline_chunks);
+}
+
+struct NonVisualEmbedder(MockEmbedder);
+
+impl Embedder for NonVisualEmbedder {
+    fn model_id(&self) -> &str {
+        self.0.model_id()
+    }
+
+    fn dimensions(&self) -> usize {
+        self.0.dimensions()
+    }
+
+    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.0.embed_documents(texts)
+    }
+
+    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
+        self.0.embed_query(query)
+    }
+}
+
+struct FailingVisualEmbedder(MockEmbedder);
+
+impl Embedder for FailingVisualEmbedder {
+    fn model_id(&self) -> &str {
+        self.0.model_id()
+    }
+
+    fn dimensions(&self) -> usize {
+        self.0.dimensions()
+    }
+
+    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.0.embed_documents(texts)
+    }
+
+    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
+        self.0.embed_query(query)
+    }
+
+    fn supports_visual(&self) -> bool {
+        true
+    }
+
+    fn embed_visual_items(&mut self, _items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
+        anyhow::bail!("simulated mmproj offline failure")
+    }
+}
+
+#[test]
+fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_emit_warnings() {
+    let _guard = ENV_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("assets")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn reliable_code_chunk() -> usize { 42 }\n",
+    )
+    .unwrap();
+    write_png(&root.join("assets/good.png"), 256, 256);
+    fs::write(root.join("assets/corrupt.png"), b"not-a-real-png-header").unwrap();
+    fs::write(root.join(".smgrepignore"), "*.webp\n").unwrap();
+    fs::write(root.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
+
+    // 1. Valid code + valid PNG + corrupted PNG: corrupt PNG skips with warning, good files succeed
+    let mut good_emb = MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
+    let rep1 = index_workspace(root, &mut good_emb, &IndexOptions::default()).unwrap();
+    assert_eq!(rep1.files_indexed, 2, "src/lib.rs + assets/good.png");
+    assert!(rep1
+        .warnings
+        .iter()
+        .any(|w| w.contains("assets/corrupt.png")));
+    assert!(rep1
+        .warnings
+        .iter()
+        .any(|w| w.contains(".smgrepignore") && w.contains("*.webp")));
+
+    // 2. Embedder without visual support (`supports_visual() == false`, e.g. mxbai-xsmall)
+    let dir2 = TempDir::new().unwrap();
+    let root2 = dir2.path();
+    fs::create_dir_all(root2.join("src")).unwrap();
+    fs::create_dir_all(root2.join("assets")).unwrap();
+    fs::write(
+        root2.join("src/lib.rs"),
+        "pub fn cpu_only() -> bool { true }\n",
+    )
+    .unwrap();
+    write_png(&root2.join("assets/pic.png"), 256, 256);
+    fs::write(root2.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
+
+    let mut cpu_emb = NonVisualEmbedder(MockEmbedder::new("mxbai-xsmall", 384));
+    let rep2 = index_workspace(root2, &mut cpu_emb, &IndexOptions::default()).unwrap();
+    assert_eq!(rep2.files_indexed, 1, "code file still indexed");
+    assert!(rep2
+        .warnings
+        .iter()
+        .any(|w| w.contains("mxbai-xsmall") && w.contains("does not support multimodal visual")));
+
+    // 3. Failing mmproj / embed_visual_items preserves freshly indexed code chunks cleanly
+    let dir3 = TempDir::new().unwrap();
+    let root3 = dir3.path();
+    fs::create_dir_all(root3.join("src")).unwrap();
+    fs::create_dir_all(root3.join("assets")).unwrap();
+    fs::write(
+        root3.join("src/lib.rs"),
+        "pub fn offline_guard() -> i32 { 7 }\n",
+    )
+    .unwrap();
+    write_png(&root3.join("assets/pic.png"), 256, 256);
+    fs::write(root3.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
+
+    let mut failing_emb =
+        FailingVisualEmbedder(MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024));
+    let rep3 = index_workspace(root3, &mut failing_emb, &IndexOptions::default()).unwrap();
+    assert_eq!(
+        rep3.files_indexed, 1,
+        "code file preserved even when mmproj fails"
+    );
+    assert_eq!(rep3.total_chunks, 1);
+    assert!(rep3
+        .warnings
+        .iter()
+        .any(|w| w.contains("simulated mmproj offline failure")));
 }

@@ -1,4 +1,4 @@
-# SMGrep Architecture (`v1.1.1`)
+# SMGrep Architecture (`v1.2.0`)
 
 ## 1. Workspace Overview
 
@@ -6,8 +6,8 @@ The Rust workspace is organized into five crates:
 
 1. **`smgrep-core`**: serializable contracts (`SearchHit`, `SearchOptions`, `RegexMatch`, `PatchResult`, `LspEditResult`, `GitDiffResult`), path traversal guards (`normalize_rel_path`, `resolve_workspace_path`), and output/secret redaction guardrails (`guard_output`).
 2. **`smgrep-engine`**: local indexing and retrieval engine:
-   - File walker and read guard with a built-in noise guard (skipping binary/media/font/DB assets, minified bundles, and framework caches like `.next/`, `target/`, `node_modules/`), honoring `.gitignore` (root + nested), `.git/info/exclude`, global gitignore, `.smgrepignore` (plus legacy `.ckignore` / `.osgrepignore`), while unconditionally blocking `.git/**`, `.smgrep/**`, and `.env*` secrets.
-   - Workspace setup & primitives (`init`, `read_symbol`, `repo_map`, `verify`) reading optional `.smgrep.toml` configuration.
+   - File walker and read guard with a built-in noise guard (skipping binary/media/PDF/font/DB assets, minified bundles, and framework caches like `.next/`, `target/`, `node_modules/`), honoring `.gitignore` (root + nested), `.git/info/exclude`, global gitignore, `.smgrepignore` (plus legacy `.ckignore` / `.osgrepignore`), while unconditionally blocking `.git/**`, `.smgrep/**`, `.env*` secrets, and binary/visual reads (`read.rs`).
+   - Workspace setup & primitives (`init`, `read_symbol`, `repo_map`, `verify`) and opt-in visual indexing (`visual.rs`, images + Poppler `pdftoppm` PDF pages) reading optional `.smgrep.toml` configuration.
    - Tree-sitter AST chunker grouping small adjacent declarations coherently (`min_lines = 30`, `target_lines = 65`, `max_lines = 100`, `overlap = 10`) and prefixing embedded chunks with `File: <rel_path>`.
    - Vector index (`arroy` `f16` backed by `heed`/LMDB) + lexical BM25 (`tantivy` with `camelCase`/`snake_case` identifier splitting).
    - Multi-workspace local HTTP daemon (`127.0.0.1`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
@@ -20,7 +20,8 @@ The Rust workspace is organized into five crates:
 1. **Default 1-Shot Hybrid Retrieval**:
    - **GPU preset (`nemotron-3.5-embed-q6-1024`, `OpenMDW-1.1`)**: `LlamaServerEmbedder` manages a local `llama-server` child process (`--embedding --pooling mean -fa on -ngl 99 -c 4096 -b 4096 -ub 2048 --parallel 1`) with `query: ` / `passage: ` prefixes, token-length sorted packed micro-batches (`<= 1200` tokens / `<= 16` docs per request), Matryoshka `1024d` truncation, and L2 renormalization (plus compact `512d` and legacy `qwen3-emb-0.6b-gguf` presets).
    - **CPU preset (`mxbai-xsmall`, `Apache-2.0`)**: `MixedbreadOnnxEmbedder` via `ort` (384d).
-   - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by hygiene multipliers (`.md` `0.55` unless scoped to docs; data files `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
+   - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by visual RRF balancing (`visual_rrf_mult = 1.95` when opt-in visual chunks lack a BM25 hit) and hygiene multipliers (`.md` `0.55` unless scoped to docs; data files `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
+   - Opt-in visual indexing spawns `llama-server --mmproj` (`mmproj-Nemotron-3.5-Embed-1B-BF16.gguf`) strictly during visual embedding and immediately unloads it afterward so the resting search daemon remains in lightweight `1024d` text mode.
 2. **Legacy Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
    - Retained solely as an opt-in legacy flag (`jinaai/jina-reranker-v2-base-multilingual` FP16 ONNX) for workflows that explicitly pass `--rerank`; unnecessary under the default Nemotron-3.5 GPU pipeline.
 3. **Anchor Snippets (`--snippet N`)**:

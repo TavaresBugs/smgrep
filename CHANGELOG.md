@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.0
+
+Changes after `v1.1.1` (`0d65cec`):
+
+- **Opt-In Visual Search (Images & PDFs via `mmproj`, shared `1024d` space)**: Added `[visual]` configuration in `.smgrep.toml` (disabled by default: `enabled = false`, `extensions = ["png", "jpg", "jpeg", "webp", "pdf"]`, `min_width = 128`, `min_height = 128`, `max_edge = 1120`, `max_pdf_pages = 30`, `pdf_dpi = 150`). Images are dimension-checked and resized natively (`image` crate); PDFs are rasterized per page via Poppler `pdftoppm` in an auto-cleaned temporary directory.
+- **Strict On-Demand `mmproj` Lifecycle**: Pinned `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` (`maternion/Nemotron-3.5-Embed-1B-GGUF@2629508ae2baf624c6450c6195535999919edf94`, SHA-256 `fbd41e35...8cd09`), downloaded/reused only when `[visual].enabled = true` and unloaded immediately after visual indexing so the search daemon remains lightweight (`~+1.55 GiB` VRAM text-only) and existing `1024d` indexes upgrade incrementally without reindexing code.
+- **Hybrid Visual Ranking & Fault Isolation (`IndexReport.warnings`)**: Added `visual_rrf_multiplier` (`1.95x` when visual chunks lack a BM25 match) and skipped micro-chunk penalty for visual hits (`1.0`). Corrupted images/PDFs, missing `pdftoppm`, `max_pdf_pages` truncation, `.smgrepignore` extension blocks, unsupported models (e.g., `mxbai-xsmall`), or offline `mmproj` failures are isolated into `IndexReport.warnings` instead of aborting code indexing.
+- **Binary Read Guard & Unified Output Formatting**: Blocked binary and visual files in `read_lines` (`smgrep read` / `smg.read`) with an actionable error message, unified CLI & MCP visual headers (`./path [page N, visual] (XX.X% match)` and `./path [visual WxH] (XX.X% match)`), grouped `smg.regex`/`smg.refs` by file with extension syntax highlighting, aligned `{line} | ` numbering in `smg.read`/`smg.readSymbol`, and kept `## key` sections consistent in grouped objects.
+- **Diagnostics & Windows Portability**: Extended `smgrep doctor` with `llama-server -mm` capability detection, `nemotron-3.5-mmproj` status, and `pdftoppm` lookup; added `USERPROFILE` home fallback + `llama-server.exe` detection and captured `llama-server` startup `stderr` tails on failure.
+
 ## v1.1.1
 
 Changes after `v1.1.0` (`67cb861`):

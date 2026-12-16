@@ -215,16 +215,8 @@ pub fn hybrid_search_multi(
         };
         let hygiene =
             hygiene_multiplier(&chunk, orig_query, explicit_docs_scope, explicit_data_scope);
-        // Visual chunks (images / PDF pages) have empty body text and rarely appear in BM25;
-        // compensate missing lexical channel in hybrid mode so top vector hits aren't buried by noise.
-        let visual_rrf_mult = if opts.mode != SearchMode::Sem
-            && crate::visual::is_visual_kind(chunk.kind.as_deref())
-            && !bm25_hit_ids.contains(&chunk_id)
-        {
-            1.95
-        } else {
-            1.0
-        };
+        let visual_rrf_mult =
+            visual_rrf_multiplier(&chunk, bm25_hit_ids.contains(&chunk_id), opts.mode);
         let adjusted = rrf_score * visual_rrf_mult * hygiene * sym_mult * micro_mult * regex_boost;
         candidates.push((chunk, adjusted));
         if candidates.len() >= pre_filter_cap {
@@ -489,6 +481,17 @@ fn normalize_filter_prefix(raw: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
+}
+
+/// Balances hybrid RRF scores for visual chunks (which have empty text bodies and lack BM25 hits)
+/// against dual-channel code chunks without altering pure semantic (`--sem`) or lexical hits.
+pub fn visual_rrf_multiplier(ch: &CodeChunk, has_bm25_hit: bool, mode: SearchMode) -> f32 {
+    if mode != SearchMode::Sem && crate::visual::is_visual_kind(ch.kind.as_deref()) && !has_bm25_hit
+    {
+        1.95
+    } else {
+        1.0
+    }
 }
 
 /// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`)
@@ -936,5 +939,42 @@ mod tests {
             snippet.contains("check_file_needs_reindex"),
             "expected focus on relevance peak:\n{snippet}"
         );
+    }
+
+    #[test]
+    fn visual_chunks_get_fair_rrf_and_no_micro_penalty() {
+        let img = dummy_chunk(
+            "assets/diagram.png",
+            "visual:image",
+            1,
+            1,
+            Some("1120x487"),
+            "",
+        );
+        let pdf = dummy_chunk(
+            "docs/arch.pdf",
+            "visual:pdf_page",
+            2,
+            3,
+            Some("page 2/3"),
+            "",
+        );
+        let code = dummy_chunk(
+            "src/search.rs",
+            "function",
+            10,
+            40,
+            Some("hybrid_search"),
+            "fn hybrid_search() {}",
+        );
+
+        assert!((micro_chunk_multiplier(&img, false) - 1.0).abs() < 1e-6);
+        assert!((micro_chunk_multiplier(&pdf, false) - 1.0).abs() < 1e-6);
+
+        assert!((visual_rrf_multiplier(&img, false, SearchMode::Hybrid) - 1.95).abs() < 1e-6);
+        assert!((visual_rrf_multiplier(&pdf, false, SearchMode::Hybrid) - 1.95).abs() < 1e-6);
+        assert!((visual_rrf_multiplier(&img, true, SearchMode::Hybrid) - 1.0).abs() < 1e-6);
+        assert!((visual_rrf_multiplier(&img, false, SearchMode::Sem) - 1.0).abs() < 1e-6);
+        assert!((visual_rrf_multiplier(&code, false, SearchMode::Hybrid) - 1.0).abs() < 1e-6);
     }
 }

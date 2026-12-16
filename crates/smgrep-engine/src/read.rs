@@ -3,8 +3,39 @@
 use crate::suggest::resolve_workspace_path_with_suggestions;
 use anyhow::{bail, Context, Result};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+
+const BINARY_VISUAL_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "pdf",
+];
+
+fn has_binary_or_visual_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .is_some_and(|ext| BINARY_VISUAL_EXTENSIONS.contains(&ext.as_str()))
+}
+
+fn ensure_readable_text_file(resolved: &Path, display_path: &str) -> Result<()> {
+    if has_binary_or_visual_extension(resolved) {
+        bail!(
+            "Cannot read binary/visual file '{display_path}'; inspect the file or matching page directly instead of calling read."
+        );
+    }
+    let mut f =
+        File::open(resolved).with_context(|| format!("Failed to open file: {display_path}"))?;
+    let mut probe = [0u8; 8192];
+    let n = f
+        .read(&mut probe)
+        .with_context(|| format!("Failed to probe file: {display_path}"))?;
+    if probe[..n].contains(&0) {
+        bail!(
+            "Cannot read binary/visual file '{display_path}'; inspect the file or matching page directly instead of calling read."
+        );
+    }
+    Ok(())
+}
 
 /// Reads lines `start_line..=end_line` (1-indexed, inclusive) from `path` inside `workspace_root`.
 ///
@@ -33,6 +64,7 @@ pub fn read_lines(
     if !resolved.is_file() {
         bail!("Path is not a regular file: {path}");
     }
+    ensure_readable_text_file(&resolved, path)?;
 
     let file = File::open(&resolved).with_context(|| format!("Failed to open file: {path}"))?;
     let mut reader = BufReader::new(file);
@@ -84,6 +116,7 @@ pub fn read_symbol(
     if !resolved.is_file() {
         bail!("Path is not a regular file: {path}");
     }
+    ensure_readable_text_file(&resolved, path)?;
     let rel = smgrep_core::normalize_rel_path(&canon_root, &resolved)?;
     let raw_bytes =
         std::fs::read(&resolved).with_context(|| format!("Failed to read file: {path}"))?;
@@ -145,5 +178,32 @@ mod tests {
         assert_eq!(huge.symbol, "hugeFn");
         assert!(huge.truncated);
         assert_eq!(huge.end - huge.start + 1, DEFAULT_READ_SYMBOL_MAX_LINES);
+    }
+
+    #[test]
+    fn read_lines_blocks_visual_and_binary_files_with_friendly_error() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        std::fs::write(
+            root.join("diagram.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("manual.pdf"),
+            b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("blob.dat"), b"header\x00binary_payload\n").unwrap();
+
+        for name in ["diagram.png", "manual.pdf", "blob.dat"] {
+            let err = read_lines(root, name, 1, 10).unwrap_err().to_string();
+            assert!(
+                err.contains("Cannot read binary/visual file"),
+                "unexpected error for {name}: {err}"
+            );
+            assert!(err.contains(name), "error should mention '{name}': {err}");
+        }
     }
 }

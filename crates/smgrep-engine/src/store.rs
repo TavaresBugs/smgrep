@@ -8,8 +8,8 @@ use crate::embedder::{Embedder, VisualEmbedRequest};
 use crate::ignore_rules::build_walker;
 use crate::repo_config::RepoConfig;
 use crate::visual::{
-    discover_visual_files, prepare_visual_file, VisualPrepareOutcome, VISUAL_KIND_IMAGE,
-    VISUAL_KIND_PDF_PAGE,
+    discover_visual_files, find_blocked_visual_extensions_in_smgrepignore, prepare_visual_file,
+    VisualPrepareOutcome, VISUAL_KIND_IMAGE, VISUAL_KIND_PDF_PAGE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use arroy::distances::Cosine;
@@ -146,6 +146,8 @@ pub struct IndexReport {
     pub total_files: usize,
     pub total_chunks: usize,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 pub struct HybridStore {
@@ -718,18 +720,41 @@ pub fn index_workspace(
     }
 
     // 4b. Opt-in visual indexing (`[visual].enabled = true`): images and PDF pages on demand
+    let mut warnings: Vec<String> = Vec::new();
+    if repo_cfg.visual.enabled {
+        let blocked_exts =
+            find_blocked_visual_extensions_in_smgrepignore(&canon_root, &repo_cfg.visual);
+        if !blocked_exts.is_empty() {
+            let msg = format!(
+                ".smgrepignore blocks configured [visual] extension(s) ({}); remove those rules or add `!path/*.ext` if you want them indexed.",
+                blocked_exts
+                    .iter()
+                    .map(|e| format!("*.{e}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            tracing::warn!("{msg}");
+            warnings.push(msg);
+        }
+    }
+
     let mut visual_files_indexed = 0usize;
     if !visual_files.is_empty() {
         if !embedder.supports_visual() {
-            tracing::warn!(
-                "Skipping {} visual file(s): active embedder '{}' does not support multimodal visual indexing.",
+            let msg = format!(
+                "Skipped {} visual file(s): active model '{}' does not support multimodal visual indexing (switch to default GPU preset nemotron-3.5-embed-q6-1024).",
                 visual_files.len(),
                 embedder.model_id()
             );
+            tracing::warn!("{msg}");
+            warnings.push(msg);
         } else {
             const MAX_VISUAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
             let mut staged_visual_chunks: Vec<(u32, CodeChunk)> = Vec::new();
             let mut visual_requests: Vec<VisualEmbedRequest> = Vec::new();
+            let mut visual_records: Vec<(String, FileRecord)> = Vec::new();
+            let mut visual_ids_to_delete: Vec<u32> = Vec::new();
+            let mut skipped_missing_pdfs: Vec<String> = Vec::new();
 
             for (rel, abs_path) in &visual_files {
                 let Ok(meta) = fs::metadata(abs_path) else {
@@ -757,10 +782,30 @@ pub fn index_workspace(
                 }
 
                 let is_pdf = crate::repo_config::VisualConfig::is_pdf(abs_path);
-                match prepare_visual_file(abs_path, &repo_cfg.visual)? {
-                    VisualPrepareOutcome::Ready(pages) => {
+                match prepare_visual_file(abs_path, &repo_cfg.visual) {
+                    Ok(VisualPrepareOutcome::Ready {
+                        pages,
+                        truncated_total_pages,
+                    }) => {
+                        if let Some(total) = truncated_total_pages {
+                            let detail = if total > 0 {
+                                format!(
+                                    "PDF '{rel}' truncated: indexed {} of {total} pages (capped by [visual].max_pdf_pages = {}).",
+                                    pages.len(),
+                                    repo_cfg.visual.max_pdf_pages
+                                )
+                            } else {
+                                format!(
+                                    "PDF '{rel}' truncated to {} pages (capped by [visual].max_pdf_pages = {}).",
+                                    pages.len(),
+                                    repo_cfg.visual.max_pdf_pages
+                                )
+                            };
+                            tracing::warn!("{detail}");
+                            warnings.push(detail);
+                        }
                         if let Some(prev) = manifest.files.get(rel) {
-                            ids_to_delete.extend(prev.chunk_ids.iter().copied());
+                            visual_ids_to_delete.extend(prev.chunk_ids.iter().copied());
                         }
                         let mut chunk_ids = Vec::with_capacity(pages.len());
                         for p in pages {
@@ -796,7 +841,7 @@ pub fn index_workspace(
                                 data_url: p.data_url,
                             });
                         }
-                        new_records.push((
+                        visual_records.push((
                             rel.clone(),
                             FileRecord {
                                 sha256: sha,
@@ -805,30 +850,69 @@ pub fn index_workspace(
                                 chunk_ids,
                             },
                         ));
-                        visual_files_indexed += 1;
                     }
-                    VisualPrepareOutcome::SkippedBelowMinDimensions { .. } => {
+                    Ok(VisualPrepareOutcome::SkippedBelowMinDimensions { .. }) => {
                         if let Some(prev) = manifest.files.remove(rel) {
                             ids_to_delete.extend(prev.chunk_ids);
                             files_removed += 1;
                         }
                     }
-                    VisualPrepareOutcome::SkippedMissingPdftoppm
-                    | VisualPrepareOutcome::SkippedEmpty => {}
+                    Ok(VisualPrepareOutcome::SkippedMissingPdftoppm) => {
+                        skipped_missing_pdfs.push(rel.clone());
+                    }
+                    Ok(VisualPrepareOutcome::SkippedEmpty) => {}
+                    Err(err) => {
+                        let msg =
+                            format!("Skipped corrupted/unreadable visual file '{rel}': {err}");
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                    }
                 }
             }
 
+            if !skipped_missing_pdfs.is_empty() {
+                let sample = skipped_missing_pdfs
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let msg = format!(
+                    "Skipped {} PDF file(s) because `pdftoppm` (Poppler) is not installed; install poppler-utils to index PDFs (e.g. {sample}).",
+                    skipped_missing_pdfs.len()
+                );
+                tracing::warn!("{msg}");
+                warnings.push(msg);
+            }
+
             if !visual_requests.is_empty() {
-                let visual_vecs = embedder.embed_visual_items(&visual_requests)?;
-                if visual_vecs.len() != staged_visual_chunks.len() {
-                    bail!(
-                        "Visual embedding count ({}) mismatched visual chunk count ({})",
-                        visual_vecs.len(),
-                        staged_visual_chunks.len()
-                    );
+                match embedder.embed_visual_items(&visual_requests) {
+                    Ok(visual_vecs) if visual_vecs.len() == staged_visual_chunks.len() => {
+                        visual_files_indexed = visual_records.len();
+                        ids_to_delete.extend(visual_ids_to_delete);
+                        new_records.extend(visual_records);
+                        staged_chunks.extend(staged_visual_chunks);
+                        embeddings.extend(visual_vecs);
+                    }
+                    Ok(visual_vecs) => {
+                        let msg = format!(
+                            "Skipped {} visual file(s): visual embedding count ({}) mismatched visual chunk count ({})",
+                            visual_records.len(),
+                            visual_vecs.len(),
+                            staged_visual_chunks.len()
+                        );
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Skipped {} visual file(s): multimodal visual embedding failed ({err}); code index was preserved.",
+                            visual_records.len()
+                        );
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                    }
                 }
-                staged_chunks.extend(staged_visual_chunks);
-                embeddings.extend(visual_vecs);
             }
         }
     }
@@ -909,6 +993,7 @@ pub fn index_workspace(
         total_files: manifest.files.len(),
         total_chunks: manifest.total_chunks(),
         elapsed_ms: start.elapsed().as_millis() as u64,
+        warnings,
     })
 }
 

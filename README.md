@@ -245,14 +245,16 @@ pub const NEMOTRON_Q8_0_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q8_0.gguf";
 
 ```bash
 $ smgrep doctor
-smgrep doctor v1.1.1
+smgrep doctor v1.2.0
   os/arch:      linux/x86_64
   default model: nemotron-3.5-embed-q6-1024
   onnx ep:      cuda (auto-fallback to CPU if unavailable)
-  llama-server: ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok]
+  llama-server: ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok, -mm: ok]
   daemon:       stopped (auto-start enabled)
   models (~/.cache/smgrep):
     nemotron-3.5-embed-q6-1024: present (sha256 ok) (tokenizer.json: present (sha256 ok))
+    nemotron-3.5-mmproj:        cached (sha256 ok, opt-in visual)
+    pdftoppm (PDF visual):      ok (/usr/bin/pdftoppm)
     mxbai-xsmall:               present (hf-hub CPU fallback)
     qwen3-emb-0.6b-gguf:        not cached (optional legacy preset) (tokenizer.json: not cached)
     jina-v2-fp16:               not cached (optional legacy --rerank only)
@@ -300,6 +302,21 @@ language_id = "kotlin"
 ```
 
 Run `smgrep doctor` to inspect detected native and custom `.smgrep.toml` LSP binaries cleanly (missing binaries are reported without failing). External bridges (`SMGREP_LSP_COMMAND=serena`) remain available alongside Tree-sitter `outline` / `readSymbol` / `regex` (12 languages).
+
+### Opt-In Visual Search (Images & PDFs)
+
+Enable `[visual]` in `.smgrep.toml` (disabled by default) to index `png`/`jpg`/`jpeg`/`webp` images and `.pdf` pages into the same `1024d` vector space with `nemotron-3.5-embed-q6-1024` + on-demand `mmproj` (unloaded immediately after indexing; requires `pdftoppm` from Poppler for PDFs):
+
+```toml
+[visual]
+enabled = true
+extensions = ["png", "jpg", "jpeg", "webp", "pdf"]
+min_width = 128
+min_height = 128
+max_edge = 1120
+max_pdf_pages = 30
+pdf_dpi = 150
+```
 
 ### MCP Integration (`smgrep mcp`)
 
@@ -350,15 +367,15 @@ Rendered output:
 ## snippet
 crates/smgrep-engine/src/models.rs:11-19
 ```rs
-11| pub const NEMOTRON_CACHE_DIR: &str = "nemotron_3.5_embed_gguf";
-12| pub const NEMOTRON_GGUF_REPO: &str = "maternion/Nemotron-3.5-Embed-1B-GGUF";
-13| pub const NEMOTRON_GGUF_REVISION: &str = "2629508ae2baf624c6450c6195535999919edf94";
-14| pub const NEMOTRON_Q6_K_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q6_K.gguf";
-15| pub const NEMOTRON_Q6_K_SHA256: &str =
-16|     "1377e15f46497476ce06b432ff9bc6b91d10ded906f0085cae00b6e2d9f27afe";
-17| pub const NEMOTRON_Q6_K_URL: &str =
-18|     "https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF/resolve/2629508ae2baf624c6450c6195535999919edf94/Nemotron-3.5-Embed-1B-Q6_K.gguf";
-19| pub const NEMOTRON_Q8_0_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q8_0.gguf";
+11 | pub const NEMOTRON_CACHE_DIR: &str = "nemotron_3.5_embed_gguf";
+12 | pub const NEMOTRON_GGUF_REPO: &str = "maternion/Nemotron-3.5-Embed-1B-GGUF";
+13 | pub const NEMOTRON_GGUF_REVISION: &str = "2629508ae2baf624c6450c6195535999919edf94";
+14 | pub const NEMOTRON_Q6_K_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q6_K.gguf";
+15 | pub const NEMOTRON_Q6_K_SHA256: &str =
+16 |     "1377e15f46497476ce06b432ff9bc6b91d10ded906f0085cae00b6e2d9f27afe";
+17 | pub const NEMOTRON_Q6_K_URL: &str =
+18 |     "https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF/resolve/2629508ae2baf624c6450c6195535999919edf94/Nemotron-3.5-Embed-1B-Q6_K.gguf";
+19 | pub const NEMOTRON_Q8_0_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q8_0.gguf";
 ```
 
 ## st
@@ -374,7 +391,8 @@ ready | model=nemotron-3.5-embed-q6-1024 (1024d) | files=50 | chunks=422 | index
 SMGrep works zero-config out of the box (with a built-in noise guard skipping framework caches, minified bundles, and media/binary assets) and supports optional per-repo tuning via `smgrep init` (`.smgrepignore` + `.smgrep.toml`, documented in [docs/HOW_TO_USE.md](docs/HOW_TO_USE.md)), CLI flags, and environment variables:
 
 - `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
-- `SMGREP_EMBED_GGUF` / `SMGREP_RERANKER_DIR`: local model paths for air-gapped environments
+- `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ` / `SMGREP_RERANKER_DIR`: local model / projector paths for air-gapped environments
+- `SMGREP_PDFTOPPM_BIN`: explicit Poppler `pdftoppm` binary path for PDF rasterization when `[visual].enabled = true` (empty disables PDF visual indexing)
 - `SMGREP_VERIFY_GGUF_SHA256`: set to `1`/`true` to re-verify SHA-256 of cached GGUF weights on every startup (initial Hugging Face downloads always verify SHA-256)
 - `SMGREP_HOST` / `SMGREP_PORT` / `SMGREP_RUNTIME_DIR` / `SMGREP_ALLOW_NON_LOOPBACK`: HTTP daemon bind host (`127.0.0.1` loopback by default; set `SMGREP_ALLOW_NON_LOOPBACK=1` only when intentionally exposing non-loopback interfaces), port (`4444`), and `daemon.json` directory (`~/.cache/smgrep/`)
 - `SMGREP_LMDB_MAP_MB`: virtual LMDB map size in MiB for `.smgrep/vectors.mdb/` (default `512` MiB)
@@ -388,7 +406,7 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 ## When Not to Use / Limits
 
 - **Index size ceiling (`LMDB_MAP_SIZE`, default `512 MiB` virtual):** Empirically measured against `HybridStore` + Arroy ANN builds (~2 KB bincode-encoded ~60-line chunks), the default `512 MiB` LMDB map holds roughly **~53,625 chunks** with `384d` CPU embeddings (`mxbai-embed-xsmall-v1`) or **~29,875 chunks** with `1024d` GPU embeddings (`nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf`) before raising `MDB_MAP_FULL`. For massive monorepos above that ceiling, set `SMGREP_LMDB_MAP_MB=2048` (or higher) and run `smgrep index --force`.
-- **Binary blobs, media assets, and minified vendor dumps:** SMGrep is built for navigable source code and docs, not large generated assets or binary archives; run `smgrep init` to generate `.smgrepignore` tailored to your repo.
+- **Binary blobs, media assets, and minified vendor dumps:** SMGrep is built for navigable source code and docs; media/PDFs are skipped by default unless `[visual].enabled = true` is explicitly configured in `.smgrep.toml` (requires `nemotron-3.5-embed-q6-1024`, plus Poppler `pdftoppm` for PDFs). Run `smgrep init` to generate `.smgrepignore` tailored to your repo.
 - **Native LSP language scope:** Direct native LSP (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) supports TypeScript/JavaScript, Rust, Python, Go, C/C++, Java, and C# out of the box when the language server binary is installed; any other language can be configured via `.smgrep.toml` `[lsp.<name>]` or `SMGREP_LSP_COMMAND=serena` (or fall back to Tree-sitter AST `outline`/`readSymbol`/`regex`).
 - **Large inline reads in MCP Mode:** QuickJS MCP responses are capped at **8 KB** per call and `smg.read` / `smg.readSymbol` default to a **150-line** window; dump-style inspection of giant generated files should be avoided in favor of targeted symbol/slice reads.
 

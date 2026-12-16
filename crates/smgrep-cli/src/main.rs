@@ -11,7 +11,8 @@ use smgrep_engine::daemon::{
 };
 use smgrep_engine::embedder::{
     check_llama_server_capabilities, file_sha256_hex, inspect_nemotron_mmproj_status,
-    resolve_llama_server_embed_bin, MmprojCacheStatus,
+    resolve_llama_server_embed_bin, resolve_user_home_dir, LlamaServerCapabilities,
+    MmprojCacheStatus,
 };
 use smgrep_engine::lsp::{
     detected_custom_lsp_servers, detected_native_lsp_servers, DEFAULT_LSP_IDLE_SECS,
@@ -64,7 +65,7 @@ struct SearchArgs {
     /// Filter results by relative path prefix (repeatable on semantic search; supports !prefix exclusion)
     #[arg(long)]
     path: Vec<String>,
-    /// Emit compact JSON array output (default: clean ./path:start-end (XX.X% match) lines)
+    /// Emit compact JSON array output (default: ./path:start-end (XX.X% match) or ./path [visual ...])
     #[arg(long, conflicts_with = "jsonl")]
     json: bool,
     /// Emit streaming JSONL (one JSON object per line)
@@ -208,7 +209,7 @@ enum Commands {
         #[command(flatten)]
         args: SearchArgs,
     },
-    /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, LSP servers, models)
+    /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, mmproj/pdftoppm visual tools, LSP servers, models)
     Doctor {
         #[arg(long)]
         json: bool,
@@ -491,6 +492,27 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     }
 }
 
+fn print_index_report(report: &smgrep_engine::store::IndexReport) -> Result<()> {
+    print_compact_json(report)?;
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn format_doctor_llama_state(bin: &str, caps: LlamaServerCapabilities) -> String {
+    format!(
+        "ok ({bin}) [--pooling mean: {}, -fa on: {}, -mm: {}]",
+        if caps.pooling_mean {
+            "ok"
+        } else {
+            "unsupported"
+        },
+        if caps.flash_attn { "ok" } else { "unsupported" },
+        if caps.mmproj { "ok" } else { "unsupported" },
+    )
+}
+
 fn render_search_hits(hits: &[smgrep_core::SearchHit], json: bool, jsonl: bool) -> Result<()> {
     if json {
         print_compact_json(&hits)?;
@@ -670,7 +692,7 @@ fn main() -> Result<()> {
                     switch_model,
                 },
             )?;
-            print_compact_json(&report)?;
+            print_index_report(&report)?;
         }
         Commands::Status if cli.no_daemon => {
             let st = LocalEngine::new(&cli.root)?.status_sync()?;
@@ -919,7 +941,7 @@ async fn run_async_command(
                     switch_model,
                 })
                 .await?;
-            print_compact_json(&report)?;
+            print_index_report(&report)?;
         }
         Commands::Status => {
             let root = root_arg.canonicalize()?;
@@ -1000,29 +1022,25 @@ async fn run_async_command(
                 Some((info, _)) => format!("running at {} (pid {})", info.base_url(), info.pid),
                 None => "stopped (auto-start enabled)".to_string(),
             };
-            let (llama_state, llama_pooling_mean, llama_flash_attn) =
+            let (llama_state, llama_pooling_mean, llama_flash_attn, llama_mmproj) =
                 match resolve_llama_server_embed_bin() {
                     Ok(p) => {
-                        let (pooling_ok, fa_ok) = check_llama_server_capabilities(&p);
+                        let caps = check_llama_server_capabilities(&p);
                         (
-                            format!(
-                                "ok ({p}) [--pooling mean: {}, -fa on: {}]",
-                                if pooling_ok { "ok" } else { "unsupported" },
-                                if fa_ok { "ok" } else { "unsupported" }
-                            ),
-                            pooling_ok,
-                            fa_ok,
+                            format_doctor_llama_state(&p, caps),
+                            caps.pooling_mean,
+                            caps.flash_attn,
+                            caps.mmproj,
                         )
                     }
                     Err(_) => (
                         "not found in PATH / ~/.cache/smgrep/bin (required for default nemotron-3.5-embed-q6-1024 GPU preset)".to_string(),
                         false,
                         false,
+                        false,
                     ),
                 };
-            let home_dir = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
+            let home_dir = resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."));
             let cache_root = home_dir.join(".cache/smgrep");
             let hf_hub_cache = home_dir.join(".cache/huggingface/hub");
 
@@ -1102,6 +1120,7 @@ async fn run_async_command(
                     "llamaServer": llama_state,
                     "llamaPoolingMean": llama_pooling_mean,
                     "llamaFlashAttn": llama_flash_attn,
+                    "llamaMmproj": llama_mmproj,
                     "daemon": daemon_state,
                     "models": {
                         "nemotron35EmbedQ61024": nemotron_ok,
@@ -1350,5 +1369,27 @@ mod tests {
 
         let doc = Cli::try_parse_from(["smgrep", "doctor"]).unwrap();
         assert!(matches!(doc.command, Some(Commands::Doctor { .. })));
+
+        let caps = LlamaServerCapabilities {
+            pooling_mean: true,
+            flash_attn: true,
+            mmproj: true,
+        };
+        let formatted = format_doctor_llama_state("/usr/bin/llama-server", caps);
+        assert!(formatted.contains("-mm: ok"));
+        let report = smgrep_engine::store::IndexReport {
+            model: "nemotron-3.5-embed-q6-1024".into(),
+            dimensions: 1024,
+            files_indexed: 1,
+            files_skipped: 0,
+            files_removed: 0,
+            chunks_added: 1,
+            total_files: 1,
+            total_chunks: 1,
+            elapsed_ms: 5,
+            warnings: vec!["visual warning".into()],
+        };
+        let json_str = serde_json::to_string(&report).unwrap();
+        assert!(json_str.contains("\"warnings\":[\"visual warning\"]"));
     }
 }

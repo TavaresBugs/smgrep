@@ -30,8 +30,15 @@ pub struct PreparedVisualPage {
 
 #[derive(Debug, Clone)]
 pub enum VisualPrepareOutcome {
-    Ready(Vec<PreparedVisualPage>),
-    SkippedBelowMinDimensions { width: u32, height: u32 },
+    Ready {
+        pages: Vec<PreparedVisualPage>,
+        /// Total source PDF pages when truncated by `[visual].max_pdf_pages` (`Some(0)` if exact total unknown).
+        truncated_total_pages: Option<usize>,
+    },
+    SkippedBelowMinDimensions {
+        width: u32,
+        height: u32,
+    },
     SkippedMissingPdftoppm,
     SkippedEmpty,
 }
@@ -138,13 +145,87 @@ pub fn prepare_image_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepa
 
     let (w, h, png_bytes) = encode_resized_png_from_path(path, cfg.max_edge)?;
     let data_url = format!("data:image/png;base64,{}", encode_base64(&png_bytes));
-    Ok(VisualPrepareOutcome::Ready(vec![PreparedVisualPage {
-        page: 1,
-        total_pages: 1,
-        width: w,
-        height: h,
-        data_url,
-    }]))
+    Ok(VisualPrepareOutcome::Ready {
+        pages: vec![PreparedVisualPage {
+            page: 1,
+            total_pages: 1,
+            width: w,
+            height: h,
+            data_url,
+        }],
+        truncated_total_pages: None,
+    })
+}
+
+fn detect_pdf_total_pages(pdftoppm_bin: &str, pdf_path: &Path) -> Option<usize> {
+    let bin_name = if cfg!(windows) {
+        "pdfinfo.exe"
+    } else {
+        "pdfinfo"
+    };
+    let sibling = Path::new(pdftoppm_bin).parent().map(|d| d.join(bin_name));
+    let pdfinfo_cmd = sibling.filter(|p| p.is_file()).or_else(|| {
+        std::env::var_os("PATH").and_then(|pv| {
+            std::env::split_paths(&pv)
+                .map(|d| d.join(bin_name))
+                .find(|p| p.is_file())
+        })
+    })?;
+    let out = Command::new(pdfinfo_cmd).arg(pdf_path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Detects configured `[visual].extensions` that are blocked by positive glob rules in `.smgrepignore`.
+pub fn find_blocked_visual_extensions_in_smgrepignore(
+    workspace_root: &Path,
+    cfg: &VisualConfig,
+) -> Vec<String> {
+    if !cfg.enabled || cfg.extensions.is_empty() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(workspace_root.join(crate::repo_config::IGNORE_FILENAME))
+    else {
+        return Vec::new();
+    };
+    let mut blocked = Vec::new();
+    let mut unblocked = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(neg) = lower.strip_prefix('!') {
+            for ext in &cfg.extensions {
+                if neg.contains(&format!(".{ext}")) || neg == *ext {
+                    unblocked.insert(ext.clone());
+                }
+            }
+            continue;
+        }
+        for ext in &cfg.extensions {
+            if (lower == format!("*.{ext}")
+                || lower == format!(".{ext}")
+                || lower == format!("**/*.{ext}"))
+                && !blocked.contains(ext)
+            {
+                blocked.push(ext.clone());
+            }
+        }
+    }
+    blocked.retain(|ext| !unblocked.contains(ext));
+    blocked
 }
 
 pub fn prepare_pdf_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepareOutcome> {
@@ -158,7 +239,15 @@ pub fn prepare_pdf_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepare
 
     let tmp_dir = TempDir::new().context("Failed to create temp directory for PDF rendering")?;
     let prefix = tmp_dir.path().join("page");
-    let max_pages_str = cfg.max_pdf_pages.max(1).to_string();
+    let cap = cfg.max_pdf_pages.max(1);
+    let known_total_pages = detect_pdf_total_pages(&pdftoppm, path);
+    // Probe one extra page when pdfinfo is absent so truncation above `max_pdf_pages` is still detected.
+    let render_limit = if known_total_pages.is_some() {
+        cap
+    } else {
+        cap + 1
+    };
+    let max_pages_str = render_limit.to_string();
     let dpi_str = cfg.pdf_dpi.clamp(36, 600).to_string();
 
     let output = Command::new(&pdftoppm)
@@ -205,6 +294,14 @@ pub fn prepare_pdf_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepare
         return Ok(VisualPrepareOutcome::SkippedEmpty);
     }
 
+    let truncated_total_pages = match known_total_pages {
+        Some(total) if total > cap => Some(total),
+        Some(_) => None,
+        None if page_files.len() > cap => Some(0),
+        None => None,
+    };
+    page_files.truncate(cap);
+
     let total_pages = page_files.len();
     let mut prepared = Vec::with_capacity(total_pages);
     for (page_num, png_path) in page_files {
@@ -219,7 +316,10 @@ pub fn prepare_pdf_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepare
         });
     }
 
-    Ok(VisualPrepareOutcome::Ready(prepared))
+    Ok(VisualPrepareOutcome::Ready {
+        pages: prepared,
+        truncated_total_pages,
+    })
 }
 
 fn encode_resized_png_from_path(path: &Path, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
@@ -295,7 +395,7 @@ mod tests {
         }
 
         match prepare_image_file(&large, &cfg).unwrap() {
-            VisualPrepareOutcome::Ready(pages) => {
+            VisualPrepareOutcome::Ready { pages, .. } => {
                 assert_eq!(pages.len(), 1);
                 assert_eq!(pages[0].page, 1);
                 assert_eq!(pages[0].width, 1120);
@@ -357,5 +457,9 @@ mod tests {
         let found = discover_visual_files(root, &enabled);
         let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
         assert_eq!(rels, vec!["assets/ok.png"]);
+
+        fs::write(root.join(".smgrepignore"), "*.png\n*.pdf\n").unwrap();
+        let blocked = find_blocked_visual_extensions_in_smgrepignore(root, &enabled);
+        assert_eq!(blocked, vec!["png", "pdf"]);
     }
 }

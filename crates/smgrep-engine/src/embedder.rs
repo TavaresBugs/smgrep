@@ -508,11 +508,18 @@ impl LlamaServerProcess {
         drop(listener);
 
         let args = llama_server_embed_args_for(gguf_path, port, gguf_cfg, mmproj_path);
+        let mut stderr_temp = tempfile::NamedTempFile::new().ok();
         let mut cmd = Command::new(bin);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null());
+        if let Some(ref mut f) = stderr_temp {
+            if let Ok(dup) = f.reopen() {
+                cmd.stderr(Stdio::from(dup));
+            } else {
+                cmd.stderr(Stdio::null());
+            }
+        } else {
+            cmd.stderr(Stdio::null());
+        }
 
         if let Some(parent) = Path::new(bin).parent() {
             if !parent.as_os_str().is_empty() {
@@ -534,7 +541,14 @@ impl LlamaServerProcess {
         let mut ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
-                bail!("llama-server embedder exited prematurely with status {status}");
+                let tail = stderr_temp
+                    .as_ref()
+                    .map(|f| read_stderr_tail(f.path(), 8))
+                    .unwrap_or_default();
+                if tail.is_empty() {
+                    bail!("llama-server embedder exited prematurely with status {status}");
+                }
+                bail!("llama-server embedder exited prematurely with status {status}: {tail}");
             }
             if let Ok((code, body)) =
                 http_request_json(port, "GET", "/health", None, Duration::from_secs(2))
@@ -556,7 +570,16 @@ impl LlamaServerProcess {
         if !ready {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Timed out waiting for llama-server embedder /health on 127.0.0.1:{port}");
+            let tail = stderr_temp
+                .as_ref()
+                .map(|f| read_stderr_tail(f.path(), 8))
+                .unwrap_or_default();
+            if tail.is_empty() {
+                bail!("Timed out waiting for llama-server embedder /health on 127.0.0.1:{port}");
+            }
+            bail!(
+                "Timed out waiting for llama-server embedder /health on 127.0.0.1:{port}: {tail}"
+            );
         }
 
         tracing::info!(
@@ -1115,7 +1138,69 @@ pub fn floor_char_boundary_utf8(s: &str, max_bytes: usize) -> usize {
     end
 }
 
-pub fn check_llama_server_capabilities(bin: &str) -> (bool, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlamaServerCapabilities {
+    pub pooling_mean: bool,
+    pub flash_attn: bool,
+    pub mmproj: bool,
+}
+
+fn read_stderr_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let tail_slice = if bytes.len() > 2048 {
+        &bytes[bytes.len() - 2048..]
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(tail_slice);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let keep = lines.len().saturating_sub(max_lines);
+    lines[keep..].join(" | ")
+}
+
+/// Resolves the user home directory cross-platform (`HOME`, falling back to `USERPROFILE` on Windows).
+pub fn resolve_user_home_dir() -> Option<PathBuf> {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var) {
+            let trimmed = val.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+/// Base cache directory for SMGrep (`<home>/.cache/smgrep`), using `HOME` or `USERPROFILE`.
+pub fn smgrep_cache_root() -> Option<PathBuf> {
+    resolve_user_home_dir().map(|home| home.join(".cache").join("smgrep"))
+}
+
+fn llama_server_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+pub fn parse_llama_server_capabilities(help_text: &str) -> LlamaServerCapabilities {
+    LlamaServerCapabilities {
+        pooling_mean: help_text.contains("--pooling"),
+        flash_attn: help_text.contains("-fa,") || help_text.contains("--flash-attn"),
+        mmproj: help_text.contains("-mm,")
+            || help_text.contains("--mmproj")
+            || help_text.contains("multimodal"),
+    }
+}
+
+pub fn check_llama_server_capabilities(bin: &str) -> LlamaServerCapabilities {
     let mut cmd = Command::new(bin);
     cmd.arg("--help");
     if let Some(parent) = Path::new(bin).parent() {
@@ -1130,16 +1215,18 @@ pub fn check_llama_server_capabilities(bin: &str) -> (bool, bool) {
         }
     }
     let Ok(out) = cmd.output() else {
-        return (false, false);
+        return LlamaServerCapabilities {
+            pooling_mean: false,
+            flash_attn: false,
+            mmproj: false,
+        };
     };
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let has_pooling = text.contains("--pooling");
-    let has_fa = text.contains("-fa,") || text.contains("--flash-attn");
-    (has_pooling, has_fa)
+    parse_llama_server_capabilities(&text)
 }
 
 pub fn resolve_llama_server_embed_bin() -> Result<String> {
@@ -1151,35 +1238,32 @@ pub fn resolve_llama_server_embed_bin() -> Result<String> {
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let cached = PathBuf::from(home).join(".cache/smgrep/bin/llama-server");
-        if cached.is_file() {
-            return Ok(cached.display().to_string());
+    if let Some(cache_root) = smgrep_cache_root() {
+        let bin_dir = cache_root.join("bin");
+        let primary = bin_dir.join(llama_server_bin_name());
+        if primary.is_file() {
+            return Ok(primary.display().to_string());
+        }
+        let plain = bin_dir.join("llama-server");
+        if plain.is_file() {
+            return Ok(plain.display().to_string());
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(if cfg!(windows) {
-                "llama-server.exe"
-            } else {
-                "llama-server"
-            });
+            let cand = dir.join(llama_server_bin_name());
             if cand.is_file() {
                 return Ok(cand.display().to_string());
             }
         }
     }
     bail!(
-        "`llama-server` binary not found for GPU GGUF embeddings (set SMGREP_LLAMA_SERVER or install at ~/.cache/smgrep/bin/llama-server)"
+        "`llama-server` binary not found for GPU GGUF embeddings (set SMGREP_LLAMA_SERVER or install under ~/.cache/smgrep/bin/)"
     )
 }
 
 fn ensure_tokenizer_json_for(cfg: &LlamaGgufConfig) -> Option<PathBuf> {
-    let cache_dir = std::env::var("HOME").ok().map(|home| {
-        PathBuf::from(home)
-            .join(".cache/smgrep")
-            .join(cfg.cache_dir)
-    });
+    let cache_dir = smgrep_cache_root().map(|root| root.join(cfg.cache_dir));
 
     if let Some(dir) = &cache_dir {
         let tok = dir.join("tokenizer.json");
@@ -1279,10 +1363,8 @@ fn resolve_gguf_and_tokenizer(
         bail!("SMGREP_EMBED_GGUF not found: {}", p.display());
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let dir = PathBuf::from(home)
-            .join(".cache/smgrep")
-            .join(cfg.cache_dir);
+    if let Some(cache_root) = smgrep_cache_root() {
+        let dir = cache_root.join(cfg.cache_dir);
         let gguf = dir.join(cfg.gguf_filename);
         if gguf.is_file() {
             verify_gguf_header_and_optional_sha256(&gguf, cfg.expected_sha256.unwrap_or_default())?;
@@ -1318,10 +1400,8 @@ fn resolve_gguf_and_tokenizer(
         }
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let dir = PathBuf::from(home)
-            .join(".cache/smgrep")
-            .join(cfg.cache_dir);
+    if let Some(cache_root) = smgrep_cache_root() {
+        let dir = cache_root.join(cfg.cache_dir);
         if std::fs::create_dir_all(&dir).is_ok() {
             let dest = dir.join(cfg.gguf_filename);
             if !dest.exists() && std::fs::copy(&downloaded, &dest).is_ok() {
@@ -1342,10 +1422,9 @@ pub enum MmprojCacheStatus {
 
 /// Inspects the cached status of the opt-in Nemotron-3.5 `mmproj` weight without downloading it.
 pub fn inspect_nemotron_mmproj_status() -> MmprojCacheStatus {
-    let Ok(home) = std::env::var("HOME") else {
+    let Some(cache_root) = smgrep_cache_root() else {
         return MmprojCacheStatus::Missing;
     };
-    let cache_root = PathBuf::from(home).join(".cache/smgrep");
     let official = cache_root
         .join(NEMOTRON_CACHE_DIR)
         .join(NEMOTRON_MMPROJ_FILENAME);
@@ -1385,8 +1464,7 @@ pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
         bail!("SMGREP_EMBED_MMPROJ not found: {}", p.display());
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let cache_root = PathBuf::from(&home).join(".cache/smgrep");
+    if let Some(cache_root) = smgrep_cache_root() {
         let official_dir = cache_root.join(NEMOTRON_CACHE_DIR);
         let official = official_dir.join(NEMOTRON_MMPROJ_FILENAME);
         if official.is_file() {
@@ -1436,10 +1514,8 @@ pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
         );
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let dir = PathBuf::from(home)
-            .join(".cache/smgrep")
-            .join(NEMOTRON_CACHE_DIR);
+    if let Some(cache_root) = smgrep_cache_root() {
+        let dir = cache_root.join(NEMOTRON_CACHE_DIR);
         if std::fs::create_dir_all(&dir).is_ok() {
             let dest = dir.join(NEMOTRON_MMPROJ_FILENAME);
             if !dest.exists() && std::fs::copy(&downloaded, &dest).is_ok() {
@@ -1654,5 +1730,57 @@ mod tests {
             assert!(s_emoji.is_char_boundary(end_emoji));
             assert!(std::str::from_utf8(&s_emoji.as_bytes()[..end_emoji]).is_ok());
         }
+    }
+
+    #[test]
+    fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability() {
+        static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = ENV_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        let prev_profile = std::env::var_os("USERPROFILE");
+
+        std::env::set_var("HOME", "");
+        std::env::set_var("USERPROFILE", "C:\\Users\\demo");
+        assert_eq!(
+            resolve_user_home_dir(),
+            Some(PathBuf::from("C:\\Users\\demo"))
+        );
+        assert_eq!(
+            smgrep_cache_root(),
+            Some(
+                PathBuf::from("C:\\Users\\demo")
+                    .join(".cache")
+                    .join("smgrep")
+            )
+        );
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_profile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+
+        let caps_full = parse_llama_server_capabilities(
+            "  --pooling mean|last\n  -fa, --flash-attn\n  -mm, --mmproj FNAME",
+        );
+        assert_eq!(
+            caps_full,
+            LlamaServerCapabilities {
+                pooling_mean: true,
+                flash_attn: true,
+                mmproj: true,
+            }
+        );
+
+        let caps_old = parse_llama_server_capabilities("  --pooling mean\n  -fa, --flash-attn\n");
+        assert!(caps_old.pooling_mean && caps_old.flash_attn);
+        assert!(!caps_old.mmproj);
     }
 }

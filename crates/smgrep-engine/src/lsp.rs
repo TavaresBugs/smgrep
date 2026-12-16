@@ -2,7 +2,8 @@
 //! external bridge fallback (`SMGREP_LSP_COMMAND`).
 //!
 //! - Default mode (`"native"`): spawns language servers directly (`typescript-language-server`,
-//!   `rust-analyzer`, `basedpyright-langserver`/`pyright-langserver`) with zero Python wrapper.
+//!   `rust-analyzer`, `basedpyright-langserver`/`pyright-langserver`, `gopls`, `clangd`, `jdtls`,
+//!   `csharp-ls`) or custom `--stdio` servers declared in `.smgrep.toml` `[lsp.<name>]`, with zero Python wrapper.
 //! - Uses native Tree-sitter outlines (`outline.rs`) to resolve symbol positions (`line`, `character`)
 //!   before invoking `textDocument/references`, `textDocument/definition`, `textDocument/diagnostic`,
 //!   and `textDocument/rename`.
@@ -16,6 +17,7 @@ use crate::patch::{
     check_path_allowed_for_write, commit_atomic_edit, encode_preserving_format,
     load_file_preserving_format, sha256_bytes,
 };
+use crate::repo_config::{CustomLspConfig, RepoConfig};
 use crate::suggest::{
     check_symbol_in_local_outline, resolve_workspace_path_with_suggestions,
     suggest_symbol_not_found,
@@ -94,9 +96,23 @@ enum NativeServerKind {
     TypeScript,
     Rust,
     Python,
+    Go,
+    Clangd,
+    Java,
+    CSharp,
 }
 
 impl NativeServerKind {
+    const ALL: [Self; 7] = [
+        Self::TypeScript,
+        Self::Rust,
+        Self::Python,
+        Self::Go,
+        Self::Clangd,
+        Self::Java,
+        Self::CSharp,
+    ];
+
     fn from_path(path: &Path) -> Option<Self> {
         let ext = path
             .extension()
@@ -106,6 +122,10 @@ impl NativeServerKind {
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
             "rs" => Some(Self::Rust),
             "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => Some(Self::Clangd),
+            "java" => Some(Self::Java),
+            "cs" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -115,6 +135,10 @@ impl NativeServerKind {
             Self::TypeScript => "ts",
             Self::Rust => "rust",
             Self::Python => "python",
+            Self::Go => "go",
+            Self::Clangd => "c/cpp",
+            Self::Java => "java",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -131,6 +155,11 @@ impl NativeServerKind {
             "jsx" => "javascriptreact",
             "rs" => "rust",
             "py" | "pyi" => "python",
+            "go" => "go",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+            "java" => "java",
+            "cs" => "csharp",
             _ => "plaintext",
         }
     }
@@ -173,6 +202,37 @@ impl NativeServerKind {
                     }
                 }
             }
+            Self::Go => {
+                if let Some(bin) = find_in_path("gopls") {
+                    candidates.push((bin, Vec::new()));
+                }
+                if let Some(ref h) = home {
+                    candidates.push((h.join("go/bin/gopls"), Vec::new()));
+                    candidates.push((h.join(".local/bin/gopls"), Vec::new()));
+                }
+            }
+            Self::Clangd => {
+                if let Some(bin) = find_in_path("clangd") {
+                    candidates.push((bin, Vec::new()));
+                }
+            }
+            Self::Java => {
+                if let Some(bin) = find_in_path("jdtls") {
+                    candidates.push((bin, Vec::new()));
+                }
+                if let Some(ref h) = home {
+                    candidates.push((h.join(".local/bin/jdtls"), Vec::new()));
+                }
+            }
+            Self::CSharp => {
+                if let Some(bin) = find_in_path("csharp-ls") {
+                    candidates.push((bin, Vec::new()));
+                }
+                if let Some(ref h) = home {
+                    candidates.push((h.join(".dotnet/tools/csharp-ls"), Vec::new()));
+                    candidates.push((h.join(".local/bin/csharp-ls"), Vec::new()));
+                }
+            }
         }
 
         for (path, args) in candidates {
@@ -189,6 +249,10 @@ impl NativeServerKind {
             Self::TypeScript => "typescript-language-server",
             Self::Rust => "rust-analyzer (install via `rustup component add rust-analyzer`)",
             Self::Python => "basedpyright-langserver / pyright-langserver",
+            Self::Go => "gopls (install via `go install golang.org/x/tools/gopls@latest`)",
+            Self::Clangd => "clangd",
+            Self::Java => "jdtls",
+            Self::CSharp => "csharp-ls (install via `dotnet tool install --global csharp-ls`)",
         };
         bail!(
             "Native LSP '{missing}' not found for {} files. Install it on PATH (or set SMGREP_LSP_COMMAND=serena for external fallback).",
@@ -197,18 +261,129 @@ impl NativeServerKind {
     }
 }
 
-/// Reports detected native LSP server binaries for `smgrep doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LspServerSpec {
+    Native(NativeServerKind),
+    Custom {
+        name: String,
+        command: String,
+        args: Vec<String>,
+        language_id: String,
+    },
+}
+
+impl LspServerSpec {
+    fn from_custom(cfg: &CustomLspConfig) -> Self {
+        Self::Custom {
+            name: cfg.name.clone(),
+            command: cfg.command.clone(),
+            args: cfg.args.clone(),
+            language_id: cfg.language_id.clone(),
+        }
+    }
+
+    /// Resolves the stdio LSP target for `target_path` inside `canon_root`.
+    /// Precedence (under native mode): `.smgrep.toml` `[lsp]` > built-in `NativeServerKind`.
+    /// (`SMGREP_LSP_COMMAND` external bridge override takes precedence above this in `LspManager`.)
+    fn resolve(canon_root: &Path, target_path: &Path, rel: &str) -> Result<Self> {
+        let repo_cfg = RepoConfig::load(canon_root);
+        if let Some(custom) = repo_cfg.find_custom_lsp(target_path) {
+            return Ok(Self::from_custom(custom));
+        }
+        if let Some(kind) = NativeServerKind::from_path(target_path) {
+            return Ok(Self::Native(kind));
+        }
+        bail!(
+            "No native LSP adapter for '{rel}' (built-in: TS/JS, Rust, Python, Go, C/C++, Java, C#). Add [lsp.<lang>] to .smgrep.toml or set SMGREP_LSP_COMMAND=serena."
+        );
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Native(kind) => kind.label(),
+            Self::Custom { name, .. } => name.as_str(),
+        }
+    }
+
+    fn language_id(&self, path: &Path) -> String {
+        match self {
+            Self::Native(_) => NativeServerKind::language_id(path).to_string(),
+            Self::Custom { language_id, .. } => language_id.clone(),
+        }
+    }
+
+    fn resolve_binary(&self, workspace_root: &Path) -> Result<(PathBuf, Vec<String>)> {
+        match self {
+            Self::Native(kind) => kind.resolve_binary(workspace_root),
+            Self::Custom {
+                name,
+                command,
+                args,
+                ..
+            } => resolve_custom_binary(workspace_root, name, command, args),
+        }
+    }
+}
+
+fn resolve_custom_binary(
+    workspace_root: &Path,
+    name: &str,
+    command: &str,
+    args: &[String],
+) -> Result<(PathBuf, Vec<String>)> {
+    let cmd_path = Path::new(command);
+    let mut candidates = Vec::new();
+    if cmd_path.is_absolute() || command.contains('/') || command.contains('\\') {
+        if cmd_path.is_absolute() {
+            candidates.push(cmd_path.to_path_buf());
+        } else {
+            candidates.push(workspace_root.join(cmd_path));
+        }
+    } else {
+        candidates.push(workspace_root.join("node_modules/.bin").join(command));
+        if let Some(bin) = find_in_path(command) {
+            candidates.push(bin);
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".local/bin").join(command));
+            candidates.push(home.join(".cargo/bin").join(command));
+            candidates.push(home.join("go/bin").join(command));
+            candidates.push(home.join(".dotnet/tools").join(command));
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok((cand, args.to_vec()));
+        }
+    }
+    bail!(
+        "Custom LSP '{command}' configured in .smgrep.toml ([lsp.{name}]) was not found on PATH or inside workspace."
+    );
+}
+
+/// Reports detected native LSP server binaries for `smgrep doctor` (never fails when absent).
 pub fn detected_native_lsp_servers(workspace_root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for kind in [
-        NativeServerKind::TypeScript,
-        NativeServerKind::Rust,
-        NativeServerKind::Python,
-    ] {
+    for kind in NativeServerKind::ALL {
         match kind.resolve_binary(workspace_root) {
             Ok((bin, _)) => out.push((kind.label().to_string(), bin.display().to_string())),
             Err(_) => out.push((kind.label().to_string(), "missing".to_string())),
         }
+    }
+    out
+}
+
+/// Reports custom `[lsp.*]` servers configured in `.smgrep.toml` for `smgrep doctor`.
+pub fn detected_custom_lsp_servers(workspace_root: &Path) -> Vec<(String, String, Vec<String>)> {
+    let repo_cfg = RepoConfig::load(workspace_root);
+    let mut out = Vec::new();
+    for entry in repo_cfg.lsp_servers.values() {
+        let spec = LspServerSpec::from_custom(entry);
+        let status = match spec.resolve_binary(workspace_root) {
+            Ok((bin, _)) => bin.display().to_string(),
+            Err(_) => format!("missing ({})", entry.command),
+        };
+        out.push((entry.name.clone(), status, entry.extensions.clone()));
     }
     out
 }
@@ -255,6 +430,7 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 // ---------- Direct Native LSP Session (Content-Length JSON-RPC 2.0) ----------
 
 struct NativeLspSession {
+    spec: LspServerSpec,
     child: Child,
     pid: Option<u32>,
     stdin: ChildStdin,
@@ -268,12 +444,8 @@ struct NativeLspSession {
 }
 
 impl NativeLspSession {
-    async fn spawn(
-        canon_root: &Path,
-        kind: NativeServerKind,
-        call_timeout_secs: u64,
-    ) -> Result<Self> {
-        let (bin, args) = kind.resolve_binary(canon_root)?;
+    async fn spawn(canon_root: &Path, spec: LspServerSpec, call_timeout_secs: u64) -> Result<Self> {
+        let (bin, args) = spec.resolve_binary(canon_root)?;
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .current_dir(canon_root)
@@ -286,7 +458,7 @@ impl NativeLspSession {
             anyhow!(
                 "Failed to spawn native LSP '{}' ({}): {err}",
                 bin.display(),
-                kind.label()
+                spec.label()
             )
         })?;
 
@@ -328,6 +500,7 @@ impl NativeLspSession {
         }
 
         let mut session = Self {
+            spec: spec.clone(),
             child,
             pid,
             stdin,
@@ -381,9 +554,9 @@ impl NativeLspSession {
                 match tail {
                     Some(t) => anyhow!(
                         "Native LSP '{}' initialize failed ({err}): {t}",
-                        kind.label()
+                        spec.label()
                     ),
-                    None => anyhow!("Native LSP '{}' initialize failed: {err}", kind.label()),
+                    None => anyhow!("Native LSP '{}' initialize failed: {err}", spec.label()),
                 }
             })?;
 
@@ -556,7 +729,7 @@ impl NativeLspSession {
                     json!({
                         "textDocument": {
                             "uri": uri,
-                            "languageId": NativeServerKind::language_id(canon_target),
+                            "languageId": self.spec.language_id(canon_target),
                             "version": 1,
                             "text": text
                         }
@@ -781,7 +954,7 @@ impl SerenaSession {
 
 // ---------- Unified LspManager ----------
 
-type NativeSessionKey = (PathBuf, NativeServerKind);
+type NativeSessionKey = (PathBuf, LspServerSpec);
 type NativeSessionMap = HashMap<NativeSessionKey, Arc<Mutex<NativeLspSession>>>;
 type NativeSessionEntry = (NativeSessionKey, Arc<Mutex<NativeLspSession>>);
 
@@ -814,8 +987,8 @@ impl LspManager {
         let mut out: Vec<String> = Vec::new();
         {
             let map = self.native_sessions.read().await;
-            for (root, kind) in map.keys() {
-                out.push(format!("{}:{}", root.display(), kind.label()));
+            for (root, spec) in map.keys() {
+                out.push(format!("{}:{}", root.display(), spec.label()));
             }
         }
         {
@@ -856,9 +1029,9 @@ impl LspManager {
     async fn get_or_spawn_native(
         &self,
         canon_root: &Path,
-        kind: NativeServerKind,
+        spec: LspServerSpec,
     ) -> Result<Arc<Mutex<NativeLspSession>>> {
-        let key = (canon_root.to_path_buf(), kind);
+        let key = (canon_root.to_path_buf(), spec.clone());
         {
             let map = self.native_sessions.read().await;
             if let Some(sess) = map.get(&key) {
@@ -867,7 +1040,7 @@ impl LspManager {
         }
 
         let spawned =
-            NativeLspSession::spawn(canon_root, kind, self.config.call_timeout_secs).await?;
+            NativeLspSession::spawn(canon_root, spec, self.config.call_timeout_secs).await?;
         let arc = Arc::new(Mutex::new(spawned));
         let mut map = self.native_sessions.write().await;
         if let Some(existing) = map.get(&key).cloned() {
@@ -989,12 +1162,10 @@ impl LspManager {
         }
 
         if self.is_native_mode() {
-            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
-                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
-            })?;
+            let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
             let (line0, char0) =
                 locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
-            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
             let uri = sess.ensure_open(&canon_target).await?;
@@ -1071,12 +1242,10 @@ impl LspManager {
         }
 
         if self.is_native_mode() {
-            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
-                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
-            })?;
+            let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
             let (line0, char0) =
                 locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
-            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
             let uri = sess.ensure_open(&canon_target).await?;
@@ -1146,12 +1315,10 @@ impl LspManager {
         }
 
         if self.is_native_mode() {
-            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
-                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
-            })?;
+            let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
             let (line0, char0) =
                 locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
-            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
             let uri = sess.ensure_open(&canon_target).await?;
@@ -1202,10 +1369,8 @@ impl LspManager {
 
         if self.is_native_mode() {
             for (canon_target, rel) in &targets {
-                let kind = NativeServerKind::from_path(canon_target).ok_or_else(|| {
-                    anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
-                })?;
-                let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+                let spec = LspServerSpec::resolve(&canon_root, canon_target, rel)?;
+                let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
                 let mut sess = sess_arc.lock().await;
                 let uri = sess.ensure_open(canon_target).await?;
 
@@ -1312,12 +1477,10 @@ impl LspManager {
         }
 
         if self.is_native_mode() {
-            let kind = NativeServerKind::from_path(&canon_target).ok_or_else(|| {
-                anyhow!("No native LSP adapter for '{rel}' (supported: TS/JS, Rust, Python). Set SMGREP_LSP_COMMAND=serena for external fallback.")
-            })?;
+            let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
             let (line0, char0) =
                 locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
-            let sess_arc = self.get_or_spawn_native(&canon_root, kind).await?;
+            let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let workspace_edit = {
                 let mut sess = sess_arc.lock().await;
@@ -2475,5 +2638,118 @@ mod tests {
             parsed,
             "const fmtMoney: (value: number) => string\n---\nSigned money — always shows sign."
         );
+    }
+
+    #[test]
+    fn native_server_kind_maps_go_clangd_java_and_csharp_safely() {
+        assert_eq!(
+            NativeServerKind::from_path(Path::new("cmd/server/main.go")),
+            Some(NativeServerKind::Go)
+        );
+        assert_eq!(NativeServerKind::language_id(Path::new("main.go")), "go");
+
+        for ext in ["c", "h"] {
+            let p = format!("src/engine.{ext}");
+            assert_eq!(
+                NativeServerKind::from_path(Path::new(&p)),
+                Some(NativeServerKind::Clangd)
+            );
+            assert_eq!(NativeServerKind::language_id(Path::new(&p)), "c");
+        }
+        for ext in ["cc", "cpp", "cxx", "hpp"] {
+            let p = format!("src/engine.{ext}");
+            assert_eq!(
+                NativeServerKind::from_path(Path::new(&p)),
+                Some(NativeServerKind::Clangd)
+            );
+            assert_eq!(NativeServerKind::language_id(Path::new(&p)), "cpp");
+        }
+
+        assert_eq!(
+            NativeServerKind::from_path(Path::new("src/App.java")),
+            Some(NativeServerKind::Java)
+        );
+        assert_eq!(NativeServerKind::language_id(Path::new("App.java")), "java");
+
+        assert_eq!(
+            NativeServerKind::from_path(Path::new("src/Program.cs")),
+            Some(NativeServerKind::CSharp)
+        );
+        assert_eq!(
+            NativeServerKind::language_id(Path::new("Program.cs")),
+            "csharp"
+        );
+        assert_eq!(NativeServerKind::from_path(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn lsp_precedence_and_missing_binary_behavior_are_safe() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // Detection must never panic or fail even when LSP binaries are absent.
+        let native_detected = detected_native_lsp_servers(root);
+        let labels: Vec<&str> = native_detected.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["ts", "rust", "python", "go", "c/cpp", "java", "csharp"]
+        );
+
+        // Precedence 1: `.smgrep.toml` [lsp.*] overrides built-in NativeServerKind and extends new languages.
+        std::fs::write(
+            root.join(".smgrep.toml"),
+            r#"
+[lsp.rust_override]
+extensions = ["rs"]
+command = "__smgrep_missing_rust_lsp__"
+args = ["--stdio"]
+language_id = "rust-custom"
+
+[lsp.kotlin]
+extensions = ["kt", "kts"]
+command = "__smgrep_missing_kotlin_lsp__"
+language_id = "kotlin"
+"#,
+        )
+        .unwrap();
+
+        let custom_detected = detected_custom_lsp_servers(root);
+        assert_eq!(custom_detected.len(), 2);
+        assert_eq!(custom_detected[0].0, "kotlin");
+        assert!(custom_detected[0].1.starts_with("missing ("));
+
+        let rs_spec = LspServerSpec::resolve(root, &root.join("src/lib.rs"), "src/lib.rs").unwrap();
+        assert!(matches!(
+            rs_spec,
+            LspServerSpec::Custom {
+                ref command,
+                ref language_id,
+                ..
+            } if command == "__smgrep_missing_rust_lsp__" && language_id == "rust-custom"
+        ));
+        // Missing custom binary returns a clean Err, never panics.
+        let missing_err = rs_spec.resolve_binary(root).unwrap_err().to_string();
+        assert!(missing_err.contains("not found"), "err={missing_err}");
+
+        // Fallback to NativeServerKind when not overridden in .smgrep.toml.
+        let go_spec = LspServerSpec::resolve(root, &root.join("main.go"), "main.go").unwrap();
+        assert_eq!(go_spec, LspServerSpec::Native(NativeServerKind::Go));
+
+        // Precedence 2: SMGREP_LSP_COMMAND override (`!is_native_mode`) takes priority over both .smgrep.toml and built-in native.
+        let native_mgr = LspManager::new(LspBridgeConfig {
+            command: NATIVE_LSP_COMMAND.to_string(),
+            args: Vec::new(),
+            idle_secs: 60,
+            call_timeout_secs: 10,
+        });
+        assert!(native_mgr.is_native_mode());
+
+        let env_override_mgr = LspManager::new(LspBridgeConfig {
+            command: "serena".to_string(),
+            args: vec!["start-mcp-server".into()],
+            idle_secs: 60,
+            call_timeout_secs: 10,
+        });
+        assert!(!env_override_mgr.is_native_mode());
     }
 }

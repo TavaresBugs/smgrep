@@ -1,4 +1,4 @@
-# SMGrep Architecture (`v1.1.0`)
+# SMGrep Architecture (`v1.1.1`)
 
 ## 1. Workspace Overview
 
@@ -29,5 +29,5 @@ The Rust workspace is organized into five crates:
 ## 3. Security & Direct Native LSP
 
 - Relative paths resolving outside the canonical workspace root fail with `WORKSPACE_ESCAPE_ERR`.
-- Code navigation & refactoring (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) connect directly via LSP JSON-RPC 2.0 to native language servers (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`) with cold-start readiness tracking and automatic idle shutdown (`SMGREP_LSP_IDLE_SECS`). Optional external bridges (such as `serena` via `SMGREP_LSP_COMMAND=serena`) remain available for unsupported languages.
+- Code navigation & refactoring (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) connect directly via LSP JSON-RPC 2.0 to native language servers (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) or custom `--stdio` servers configured under `.smgrep.toml` `[lsp.<name>]`, with precedence `SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native servers, cold-start readiness tracking, and automatic idle shutdown (`SMGREP_LSP_IDLE_SECS`).
 - Runtime capabilities vs. internal engine modules are specified in [CAPABILITIES.md](../CAPABILITIES.md) and verified against `tools/list` in `mcp_stdio_e2e`.

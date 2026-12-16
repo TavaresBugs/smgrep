@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.1
+
+Changes after `v1.1.0` (`67cb861`):
+
+- **MCP Security & SDK Upgrade (`rmcp 3.15.0`)**: Upgraded `rmcp` from `0.9.1` to `3.15.0`, resolving `RUSTSEC-2026-0462` and `RUSTSEC-2026-0189`, and updated the stdio JSON-RPC sanitizer (`is_known_client_jsonrpc_message`) to handle `rmcp 3.15` `CustomRequest`/`CustomNotification` variants cleanly.
+- **Expanded Built-in Native LSPs**: Extended `NativeServerKind` beyond TypeScript/JS, Rust, and Python to support **Go** (`gopls` for `.go`), **C/C++** (`clangd` for `.c`/`.h`/`.cc`/`.cpp`/`.cxx`/`.hpp`), **Java** (`jdtls` for `.java`), and **C#** (`csharp-ls` for `.cs`) with non-blocking detection in `smgrep doctor`.
+- **Extensible `.smgrep.toml` `[lsp.<name>]` Configuration**: Added custom `--stdio` LSP registration and overrides (`extensions`, `command`, `args`, `language_id`) in `RepoConfig` with strict precedence (`SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native LSPs), plus unit test coverage and `smgrep doctor` reporting.
+- **Documentation & Hero Demo Alignment**: Replaced legacy `reranker.rs`/`Qwen3` hero CLI/MCP examples in `README.md` and `assets/demo-terminal.svg` with verbatim 1-shot `Nemotron-3.5-Embed-1B` outputs, documented the 7 built-in LSPs + `[lsp.<name>]` recipes, and re-verified `100.00%` Recall@5 (`27.98 ms` p50) with zero regression on `openai/whisper`.
+
 ## v1.1.0
 
 Changes after `v1.0.1` (`f74e570`):

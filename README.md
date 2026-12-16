@@ -19,7 +19,7 @@
   <a href="#architecture--security">Architecture &amp; Security</a>
 </p>
 
-<img src="assets/demo-terminal.svg" alt="Verbatim SMGrep CLI output showing --rerank --snippet 5 and -r regex search" width="100%" />
+<img src="assets/demo-terminal.svg" alt="Verbatim SMGrep CLI output showing 1-shot semantic search with --snippet 5 and -r regex search" width="100%" />
 
 </div>
 
@@ -142,7 +142,7 @@ sequenceDiagram
 | **Installation** | `cargo build` (+ `llama-server` only for GPU preset) | `npm i -g @mixedbread/mgrep` | `cargo install ck-search` |
 | **Search Modes** | Hybrid vector + BM25 + RRF (`--hybrid`), `--sem`, `--lex`, built-in Rust regex (`-r` with `-w`/`-F`/`-l`/`-C`), legacy `--rerank` | Semantic (server-side), `--no-rerank` | `--sem`, `--lex`, `--hybrid`, regex |
 | **Agent Integration** | Single MCP tool (`execute`) with 18 `smg.*` JS helpers in QuickJS sandbox | Plugins for Claude Code, OpenCode, Codex, Droid | MCP server `ck --serve` (6 tools) |
-| **Edit, LSP & Git** | Built-in `patch`, AST `edit`/`readSymbol`/`repoMap`/`verify`, secret-redacted `diff`/`recent`, direct native LSP (`ts`/`rs`/`py`) + optional `serena` fallback | Not included | Not included |
+| **Edit, LSP & Git** | Built-in `patch`, AST `edit`/`readSymbol`/`repoMap`/`verify`, secret-redacted `diff`/`recent`, direct native LSP (TS/JS, Rust, Python, Go, C/C++, Java, C#) + `.smgrep.toml` `[lsp.*]` + optional `serena` fallback | Not included | Not included |
 | **Published Benchmarks** | [104 queries on `openai/whisper`](docs/BENCHMARK.md): **27.98 ms p50** (`100.00%` R@5, `90.38%` R@1, `0.9471` MRR@5 GPU), **19.41 ms** (`90.0%` sem CPU) | 50 QA tasks (self-reported); `1,238 ms` p50 on Whisper (cloud) | `benchmarks/` (SWE-bench); `565 ms` p50 on Whisper |
 | **License** | Apache-2.0 (`Nemotron-3.5-Embed-1B` GPU preset under `OpenMDW-1.1`; optional legacy `jina-reranker-v2` under `CC-BY-NC-4.0`) | Apache-2.0 | MIT / Apache-2.0 |
 
@@ -213,28 +213,29 @@ Side-by-side speed and retrieval benchmark on [`openai/whisper`](https://github.
 
 ```bash
 $ smgrep -m 5 "validate workspace path traversal"
-./crates/smgrep-core/src/lib.rs:473-528 (97.9% match)
-./crates/smgrep-engine/src/suggest.rs:1-49 (97.5% match)
-./crates/smgrep-engine/src/ignore_rules.rs:104-172 (94.6% match)
-./crates/smgrep-engine/src/daemon.rs:627-694 (94.0% match)
-./crates/smgrep-engine/src/patch.rs:1-53 (94.0% match)
+./crates/smgrep-core/src/lib.rs:542-597 (97.6% match)
+./crates/smgrep-engine/src/suggest.rs:1-49 (97.0% match)
+./crates/smgrep-engine/src/repo_config.rs:61-118 (95.0% match)
+./crates/smgrep-engine/src/daemon.rs:682-738 (94.1% match)
+./crates/smgrep-engine/src/lsp.rs:1928-1992 (94.1% match)
 
-$ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 3
-./crates/smgrep-engine/src/search.rs:205: hygiene_multiplier(&chunk, orig_query, explicit_docs_scope, explicit_data_scope);
-./crates/smgrep-engine/src/search.rs:355: pub fn hygiene_multiplier(
-./crates/smgrep-engine/src/search.rs:392: hygiene_multiplier(ch, query, explicit_docs_scope, explicit_data_scope)
+$ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 2
+./crates/smgrep-engine/src/search.rs:212: hygiene_multiplier(&chunk, orig_query, explicit_docs_scope, explicit_data_scope);
+./crates/smgrep-engine/src/search.rs:362: pub fn hygiene_multiplier(
 
 $ smgrep outline crates/smgrep-engine/src/read.rs
 [{"name":"read_lines","kind":"function","start_line":13,"end_line":65,"signature":"pub fn read_lines( workspace_root: &Path, path: &str, start_line: usize, end_line: usize, ) -> Result<String>"},{"name":"DEFAULT_READ_SYMBOL_MAX_LINES","kind":"const","start_line":67,"end_line":67,"signature":"pub const DEFAULT_READ_SYMBOL_MAX_LINES: usize = 150;"},{"name":"read_symbol","kind":"function","start_line":70,"end_line":115,"signature":"pub fn read_symbol( workspace_root: &Path, path: &str, symbol: &str, start_line: Option<usize>, max_lines: Option<usize>, ) -> Result<smgrep_core::ReadSymbol..."},{"name":"tests","kind":"module","start_line":118,"end_line":145,"signature":"mod tests"},{"name":"read_symbol_extracts_body_and_enforces_150_line_cap","kind":"function","start_line":123,"end_line":144,"signature":"fn read_symbol_extracts_body_and_enforces_150_line_cap()"}]
 
-$ smgrep read crates/smgrep-engine/src/reranker.rs 19 25
-/// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
-pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
-pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
-pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
-
-const JINA_RERANK_REPO: &str = "jinaai/jina-reranker-v2-base-multilingual";
-const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
+$ smgrep read crates/smgrep-engine/src/models.rs 11 19
+pub const NEMOTRON_CACHE_DIR: &str = "nemotron_3.5_embed_gguf";
+pub const NEMOTRON_GGUF_REPO: &str = "maternion/Nemotron-3.5-Embed-1B-GGUF";
+pub const NEMOTRON_GGUF_REVISION: &str = "2629508ae2baf624c6450c6195535999919edf94";
+pub const NEMOTRON_Q6_K_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q6_K.gguf";
+pub const NEMOTRON_Q6_K_SHA256: &str =
+    "1377e15f46497476ce06b432ff9bc6b91d10ded906f0085cae00b6e2d9f27afe";
+pub const NEMOTRON_Q6_K_URL: &str =
+    "https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF/resolve/2629508ae2baf624c6450c6195535999919edf94/Nemotron-3.5-Embed-1B-Q6_K.gguf";
+pub const NEMOTRON_Q8_0_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q8_0.gguf";
 ```
 
 </details>
@@ -244,7 +245,7 @@ const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
 
 ```bash
 $ smgrep doctor
-smgrep doctor v1.1.0
+smgrep doctor v1.1.1
   os/arch:      linux/x86_64
   default model: nemotron-3.5-embed-q6-1024
   onnx ep:      cuda (auto-fallback to CPU if unavailable)
@@ -255,33 +256,50 @@ smgrep doctor v1.1.0
     mxbai-xsmall:               present (hf-hub CPU fallback)
     qwen3-emb-0.6b-gguf:        not cached (optional legacy preset) (tokenizer.json: not cached)
     jina-v2-fp16:               not cached (optional legacy --rerank only)
-
   lsp servers:
     ts       ~/.local/bin/typescript-language-server
     rust     ~/.cargo/bin/rust-analyzer
     python   ~/.local/bin/basedpyright-langserver
+    go       missing
+    c/cpp    missing
+    java     missing
+    csharp   missing
   workspace:    stacks=[rust] .smgrepignore=true .smgrep.toml=false
 
 $ smgrep index --force
-{"model":"nemotron-3.5-embed-q6-1024","dimensions":1024,"files_indexed":46,"files_skipped":0,"files_removed":0,"chunks_added":308,"total_files":46,"total_chunks":308,"elapsed_ms":7373}
+{"model":"nemotron-3.5-embed-q6-1024","dimensions":1024,"files_indexed":50,"files_skipped":0,"files_removed":0,"chunks_added":422,"total_files":50,"total_chunks":422,"elapsed_ms":16196}
 
 $ smgrep status
-{"ready":true,"model":"nemotron-3.5-embed-q6-1024","dimensions":1024,"indexed_files":46,"indexed_chunks":308,"index_size_bytes":4074095}
+{"ready":true,"model":"nemotron-3.5-embed-q6-1024","dimensions":1024,"indexed_files":50,"indexed_chunks":422,"index_size_bytes":5579721}
 ```
 
 </details>
 
-### Native LSP Servers (TypeScript, Rust, Python)
+### Native LSP Servers (Built-in + `.smgrep.toml` `[lsp.*]`)
 
-For `smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, and `smg.rename`, SMGrep speaks JSON-RPC 2.0 directly to native language servers with zero Python wrapper overhead:
+For `smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, and `smg.rename`, SMGrep speaks JSON-RPC 2.0 directly to native `--stdio` language servers with zero Python wrapper overhead:
 
-| Language | Expected Binaries | Recommended Install |
-| :--- | :--- | :--- |
-| **TypeScript / JavaScript** | `typescript-language-server` | `npm install -g typescript-language-server typescript` |
-| **Rust** | `rust-analyzer` | `rustup component add rust-analyzer` |
-| **Python** | `basedpyright-langserver` or `pyright-langserver` | `uv tool install basedpyright` *(or `npm install -g pyright`)* |
+| Language | Extensions | Built-in Binary | Recommended Install |
+| :--- | :--- | :--- | :--- |
+| **TypeScript / JS** | `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs`, `cjs` | `typescript-language-server` | `npm install -g typescript-language-server typescript` |
+| **Rust** | `rs` | `rust-analyzer` | `rustup component add rust-analyzer` |
+| **Python** | `py`, `pyi` | `basedpyright-langserver` / `pyright-langserver` | `uv tool install basedpyright` *(or `npm install -g pyright`)* |
+| **Go** | `go` | `gopls` | `go install golang.org/x/tools/gopls@latest` |
+| **C / C++** | `c`, `h`, `cc`, `cpp`, `cxx`, `hpp` | `clangd` | `sudo apt install clangd` / `pacman -S clang` |
+| **Java** | `java` | `jdtls` | `brew install jdtls` / system package `jdtls` |
+| **C#** | `cs` | `csharp-ls` | `dotnet tool install --global csharp-ls` |
 
-Run `smgrep doctor` to verify all detected servers. For other languages (Go, C/C++, Java, C#, etc.), set `SMGREP_LSP_COMMAND=serena` (optional external bridge) or use SMGrep's built-in Tree-sitter `outline` / `readSymbol` / `regex` tools (supporting 12 languages natively).
+Need Kotlin, PHP, Elixir, Zig, or Lua — or a custom binary override? Add `[lsp.<name>]` in `.smgrep.toml` (precedence: `SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native server):
+
+```toml
+[lsp.kotlin]
+extensions = ["kt", "kts"]
+command = "kotlin-language-server"
+args = []
+language_id = "kotlin"
+```
+
+Run `smgrep doctor` to inspect detected native and custom `.smgrep.toml` LSP binaries cleanly (missing binaries are reported without failing). External bridges (`SMGREP_LSP_COMMAND=serena`) remain available alongside Tree-sitter `outline` / `readSymbol` / `regex` (12 languages).
 
 ### MCP Integration (`smgrep mcp`)
 
@@ -309,8 +327,8 @@ Exposed `smg.*` namespace inside `execute`: `search`, `regex`, `files`, `outline
 ```javascript
 const [st, hits, snippet] = await Promise.all([
   smg.status(),
-  smg.search("contrastive calibration sigmoid match percentage", { limit: 1 }),
-  smg.read("crates/smgrep-engine/src/reranker.rs", 19, 25)
+  smg.search("verify sha256 checksum on nemotron gguf weights", { limit: 1 }),
+  smg.read("crates/smgrep-engine/src/models.rs", 11, 19)
 ]);
 return { st, hits, snippet };
 ```
@@ -318,31 +336,33 @@ return { st, hits, snippet };
 Rendered output:
 ~~~~markdown
 ## hits (1)
-./crates/smgrep-engine/src/reranker.rs:103-167 (99.3% match)
+./crates/smgrep-engine/src/embedder.rs:1185-1234 (99.4% match)
 ```rs
-  113 | pub fn fuse_and_calibrate_rerank(
+  1195 | fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Result<()> {
   ...
-  121 |     let mut out: Vec<(usize, f32, f32, f32)> = rerank_scores
-  122 |         .iter()
-  123 |         .map(|&(idx, logit)| {
-  124 |             let prob = sigmoid(CALIBRATION_SIGMOID_A * logit + CALIBRATION_SIGMOID_B);
-  125 |             let pct = calibrate_match_pct(logit);
+  1205 |         && std::env::var("SMGREP_VERIFY_GGUF_SHA256")
+  1206 |             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+  1207 |             .unwrap_or(false)
+  1208 |     {
+  1209 |         let sha = file_sha256_hex(path)?;
 ```
 
 ## snippet
-crates/smgrep-engine/src/reranker.rs:19-25
+crates/smgrep-engine/src/models.rs:11-19
 ```rs
-19| /// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
-20| pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
-21| pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
-22| pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
-23| 
-24| const JINA_RERANK_REPO: &str = "jinaai/jina-reranker-v2-base-multilingual";
-25| const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
+11| pub const NEMOTRON_CACHE_DIR: &str = "nemotron_3.5_embed_gguf";
+12| pub const NEMOTRON_GGUF_REPO: &str = "maternion/Nemotron-3.5-Embed-1B-GGUF";
+13| pub const NEMOTRON_GGUF_REVISION: &str = "2629508ae2baf624c6450c6195535999919edf94";
+14| pub const NEMOTRON_Q6_K_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q6_K.gguf";
+15| pub const NEMOTRON_Q6_K_SHA256: &str =
+16|     "1377e15f46497476ce06b432ff9bc6b91d10ded906f0085cae00b6e2d9f27afe";
+17| pub const NEMOTRON_Q6_K_URL: &str =
+18|     "https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF/resolve/2629508ae2baf624c6450c6195535999919edf94/Nemotron-3.5-Embed-1B-Q6_K.gguf";
+19| pub const NEMOTRON_Q8_0_FILENAME: &str = "Nemotron-3.5-Embed-1B-Q8_0.gguf";
 ```
 
 ## st
-ready | model=nemotron-3.5-embed-q6-1024 (1024d) | files=46 | chunks=308 | index=3.9MB
+ready | model=nemotron-3.5-embed-q6-1024 (1024d) | files=50 | chunks=422 | index=5.3MB
 ~~~~
 
 </details>
@@ -369,7 +389,7 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 
 - **Index size ceiling (`LMDB_MAP_SIZE`, default `512 MiB` virtual):** Empirically measured against `HybridStore` + Arroy ANN builds (~2 KB bincode-encoded ~60-line chunks), the default `512 MiB` LMDB map holds roughly **~53,625 chunks** with `384d` CPU embeddings (`mxbai-embed-xsmall-v1`) or **~29,875 chunks** with `1024d` GPU embeddings (`nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf`) before raising `MDB_MAP_FULL`. For massive monorepos above that ceiling, set `SMGREP_LMDB_MAP_MB=2048` (or higher) and run `smgrep index --force`.
 - **Binary blobs, media assets, and minified vendor dumps:** SMGrep is built for navigable source code and docs, not large generated assets or binary archives; run `smgrep init` to generate `.smgrepignore` tailored to your repo.
-- **Native LSP language scope:** Direct native LSP (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) supports TypeScript/JavaScript, Rust, and Python out of the box when the language server binary is installed; other languages require configuring `SMGREP_LSP_COMMAND=serena` (or fall back to AST `outline`/`readSymbol`/`regex`).
+- **Native LSP language scope:** Direct native LSP (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) supports TypeScript/JavaScript, Rust, Python, Go, C/C++, Java, and C# out of the box when the language server binary is installed; any other language can be configured via `.smgrep.toml` `[lsp.<name>]` or `SMGREP_LSP_COMMAND=serena` (or fall back to Tree-sitter AST `outline`/`readSymbol`/`regex`).
 - **Large inline reads in MCP Mode:** QuickJS MCP responses are capped at **8 KB** per call and `smg.read` / `smg.readSymbol` default to a **150-line** window; dump-style inspection of giant generated files should be avoided in favor of targeted symbol/slice reads.
 
 ---
@@ -380,7 +400,7 @@ SMGrep works zero-config out of the box (with a built-in noise guard skipping fr
 | :--- | :--- | :--- | :--- | :--- |
 | **CPU Embedder (Default CPU)** | `mxbai-embed-xsmall-v1` (384d) | ONNX INT8 (~23 MB), < 200 MB RAM | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1) | **Apache-2.0** |
 | **GPU Embedder (Default GPU)** | `Nemotron-3.5-Embed-1B` (`Q6_K`, 1024d MRL) | GGUF (~900 MiB) + `tokenizer.json`, +1550 MiB VRAM | [maternion/Nemotron-3.5-Embed-1B-GGUF](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) / [nvidia/Nemotron-3.5-Embed-1B-BF16](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16) | **OpenMDW-1.1** |
-| **Legacy GPU Embedder** | `Qwen3-Embedding-0.6B` (`Q8_0`, 1024d) | GGUF (~610 MiB) + `tokenizer.json`, +1.03 GB VRAM | [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) / [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | **Apache-2.0** |
+| **Legacy GPU Embedder** | `Qwen3-Embedding-0.6B` (`Q8_0`, 1024d) | GGUF (~610 MiB) + `tokenizer.json`, +1032 MiB VRAM | [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) / [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | **Apache-2.0** |
 | **Legacy Reranker (`--rerank`)** | `jina-reranker-v2-base-multilingual` | ONNX FP16 (~531 MiB), legacy opt-in only | [jinaai/jina-reranker-v2-base-multilingual](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **CC-BY-NC-4.0** |
 | **SMGrep Code** | All Rust workspace crates | Source & Binaries | [LICENSE](LICENSE) | **Apache-2.0** |
 

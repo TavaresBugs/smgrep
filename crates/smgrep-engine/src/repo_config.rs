@@ -12,6 +12,16 @@ use std::path::Path;
 pub const CONFIG_FILENAME: &str = ".smgrep.toml";
 pub const IGNORE_FILENAME: &str = ".smgrepignore";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomLspConfig {
+    pub name: String,
+    pub extensions: Vec<String>,
+    pub command: String,
+    pub args: Vec<String>,
+    pub language_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoConfig {
@@ -19,6 +29,7 @@ pub struct RepoConfig {
     pub repo_map_max_sigs: usize,
     pub search_limit: usize,
     pub verify_commands: Vec<String>,
+    pub lsp_servers: BTreeMap<String, CustomLspConfig>,
 }
 
 impl Default for RepoConfig {
@@ -28,6 +39,7 @@ impl Default for RepoConfig {
             repo_map_max_sigs: 8,
             search_limit: 8,
             verify_commands: Vec::new(),
+            lsp_servers: BTreeMap::new(),
         }
     }
 }
@@ -40,6 +52,17 @@ impl RepoConfig {
             return Self::default();
         };
         parse_smgrep_toml(&raw)
+    }
+
+    /// Finds the first configured `[lsp.*]` entry matching the file's extension (case-insensitive).
+    pub fn find_custom_lsp(&self, path: &Path) -> Option<&CustomLspConfig> {
+        let ext = path.extension()?.to_str()?.trim().to_ascii_lowercase();
+        if ext.is_empty() {
+            return None;
+        }
+        self.lsp_servers
+            .values()
+            .find(|entry| entry.extensions.iter().any(|e| e == &ext))
     }
 }
 
@@ -309,9 +332,55 @@ fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
          max_tokens = 1500\n\
          max_sigs = 8\n\n\
          [verify]\n\
-         {cmds_block}\n",
+         {cmds_block}\n\n\
+         # Optional custom --stdio LSP overrides or extra languages:\n\
+         # [lsp.kotlin]\n\
+         # extensions = [\"kt\", \"kts\"]\n\
+         # command = \"kotlin-language-server\"\n\
+         # args = []\n\
+         # language_id = \"kotlin\"\n",
         stacks.join(", ")
     )
+}
+
+fn lsp_section_name(section: &str) -> Option<String> {
+    if section == "lsp" {
+        return Some("custom".to_string());
+    }
+    section
+        .strip_prefix("lsp.")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn ensure_lsp_entry<'a>(cfg: &'a mut RepoConfig, name: &str) -> &'a mut CustomLspConfig {
+    cfg.lsp_servers
+        .entry(name.to_string())
+        .or_insert_with(|| CustomLspConfig {
+            name: name.to_string(),
+            extensions: Vec::new(),
+            command: String::new(),
+            args: Vec::new(),
+            language_id: name.to_string(),
+        })
+}
+
+fn normalize_extensions(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let norm = item.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn parse_quoted_scalar(val: &str) -> Option<String> {
+    let mut items = Vec::new();
+    collect_quoted_strings(val, &mut items);
+    items.into_iter().next()
 }
 
 fn parse_smgrep_toml(raw: &str) -> RepoConfig {
@@ -356,6 +425,22 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
             }
             continue;
         }
+        if let Some(lsp_name) = lsp_section_name(&section) {
+            if let Some(scalar) = parse_quoted_scalar(val) {
+                let entry = ensure_lsp_entry(&mut cfg, &lsp_name);
+                match key {
+                    "command" => entry.command = scalar.trim().to_string(),
+                    "language_id" => {
+                        let lid = scalar.trim().to_string();
+                        if !lid.is_empty() {
+                            entry.language_id = lid;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
         if let Ok(num) = val.parse::<usize>() {
             match (section.as_str(), key) {
                 ("repo_map", "max_tokens") if num >= 100 => cfg.repo_map_max_tokens = num,
@@ -365,12 +450,23 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
             }
         }
     }
+    cfg.lsp_servers
+        .retain(|_, v| !v.command.is_empty() && !v.extensions.is_empty());
     cfg
 }
 
 fn apply_array(cfg: &mut RepoConfig, section: &str, key: &str, items: &[String]) {
     if section == "verify" && key == "commands" {
         cfg.verify_commands = items.to_vec();
+        return;
+    }
+    if let Some(lsp_name) = lsp_section_name(section) {
+        let entry = ensure_lsp_entry(cfg, &lsp_name);
+        match key {
+            "extensions" => entry.extensions = normalize_extensions(items),
+            "args" => entry.args = items.to_vec(),
+            _ => {}
+        }
     }
 }
 
@@ -454,5 +550,49 @@ mod tests {
         let cfg = RepoConfig::load(root);
         assert_eq!(cfg.repo_map_max_tokens, 1200);
         assert_eq!(cfg.verify_commands, vec!["cargo test"]);
+    }
+
+    #[test]
+    fn parses_custom_lsp_sections_and_extension_lookup() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join(".smgrep.toml"),
+            r#"
+[lsp.kotlin]
+extensions = [".KT", "kts"]
+command = "kotlin-language-server"
+args = ["--stdio"]
+language_id = "kotlin"
+
+[lsp.zig]
+extensions = [
+  "zig",
+  "zon"
+]
+command = "zls"
+
+[lsp.incomplete]
+extensions = ["lua"]
+"#,
+        )
+        .unwrap();
+
+        let cfg = RepoConfig::load(root);
+        assert_eq!(cfg.lsp_servers.len(), 2);
+
+        let kt = cfg.find_custom_lsp(Path::new("src/Main.kt")).unwrap();
+        assert_eq!(kt.name, "kotlin");
+        assert_eq!(kt.command, "kotlin-language-server");
+        assert_eq!(kt.args, vec!["--stdio"]);
+        assert_eq!(kt.language_id, "kotlin");
+
+        let zig = cfg.find_custom_lsp(Path::new("src/main.zig")).unwrap();
+        assert_eq!(zig.name, "zig");
+        assert_eq!(zig.command, "zls");
+        assert!(zig.args.is_empty());
+        assert_eq!(zig.language_id, "zig");
+
+        assert!(cfg.find_custom_lsp(Path::new("init.lua")).is_none());
     }
 }

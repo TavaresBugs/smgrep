@@ -37,5 +37,5 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 ## 4. External Fallback Boundary (`serena`)
 
-- `serena` is **not** required for TS/JS, Rust, or Python (`smgrep` talks LSP JSON-RPC directly to `typescript-language-server`, `rust-analyzer`, and `pyright`).
-- Keep `serena` only as an explicit out-of-scope fallback (unsupported languages via `SMGREP_LSP_COMMAND=serena`, `.serena/memories`, `insert_before_symbol` / `insert_after_symbol`, `safe_delete_symbol`, `replace_in_files`).
+- `serena` is **not** required for TS/JS, Rust, Python, Go, C/C++, Java, or C# (`smgrep` talks LSP JSON-RPC directly to `typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, and `csharp-ls`), nor for languages configured via `[lsp.<name>]` in `.smgrep.toml`.
+- Keep `serena` only as an explicit override/fallback (`SMGREP_LSP_COMMAND=serena`, taking highest precedence over `.smgrep.toml` `[lsp]` and built-in native servers), `.serena/memories`, `insert_before_symbol` / `insert_after_symbol`, `safe_delete_symbol`, and `replace_in_files`.

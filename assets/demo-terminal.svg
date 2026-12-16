@@ -1,4 +1,4 @@
-<svg width="980" height="318" viewBox="0 0 980 318" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Verbatim SMGrep CLI output showing --rerank --snippet 5 and -r regex search">
+<svg width="980" height="318" viewBox="0 0 980 318" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Verbatim SMGrep CLI output showing 1-shot semantic search with --snippet 5 and -r regex search">
   <rect x="1" y="1" width="978" height="316" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
 
   <!-- Window controls -->
@@ -6,33 +6,33 @@
   <circle cx="46" cy="24" r="5.5" fill="#FFBD2E"/>
   <circle cx="64" cy="24" r="5.5" fill="#27C93F"/>
 
-  <!-- Session 1: verbatim semantic rerank and snippet output -->
+  <!-- Session 1: verbatim 1-shot GPU semantic search and snippet output -->
   <text x="28" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
-    <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep --rerank --snippet 5 -m 1 "contrastive calibration sigmoid match percentage"</tspan>
+    <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep --snippet 5 -m 1 "verify sha256 checksum on nemotron gguf weights"</tspan>
   </text>
 
   <text x="28" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
-    <tspan fill="#60A5FA">./crates/smgrep-engine/src/reranker.rs:103-167</tspan>
-    <tspan fill="#71717A"> (99.3% match)</tspan>
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/embedder.rs:1185-1234</tspan>
+    <tspan fill="#71717A"> (95.8% match)</tspan>
   </text>
-  <text x="28" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7" xml:space="preserve">  113 | pub fn fuse_and_calibrate_rerank(</text>
+  <text x="28" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7" xml:space="preserve">  1195 | fn verify_gguf_header_and_optional_sha256(path: &amp;Path, expected_sha: &amp;str) -&gt; Result&lt;()&gt; {</text>
   <text x="28" y="128" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#71717A" xml:space="preserve">  ...</text>
-  <text x="28" y="146" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA" xml:space="preserve">  121 |     let mut out: Vec&lt;(usize, f32, f32, f32)&gt; = rerank_scores</text>
-  <text x="28" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA" xml:space="preserve">  122 |         .iter()</text>
-  <text x="28" y="182" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA" xml:space="preserve">  123 |         .map(|&amp;(idx, logit)| {</text>
-  <text x="28" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7" xml:space="preserve">  124 |             let prob = sigmoid(CALIBRATION_SIGMOID_A * logit + CALIBRATION_SIGMOID_B);</text>
-  <text x="28" y="218" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7" xml:space="preserve">  125 |             let pct = calibrate_match_pct(logit);</text>
+  <text x="28" y="146" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA" xml:space="preserve">  1205 |         &amp;&amp; std::env::var("SMGREP_VERIFY_GGUF_SHA256")</text>
+  <text x="28" y="164" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA" xml:space="preserve">  1206 |             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))</text>
+  <text x="28" y="182" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#A1A1AA" xml:space="preserve">  1207 |             .unwrap_or(false)</text>
+  <text x="28" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7" xml:space="preserve">  1208 |     {</text>
+  <text x="28" y="218" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#E4E4E7" xml:space="preserve">  1209 |         let sha = file_sha256_hex(path)?;</text>
 
   <!-- Session 2: verbatim built-in regex shortcut output -->
   <text x="28" y="254" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
     <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 2</tspan>
   </text>
   <text x="28" y="278" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">
-    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:205:</tspan>
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:212:</tspan>
     <tspan fill="#A1A1AA"> hygiene_multiplier(&amp;chunk, orig_query, explicit_docs_scope, explicit_data_scope);</tspan>
   </text>
   <text x="28" y="297" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5">
-    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:355:</tspan>
+    <tspan fill="#60A5FA">./crates/smgrep-engine/src/search.rs:362:</tspan>
     <tspan fill="#E4E4E7"> pub fn hygiene_multiplier(</tspan>
   </text>
 </svg>

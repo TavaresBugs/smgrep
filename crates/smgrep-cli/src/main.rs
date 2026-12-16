@@ -12,8 +12,9 @@ use smgrep_engine::daemon::{
 use smgrep_engine::embedder::{
     check_llama_server_capabilities, file_sha256_hex, resolve_llama_server_embed_bin,
 };
-use smgrep_engine::lsp::detected_native_lsp_servers;
-use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
+use smgrep_engine::lsp::{
+    detected_custom_lsp_servers, detected_native_lsp_servers, DEFAULT_LSP_IDLE_SECS,
+};
 use smgrep_engine::models::{
     DEFAULT_MODEL_ID, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME, NEMOTRON_Q6_K_SHA256,
     NEMOTRON_TOKENIZER_SHA256,
@@ -199,7 +200,7 @@ enum Commands {
     Status,
     /// Remove the workspace search index (`.smgrep/`) cleanly
     Clean,
-    /// Hybrid semantic search (BM25 + vectors + RRF) with mgrep-style output, --rerank, and --snippet
+    /// 1-shot hybrid semantic search (BM25 + vectors + RRF) with optional --snippet and legacy --rerank
     Search {
         query: String,
         #[command(flatten)]
@@ -1039,6 +1040,7 @@ async fn run_async_command(
 
             let ws_canon = root_arg.canonicalize().unwrap_or_else(|_| root_arg.clone());
             let lsp_servers = detected_native_lsp_servers(&ws_canon);
+            let custom_lsp_servers = detected_custom_lsp_servers(&ws_canon);
             let stacks = detect_stacks(&ws_canon);
             let has_ignore = ws_canon.join(IGNORE_FILENAME).is_file();
             let has_config = ws_canon.join(CONFIG_FILENAME).is_file();
@@ -1047,6 +1049,15 @@ async fn run_async_command(
                 .filter(|f| ws_canon.join(f).is_file())
                 .collect();
             if json {
+                let custom_lsp_json: std::collections::BTreeMap<_, _> = custom_lsp_servers
+                    .iter()
+                    .map(|(name, bin, exts)| {
+                        (
+                            name.clone(),
+                            serde_json::json!({ "binary": bin, "extensions": exts }),
+                        )
+                    })
+                    .collect();
                 let payload = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "os": std::env::consts::OS,
@@ -1066,6 +1077,7 @@ async fn run_async_command(
                         "mxbaiXsmall": mxbai_ok
                     },
                     "lspServers": lsp_servers.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>(),
+                    "customLspServers": custom_lsp_json,
                     "workspace": {
                         "root": ws_canon,
                         "stacks": stacks,
@@ -1134,6 +1146,12 @@ async fn run_async_command(
             println!("  lsp servers:");
             for (lang, bin) in &lsp_servers {
                 println!("    {lang:<8} {bin}");
+            }
+            if !custom_lsp_servers.is_empty() {
+                println!("  custom lsp (.smgrep.toml):");
+                for (name, bin, exts) in &custom_lsp_servers {
+                    println!("    {name:<8} {bin} [{}]", exts.join(", "));
+                }
             }
             println!(
                 "  workspace:    stacks=[{}] .smgrepignore={} .smgrep.toml={}",

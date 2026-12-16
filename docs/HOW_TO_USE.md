@@ -51,6 +51,13 @@ commands = [
   "node scripts/check-arch.mjs --changed",
   "./node_modules/.bin/vitest run"
 ]
+
+# Optional: custom --stdio LSP definitions or per-language overrides
+[lsp.kotlin]
+extensions = ["kt", "kts"]
+command = "kotlin-language-server"
+args = []
+language_id = "kotlin"
 ```
 
 ### Stack Recipes
@@ -65,25 +72,45 @@ commands = [
 - **Python Project:**
   - Install `basedpyright` or `pyright` for direct native LSP, and set `[verify].commands = ["pytest -q"]`.
 
-## 4. Native LSP Setup (TypeScript, Rust, Python)
+## 4. Native LSP Setup & Custom `[lsp]` Configuration
 
-SMGrep runs direct JSON-RPC 2.0 sessions against native language servers (no external wrapper required). Install any of the following on `PATH` and verify with `smgrep doctor`:
+SMGrep runs direct JSON-RPC 2.0 sessions against native `--stdio` language servers (zero external wrapper required). Precedence order is strictly **`SMGREP_LSP_COMMAND` env override > `.smgrep.toml` `[lsp.*]` > built-in native server**:
 
-- **TypeScript / JavaScript** (`typescript-language-server`, checked in `node_modules/.bin/`, `PATH`, and `~/.local/bin/`):
-  ```bash
-  npm install -g typescript-language-server typescript
-  ```
-- **Rust** (`rust-analyzer`, checked in `PATH` and `~/.cargo/bin/`):
-  ```bash
-  rustup component add rust-analyzer
-  ```
-- **Python** (`basedpyright-langserver` or `pyright-langserver`, checked on `PATH`):
-  ```bash
-  uv tool install basedpyright
-  # or: npm install -g pyright
-  ```
+| Language | Extensions | Built-in Server | Recommended Install |
+| :--- | :--- | :--- | :--- |
+| **TypeScript / JS** | `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs`, `cjs` | `typescript-language-server` | `npm install -g typescript-language-server typescript` |
+| **Rust** | `rs` | `rust-analyzer` | `rustup component add rust-analyzer` |
+| **Python** | `py`, `pyi` | `basedpyright-langserver` / `pyright-langserver` | `uv tool install basedpyright` *(or `npm install -g pyright`)* |
+| **Go** | `go` | `gopls` | `go install golang.org/x/tools/gopls@latest` |
+| **C / C++** | `c`, `h`, `cc`, `cpp`, `cxx`, `hpp` | `clangd` | `sudo apt install clangd` / `pacman -S clang` |
+| **Java** | `java` | `jdtls` | `brew install jdtls` / system package `jdtls` |
+| **C#** | `cs` | `csharp-ls` | `dotnet tool install --global csharp-ls` |
 
-For languages outside TypeScript/Rust/Python, use `SMGREP_LSP_COMMAND=serena` or SMGrep's Tree-sitter AST tools (`outline`, `read-symbol`, `repo-map`).
+### Extending Any Other Language via `.smgrep.toml` `[lsp.<name>]`
+
+Add custom `--stdio` servers (e.g., Kotlin, PHP, Elixir, Zig, Lua) or override a built-in server without recompiling `smgrep`:
+
+```toml
+[lsp.php]
+extensions = ["php"]
+command = "intelephense"
+args = ["--stdio"]
+language_id = "php"
+
+[lsp.elixir]
+extensions = ["ex", "exs"]
+command = "elixir-ls"
+args = []
+language_id = "elixir"
+
+[lsp.zig]
+extensions = ["zig", "zon"]
+command = "zls"
+args = []
+language_id = "zig"
+```
+
+Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entries resolved from `.smgrep.toml`. External bridges (`SMGREP_LSP_COMMAND=serena`) remain available as a global override, alongside Tree-sitter `outline` / `read-symbol` / `repo-map`.
 
 ## 5. MCP Code Mode Setup
 

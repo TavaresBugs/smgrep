@@ -105,10 +105,12 @@ async fn patch_single_ambiguous_replace_all_missing_traversal_and_immediate_rein
     .unwrap();
 
     let rt_dir = TempDir::new().unwrap();
-    let mut cfg = DaemonConfig::default();
-    cfg.port = 0;
-    cfg.runtime_dir = rt_dir.path().to_path_buf();
-    cfg.daemon_idle_secs = 0;
+    let cfg = DaemonConfig {
+        port: 0,
+        runtime_dir: rt_dir.path().to_path_buf(),
+        daemon_idle_secs: 0,
+        ..DaemonConfig::default()
+    };
 
     let running = start_daemon(cfg, mock_pool()).await.unwrap();
     let client = DaemonClient::from_info(&running.info);
@@ -315,10 +317,12 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     }
 
     let rt_dir = TempDir::new().unwrap();
-    let mut cfg = DaemonConfig::default();
-    cfg.port = 0;
-    cfg.runtime_dir = rt_dir.path().to_path_buf();
-    cfg.daemon_idle_secs = 0;
+    let cfg = DaemonConfig {
+        port: 0,
+        runtime_dir: rt_dir.path().to_path_buf(),
+        daemon_idle_secs: 0,
+        ..DaemonConfig::default()
+    };
     let running = start_daemon(cfg, mock_pool()).await.unwrap();
     let client = DaemonClient::from_info(&running.info);
 
@@ -474,16 +478,18 @@ pub fn standalone() -> i32 {
     std::fs::write(ws.path().join("src/models.rs"), sample).unwrap();
 
     let rt_dir = TempDir::new().unwrap();
-    let mut cfg = DaemonConfig::default();
-    cfg.port = 0;
-    cfg.runtime_dir = rt_dir.path().to_path_buf();
-    cfg.daemon_idle_secs = 0;
-    // Serena propositalmente INEXISTENTE para provar 100% de independência de Python/LSP em smg.edit
-    cfg.lsp = LspBridgeConfig {
-        command: "serena-definitely-not-installed-for-4a-test".into(),
-        args: vec![],
-        idle_secs: 60,
-        call_timeout_secs: 5,
+    let cfg = DaemonConfig {
+        port: 0,
+        runtime_dir: rt_dir.path().to_path_buf(),
+        daemon_idle_secs: 0,
+        // Serena propositalmente INEXISTENTE para provar 100% de independência de Python/LSP em smg.edit
+        lsp: LspBridgeConfig {
+            command: "serena-definitely-not-installed-for-4a-test".into(),
+            args: vec![],
+            idle_secs: 60,
+            call_timeout_secs: 5,
+        },
+        ..DaemonConfig::default()
     };
 
     let running = start_daemon(cfg, mock_pool()).await.unwrap();
@@ -705,16 +711,18 @@ async fn serena_diag_rename_zero_onboarding_leak_and_idle_shutdown() {
     let mock_py = rt.path().join("mock_serena_4a.py");
     std::fs::write(&mock_py, MOCK_SERENA_4A_PY).unwrap();
 
-    let mut cfg = DaemonConfig::default();
-    cfg.port = 0;
-    cfg.runtime_dir = rt.path().to_path_buf();
-    cfg.daemon_idle_secs = 0;
-    cfg.idle_check_interval_ms = 100;
-    cfg.lsp = LspBridgeConfig {
-        command: "python3".into(),
-        args: vec!["-u".into(), mock_py.to_string_lossy().to_string()],
-        idle_secs: 1,
-        call_timeout_secs: 15,
+    let cfg = DaemonConfig {
+        port: 0,
+        runtime_dir: rt.path().to_path_buf(),
+        daemon_idle_secs: 0,
+        idle_check_interval_ms: 100,
+        lsp: LspBridgeConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), mock_py.to_string_lossy().to_string()],
+            idle_secs: 1,
+            call_timeout_secs: 15,
+        },
+        ..DaemonConfig::default()
     };
 
     let running = start_daemon(cfg, mock_pool()).await.unwrap();

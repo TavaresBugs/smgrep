@@ -89,19 +89,10 @@ impl IndexManifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexOptions {
     pub force: bool,
     pub switch_model: bool,
-}
-
-impl Default for IndexOptions {
-    fn default() -> Self {
-        Self {
-            force: false,
-            switch_model: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,7 +407,7 @@ impl HybridStore {
             let raw = query.by_vector(&rtxn, query_vec)?;
             let filtered: Vec<(u32, f32)> = raw
                 .into_iter()
-                .filter(|(id, _)| allowed_ids.map_or(true, |a| a.contains(id)))
+                .filter(|(id, _)| allowed_ids.is_none_or(|a| a.contains(id)))
                 .take(top_k)
                 .map(|(id, dist)| (id, (1.0 - dist).max(0.0)))
                 .collect();
@@ -684,12 +675,12 @@ pub fn index_workspace(
                 }
             }
             if let Some(ref sym) = ch.symbol {
-                doc.add_text(store.symbol_field, &expand_code_tokens(sym));
+                doc.add_text(store.symbol_field, expand_code_tokens(sym));
             }
             if let Some(ref sig) = ch.signature {
-                doc.add_text(store.signature_field, &expand_code_tokens(sig));
+                doc.add_text(store.signature_field, expand_code_tokens(sig));
             }
-            doc.add_text(store.content_field, &expand_code_tokens(&ch.content));
+            doc.add_text(store.content_field, expand_code_tokens(&ch.content));
             fts_writer.add_document(doc)?;
         }
         fts_writer.commit()?;
@@ -822,7 +813,7 @@ fn is_stopword(tok: &str) -> bool {
 /// (e.g. `mt5deals` -> `mt5`, `deals`; `v2Api` -> `v2`, `Api`; `sha256Hash` -> `sha256`, `Hash`).
 fn split_identifier_parts(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    for seg in raw.split(|c| c == '_' || c == '-') {
+    for seg in raw.split(['_', '-']) {
         if seg.is_empty() {
             continue;
         }

@@ -17,20 +17,25 @@ use std::sync::Mutex;
 
 const MAX_SNIPPET_CHARS: usize = 240;
 
-fn search_single_file(
-    canon_root: &Path,
-    file_path: &Path,
-    matcher: &grep_regex::RegexMatcher,
-    glob_matcher: Option<&GlobMatcher>,
-    searcher: &mut grep_searcher::Searcher,
-    opts: &RegexOptions,
+#[derive(Clone, Copy)]
+struct FileRegexCtx<'a> {
+    canon_root: &'a Path,
+    matcher: &'a grep_regex::RegexMatcher,
+    glob_matcher: Option<&'a GlobMatcher>,
+    opts: &'a RegexOptions,
     limit: usize,
-    shared_count: Option<&AtomicUsize>,
+    shared_count: Option<&'a AtomicUsize>,
+}
+
+fn search_single_file(
+    ctx: FileRegexCtx<'_>,
+    file_path: &Path,
+    searcher: &mut grep_searcher::Searcher,
     out: &mut Vec<RegexMatch>,
 ) -> bool {
     let mut rel_cached: Option<String> = None;
-    if let Some(gm) = glob_matcher {
-        let Ok(rel) = normalize_rel_path(canon_root, file_path) else {
+    if let Some(gm) = ctx.glob_matcher {
+        let Ok(rel) = normalize_rel_path(ctx.canon_root, file_path) else {
             return true;
         };
         if rel.is_empty() || !gm.is_match(&rel) {
@@ -40,23 +45,23 @@ fn search_single_file(
     }
 
     let need_context =
-        !opts.files_with_matches && (opts.before_context > 0 || opts.after_context > 0);
+        !ctx.opts.files_with_matches && (ctx.opts.before_context > 0 || ctx.opts.after_context > 0);
     let start_idx = out.len();
     let _ = searcher.search_path(
-        matcher,
+        ctx.matcher,
         file_path,
         UTF8(|line_num, line| {
-            if let Some(cnt) = shared_count {
-                if cnt.load(Ordering::Relaxed) >= limit {
+            if let Some(cnt) = ctx.shared_count {
+                if cnt.load(Ordering::Relaxed) >= ctx.limit {
                     return Ok(false);
                 }
-            } else if out.len() >= limit {
+            } else if out.len() >= ctx.limit {
                 return Ok(false);
             }
 
             let rel = match rel_cached.as_ref() {
                 Some(r) => r.clone(),
-                None => match normalize_rel_path(canon_root, file_path) {
+                None => match normalize_rel_path(ctx.canon_root, file_path) {
                     Ok(r) if !r.is_empty() => {
                         rel_cached = Some(r.clone());
                         r
@@ -65,7 +70,7 @@ fn search_single_file(
                 },
             };
 
-            let col = match grep_matcher::Matcher::find(matcher, line.as_bytes()) {
+            let col = match grep_matcher::Matcher::find(ctx.matcher, line.as_bytes()) {
                 Ok(Some(m)) => line[..m.start()].chars().count() + 1,
                 _ => 1,
             };
@@ -82,17 +87,17 @@ fn search_single_file(
                 after: Vec::new(),
             });
 
-            if let Some(cnt) = shared_count {
+            if let Some(cnt) = ctx.shared_count {
                 let prev = cnt.fetch_add(1, Ordering::Relaxed);
-                if opts.files_with_matches || prev + 1 >= limit {
+                if ctx.opts.files_with_matches || prev + 1 >= ctx.limit {
                     return Ok(false);
                 }
                 return Ok(true);
             }
-            if opts.files_with_matches {
+            if ctx.opts.files_with_matches {
                 return Ok(false);
             }
-            Ok(out.len() < limit)
+            Ok(out.len() < ctx.limit)
         }),
     );
 
@@ -102,7 +107,7 @@ fn search_single_file(
             let lines: Vec<&str> = text.lines().collect();
             for m in &mut out[start_idx..] {
                 let idx0 = m.line.saturating_sub(1);
-                let b_start = idx0.saturating_sub(opts.before_context);
+                let b_start = idx0.saturating_sub(ctx.opts.before_context);
                 for i in b_start..idx0 {
                     if let Some(raw) = lines.get(i) {
                         m.before.push(RegexContextLine {
@@ -111,7 +116,7 @@ fn search_single_file(
                         });
                     }
                 }
-                let a_end = (idx0 + 1 + opts.after_context).min(lines.len());
+                let a_end = (idx0 + 1 + ctx.opts.after_context).min(lines.len());
                 for i in (idx0 + 1)..a_end {
                     if let Some(raw) = lines.get(i) {
                         m.after.push(RegexContextLine {
@@ -124,10 +129,10 @@ fn search_single_file(
         }
     }
 
-    if let Some(cnt) = shared_count {
-        cnt.load(Ordering::Relaxed) < limit
+    if let Some(cnt) = ctx.shared_count {
+        cnt.load(Ordering::Relaxed) < ctx.limit
     } else {
-        out.len() < limit
+        out.len() < ctx.limit
     }
 }
 
@@ -169,17 +174,15 @@ pub fn regex_search(
             .line_number(true)
             .build();
         let mut matches = Vec::new();
-        let _ = search_single_file(
-            &canon_root,
-            &search_root,
-            &matcher,
-            glob_matcher.as_ref(),
-            &mut searcher,
+        let ctx = FileRegexCtx {
+            canon_root: &canon_root,
+            matcher: &matcher,
+            glob_matcher: glob_matcher.as_ref(),
             opts,
             limit,
-            None,
-            &mut matches,
-        );
+            shared_count: None,
+        };
+        let _ = search_single_file(ctx, &search_root, &mut searcher, &mut matches);
         return Ok(matches);
     }
 
@@ -197,9 +200,14 @@ pub fn regex_search(
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .line_number(true)
             .build();
-        let matcher_ref = &matcher;
-        let glob_ref = glob_matcher.as_ref();
-        let canon_ref = &canon_root;
+        let ctx = FileRegexCtx {
+            canon_root: &canon_root,
+            matcher: &matcher,
+            glob_matcher: glob_matcher.as_ref(),
+            opts,
+            limit,
+            shared_count: Some(&shared_count),
+        };
         let count_ref = &shared_count;
         let collected_ref = &collected;
         let mut local_hits: Vec<RegexMatch> = Vec::new();
@@ -218,17 +226,7 @@ pub fn regex_search(
                 return WalkState::Continue;
             }
             local_hits.clear();
-            let keep_going = search_single_file(
-                canon_ref,
-                dent.path(),
-                matcher_ref,
-                glob_ref,
-                &mut searcher,
-                opts,
-                limit,
-                Some(count_ref),
-                &mut local_hits,
-            );
+            let keep_going = search_single_file(ctx, dent.path(), &mut searcher, &mut local_hits);
             if !local_hits.is_empty() {
                 if let Ok(mut guard) = collected_ref.lock() {
                     guard.append(&mut local_hits);

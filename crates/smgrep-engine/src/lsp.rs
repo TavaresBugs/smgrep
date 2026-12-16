@@ -781,11 +781,15 @@ impl SerenaSession {
 
 // ---------- Unified LspManager ----------
 
+type NativeSessionKey = (PathBuf, NativeServerKind);
+type NativeSessionMap = HashMap<NativeSessionKey, Arc<Mutex<NativeLspSession>>>;
+type NativeSessionEntry = (NativeSessionKey, Arc<Mutex<NativeLspSession>>);
+
 /// Manages lazy per-workspace LSP sessions (native direct LSP by default,
 /// or external MCP bridge when `SMGREP_LSP_COMMAND` / custom `LspBridgeConfig` is set).
 pub struct LspManager {
     config: LspBridgeConfig,
-    native_sessions: RwLock<HashMap<(PathBuf, NativeServerKind), Arc<Mutex<NativeLspSession>>>>,
+    native_sessions: RwLock<NativeSessionMap>,
     bridge_sessions: RwLock<HashMap<PathBuf, Arc<Mutex<SerenaSession>>>>,
 }
 
@@ -901,7 +905,7 @@ impl LspManager {
         }
         let mut evicted = 0usize;
 
-        let native_cand: Vec<((PathBuf, NativeServerKind), Arc<Mutex<NativeLspSession>>)> = {
+        let native_cand: Vec<NativeSessionEntry> = {
             let map = self.native_sessions.read().await;
             map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };

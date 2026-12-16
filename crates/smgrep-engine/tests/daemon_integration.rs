@@ -256,8 +256,10 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
         .unwrap();
 
     // Ativar o reranker lazy via search(rerank: true)
-    let mut opts = SearchOptions::default();
-    opts.rerank = true;
+    let opts = SearchOptions {
+        rerank: true,
+        ..SearchOptions::default()
+    };
     let _ = client
         .search(ws.path(), "idle_lifecycle_probe", opts)
         .await

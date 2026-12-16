@@ -711,8 +711,16 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let mut search_opts = SearchOptions::default();
-            search_opts.rerank = opts.rerank.unwrap_or(false);
+            let mut search_opts = SearchOptions {
+                rerank: opts.rerank.unwrap_or(false),
+                snippet_lines: match opts.snippet_lines {
+                    Some(0) => None,
+                    Some(n) => Some(n),
+                    None => Some(5),
+                },
+                path: opts.path,
+                ..SearchOptions::default()
+            };
             if let Some(v) = opts.rerank_top {
                 search_opts.rerank_top = v;
             }
@@ -728,15 +736,9 @@ async fn dispatch_smg_call(
             if let Some(v) = opts.strict {
                 search_opts.strict = v;
             }
-            search_opts.snippet_lines = match opts.snippet_lines {
-                Some(0) => None,
-                Some(n) => Some(n),
-                None => Some(5),
-            };
             if let Some(v) = opts.snippet_terms {
                 search_opts.snippet_terms = v;
             }
-            search_opts.path = opts.path;
 
             let hits = backend.search(&root, query, search_opts).await?;
             let flat: Vec<FlatHit> = hits
@@ -1589,8 +1591,10 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_enforces_timeout_on_infinite_loop() {
-        let mut cfg = SandboxConfig::default();
-        cfg.timeout_ms = 200;
+        let cfg = SandboxConfig {
+            timeout_ms: 200,
+            ..SandboxConfig::default()
+        };
         let runner = runner_with_config(cfg);
         let err = runner.execute("while (true) {}").await.unwrap_err();
         let msg = err.to_string().to_lowercase();
@@ -1602,8 +1606,10 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_enforces_memory_limit() {
-        let mut cfg = SandboxConfig::default();
-        cfg.memory_limit_bytes = 4 * 1024 * 1024; // 4 MB
+        let cfg = SandboxConfig {
+            memory_limit_bytes: 4 * 1024 * 1024, // 4 MB
+            ..SandboxConfig::default()
+        };
         let runner = runner_with_config(cfg);
         let err = runner
             .execute("const a = []; for (let i = 0; i < 1e7; i++) a.push('x'.repeat(1024)); return a.length;")
@@ -1870,14 +1876,16 @@ mod tests {
             .await
             .unwrap();
 
-        let seen = backend.seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0].snippet_lines, Some(5));
-        assert!(!seen[0].rerank);
-        assert_eq!(seen[1].snippet_lines, None);
-        assert!(!seen[1].rerank);
-        assert_eq!(seen[2].snippet_lines, Some(8));
-        assert!(seen[2].rerank);
+        {
+            let seen = backend.seen.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[0].snippet_lines, Some(5));
+            assert!(!seen[0].rerank);
+            assert_eq!(seen[1].snippet_lines, None);
+            assert!(!seen[1].rerank);
+            assert_eq!(seen[2].snippet_lines, Some(8));
+            assert!(seen[2].rerank);
+        }
 
         runner
             .execute(r#"return await smg.files();"#)

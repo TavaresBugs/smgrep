@@ -721,12 +721,14 @@ fn main() -> Result<()> {
                 },
         } => {
             block_on_server(async move {
-                let mut cfg = DaemonConfig::default();
-                cfg.port = port;
-                cfg.runtime_dir = runtime_dir;
-                cfg.daemon_idle_secs = idle_secs;
-                cfg.reranker_idle_secs = reranker_idle_secs;
-                cfg.workspace_idle_secs = workspace_idle_secs;
+                let mut cfg = DaemonConfig {
+                    port,
+                    runtime_dir,
+                    daemon_idle_secs: idle_secs,
+                    reranker_idle_secs,
+                    workspace_idle_secs,
+                    ..DaemonConfig::default()
+                };
                 cfg.lsp.idle_secs = lsp_idle_secs;
                 run_daemon_foreground(cfg).await
             })?;

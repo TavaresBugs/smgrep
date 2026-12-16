@@ -245,7 +245,7 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
     for line in raw_patch.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
             // Format: diff --git a/<path> b/<path>
-            let parts: Vec<&str> = line.trim_end().split_whitespace().collect();
+            let parts: Vec<&str> = line.split_whitespace().collect();
             let path_a = parts
                 .get(2)
                 .map(|s| s.trim_start_matches("a/"))

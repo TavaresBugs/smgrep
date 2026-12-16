@@ -45,28 +45,29 @@ pub fn skill_sha256_hex() -> String {
 }
 
 pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first).
+type O={root?:string};
 type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};
 type Match={path:string;line:number;col:number;text:string};
 type DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};
 declare const smg:{
-  search(q:string,o?:{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;
-  regex(pat:string,o?:{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;
-  files(glob?:string,o?:{limit?:number;path?:string}):Promise<string[]>;
-  outline(p:string):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;
-  read(p:string,start:number,end:number):Promise<string>;
-  readSymbol(p:string,sym:string,o?:{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;
-  status():Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;
-  refs(p:string,sym:string,o?:{limit?:number}):Promise<Match[]>;
-  def(p:string,sym:string):Promise<Hit[]>;
-  hover(p:string,sym:string):Promise<string>;
-  edit(p:string,sym:string,body:string,o?:{startLine?:number}):Promise<DiffRes&{symbol:string}>;
-  rename(p:string,sym:string,newName:string):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;
-  diag(paths:string|string[],o?:{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;
-  patch(p:string,oldText:string,newText:string,o?:{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;
-  diff(o?:{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;
-  recent(o?:{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;
-  repoMap(o?:{scope?:string;maxTokens?:number}):Promise<string>;
-  verify():Promise<string>;
+  search(q:string,o?:O&{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;
+  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;
+  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;
+  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;
+  read(p:string,start:number,end:number,o?:O):Promise<string>;
+  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;
+  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;
+  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;
+  def(p:string,sym:string,o?:O):Promise<Hit[]>;
+  hover(p:string,sym:string,o?:O):Promise<string>;
+  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;
+  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;
+  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;
+  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;
+  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;
+  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;
+  repoMap(o?:O&{scope?:string;maxTokens?:number}):Promise<string>;
+  verify(o?:O&{filter?:string}):Promise<string>;
 };"#;
 
 /// Sandbox backend backed by the multi-repository HTTP daemon (with transparent auto-start).
@@ -303,7 +304,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "execute",
-        description = "Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first).\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number):Promise<string>;\n  readSymbol(p:string,sym:string,o?:{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status():Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;\n  refs(p:string,sym:string,o?:{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string):Promise<Hit[]>;\n  hover(p:string,sym:string):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:{scope?:string;maxTokens?:number}):Promise<string>;\n  verify():Promise<string>;\n};"
+        description = "Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first).\ntype O={root?:string};\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:O&{rerank?:boolean;rerankTop?:number;strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number,o?:O):Promise<string>;\n  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O):Promise<Hit[]>;\n  hover(p:string,sym:string,o?:O):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:O&{scope?:string;maxTokens?:number}):Promise<string>;\n  verify(o?:O&{filter?:string}):Promise<string>;\n};"
     )]
     async fn execute(
         &self,

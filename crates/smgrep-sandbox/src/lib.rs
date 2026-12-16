@@ -287,6 +287,13 @@ struct JsRootOpts {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+struct JsVerifyOpts {
+    filter: Option<String>,
+    root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct JsEditOpts {
     start_line: Option<usize>,
     root: Option<String>,
@@ -795,7 +802,7 @@ async fn dispatch_smg_call(
             let f_opts = FilesOptions {
                 glob,
                 path: opts.path,
-                limit: opts.limit.unwrap_or(200),
+                limit: opts.limit.unwrap_or(60),
             };
             let entries = backend.files(&root, f_opts).await?;
             let paths: Vec<String> = entries.into_iter().map(|e| e.path).collect();
@@ -849,14 +856,21 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let raw = backend.read(&root, path, start, end).await?;
+            const DEFAULT_READ_MAX_LINES: usize = 150;
+            let capped_end = end.min(start.saturating_add(DEFAULT_READ_MAX_LINES - 1));
+            let raw = backend.read(&root, path, start, capped_end).await?;
             let line_count = raw.lines().count();
             let actual_end = if line_count == 0 {
                 start
             } else {
                 start + line_count - 1
             };
-            let header = format!("{path}:{start}-{actual_end}");
+            let truncated_note = if end > capped_end && line_count >= DEFAULT_READ_MAX_LINES {
+                " (truncated to 150 lines; pass smaller range)"
+            } else {
+                ""
+            };
+            let header = format!("{path}:{start}-{actual_end}{truncated_note}");
             let rendered = if raw.is_empty() {
                 format!("{header}\n(empty)")
             } else {
@@ -938,7 +952,7 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let matches = backend
-                .lsp_refs(&root, path, symbol, opts.limit.unwrap_or(50))
+                .lsp_refs(&root, path, symbol, opts.limit.unwrap_or(25))
                 .await?;
             let flat: Vec<FlatMatch> = matches
                 .into_iter()
@@ -1034,7 +1048,7 @@ async fn dispatch_smg_call(
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let diag_opts = DiagOptions {
                 severity: opts.severity,
-                limit: opts.limit.unwrap_or(50),
+                limit: opts.limit.unwrap_or(25),
             };
             let diags = backend.lsp_diag(&root, paths, diag_opts).await?;
             Ok(serde_json::to_value(diags)?)
@@ -1128,14 +1142,22 @@ async fn dispatch_smg_call(
             Ok(JsonValue::String(formatted))
         }
         "verify" => {
-            let opts: JsRootOpts = payload
+            let opts: JsVerifyOpts = payload
                 .get("opts")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let res = backend.verify(&root, VerifyOptions::default()).await?;
+            let res = backend
+                .verify(
+                    &root,
+                    VerifyOptions {
+                        command: None,
+                        filter: opts.filter,
+                    },
+                )
+                .await?;
             Ok(JsonValue::String(render::fence_block("text", &res.text)))
         }
         "patch" => {

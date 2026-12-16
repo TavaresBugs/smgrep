@@ -693,7 +693,10 @@ fn main() -> Result<()> {
             }
         }
         Commands::Verify { cmd, json } if cli.no_daemon => {
-            let res = LocalEngine::new(&cli.root)?.verify_sync(&VerifyOptions { command: cmd })?;
+            let res = LocalEngine::new(&cli.root)?.verify_sync(&VerifyOptions {
+                command: cmd,
+                ..VerifyOptions::default()
+            })?;
             if json {
                 print_compact_json(&res)?;
             } else {
@@ -944,7 +947,13 @@ async fn run_async_command(
             let root = root_arg.canonicalize()?;
             let res = resolve_daemon_client(&runtime_dir)
                 .await?
-                .verify(&root, &VerifyOptions { command: cmd })
+                .verify(
+                    &root,
+                    &VerifyOptions {
+                        command: cmd,
+                        ..VerifyOptions::default()
+                    },
+                )
                 .await?;
             if json {
                 print_compact_json(&res)?;

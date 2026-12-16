@@ -11,7 +11,7 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
 | `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing honoring `.gitignore`, `.smgrepignore`, and built-in noise guard |
 | `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |
-| `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read with traversal guard |
+| `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read (`150`-line cap + traversal guard) |
 | `smg.readSymbol` | Exposta | SMGrep (`read.rs`, `outline.rs`) | Native Tree-sitter symbol body read, hard cap `150` lines |
 | `smg.status` | Exposta | SMGrep (`store.rs`) | Index readiness, model, dims, chunk & byte counts |
 | `smg.refs` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`) with cold-start retry |
@@ -24,7 +24,7 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | `smg.diff` | Exposta | SMGrep (`git.rs`) | Skim-first Git status summary + secret-redacted patch |
 | `smg.recent` | Exposta | SMGrep (`git.rs`) | Recent Git commits |
 | `smg.repoMap` | Exposta | SMGrep (`repo_map.rs`) | Multi-language AST + import centrality map capped to `maxTokens` (default `1500`) |
-| `smg.verify` | Exposta | SMGrep (`verify.rs`) | Filtered runner executing `.smgrep.toml` `[verify].commands` or auto-detected stack checks |
+| `smg.verify` | Exposta | SMGrep (`verify.rs`) | Filtered runner executing `.smgrep.toml` `[verify].commands` (supports `{ filter }`) |
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 

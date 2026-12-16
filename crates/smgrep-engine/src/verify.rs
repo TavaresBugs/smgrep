@@ -16,6 +16,8 @@ const MAX_OUTPUT_LINES_PER_STEP: usize = 35;
 pub struct VerifyOptions {
     #[serde(default)]
     pub command: Option<String>,
+    #[serde(default)]
+    pub filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,7 +44,7 @@ pub fn run_verify(workspace_root: &Path, opts: &VerifyOptions) -> Result<VerifyR
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let cfg = RepoConfig::load(&canon_root);
 
-    let commands: Vec<String> = if let Some(ref single) = opts.command {
+    let base_commands: Vec<String> = if let Some(ref single) = opts.command {
         let trimmed = single.trim();
         if trimmed.is_empty() {
             bail!("smg.verify: command cannot be empty.");
@@ -52,6 +54,29 @@ pub fn run_verify(workspace_root: &Path, opts: &VerifyOptions) -> Result<VerifyR
         cfg.verify_commands
     } else {
         auto_detect_verify_commands(&canon_root)
+    };
+
+    let commands: Vec<String> = if let Some(ref f) = opts.filter {
+        let q = f.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            base_commands
+        } else {
+            let filtered: Vec<String> = base_commands
+                .iter()
+                .filter(|c| c.to_ascii_lowercase().contains(&q))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                bail!(
+                    "No verify command matched filter '{}'. Available: {}",
+                    f.trim(),
+                    base_commands.join("; ")
+                );
+            }
+            filtered
+        }
+    } else {
+        base_commands
     };
 
     if commands.is_empty() {
@@ -185,7 +210,14 @@ fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
         if !summary.is_empty() {
             return summary;
         }
-        return cleaned.into_iter().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+        return cleaned
+            .into_iter()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
     }
 
     let important: Vec<String> = cleaned
@@ -201,7 +233,11 @@ fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
         .cloned()
         .collect();
 
-    let src = if important.is_empty() { cleaned } else { important };
+    let src = if important.is_empty() {
+        cleaned
+    } else {
+        important
+    };
     if src.len() <= MAX_OUTPUT_LINES_PER_STEP {
         return src;
     }
@@ -232,11 +268,30 @@ mod tests {
             root,
             &VerifyOptions {
                 command: Some("echo 'error TS2322: bad type' && exit 1".into()),
+                ..VerifyOptions::default()
             },
         )
         .unwrap();
         assert!(!fail.ok);
         assert!(fail.text.contains("error TS2322"));
         assert!(fail.text.contains("VERIFY FAIL"));
+
+        // Filter selects a subset of configured commands without allowing arbitrary command strings
+        std::fs::write(
+            root.join(".smgrep.toml"),
+            "[verify]\ncommands = [\n  \"echo lint ok\",\n  \"echo test result: ok. 1 passed\"\n]\n",
+        )
+        .unwrap();
+        let filtered = run_verify(
+            root,
+            &VerifyOptions {
+                filter: Some("lint".into()),
+                ..VerifyOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(filtered.ok);
+        assert_eq!(filtered.steps.len(), 1);
+        assert!(filtered.steps[0].command.contains("lint"));
     }
 }

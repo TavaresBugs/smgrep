@@ -1589,7 +1589,9 @@ fn find_identifier_byte_offset(line: &str, ident: &str) -> Option<usize> {
 }
 
 fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw_lossy = path.to_string_lossy();
+    let stripped = raw_lossy.strip_prefix(r"\\?\").unwrap_or(&raw_lossy);
+    let raw = stripped.replace('\\', "/");
     let mut encoded = String::from("file://");
     if !raw.starts_with('/') {
         encoded.push('/');
@@ -1606,7 +1608,9 @@ fn path_to_file_uri(path: &Path) -> String {
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
+    let rest = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))?;
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0usize;
@@ -1622,7 +1626,13 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     let decoded = String::from_utf8(bytes).ok()?;
-    Some(PathBuf::from(decoded))
+    let b = decoded.as_bytes();
+    let normalized = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(PathBuf::from(normalized))
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2751,5 +2761,19 @@ language_id = "kotlin"
             call_timeout_secs: 10,
         });
         assert!(!env_override_mgr.is_native_mode());
+    }
+
+    #[test]
+    fn file_uri_handles_windows_drive_paths() {
+        let win_uri = "file:///C:/Users/runneradmin/AppData/Local/Temp/mod.ts";
+        assert_eq!(
+            file_uri_to_path(win_uri).unwrap(),
+            PathBuf::from("C:/Users/runneradmin/AppData/Local/Temp/mod.ts")
+        );
+        let verbatim_win = Path::new(r"\\?\C:\Users\runneradmin\mod.ts");
+        assert_eq!(
+            path_to_file_uri(verbatim_win),
+            "file:///C:/Users/runneradmin/mod.ts"
+        );
     }
 }

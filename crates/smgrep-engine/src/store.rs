@@ -26,7 +26,7 @@ use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::QueryParser;
 use tantivy::schema::{Field, NumericOptions, Schema, Value, STORED, STRING, TEXT};
-use tantivy::{Index, IndexSettings, TantivyDocument, Term};
+use tantivy::{Index, IndexSettings, ReloadPolicy, TantivyDocument, Term};
 
 pub const INDEX_DIR_NAME: &str = ".smgrep";
 pub const MANIFEST_VERSION: u32 = 2;
@@ -245,7 +245,11 @@ impl HybridStore {
         if top_k == 0 || query_text.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let reader = self.fts_index.reader()?;
+        let reader = self
+            .fts_index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
         let searcher = reader.searcher();
         let mut fields = vec![self.content_field, self.symbol_field, self.signature_field];
         if let Some(ptf) = self.path_tokens_field {
@@ -472,7 +476,11 @@ impl HybridStore {
         if top_k == 0 || query_text.trim().is_empty() || allowed.is_empty() {
             return Ok(Vec::new());
         }
-        let reader = self.fts_index.reader()?;
+        let reader = self
+            .fts_index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
         let searcher = reader.searcher();
         let total_docs = searcher.num_docs() as usize;
         if total_docs == 0 {
@@ -559,7 +567,7 @@ pub fn index_workspace(
     }
 
     if needs_rebuild && index_dir.exists() {
-        fs::remove_dir_all(&index_dir)?;
+        remove_index_dir(&index_dir)?;
     }
 
     let mut manifest = if needs_rebuild {
@@ -807,6 +815,28 @@ pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
     })
 }
 
+/// Closes any cached LMDB handle for `index_dir/vectors.mdb` before deleting `index_dir`,
+/// which is required on Windows so open memory-mapped handles do not block `remove_dir_all`.
+fn remove_index_dir(index_dir: &Path) -> Result<()> {
+    let lmdb_dir = index_dir.join("vectors.mdb");
+    if lmdb_dir.is_dir() {
+        let open_res = unsafe {
+            EnvOpenOptions::new()
+                .map_size(lmdb_map_size_bytes())
+                .max_dbs(4)
+                .open(&lmdb_dir)
+        };
+        match open_res {
+            Ok(env) => env.prepare_for_closing().wait(),
+            Err(heed::Error::BadOpenOptions { env, .. }) => env.prepare_for_closing().wait(),
+            Err(_) => {}
+        }
+    }
+    fs::remove_dir_all(index_dir)
+        .with_context(|| format!("Failed to remove index directory {}", index_dir.display()))?;
+    Ok(())
+}
+
 /// Removes the workspace index directory (`<workspace>/.smgrep/`) if present.
 pub fn clean_workspace_index(workspace_root: &Path) -> Result<CleanReport> {
     let canon_root = workspace_root
@@ -814,8 +844,7 @@ pub fn clean_workspace_index(workspace_root: &Path) -> Result<CleanReport> {
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let index_dir = canon_root.join(INDEX_DIR_NAME);
     let removed = if index_dir.exists() {
-        fs::remove_dir_all(&index_dir)
-            .with_context(|| format!("Failed to remove index directory {}", index_dir.display()))?;
+        remove_index_dir(&index_dir)?;
         true
     } else {
         false

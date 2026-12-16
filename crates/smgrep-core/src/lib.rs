@@ -730,4 +730,122 @@ mod tests {
         let escape = Path::new("../etc/passwd");
         assert!(normalize_rel_path(root, escape).is_err());
     }
+
+    #[test]
+    fn validate_rel_path_lexical_rejects_escapes_and_allows_double_dots_in_name() {
+        let legitimate = validate_rel_path_lexical("a..b.rs").expect("a..b.rs should be valid");
+        assert_eq!(legitimate, PathBuf::from("a..b.rs"));
+
+        let nested_legitimate =
+            validate_rel_path_lexical("src/a..b.rs").expect("src/a..b.rs should be valid");
+        assert_eq!(nested_legitimate, PathBuf::from("src").join("a..b.rs"));
+
+        for rejected in [
+            "..",
+            "a/../b",
+            r"..\x",
+            "/etc/passwd",
+            r"\srv\x",
+            r"C:\x",
+            "D:bar",
+            "foo\0bar",
+            "\0",
+            "",
+            "   ",
+        ] {
+            let err = validate_rel_path_lexical(rejected)
+                .expect_err(&format!("input '{rejected:?}' must be rejected"));
+            assert_eq!(
+                err.to_string(),
+                WORKSPACE_ESCAPE_ERR,
+                "unexpected error message for '{rejected:?}'"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_workspace_path_checked_enforces_oracle_free_errors() {
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        std::fs::write(ws.path().join("a..b.rs"), "fn double_dot() {}\n").unwrap();
+
+        let ok = resolve_workspace_path_checked(ws.path(), "a..b.rs").unwrap();
+        assert_eq!(ok, ws_canon.join("a..b.rs"));
+
+        for escape_input in [
+            "..",
+            "a/../b",
+            "/etc/passwd",
+            r"\srv\x",
+            r"C:\x",
+            "D:bar",
+            "a\0b.rs",
+            "",
+            "   ",
+        ] {
+            let err = resolve_workspace_path_checked(ws.path(), escape_input)
+                .expect_err(&format!("input '{escape_input:?}' must return Escape"));
+            assert_eq!(err, WorkspacePathError::Escape);
+            assert_eq!(err.to_string(), WORKSPACE_ESCAPE_ERR);
+        }
+
+        let missing = resolve_workspace_path_checked(ws.path(), "src/does_not_exist.rs")
+            .expect_err("missing in-workspace file must return NotFound");
+        assert_eq!(
+            missing,
+            WorkspacePathError::NotFound {
+                rel: "src/does_not_exist.rs".to_string()
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_path_checked_handles_unix_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+
+        let inside_target = ws.path().join("real.rs");
+        std::fs::write(&inside_target, "pub fn inside() {}\n").unwrap();
+
+        let outside_target = outside.path().join("secret.txt");
+        std::fs::write(&outside_target, "secret\n").unwrap();
+
+        let outside_dir = outside.path().join("ext_dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_link = ws.path().join("inside_link.rs");
+        symlink(&inside_target, &inside_link).unwrap();
+
+        let outside_link = ws.path().join("outside_link.rs");
+        symlink(&outside_target, &outside_link).unwrap();
+
+        let broken_link = ws.path().join("broken_link.rs");
+        symlink(ws.path().join("missing_target.rs"), &broken_link).unwrap();
+
+        let dir_escape_link = ws.path().join("ext_dir_link");
+        symlink(&outside_dir, &dir_escape_link).unwrap();
+
+        let resolved_inside = resolve_workspace_path_checked(ws.path(), "inside_link.rs")
+            .expect("internal symlink should resolve cleanly");
+        assert_eq!(resolved_inside, ws_canon.join("real.rs"));
+
+        let escape_err = resolve_workspace_path_checked(ws.path(), "outside_link.rs")
+            .expect_err("external symlink must fail with Escape");
+        assert_eq!(escape_err, WorkspacePathError::Escape);
+
+        let broken_err = resolve_workspace_path_checked(ws.path(), "broken_link.rs")
+            .expect_err("broken symlink must fail with Escape (no existence oracle)");
+        assert_eq!(broken_err, WorkspacePathError::Escape);
+        assert_eq!(broken_err.to_string(), escape_err.to_string());
+        assert_eq!(broken_err.to_string(), WORKSPACE_ESCAPE_ERR);
+
+        let dir_escape_err =
+            resolve_workspace_path_checked(ws.path(), "ext_dir_link/nonexistent.txt")
+                .expect_err("symlinked external ancestor dir must fail with Escape");
+        assert_eq!(dir_escape_err, WorkspacePathError::Escape);
+    }
 }

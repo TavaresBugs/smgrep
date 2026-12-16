@@ -1,7 +1,7 @@
-//! Armazenamento persistente em `<workspace>/.smgrep/`:
-//! - `manifest.json` (modelo, dimensões, hashes/mtimes dos arquivos, indexação incremental e detecção de mismatch)
+//! Persistent index storage under `<workspace>/.smgrep/`:
+//! - `manifest.json` (model, dimensions, file hashes/mtimes, incremental indexing, mismatch detection)
 //! - `fts/` (Tantivy BM25)
-//! - `vectors.mdb/` (Arroy + Heed LMDB para vetores cosseno e metadados de chunks)
+//! - `vectors.mdb/` (Arroy + Heed LMDB for cosine vectors and chunk metadata)
 
 use crate::chunker::{chunk_file_content, ChunkerConfig, CodeChunk, DEFAULT_MAX_CHUNK_CHARS};
 use crate::embedder::Embedder;
@@ -30,7 +30,7 @@ use tantivy::{Index, IndexSettings, TantivyDocument, Term};
 
 pub const INDEX_DIR_NAME: &str = ".smgrep";
 pub const MANIFEST_VERSION: u32 = 2;
-const LMDB_MAP_SIZE: usize = 512 * 1024 * 1024; // 512 MB virtuais (esparsos no SO)
+const LMDB_MAP_SIZE: usize = 512 * 1024 * 1024; // 512 MB virtual (sparse on disk)
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileRecord {
@@ -68,9 +68,9 @@ impl IndexManifest {
             return Ok(None);
         }
         let raw = fs::read_to_string(&p)
-            .with_context(|| format!("Falha ao ler manifesto: {}", p.display()))?;
+            .with_context(|| format!("Failed to read manifest: {}", p.display()))?;
         let manifest: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("Manifesto corrompido em {}", p.display()))?;
+            .with_context(|| format!("Corrupted manifest at {}", p.display()))?;
         Ok(Some(manifest))
     }
 
@@ -144,7 +144,7 @@ impl HybridStore {
                 .map_size(LMDB_MAP_SIZE)
                 .max_dbs(4)
                 .open(&lmdb_dir)
-                .with_context(|| format!("Falha ao abrir LMDB em {}", lmdb_dir.display()))?
+                .with_context(|| format!("Failed to open LMDB at {}", lmdb_dir.display()))?
         };
 
         let mut wtxn = env.write_txn()?;
@@ -239,8 +239,8 @@ impl HybridStore {
         Ok(hits)
     }
 
-    /// Retorna o conjunto de `chunk_id`s que satisfazem filtros de inclusão (`dir/`)
-    /// e exclusão (`!dir/`), de forma 100% genérica antes do corte Top-K.
+    /// Returns the set of `chunk_id`s matching include (`dir/`) and exclude (`!dir/`) filters
+    /// generically prior to Top-K truncation.
     pub fn chunk_ids_matching_filters(
         &self,
         patterns: &[String],
@@ -301,7 +301,7 @@ impl HybridStore {
         Ok(matched)
     }
 
-    /// Retorna o conjunto de `chunk_id`s cujo `path` pertence ao prefixo informado.
+    /// Returns the set of `chunk_id`s whose `path` matches the given prefix.
     pub fn chunk_ids_matching_prefix(&self, prefix: &str) -> Result<std::collections::HashSet<u32>> {
         let mut matched = std::collections::HashSet::new();
         let trimmed = prefix.trim_end_matches('/');
@@ -323,9 +323,9 @@ impl HybridStore {
         Ok(matched)
     }
 
-    /// Busca vetorial com pré-filtro opcional por `chunk_id`s.
-    /// Para índices até 20.000 vetores (ex.: ~5.6k chunks x 1024d), faz varredura exata de cosseno
-    /// via LMDB mmap (~2 ms, 100% de recall sem erro de aproximação ANN); acima disso usa Arroy ANN.
+    /// Vector search with optional `chunk_id` pre-filter.
+    /// For indexes up to 20,000 vectors, runs exact cosine scan over mmap LMDB
+    /// (~2 ms, 100% recall without ANN approximation); larger indexes fall back to Arroy ANN.
     pub fn vector_search_filtered(
         &self,
         query_vec: &[f32],
@@ -349,7 +349,7 @@ impl HybridStore {
             return Ok(Vec::new());
         }
 
-        // Subconjunto compacto explícito ou índice completo <= 20k vetores -> cosseno exato 100% recall
+        // Explicit compact subset or full index <= 20k vectors -> exact 100%-recall cosine scan
         let q_norm: f32 = query_vec.iter().map(|v| v * v).sum::<f32>().sqrt();
         if q_norm <= 0.0 {
             return Ok(Vec::new());
@@ -399,7 +399,7 @@ impl HybridStore {
             return Ok(scored);
         }
 
-        // Fallback ANN Arroy para repositórios grandes (> 20.000 chunks)
+        // Arroy ANN fallback for large repositories (> 20,000 chunks)
         let mut k = (top_k * 4).max(128).min(total);
         loop {
             let mut query = reader.nns(k);
@@ -420,7 +420,7 @@ impl HybridStore {
         }
     }
 
-    /// Busca lexical BM25 com pré-filtro por conjunto de `chunk_id`s (antes do corte Top-K).
+    /// Lexical BM25 search with `chunk_id` set pre-filter (before Top-K truncation).
     pub fn bm25_search_filtered(
         &self,
         query_text: &str,
@@ -491,7 +491,7 @@ impl HybridStore {
     }
 }
 
-/// Executa indexação incremental (ou completa com `--force` / `--switch-model`) em `<workspace>/.smgrep/`.
+/// Runs incremental indexing (or full rebuild with `--force` / `--switch-model`) under `<workspace>/.smgrep/`.
 pub fn index_workspace(
     workspace_root: &Path,
     embedder: &mut dyn Embedder,
@@ -500,7 +500,7 @@ pub fn index_workspace(
     let start = Instant::now();
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let index_dir = canon_root.join(INDEX_DIR_NAME);
 
     let existing_manifest = IndexManifest::load(&index_dir)?;
@@ -511,7 +511,7 @@ pub fn index_workspace(
             && !needs_rebuild
         {
             bail!(
-                "Mismatch de modelo detectado no índice em {}: o índice atual usa '{}' ({}d), mas foi solicitado '{}' ({}d). Use `--switch-model` ou `--force` para reindexar do zero.",
+                "Model mismatch detected in index at {}: current index uses '{}' ({}d), requested '{}' ({}d). Use `--switch-model` or `--force` to rebuild from scratch.",
                 index_dir.display(),
                 existing.model_id,
                 existing.dimensions,
@@ -534,7 +534,7 @@ pub fn index_workspace(
 
     let store = HybridStore::open(&index_dir)?;
 
-    // 1. Descobre todos os arquivos elegíveis respeitando .gitignore, .ckignore, .smgrepignore e auto-ignorando .smgrep/
+    // 1. Discover eligible files honoring .gitignore, .ckignore, .smgrepignore while ignoring .smgrep/
     let walker = build_walker(&canon_root, &canon_root).build();
     let mut current_files: HashMap<String, PathBuf> = HashMap::new();
     for dent in walker.flatten() {
@@ -552,7 +552,7 @@ pub fn index_workspace(
         }
     }
 
-    // 2. Identifica arquivos removidos
+    // 2. Identify removed files
     let current_set: HashSet<&String> = current_files.keys().collect();
     let removed_paths: Vec<String> = manifest
         .files
@@ -570,7 +570,7 @@ pub fn index_workspace(
         }
     }
 
-    // 3. Classifica arquivos novos/modificados vs inalterados
+    // 3. Classify new/modified vs unchanged files
     let mut files_skipped = 0usize;
     let mut files_to_process: Vec<(String, String, u64, u64, String)> = Vec::new();
 
@@ -582,7 +582,7 @@ pub fn index_workspace(
             continue;
         };
         let size_bytes = meta.len();
-        // Ignora arquivos vazios ou excessivamente grandes (> 2 MB)
+        // Skip empty or oversized files (> 2 MB)
         if size_bytes == 0 || size_bytes > 2 * 1024 * 1024 {
             continue;
         }
@@ -596,7 +596,7 @@ pub fn index_workspace(
         let Ok(bytes) = fs::read(&abs_path) else {
             continue;
         };
-        // Pula arquivos binários (presença de NUL nos primeiros 8 KB)
+        // Skip binary files (NUL byte in first 8 KB)
         if bytes.iter().take(8192).any(|&b| b == 0) {
             continue;
         }
@@ -610,14 +610,14 @@ pub fn index_workspace(
                 files_skipped += 1;
                 continue;
             }
-            // Arquivo modificado: remove chunks antigos antes de inserir os novos
+            // Modified file: remove stale chunks before inserting updated ones
             ids_to_delete.extend(prev.chunk_ids.iter().copied());
         }
 
         files_to_process.push((rel, sha, mtime_secs, size_bytes, content));
     }
 
-    // 4. Chunking AST real + Embeddings em lote
+    // 4. AST chunking + batched embeddings
     let chunker_cfg = ChunkerConfig::default();
     let mut staged_chunks: Vec<(u32, CodeChunk)> = Vec::new();
     let mut new_records: Vec<(String, FileRecord)> = Vec::new();
@@ -654,7 +654,7 @@ pub fn index_workspace(
 
     if embeddings.len() != staged_chunks.len() {
         bail!(
-            "Número de embeddings ({}) diferente do número de chunks ({})",
+            "Embedding count ({}) mismatched chunk count ({})",
             embeddings.len(),
             staged_chunks.len()
         );
@@ -663,7 +663,7 @@ pub fn index_workspace(
     let mutated = !ids_to_delete.is_empty() || !staged_chunks.is_empty() || needs_rebuild;
 
     if mutated {
-        // 5. Atualiza Tantivy (BM25)
+        // 5. Update Tantivy (BM25)
         let mut fts_writer = store.fts_index.writer(50_000_000)?;
         for &old_id in &ids_to_delete {
             fts_writer.delete_term(Term::from_field_u64(store.chunk_id_field, old_id as u64));
@@ -689,7 +689,7 @@ pub fn index_workspace(
         }
         fts_writer.commit()?;
 
-        // 6. Atualiza Arroy + Heed LMDB
+        // 6. Update Arroy + Heed LMDB
         let mut wtxn = store.env.write_txn()?;
         let writer = Writer::<Cosine>::new(store.vectors, 0, embedder.dimensions());
 
@@ -701,12 +701,12 @@ pub fn index_workspace(
         for ((id, ch), vec) in staged_chunks.iter().zip(embeddings.iter()) {
             writer
                 .add_item(&mut wtxn, *id, vec)
-                .map_err(|e| anyhow!("Falha ao gravar vetor no Arroy: {e}"))?;
+                .map_err(|e| anyhow!("Failed to write vector to Arroy: {e}"))?;
             let encoded = bincode::serialize(ch)?;
             store.chunks_db.put(&mut wtxn, id, &encoded)?;
         }
 
-        // Reconstrói as árvores ANN do Arroy se houver ao menos 1 chunk no índice
+        // Rebuild Arroy ANN trees when at least 1 chunk remains in the index
         for (rel, rec) in new_records {
             manifest.files.insert(rel, rec);
         }
@@ -716,7 +716,7 @@ pub fn index_workspace(
             writer
                 .builder(&mut rng)
                 .build(&mut wtxn)
-                .map_err(|e| anyhow!("Falha ao construir índice Arroy: {e}"))?;
+                .map_err(|e| anyhow!("Failed to build Arroy index: {e}"))?;
         }
         wtxn.commit()?;
     }
@@ -736,11 +736,11 @@ pub fn index_workspace(
     })
 }
 
-/// Retorna o status atual do índice em `<workspace>/.smgrep/`.
+/// Returns the current index status under `<workspace>/.smgrep/`.
 pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let index_dir = canon_root.join(INDEX_DIR_NAME);
 
     let Some(manifest) = IndexManifest::load(&index_dir)? else {
@@ -779,11 +779,11 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 const BM25_STOPWORDS: &[&str] = &[
-    // Português
+    // Portuguese
     "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "na", "no", "nas",
     "nos", "para", "pra", "por", "com", "sem", "um", "uma", "uns", "umas", "que", "se", "ao",
     "aos", "pelo", "pela", "como", "mais", "entre", "sobre", "quando", "onde",
-    // Inglês
+    // English
     "the", "and", "or", "of", "to", "in", "for", "with", "on", "at", "by", "from", "is", "are",
     "was", "were", "be", "an", "as", "it", "this", "that", "how", "what", "where",
 ];
@@ -794,8 +794,8 @@ fn is_stopword(tok: &str) -> bool {
         || BM25_STOPWORDS.contains(&lower.as_str())
 }
 
-/// Quebra um identificador em sub-tokens por `_`, `-`, `camelCase` e fronteiras letra↔número
-/// (ex.: `mt5deals` -> `mt5`, `deals`; `v2Api` -> `v2`, `Api`; `sha256Hash` -> `sha256`, `Hash`).
+/// Splits an identifier on `_`, `-`, `camelCase`, and letter/digit boundaries
+/// (e.g. `mt5deals` -> `mt5`, `deals`; `v2Api` -> `v2`, `Api`; `sha256Hash` -> `sha256`, `Hash`).
 fn split_identifier_parts(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     for seg in raw.split(|c| c == '_' || c == '-') {
@@ -819,7 +819,7 @@ fn split_identifier_parts(raw: &str) -> Vec<String> {
             parts.push(cur);
         }
     }
-    // Também emite o prefixo alfabético de tokens alpha+digit longos (ex.: `sha256` -> `sha`, `http2` -> `http`)
+    // Also emit alphabetic prefix of alpha+digit tokens (e.g. `sha256` -> `sha`, `http2` -> `http`)
     let mut extra = Vec::new();
     for p in &parts {
         if let Some(pos) = p.find(|c: char| c.is_ascii_digit()) {
@@ -832,14 +832,14 @@ fn split_identifier_parts(raw: &str) -> Vec<String> {
     parts
 }
 
-/// Extrai tokens dos diretórios e do stem do arquivo (removendo a extensão) com expansão lexical
-/// para indexação no campo `path_tokens` do Tantivy (IDF nativo do BM25).
+/// Extracts path directory and file stem tokens (stripping extension) with lexical expansion
+/// for indexing in Tantivy's `path_tokens` field (native BM25 IDF).
 fn extract_path_tokens(rel_path: &str) -> String {
     let mut tokens = Vec::new();
     let segments: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
     for (idx, seg) in segments.iter().enumerate() {
         let piece = if idx + 1 == segments.len() {
-            // Último segmento: remove extensão do arquivo
+            // Last segment: strip file extension
             Path::new(seg)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -860,8 +860,8 @@ fn extract_path_tokens(rel_path: &str) -> String {
     tokens.join(" ")
 }
 
-/// Expande identificadores `snake_case`, `camelCase` e letra↔número preservando o token original
-/// para que o BM25 encontre sub-palavras em símbolos de código (ex.: `mt5deals`, `v2Api`, `sha256Hash`).
+/// Expands `snake_case`, `camelCase`, and letter/digit identifiers while keeping original tokens
+/// so BM25 matches sub-words inside code symbols (e.g. `mt5deals`, `v2Api`, `sha256Hash`).
 fn expand_code_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 4);
     out.push_str(text);

@@ -1,4 +1,4 @@
-//! Busca lexical / regex determinística (`code.regex`) usando `grep-searcher` e `grep-regex` (motor do ripgrep).
+//! Deterministic lexical/regex search (`smg.regex`) using `grep-searcher` and `grep-regex` (ripgrep core).
 
 use crate::ignore_rules::build_walker;
 use anyhow::{Context, Result};
@@ -18,7 +18,7 @@ pub fn regex_search(
 ) -> Result<Vec<RegexMatch>> {
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
     let search_root = match opts.path.as_deref() {
         Some(rel) if !rel.is_empty() && rel != "." => resolve_workspace_path(&canon_root, rel)?,
@@ -28,10 +28,10 @@ pub fn regex_search(
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(opts.case_insensitive)
         .build(pattern)
-        .with_context(|| format!("Padrão regex inválido: {pattern}"))?;
+        .with_context(|| format!("Invalid regex pattern: {pattern}"))?;
 
     let glob_matcher: Option<GlobMatcher> = match opts.glob.as_deref() {
-        Some(g) if !g.is_empty() => Some(Glob::new(g).context("Glob inválido")?.compile_matcher()),
+        Some(g) if !g.is_empty() => Some(Glob::new(g).context("Invalid glob pattern")?.compile_matcher()),
         _ => None,
     };
 

@@ -1,15 +1,18 @@
-//! Catálogo curado de modelos de embedding suportados (GGUF via llama-server, ONNX local e FastEmbed).
+//! Curated catalog of supported embedding models (GGUF via llama-server, local ONNX, and FastEmbed).
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "cuda")]
 pub const DEFAULT_MODEL_ID: &str = "qwen3-emb-0.6b-gguf";
+#[cfg(not(feature = "cuda"))]
+pub const DEFAULT_MODEL_ID: &str = "mxbai-xsmall";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProvider {
-    /// Provider GGUF via processo filho `llama-server` (`--embedding --pooling last`).
+    /// GGUF provider via managed `llama-server` child process (`--embedding --pooling last`).
     LlamaServerGguf,
-    /// Provider ONNX direto (`ort` + `tokenizers`) para `mixedbread-ai/mxbai-embed-xsmall-v1`.
+    /// Direct ONNX provider (`ort` + `tokenizers`) for `mixedbread-ai/mxbai-embed-xsmall-v1`.
     MixedbreadOnnx,
     /// Provider via `fastembed::TextEmbedding`.
     FastEmbed,
@@ -46,7 +49,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 4096,
         query_prefix: "Represent this sentence for searching relevant passages: ",
         doc_prefix: "",
-        description: "Preset leve alternativo para CPU-only (22.7M params, 384d, 4k contexto)",
+        description: "Portable CPU preset (22.7M params, 384d, 4k context)",
     },
     ModelSpec {
         id: "bge-small",
@@ -56,7 +59,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 512,
         query_prefix: "Represent this sentence for searching relevant passages: ",
         doc_prefix: "",
-        description: "BGE Small EN v1.5 (384d, rápido e equilibrado)",
+        description: "BGE Small EN v1.5 (384d, fast and balanced)",
     },
     ModelSpec {
         id: "nomic-v1.5",
@@ -66,7 +69,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 8192,
         query_prefix: "search_query: ",
         doc_prefix: "search_document: ",
-        description: "Nomic Embed Text v1.5 (768d, janela longa 8k para docs e código)",
+        description: "Nomic Embed Text v1.5 (768d, long 8k context for docs and code)",
     },
     ModelSpec {
         id: "jina-code",
@@ -76,9 +79,9 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 8192,
         query_prefix: "",
         doc_prefix: "",
-        description: "Jina Embeddings v2 Base Code (768d, especializado em código-fonte)",
+        description: "Jina Embeddings v2 Base Code (768d, code-specialized)",
     },
-    // Modelos adicionais ONNX / FastEmbed
+    // Additional ONNX / FastEmbed models
     ModelSpec {
         id: "bge-small-q",
         hf_repo: "BAAI/bge-small-en-v1.5",
@@ -87,7 +90,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 512,
         query_prefix: "Represent this sentence for searching relevant passages: ",
         doc_prefix: "",
-        description: "BGE Small EN v1.5 quantizado (384d, menor latência em CPU)",
+        description: "Quantized BGE Small EN v1.5 (384d, lower CPU latency)",
     },
     ModelSpec {
         id: "minilm",
@@ -97,7 +100,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 256,
         query_prefix: "",
         doc_prefix: "",
-        description: "All-MiniLM-L6-v2 (384d, ultraleve)",
+        description: "All-MiniLM-L6-v2 (384d, ultra-lightweight)",
     },
 ];
 
@@ -111,7 +114,7 @@ pub fn resolve_model_spec(id: &str) -> Result<&'static ModelSpec> {
     }
     let available: Vec<&str> = MODEL_CATALOG.iter().map(|m| m.id).collect();
     bail!(
-        "Modelo desconhecido: '{id}'. Modelos disponíveis: {}",
+        "Unknown model: '{id}'. Available models: {}",
         available.join(", ")
     )
 }

@@ -5,8 +5,8 @@
 <p>
   <a href="https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml"><img src="https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Built%20with-Rust-orange.svg" alt="Built with Rust" />
-  <img src="https://img.shields.io/badge/MCP-1--Tool%20QuickJS%20(smg.*)-6E56CF.svg" alt="MCP Code Mode" />
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built%20with-Rust-orange.svg" alt="Built with Rust" /></a>
+  <a href="#mcp-integration-smgrep-mcp"><img src="https://img.shields.io/badge/MCP-1--Tool%20QuickJS%20(smg.*)-6E56CF.svg" alt="MCP Code Mode" /></a>
 </p>
 
 <p>
@@ -26,7 +26,7 @@
 
 **SMGrep** (`smgrep`) is a local-first code search, inspection, and editing CLI/MCP written in Rust. It runs without user accounts, cloud API keys, or telemetry, and operates completely offline after initial model weights are cached in `~/.cache/smgrep/`.
 
-> **Build & Offline Note:** Compiling `smgrep-engine` for the first time downloads prebuilt ONNX Runtime binaries via `ort-sys`. At runtime, weights are downloaded once from public Hugging Face repositories (with SHA-256 verification on default GPU weights) and run air-gapped thereafter.
+> **Build & Offline Note:** Compiling `smgrep-engine` for the first time downloads prebuilt ONNX Runtime binaries via `ort-sys`. At runtime, weights are downloaded once from public Hugging Face repositories (with automatic SHA-256 verification on initial download of the Qwen3 GGUF and Jina FP16 ONNX files, plus optional cached re-verification via `SMGREP_VERIFY_GGUF_SHA256=1`) and run air-gapped thereafter.
 
 ---
 
@@ -34,15 +34,17 @@
 
 ### 1. Portable CPU Setup (Recommended Starting Point)
 
-Requires only Rust (`cargo`) and zero external runtime services:
+Requires only Rust (`cargo`) and zero external runtime services. CPU builds default directly to `mxbai-xsmall` (22.7M / 384d, Apache-2.0):
 
 ```bash
+git clone https://github.com/TavaresBugs/smgrep.git
+cd smgrep
 cargo build --release -p smgrep-cli
 install -m 755 target/release/smgrep ~/.local/bin/smgrep
 
-# Verify environment & index using the Apache-2.0 CPU preset (22.7M / 384d)
+# Verify environment & build local index (defaults to mxbai-xsmall on CPU builds)
 smgrep doctor
-smgrep index --model mxbai-xsmall
+smgrep index
 
 # Semantic search & built-in deterministic regex
 smgrep "validate workspace path traversal" -m 5
@@ -51,16 +53,17 @@ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 5
 
 ### 2. Optional GPU Upgrade (`--features cuda` + `llama-server`)
 
-For multilingual PT/EN embeddings (`Qwen3-Embedding-0.6B-Q8_0.gguf`, 1024d, Apache-2.0):
+Building with `--features cuda` switches the default preset to `qwen3-emb-0.6b-gguf` (`Qwen3-Embedding-0.6B-Q8_0.gguf`, 1024d, Apache-2.0) for multilingual PT/EN search:
 
 1. Ensure [`llama-server`](https://github.com/ggml-org/llama.cpp) (built with CUDA) is in `PATH`, `~/.cache/smgrep/bin/llama-server`, or `SMGREP_LLAMA_SERVER`.
-2. Build and index with the default GPU preset:
+2. Build and index with the CUDA GPU preset:
 
 ```bash
 cargo build --release -p smgrep-cli --features cuda
 install -m 755 target/release/smgrep ~/.local/bin/smgrep
 
 smgrep index
+# Multilingual cross-language query (Portuguese query over an English codebase)
 smgrep "bloqueio de leitura fora da raiz" -m 5
 ```
 
@@ -69,7 +72,7 @@ smgrep "bloqueio de leitura fora da raiz" -m 5
 > **License Notice:** `--rerank` in CLI and `rerank: true` in MCP are **opt-in (`false` by default)**. Enabling reranking downloads and runs [`jinaai/jina-reranker-v2-base-multilingual`](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual), which is licensed under **CC-BY-NC-4.0 (non-commercial / research use only)**. Commercial deployments should omit `--rerank`.
 
 ```bash
-smgrep --rerank --snippet 5 -m 5 "hybrid search RRF hygiene multiplier"
+smgrep --rerank --snippet 5 -m 1 "contrastive calibration sigmoid match percentage"
 ```
 
 ---
@@ -90,7 +93,7 @@ flowchart TB
   end
   subgraph QRY["② Query"]
     direction LR
-    U["smgrep &quot;query&quot;<br/>or smg.search(...)"] --> H["Hybrid retrieve<br/>vectors + BM25"]
+    U["CLI: smgrep query<br/>MCP: smg.search(...)"] --> H["Hybrid retrieve<br/>vectors + BM25"]
     H --> R["RRF fusion, k=60<br/>+ hygiene (.md, tests, data)"]
     R -->|"default · 1-shot"| O["Ranked hits<br/>path:lines · % score"]
     R -->|"--rerank · top-40 (opt-in)"| X["Cross-encoder rerank<br/>jina-reranker-v2 (CC-BY-NC)"]
@@ -143,39 +146,41 @@ sequenceDiagram
 | :--- | :--- |
 | `smgrep "<query>"` | Direct semantic search shorthand (alias for `smgrep search "<query>"`) |
 | `smgrep -r "<pattern>"` | Direct built-in regex shortcut (`grep-searcher` honoring ignore files) |
-| `smgrep index [--model <id>] [--force]` | Build or incrementally update `.smgrep/` vector + BM25 index |
-| `smgrep status` | Show active index metadata (`model`, `dimensions`, `total_files`, `total_chunks`) |
+| `smgrep index [--model <id>] [--force] [--switch-model]` | Build or incrementally update `.smgrep/` vector + BM25 index |
+| `smgrep status` | Show active index metadata (`model`, `dimensions`, `indexed_files`, `indexed_chunks`, `index_size_bytes`) |
 | `smgrep doctor` | Inspect OS/arch, compiled ONNX EP, `llama-server`, daemon, and cached models |
 | `smgrep files / regex / outline / read` | Skim-first inspection respecting `.gitignore`/`.smgrepignore` and `.env*` blocks |
 | `smgrep diff / recent` | Secret-redacted Git summary/hunks and commit log |
 | `smgrep daemon <start\|stop\|status>` | Manage loopback HTTP daemon |
 | `smgrep mcp` | Start `stdio` MCP server exposing `execute` + `skill://smgrep/SKILL.md` |
 
-### Search Flags (Direct `smgrep` & `smgrep search`)
+### Search & Global Flags
 
 | Flag | Description |
 | :--- | :--- |
 | `-m, --limit <N>` | Maximum hits returned (`8` default semantic, `20` with `-r`) |
-| `-r, --regex` | Run deterministic Rust regex instead of semantic search (`-i`, `--glob`) |
+| `-r, --regex` | Run deterministic Rust regex instead of semantic search |
+| `-i, --case-insensitive` / `--glob <pat>` | Case-insensitive matching and glob filtering (with `-r`) |
 | `--rerank` | Opt-in cross-encoder rerank (`jina-reranker-v2-base-multilingual`, `CC-BY-NC-4.0`) |
 | `--rerank-top <N>` | RRF candidates sent to reranker (default: `40`) |
 | `--snippet <N>` | Centered `N`-line anchor window around the matching region |
 | `--strict` | Score cutoff (`>= 48%`), always preserving at least 1 hit |
-| `--path <prefix>` | Include (`src/`) or negate (`!docs/`) relative path prefixes |
+| `--path <prefix>` | Include (`src/`) or negate (`!docs/`) prefix (repeatable in semantic search; single prefix in `-r`) |
 | `--per-file <N>` / `--content` / `--json` | Override per-file cap, include full chunk body, or emit compact JSON |
+| `--root <dir>` / `--no-daemon` / `--runtime-dir <dir>` | Global overrides for workspace root, in-process execution, and `daemon.json` dir |
 
 <details>
 <summary><strong>Real CLI outputs captured on this repository</strong></summary>
 
 ```bash
 $ smgrep -m 5 "validate workspace path traversal"
-./crates/smgrep-core/src/lib.rs:474-529 (97.9% match)
-./crates/smgrep-engine/src/suggest.rs:1-49 (97.6% match)
-./crates/smgrep-engine/src/daemon.rs:627-694 (95.2% match)
-./crates/smgrep-engine/src/ignore_rules.rs:53-123 (92.5% match)
-./crates/smgrep-engine/src/read.rs:1-54 (92.0% match)
+./crates/smgrep-core/src/lib.rs:473-528 (97.9% match)
+./crates/smgrep-engine/src/suggest.rs:1-49 (97.5% match)
+./crates/smgrep-engine/src/ignore_rules.rs:104-172 (94.6% match)
+./crates/smgrep-engine/src/daemon.rs:627-694 (94.0% match)
+./crates/smgrep-engine/src/patch.rs:1-53 (94.0% match)
 
-$ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 5
+$ smgrep -r "hygiene_multiplier" --path crates/smgrep-engine/src/search.rs -m 3
 ./crates/smgrep-engine/src/search.rs:205: hygiene_multiplier(&chunk, orig_query, explicit_docs_scope, explicit_data_scope);
 ./crates/smgrep-engine/src/search.rs:355: pub fn hygiene_multiplier(
 ./crates/smgrep-engine/src/search.rs:392: hygiene_multiplier(ch, query, explicit_docs_scope, explicit_data_scope)
@@ -184,7 +189,7 @@ $ smgrep outline crates/smgrep-engine/src/read.rs
 [{"name":"read_lines","kind":"function","start_line":13,"end_line":65,"signature":"pub fn read_lines( workspace_root: &Path, path: &str, start_line: usize, end_line: usize, ) -> Result<String>"}]
 
 $ smgrep read crates/smgrep-engine/src/reranker.rs 19 25
-/// Parâmetros da calibração contrastiva para `jina-reranker-v2` (logits crus).
+/// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
 pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
 pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
 pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
@@ -211,10 +216,10 @@ smgrep doctor v1.0.0
     mxbai-xsmall:        present (hf-hub)
 
 $ smgrep index --force
-{"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"files_indexed":47,"files_skipped":0,"files_removed":0,"chunks_added":308,"total_files":47,"total_chunks":308,"elapsed_ms":7588}
+{"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"files_indexed":46,"files_skipped":0,"files_removed":0,"chunks_added":308,"total_files":46,"total_chunks":308,"elapsed_ms":7373}
 
 $ smgrep status
-{"ready":true,"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"indexed_files":47,"indexed_chunks":308,"index_size_bytes":4084950}
+{"ready":true,"model":"qwen3-emb-0.6b-gguf","dimensions":1024,"indexed_files":46,"indexed_chunks":308,"index_size_bytes":4074095}
 ```
 
 </details>
@@ -254,7 +259,7 @@ return { st, hits, snippet };
 Rendered output:
 ```text
 ## hits (1)
-./crates/smgrep-engine/src/reranker.rs:103-167 (98.5% match)
+./crates/smgrep-engine/src/reranker.rs:103-167 (99.3% match)
   113 | pub fn fuse_and_calibrate_rerank(
   ...
   121 |     let mut out: Vec<(usize, f32, f32, f32)> = rerank_scores
@@ -264,7 +269,7 @@ Rendered output:
   125 |             let pct = calibrate_match_pct(logit);
 
 ## snippet
-19| /// Parâmetros da calibração contrastiva para `jina-reranker-v2` (logits crus).
+19| /// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
 20| pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
 21| pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
 22| pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
@@ -273,7 +278,7 @@ Rendered output:
 25| const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
 
 ## st
-ready | model=qwen3-emb-0.6b-gguf (1024d) | files=47 | chunks=308 | index=3.9MB
+ready | model=qwen3-emb-0.6b-gguf (1024d) | files=46 | chunks=308 | index=3.9MB
 ```
 
 </details>
@@ -282,13 +287,16 @@ ready | model=qwen3-emb-0.6b-gguf (1024d) | files=47 | chunks=308 | index=3.9MB
 
 ## Configuration
 
-SMGrep reads overrides from environment variables and [`configs/smgrep.toml.example`](configs/smgrep.toml.example):
+SMGrep is configured directly via CLI flags and environment variables (no external TOML config file needed):
 
-- `SMGREP_LLAMA_SERVER`: explicit `llama-server` binary path for the GPU preset
+- `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
 - `SMGREP_EMBED_GGUF` / `SMGREP_RERANKER_DIR`: local model paths for air-gapped environments
-- `SMGREP_PORT` / `SMGREP_RUNTIME_DIR`: HTTP daemon port (`4444`) and `daemon.json` directory (`~/.cache/smgrep/`)
+- `SMGREP_VERIFY_GGUF_SHA256`: set to `1`/`true` to re-verify SHA-256 of cached GGUF weights on every startup (initial Hugging Face downloads always verify SHA-256)
+- `SMGREP_HOST` / `SMGREP_PORT` / `SMGREP_RUNTIME_DIR`: HTTP daemon bind host (`127.0.0.1`), port (`4444`), and `daemon.json` directory (`~/.cache/smgrep/`)
+- `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
 - `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*` and `.git`/`.smgrep` always remain blocked)
-- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_IDLE_SECS`: override optional on-demand Serena LSP bridge
+- `SMGREP_ALLOWED_ROOTS` / `SMGREP_MAX_OUTPUT_BYTES` / `SMGREP_SANDBOX_TIMEOUT_MS`: MCP workspace allowlist and QuickJS sandbox budget overrides
+- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS`: override optional on-demand Serena LSP bridge
 
 ---
 

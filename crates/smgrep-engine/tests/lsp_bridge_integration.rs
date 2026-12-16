@@ -175,8 +175,8 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
         .await
         .unwrap_err();
     assert!(
-        esc_err.to_string().contains("Acesso negado")
-            || esc_err.to_string().contains("fora da raiz")
+        esc_err.to_string().contains("Access denied")
+            || esc_err.to_string().contains("outside workspace")
             || esc_err.to_string().contains("No such file")
     );
     // Mesmo após tentativa de traversal, nenhuma sessão Serena deve ter sido iniciada
@@ -289,8 +289,8 @@ async fn serena_missing_binary_returns_clean_error_without_crashing_daemon() {
         .unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("Serena LSP não encontrado"),
-        "Mensagem deveria ser curta e acionável, recebeu: {msg}"
+        msg.contains("Serena LSP not found"),
+        "Message should be concise and actionable, got: {msg}"
     );
 
     // Daemon continua 100% saudável após falha de spawn do Serena

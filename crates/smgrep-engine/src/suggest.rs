@@ -1,11 +1,11 @@
-//! Helper central de erros autocorretivos ("Você quis dizer...?") — Etapa 4A.
+//! Central helper for self-correcting error suggestions ("Did you mean...?").
 //!
-//! - Arquivo inexistente **dentro** do workspace: sugere até 3 caminhos relativos mais próximos
-//!   respeitando `.gitignore`, `.ckignore` e `.smgrepignore` (`Closest: ...`).
-//! - **Regra de segurança estrita**: NUNCA sugere caminhos quando a falha for tentativa de
-//!   path traversal (`../`, caminho absoluto fora do workspace ou symlink externo).
-//! - Símbolo inexistente em `path`: consulta `extract_outline` local via Tree-sitter e lista
-//!   até 8 símbolos disponíveis/mais próximos com intervalo de linhas (`Available: ...`).
+//! - Missing file **inside** workspace: suggests up to 3 closest relative paths
+//!   honoring `.gitignore`, `.ckignore`, and `.smgrepignore` (`Closest: ...`).
+//! - **Strict security rule**: NEVER suggests paths on path traversal attempts
+//!   (`../`, external absolute paths, or external symlinks).
+//! - Missing symbol in `path`: queries local `extract_outline` via Tree-sitter and lists
+//!   up to 8 available/closest symbols with line ranges (`Available: ...`).
 
 use crate::files::list_files;
 use crate::outline::extract_outline;
@@ -16,13 +16,13 @@ use smgrep_core::{
 };
 use std::path::{Path, PathBuf};
 
-/// Verifica se a string de caminho tenta escapar da raiz do workspace usando o validador léxico único.
+/// Checks whether a raw path string tries to escape the workspace root using the canonical lexical validator.
 pub fn is_traversal_attempt(_canon_root: &Path, raw_path: &str) -> bool {
     validate_rel_path_lexical(raw_path).is_err()
 }
 
-/// Resolve um caminho relativo dentro do workspace usando o validador único de `smgrep-core`,
-/// adicionando sugestões autocorretivas (`Closest: ...`) apenas quando o arquivo não existe **dentro** do repo.
+/// Resolves a relative path inside the workspace via `smgrep-core`'s canonical validator,
+/// adding autocorrective suggestions (`Closest: ...`) only when missing **inside** the repo.
 pub fn resolve_workspace_path_with_suggestions(
     workspace_root: &Path,
     raw_path: &str,
@@ -34,7 +34,7 @@ pub fn resolve_workspace_path_with_suggestions(
         Err(WorkspacePathError::NotFound { rel }) => {
             let canon_root = workspace_root
                 .canonicalize()
-                .map_err(|e| anyhow!("Workspace inválido '{}': {e}", workspace_root.display()))?;
+                .map_err(|e| anyhow!("Invalid workspace '{}': {e}", workspace_root.display()))?;
             let closest = suggest_closest_files(&canon_root, &rel, 3);
             if closest.is_empty() {
                 bail!("File not found: {rel}.");
@@ -45,8 +45,8 @@ pub fn resolve_workspace_path_with_suggestions(
     }
 }
 
-/// Encontra até `max_suggestions` caminhos relativos mais próximos dentro do workspace
-/// respeitando `.gitignore`, `.ckignore` e `.smgrepignore`.
+/// Finds up to `max_suggestions` closest relative paths inside the workspace
+/// honoring `.gitignore`, `.ckignore`, and `.smgrepignore`.
 pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestions: usize) -> Vec<String> {
     let opts = FilesOptions {
         glob: None,
@@ -84,7 +84,7 @@ pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestio
 
             let mut score: i32 = 0;
 
-            // Mesmo basename exato (prioridade máxima)
+            // Exact basename match (highest priority)
             if !needle_base.is_empty() && cand_base == needle_base {
                 score += 120;
             } else if !needle_base.is_empty()
@@ -98,12 +98,12 @@ pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestio
                 }
             }
 
-            // Sufixo de caminho (ex.: "src/read.rs" bate com "crates/.../src/read.rs")
+            // Path suffix (e.g. "src/read.rs" matches "crates/.../src/read.rs")
             if cand_lower.ends_with(&format!("/{needle}")) || cand_lower == needle {
                 score += 100;
             }
 
-            // Sobreposição de tokens de caminho
+            // Path token overlap
             let cand_tokens = split_path_tokens(&cand_lower);
             let shared = needle_tokens
                 .iter()
@@ -112,7 +112,7 @@ pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestio
             score += shared * 15;
 
             if score >= 30 {
-                // Penaliza levemente caminhos muito mais longos para desempate limpo
+                // Slightly penalize much longer paths for clean tie-breaking
                 let len_penalty = (cand_lower.len() as i32) / 25;
                 Some((score - len_penalty, e.path))
             } else {
@@ -129,7 +129,7 @@ pub fn suggest_closest_files(canon_root: &Path, missing_rel: &str, max_suggestio
         .collect()
 }
 
-/// Gera mensagem autocorretiva listando até 8 símbolos disponíveis em `rel_path` via Tree-sitter.
+/// Generates an autocorrective error message listing up to 8 symbols available in `rel_path` via Tree-sitter.
 pub fn suggest_symbol_not_found(canon_root: &Path, rel_path: &str, symbol: &str) -> String {
     let syms = extract_outline(canon_root, rel_path).unwrap_or_default();
     if syms.is_empty() {
@@ -171,11 +171,11 @@ pub fn suggest_symbol_not_found(canon_root: &Path, rel_path: &str, symbol: &str)
     )
 }
 
-/// Verifica rapidamente via Tree-sitter local se `symbol` parece existir em `rel_path`.
-/// Retorna `Some(false)` apenas quando o arquivo possui símbolos AST extraídos e nenhum
-/// corresponde ao nome pedido (evitando subir Serena para typos óbvios como `readLines`).
+/// Quickly checks via local Tree-sitter whether `symbol` appears to exist in `rel_path`.
+/// Returns `Some(false)` only when the file has extracted AST symbols and none
+/// matches the requested name (avoids spawning Serena on obvious typos like `readLines`).
 pub fn check_symbol_in_local_outline(canon_root: &Path, rel_path: &str, symbol: &str) -> Option<bool> {
-    // Se usa caminho hierárquico do Serena (`Struct/method`) ou wildcard, delega ao Serena
+    // Hierarchical Serena path (`Struct/method`) or wildcard delegates to Serena
     if symbol.contains('/') || symbol.contains('*') {
         return None;
     }

@@ -1,4 +1,4 @@
-//! Detecção de linguagens de programação e documentos a partir da extensão do arquivo.
+//! Programming language and document detection from file extension.
 
 use std::path::Path;
 

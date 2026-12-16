@@ -1,5 +1,5 @@
-//! Daemon HTTP multi-repositório (`axum`), pool compartilhado de modelos ONNX,
-//! watch incremental por workspace e política global de Idle Shutdown (Etapa 1C).
+//! Multi-repository HTTP daemon (`axum`), shared ONNX/GGUF model pool,
+//! per-workspace incremental file watching, and global idle-shutdown policy.
 
 use crate::embedder::{create_embedder, Embedder};
 use crate::files::list_files;
@@ -48,7 +48,7 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 250;
 pub type EmbedderFactory = Arc<dyn Fn(&str) -> Result<Box<dyn Embedder>> + Send + Sync>;
 pub type RerankerFactory = Arc<dyn Fn() -> Result<Box<dyn Reranker>> + Send + Sync>;
 
-/// Configuração de runtime do daemon multi-repositório.
+/// Runtime configuration for the multi-repository daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub host: String,
@@ -85,7 +85,7 @@ impl Default for DaemonConfig {
     }
 }
 
-/// Diretório padrão cross-platform para `daemon.json`.
+/// Default cross-platform runtime directory for `daemon.json`.
 pub fn default_runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("SMGREP_RUNTIME_DIR") {
         if !dir.trim().is_empty() {
@@ -122,7 +122,7 @@ pub fn discovery_file_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("daemon.json")
 }
 
-/// Gera um token criptográfico aleatório de 32 bytes (64 caracteres hex) via `OsRng`.
+/// Generates a cryptographically random 32-byte token (64 hex chars) via `OsRng`.
 pub fn generate_auth_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
@@ -130,7 +130,7 @@ pub fn generate_auth_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Comparação em tempo constante para tokens Bearer.
+/// Constant-time comparison for Bearer tokens.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -142,7 +142,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Grava `daemon.json` atomicamente com permissão `0600` no Unix (somente leitura/escrita pelo dono).
+/// Atomically writes `daemon.json` with `0600` permissions on Unix (owner-only read/write).
 pub fn write_discovery_atomic(runtime_dir: &Path, info: &DaemonDiscoveryInfo) -> Result<PathBuf> {
     std::fs::create_dir_all(runtime_dir)?;
     #[cfg(unix)]
@@ -423,7 +423,7 @@ impl ModelPool {
         }
     }
 
-    /// Retorna o embedder compartilhado para `model_id`, carregando-o no máximo 1 vez.
+    /// Returns the shared embedder for `model_id`, loading it at most once.
     pub async fn get_or_load_embedder(
         &self,
         model_id: &str,
@@ -454,7 +454,7 @@ impl ModelPool {
         let id_clone = canonical_id.clone();
         let created = tokio::task::spawn_blocking(move || factory(&id_clone))
             .await
-            .map_err(|e| anyhow!("Falha na thread de carregamento do embedder: {e}"))??;
+            .map_err(|e| anyhow!("Embedder loader thread failed: {e}"))??;
 
         let arc = Arc::new(Mutex::new(created));
         guard.insert(
@@ -483,38 +483,38 @@ impl ModelPool {
         self.reranker.lock().await.is_some()
     }
 
-    /// Executa rerank carregando o `NeuralReranker` sob demanda e atualizando `last_used`.
+    /// Runs rerank, lazily loading `NeuralReranker` on demand and updating `last_used`.
     pub async fn rerank_docs(&self, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
         let mut guard = self.reranker.lock().await;
         if guard.is_none() {
             let factory = Arc::clone(&self.reranker_factory);
             let loaded = tokio::task::spawn_blocking(move || factory())
                 .await
-                .map_err(|e| anyhow!("Falha ao inicializar reranker: {e}"))??;
+                .map_err(|e| anyhow!("Failed to initialize reranker: {e}"))??;
             *guard = Some(LoadedReranker {
                 instance: loaded,
                 last_used: Instant::now(),
             });
         }
-        let entry = guard.as_mut().expect("reranker acabou de ser carregado");
+        let entry = guard.as_mut().expect("reranker was just loaded");
         entry.last_used = Instant::now();
         entry.instance.rerank(query, docs)
     }
 
-    /// Descarrega o reranker se ocioso há pelo menos `idle_limit`.
+    /// Unloads the reranker if idle for at least `idle_limit`.
     pub async fn unload_reranker_if_idle(&self, idle_limit: Duration) -> bool {
         let mut guard = self.reranker.lock().await;
         if let Some(ref entry) = *guard {
             if entry.last_used.elapsed() >= idle_limit {
                 *guard = None;
-                tracing::info!("NeuralReranker descarregado por inatividade");
+                tracing::info!("NeuralReranker unloaded due to inactivity");
                 return true;
             }
         }
         false
     }
 
-    /// Descarrega embedders ociosos há pelo menos `idle_limit` (encerrando eventual llama-server filho).
+    /// Unloads embedders idle for at least `idle_limit` (stopping any child llama-server).
     pub async fn unload_embedders_if_idle(&self, idle_limit: Duration) -> usize {
         let mut guard = self.embedders.write().await;
         let stale: Vec<String> = guard
@@ -532,7 +532,7 @@ impl ModelPool {
         let count = stale.len();
         for key in stale {
             if guard.remove(&key).is_some() {
-                tracing::info!("Embedder '{key}' descarregado por inatividade");
+                tracing::info!("Embedder '{key}' unloaded due to inactivity");
             }
         }
         count
@@ -646,10 +646,10 @@ impl DaemonState {
     ) -> Result<Arc<WorkspaceEntry>> {
         let canonical = raw_root
             .canonicalize()
-            .with_context(|| format!("Workspace inválido: {}", raw_root.display()))?;
+            .with_context(|| format!("Invalid workspace: {}", raw_root.display()))?;
         if !canonical.is_dir() {
             anyhow::bail!(
-                "Caminho de workspace não é um diretório: {}",
+                "Workspace path is not a directory: {}",
                 canonical.display()
             );
         }
@@ -696,7 +696,7 @@ impl DaemonState {
         let mut guard = entry
             .watcher_stop
             .lock()
-            .map_err(|_| anyhow!("Lock do watcher corrompido"))?;
+            .map_err(|_| anyhow!("Corrupted watcher lock"))?;
         if guard.is_some() {
             return Ok(());
         }
@@ -719,7 +719,7 @@ impl DaemonState {
                 tokio::select! {
                     _ = &mut stop_rx => {
                         watcher.stop();
-                        tracing::debug!("Watcher encerrado para {}", root.display());
+                        tracing::debug!("Watcher stopped for {}", root.display());
                         break;
                     }
                     _ = interval.tick() => {
@@ -728,7 +728,7 @@ impl DaemonState {
                             continue;
                         }
                         tracing::debug!(
-                            "Watch detectou {} evento(s) em {}; iniciando reindexação incremental",
+                            "Watch detected {} event(s) in {}; starting incremental reindex",
                             events.len(),
                             root.display()
                         );
@@ -740,14 +740,14 @@ impl DaemonState {
                         let emb_arc = match models.get_or_load_embedder(&model_id).await {
                             Ok(e) => e,
                             Err(err) => {
-                                tracing::warn!("Falha ao obter embedder no watcher: {err}");
+                                tracing::warn!("Watcher failed to acquire embedder: {err}");
                                 continue;
                             }
                         };
                         let _write_guard = index_lock.write().await;
                         let mut emb_guard = emb_arc.lock().await;
                         if let Err(err) = index_workspace(&root, emb_guard.as_mut(), &IndexOptions::default()) {
-                            tracing::warn!("Falha na reindexação incremental via watch em {}: {err}", root.display());
+                            tracing::warn!("Watch incremental reindex failed in {}: {err}", root.display());
                         }
                     }
                 }
@@ -768,7 +768,7 @@ impl DaemonState {
         for key in stale {
             if let Some(ws) = map.remove(&key) {
                 ws.stop_watcher();
-                tracing::info!("Workspace {} desativado por inatividade", key.display());
+                tracing::info!("Workspace {} evicted due to inactivity", key.display());
             }
         }
         count
@@ -801,7 +801,7 @@ impl DaemonState {
     }
 }
 
-// ---------- Erro HTTP padronizado ----------
+// ---------- Standardized HTTP Error ----------
 
 struct ApiError(StatusCode, String);
 
@@ -821,10 +821,10 @@ impl IntoResponse for ApiError {
     }
 }
 
-// ---------- Handlers HTTP (/v1/*) ----------
+// ---------- HTTP Handlers (/v1/*) ----------
 
 async fn handle_health(State(state): State<Arc<DaemonState>>) -> Json<DaemonHealthResponse> {
-    // Health check não reseta idle timers para permitir testes/expiração limpa enquanto monitora.
+    // Health check does not reset idle timers so monitoring never blocks idle expiration.
     Json(state.health_snapshot().await)
 }
 
@@ -832,7 +832,7 @@ async fn handle_shutdown(State(state): State<Arc<DaemonState>>) -> Json<Shutdown
     state.trigger_shutdown();
     Json(ShutdownResponse {
         ok: true,
-        message: "Encerrando smgrep daemon de forma limpa".into(),
+        message: "Shutting down smgrep daemon gracefully".into(),
     })
 }
 
@@ -856,7 +856,7 @@ async fn handle_index(
         if let Some(manifest) = IndexManifest::load(&index_dir).map_err(ApiError::internal)? {
             if manifest.model_id != model_id {
                 return Err(ApiError::bad_request(format!(
-                    "Mismatch de modelo no índice: workspace indexado com '{}', solicitado '{}'. Use --switch-model ou --force.",
+                    "Index model mismatch: workspace is indexed with '{}', requested '{}'. Use --switch-model or --force.",
                     manifest.model_id, model_id
                 )));
             }
@@ -1073,7 +1073,7 @@ async fn handle_lsp_edit(
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    // Reindexação incremental imediata se o workspace já estiver indexado
+    // Immediate incremental reindex when workspace is already indexed
     let index_dir = ws.root.join(INDEX_DIR_NAME);
     if let Ok(Some(manifest)) = IndexManifest::load(&index_dir) {
         if let Ok(emb_arc) = state.models.get_or_load_embedder(&manifest.model_id).await {
@@ -1150,7 +1150,7 @@ async fn handle_patch(
             .map_err(|e| ApiError::internal(anyhow!("{e}")))?
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    // Se o workspace já estiver indexado, dispara reindexação incremental imediata
+    // If workspace is already indexed, trigger immediate incremental reindex
     let index_dir = ws.root.join(INDEX_DIR_NAME);
     if let Ok(Some(manifest)) = IndexManifest::load(&index_dir) {
         if let Ok(emb_arc) = state.models.get_or_load_embedder(&manifest.model_id).await {
@@ -1203,9 +1203,9 @@ async fn handle_git_recent(
     Ok(Json(res))
 }
 
-/// Middleware de segurança aplicado a todos os endpoints `/v1/*`:
-/// 1. Valida o header `Host` contra allowlist estrita de loopback (bloqueia DNS rebinding com `403`);
-/// 2. Exige `Authorization: Bearer <token>` em tempo constante (bloqueia acesso não autenticado com `401`).
+/// Security middleware applied to all `/v1/*` endpoints:
+/// 1. Validates the `Host` header against a strict loopback allowlist (blocks DNS rebinding with `403`);
+/// 2. Requires constant-time `Authorization: Bearer <token>` (blocks unauthenticated requests with `401`).
 async fn auth_and_host_middleware(
     State(state): State<Arc<DaemonState>>,
     req: axum::extract::Request,
@@ -1231,7 +1231,7 @@ async fn auth_and_host_middleware(
     if !host_ok {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Host header não autorizado (proteção contra DNS rebinding)" })),
+            Json(serde_json::json!({ "error": "Unauthorized Host header (DNS rebinding protection)" })),
         )
             .into_response();
     }
@@ -1248,7 +1248,7 @@ async fn auth_and_host_middleware(
         return (
             StatusCode::UNAUTHORIZED,
             Json(
-                serde_json::json!({ "error": "Token de autenticação Bearer ausente ou inválido" }),
+                serde_json::json!({ "error": "Missing or invalid Bearer auth token" }),
             ),
         )
             .into_response();
@@ -1257,7 +1257,7 @@ async fn auth_and_host_middleware(
     next.run(req).await
 }
 
-// ---------- Boot & Ciclo de Vida do Daemon ----------
+// ---------- Daemon Boot & Lifecycle ----------
 
 pub struct RunningDaemon {
     pub info: DaemonDiscoveryInfo,
@@ -1271,14 +1271,14 @@ impl RunningDaemon {
     }
 }
 
-/// Inicia o daemon HTTP multi-repositório em background (retornando handle para testes ou await).
+/// Starts the multi-repository HTTP daemon in the background (returning a handle for tests or awaiting).
 pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Result<RunningDaemon> {
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = match TcpListener::bind(&bind_addr).await {
         Ok(l) => l,
         Err(err) if config.auto_port_fallback => {
             tracing::warn!(
-                "Porta {} indisponível ({err}); fazendo fallback para porta livre",
+                "Port {} unavailable ({err}); falling back to free ephemeral port",
                 bind_addr
             );
             TcpListener::bind(format!("{}:0", config.host)).await?
@@ -1356,7 +1356,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
                             >= Duration::from_secs(idle_state.config.daemon_idle_secs)
                     {
                         tracing::info!(
-                            "Daemon atingiu daemon_idle_secs ({}s); iniciando shutdown limpo",
+                            "Daemon reached daemon_idle_secs ({}s); initiating graceful shutdown",
                             idle_state.config.daemon_idle_secs
                         );
                         idle_state.trigger_shutdown();
@@ -1408,7 +1408,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         cleanup_state.lsp.shutdown_all().await;
         cleanup_state.models.shutdown_all().await;
         remove_discovery_if_pid(&cleanup_dir, cleanup_pid);
-        server_res.map_err(|e| anyhow!("Erro no servidor HTTP do daemon: {e}"))
+        server_res.map_err(|e| anyhow!("Daemon HTTP server error: {e}"))
     });
 
     Ok(RunningDaemon {
@@ -1418,7 +1418,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
     })
 }
 
-/// Executa o daemon em primeiro plano até receber Ctrl+C, `/v1/shutdown` ou `daemon_idle_secs`.
+/// Runs the daemon in the foreground until Ctrl+C, `/v1/shutdown`, or `daemon_idle_secs`.
 pub async fn run_daemon_foreground(config: DaemonConfig) -> Result<()> {
     let running = start_daemon(config, Arc::new(ModelPool::new_default())).await?;
     let state_for_sig = Arc::clone(&running.state);
@@ -1450,7 +1450,7 @@ pub async fn run_daemon_foreground(config: DaemonConfig) -> Result<()> {
     Ok(())
 }
 
-// ---------- Cliente HTTP do Daemon (usado pela CLI e testes) ----------
+// ---------- Daemon HTTP Client (used by CLI and tests) ----------
 
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -1481,7 +1481,7 @@ impl DaemonClient {
         Self::with_token(base_url, String::new())
     }
 
-    /// Descobre um daemon saudável via `daemon.json`. Remove automaticamente `daemon.json` órfão.
+    /// Discovers a healthy daemon via `daemon.json`, automatically cleaning stale files.
     pub async fn discover_healthy(runtime_dir: &Path) -> Option<(DaemonDiscoveryInfo, Self)> {
         let info = read_discovery(runtime_dir)?;
         if !is_pid_alive(info.pid) {
@@ -1498,7 +1498,7 @@ impl DaemonClient {
         }
     }
 
-    /// Garante um daemon rodando (reutiliza existente ou faz auto-start detached em background).
+    /// Ensures a running daemon (reuses existing healthy instance or auto-starts in background).
     pub async fn ensure_running(
         runtime_dir: &Path,
         port: u16,
@@ -1511,7 +1511,7 @@ impl DaemonClient {
         }
 
         let exe = std::env::current_exe()
-            .context("Não foi possível localizar o binário atual do smgrep para auto-start")?;
+            .context("Could not locate current smgrep binary for auto-start")?;
         let mut cmd = std::process::Command::new(exe);
         cmd.args([
             "--runtime-dir",
@@ -1532,7 +1532,7 @@ impl DaemonClient {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         cmd.spawn()
-            .context("Falha ao iniciar processo em background do smgrep daemon")?;
+            .context("Failed to spawn background smgrep daemon process")?;
 
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
@@ -1542,7 +1542,7 @@ impl DaemonClient {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
 
-        anyhow::bail!("Timeout aguardando smgrep daemon responder em /v1/health")
+        anyhow::bail!("Timed out waiting for smgrep daemon to respond on /v1/health")
     }
 
     async fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(

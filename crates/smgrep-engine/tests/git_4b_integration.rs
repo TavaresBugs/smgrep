@@ -123,9 +123,9 @@ async fn git_diff_and_recent_defensive_full_suite() {
         .await
         .unwrap_err();
     assert!(
-        err_flag.to_string().contains("rejeitada por segurança")
-            || err_flag.to_string().contains("não podem começar com '-'"),
-        "Deveria bloquear base começando com '-': {err_flag}"
+        err_flag.to_string().contains("rejected for safety")
+            || err_flag.to_string().contains("cannot start with '-'"),
+        "Should reject base starting with '-': {err_flag}"
     );
     assert!(!Path::new("/tmp/pwned").exists());
 
@@ -227,8 +227,8 @@ async fn git_diff_and_recent_defensive_full_suite() {
         .await
         .unwrap_err();
     assert!(
-        non_git_err.to_string().contains("não é um repositório Git"),
-        "Mensagem esperada fora de repo Git: {non_git_err}"
+        non_git_err.to_string().contains("not a Git repository"),
+        "Expected non-git error message, got: {non_git_err}"
     );
     assert!(client.health().await.unwrap().ok);
 

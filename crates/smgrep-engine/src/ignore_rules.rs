@@ -1,17 +1,17 @@
-//! Carregador unificado de regras de ignore (.gitignore, .ckignore, .smgrepignore, .osgrepignore).
-//! Auto-ignora sempre `.smgrep/` e `.git/` em toda a pilha.
+//! Unified ignore-rule loader (`.gitignore`, `.ckignore`, `.smgrepignore`, `.osgrepignore`).
+//! Always ignores `.smgrep/` and `.git/` across the entire stack.
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 use std::path::Path;
 
-/// Arquivos de ignore adicionais suportados em toda a pilha (files, regex, index e FileWatcher).
+/// Additional ignore files supported across the stack (`files`, `regex`, `index`, and `FileWatcher`).
 pub const CUSTOM_IGNORE_FILES: &[&str] = &[".smgrepignore", ".ckignore", ".osgrepignore"];
 
-/// Diretórios internos sempre ignorados mesmo sem entrada no `.gitignore`.
+/// Internal directories always ignored even without `.gitignore` entries.
 pub const ALWAYS_IGNORED_DIRS: &[&str] = &[".smgrep", ".git"];
 
-/// Lockfiles volumosos ignorados por padrão na varredura e indexação.
+/// Large lockfiles ignored by default during scanning and indexing.
 pub const DEFAULT_IGNORED_LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
@@ -22,7 +22,7 @@ pub const DEFAULT_IGNORED_LOCKFILES: &[&str] = &[
     "uv.lock",
 ];
 
-/// Cria um `WalkBuilder` configurado de forma consistente para `files()`, `regex()` e indexação.
+/// Builds a `WalkBuilder` configured consistently for `files()`, `regex()`, and indexing.
 pub fn build_walker(workspace_root: &Path, search_root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(search_root);
     builder
@@ -59,7 +59,7 @@ pub fn build_walker(workspace_root: &Path, search_root: &Path) -> WalkBuilder {
     builder
 }
 
-/// Constrói um matcher `Gitignore` unificado para uso no `FileWatcher`.
+/// Builds a unified `Gitignore` matcher for `FileWatcher`.
 pub fn build_ignore_matcher(workspace_root: &Path) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(workspace_root);
     let gitignore_path = workspace_root.join(".gitignore");
@@ -75,7 +75,7 @@ pub fn build_ignore_matcher(workspace_root: &Path) -> Option<Gitignore> {
     builder.build().ok()
 }
 
-/// Verifica se um caminho deve ser ignorado pelo watcher (diretórios internos + ignore files).
+/// Returns whether a path should be ignored by the file watcher (internal dirs + ignore files).
 pub fn is_ignored_by_watcher(
     workspace_root: &Path,
     path: &Path,
@@ -109,8 +109,8 @@ pub fn is_ignored_by_watcher(
     false
 }
 
-/// Verifica se o nome de arquivo corresponde a um arquivo de segredo padrão (`.env`, `.env.*`),
-/// exceto exemplos seguros (`.env.example`, `.env.sample`, `.env.template`).
+/// Returns whether a filename matches a standard secret file (`.env`, `.env.*`),
+/// excluding safe templates (`.env.example`, `.env.sample`, `.env.template`).
 pub fn is_secret_filename(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     if lower == ".env" {
@@ -125,7 +125,7 @@ pub fn is_secret_filename(file_name: &str) -> bool {
     false
 }
 
-/// Verifica se o usuário habilitou explicitamente leitura de arquivos ignorados via env/config.
+/// Returns whether the user explicitly enabled reading gitignored files via env.
 pub fn allow_ignored_read_from_env() -> bool {
     std::env::var("SMGREP_ALLOW_IGNORED_READ")
         .ok()
@@ -133,10 +133,10 @@ pub fn allow_ignored_read_from_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Valida política consistente de acesso para `read` e `outline`:
-/// - Bloqueia sempre `.git/**`, `.smgrep/**` e segredos padrão (`.env`, `.env.*` exceto `.env.example`/`.env.sample`/`.env.template`);
-/// - Respeita `.gitignore`, `.ckignore`, `.smgrepignore` e `.osgrepignore`
-///   (salvo se `allow_ignored` estiver explicitamente habilitado).
+/// Enforces a consistent access policy for `read` and `outline`:
+/// - Always blocks `.git/**`, `.smgrep/**`, and secret files (`.env`, `.env.*` except `.env.example`/`.env.sample`/`.env.template`);
+/// - Honors `.gitignore`, `.ckignore`, `.smgrepignore`, and `.osgrepignore`
+///   (unless `allow_ignored` is explicitly enabled).
 pub fn check_path_allowed_for_read(
     canon_root: &Path,
     canon_target: &Path,
@@ -147,24 +147,24 @@ pub fn check_path_allowed_for_read(
         .unwrap_or(canon_target);
     let rel_display = smgrep_core::normalize_rel_path(canon_root, canon_target)?;
 
-    // 1. Diretórios internos protegidos (.git/** e .smgrep/**)
+    // 1. Protected internal directories (.git/** and .smgrep/**)
     for comp in rel_path.components() {
         let s = comp.as_os_str().to_string_lossy();
         if ALWAYS_IGNORED_DIRS.contains(&s.as_ref()) {
-            anyhow::bail!("Acesso negado: caminho interno protegido ({rel_display})");
+            anyhow::bail!("Access denied: protected internal path ({rel_display})");
         }
     }
 
-    // 2. Arquivos de segredo padrão (.env, .env.* exceto .env.example/.env.sample/.env.template)
+    // 2. Standard secret files (.env, .env.* except .env.example/.env.sample/.env.template)
     if let Some(fname) = canon_target.file_name().and_then(|s| s.to_str()) {
         if is_secret_filename(fname) {
-            anyhow::bail!("Acesso negado: arquivo de segredo bloqueado por padrão ({rel_display})");
+            anyhow::bail!("Access denied: secret file blocked by default ({rel_display})");
         }
     }
 
-    // 3. Regras de ignore (.gitignore aninhados + raiz, .git/info/exclude, gitignore global e ignores customizados)
+    // 3. Ignore rules (nested + root .gitignore, .git/info/exclude, global gitignore, and custom ignores)
     if !allow_ignored && is_ignored_for_read(canon_root, canon_target) {
-        anyhow::bail!("Acesso negado: arquivo ignorado pelas regras do workspace ({rel_display})");
+        anyhow::bail!("Access denied: file ignored by workspace rules ({rel_display})");
     }
 
     Ok(())
@@ -173,7 +173,7 @@ pub fn check_path_allowed_for_read(
 fn is_ignored_for_read(canon_root: &Path, canon_target: &Path) -> bool {
     let is_dir = canon_target.is_dir();
 
-    // Caminha dos diretórios ancestrais dentro do workspace até a raiz para respeitar .gitignore aninhado
+    // Walk ancestor directories from inside workspace up to root to honor nested .gitignore
     let mut ancestors = Vec::new();
     let mut cur = canon_target.parent();
     while let Some(dir) = cur {
@@ -187,7 +187,7 @@ fn is_ignored_for_read(canon_root: &Path, canon_target: &Path) -> bool {
         cur = dir.parent();
     }
 
-    // Avalia do mais específico (próximo ao arquivo) para a raiz
+    // Evaluate from most specific (nearest to file) to workspace root
     for dir in &ancestors {
         let mut builder = GitignoreBuilder::new(dir);
         for filename in [".gitignore"]

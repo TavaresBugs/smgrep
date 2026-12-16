@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# CPU é o padrão portátil (Linux, macOS e Windows).
+# CPU is the portable default (Linux, macOS, and Windows).
 default = []
 cuda = ["ort/cuda"]
 coreml = ["ort/coreml"]

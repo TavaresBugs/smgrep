@@ -1,14 +1,13 @@
-//! Auto-renderizador de texto compacto (estilo `mgrep`) e guardrail de orçamento de saída (`8 KB`).
+//! Compact text auto-renderer (`mgrep` style) and output byte-budget guardrail (`8 KB`).
 //!
-//! Converte valores retornados pelo script QuickJS (`smg.*`) em texto compacto legível
-//! diretamente para a janela de contexto da IA e o chat do usuário, sem envelope JSON
-//! nem chaves repetidas.
+//! Converts QuickJS (`smg.*`) script return values directly into readable compact text
+//! for AI agent context windows and user output, without JSON envelopes or repeated keys.
 
 use smgrep_core::strip_empty_json;
 use serde_json::{Map, Value};
 
-/// Renderiza o resultado de um script QuickJS + logs opcionais em texto compacto,
-/// aplicando o guardrail de `max_bytes` **após** a renderização.
+/// Renders a QuickJS script value plus optional logs as compact text,
+/// enforcing the `max_bytes` guardrail **after** rendering.
 pub fn render_compact_output(value: &Value, logs: &[String], max_bytes: usize) -> String {
     let mut out = render_value(value);
 
@@ -103,7 +102,7 @@ fn render_array(items: &[Value]) -> String {
             .join("\n");
     }
 
-    // Fallback: JSON minificado sem nulos/vazios
+    // Fallback: minified JSON without nulls/empties
     let cleaned = strip_empty_json(Value::Array(items.to_vec()));
     serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
 }
@@ -118,32 +117,32 @@ fn render_object(map: &Map<String, Value>) -> String {
         return format_status(map);
     }
 
-    // 1b. Resultado de edição simbólica (ex.: smg.edit)
+    // 1b. Symbolic edit result (e.g. smg.edit)
     if is_lsp_edit_obj(map) {
         return format_lsp_edit(map);
     }
 
-    // 1c. Diagnósticos vazios (smg.diag sem erros/avisos)
+    // 1c. Empty diagnostics (smg.diag with zero errors/warnings)
     if map.get("__smg_empty_diag").and_then(|v| v.as_bool()) == Some(true) {
         return "ok (0 diagnostics)".to_string();
     }
 
-    // 1e. Resultado de renomeação simbólica (ex.: smg.rename)
+    // 1e. Symbolic rename result (e.g. smg.rename)
     if is_lsp_rename_obj(map) {
         return format_lsp_rename(map);
     }
 
-    // 1f. Resultado de edição cirúrgica (ex.: smg.patch)
+    // 1f. Surgical literal patch result (e.g. smg.patch)
     if is_patch_result_obj(map) {
         return format_patch_result(map);
     }
 
-    // 1g. Resultado de diff Git skim-first (smg.diff)
+    // 1g. Skim-first Git diff result (smg.diff)
     if is_git_diff_obj(map) {
         return format_git_diff(map);
     }
 
-    // 2. Objeto agrupador de múltiplas buscas/resultados (ex.: return { daemon, traversal })
+    // 2. Grouping object combining multiple searches/results (e.g. return { daemon, traversal })
     let looks_grouped = map.values().any(|v| {
         v.is_array()
             || v.as_object().is_some_and(|o| {

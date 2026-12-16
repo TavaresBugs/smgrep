@@ -1,13 +1,13 @@
-//! Bridge LSP lazy para o `serena` via processo filho externo MCP `stdio` (Etapa 3A).
+//! Lazy LSP bridge for `serena` via an external MCP `stdio` child process.
 //!
-//! - Isolamento estrito de licença (`Apache-2.0` ↔ `GPL-3.0-or-later`): zero vínculo de código,
-//!   comunicação exclusiva via JSON-RPC sobre stdin/stdout de processo filho.
-//! - Inicialização 100% lazy por workspace: nenhum processo Python/LSP sobe até a primeira chamada
-//!   a `smg.refs`, `smg.def` ou `smg.edit`.
-//! - Ativação silenciosa do projeto: qualquer texto de onboarding ou lista de facades do `serena`
-//!   é descartado no backend Rust e nunca vaza para a saída do `smgrep`.
-//! - Idle shutdown obrigatório (`lsp_idle_secs`, padrão `600 s`) + encerramento garantido no
-//!   shutdown do daemon.
+//! - Strict license isolation (`Apache-2.0` <-> `GPL-3.0-or-later`): zero code linking,
+//!   communicating strictly over JSON-RPC on child-process stdin/stdout.
+//! - 100% lazy per-workspace startup: no Python/LSP process spawns until the first call
+//!   to `smg.refs`, `smg.def`, or `smg.edit`.
+//! - Silent project activation: any `serena` onboarding text or tool facades are discarded
+//!   in the Rust backend and never leak into `smgrep` output.
+//! - Mandatory idle shutdown (`lsp_idle_secs`, default `600 s`) + clean teardown on
+//!   daemon shutdown.
 
 use anyhow::{anyhow, bail, Context, Result};
 use crate::patch::compute_compact_diff;
@@ -32,7 +32,7 @@ use tokio::sync::{Mutex, RwLock};
 
 pub const DEFAULT_LSP_IDLE_SECS: u64 = 600;
 
-/// Configuração do processo externo MCP do `serena`.
+/// Configuration for the external `serena` MCP child process.
 #[derive(Debug, Clone)]
 pub struct LspBridgeConfig {
     pub command: String,
@@ -108,11 +108,11 @@ impl SerenaSession {
 
         let mut child = cmd.spawn().map_err(|err| match err.kind() {
             ErrorKind::NotFound => anyhow!(
-                "Serena LSP não encontrado ('{}'). Instale o serena/uvx ou configure [lsp] em smgrep.toml.",
+                "Serena LSP not found ('{}'). Install serena/uvx or configure SMGREP_LSP_COMMAND / SMGREP_LSP_ARGS.",
                 cfg.command
             ),
             _ => anyhow!(
-                "Falha ao iniciar processo externo Serena ('{}'): {err}",
+                "Failed to spawn external Serena process ('{}'): {err}",
                 cfg.command
             ),
         })?;
@@ -121,11 +121,11 @@ impl SerenaSession {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| anyhow!("Falha ao abrir stdin do processo Serena"))?;
+            .ok_or_else(|| anyhow!("Failed to open stdin of Serena process"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow!("Falha ao abrir stdout do processo Serena"))?;
+            .ok_or_else(|| anyhow!("Failed to open stdout of Serena process"))?;
 
         let mut session = Self {
             child,
@@ -150,13 +150,13 @@ impl SerenaSession {
                 timeout,
             )
             .await
-            .context("Falha no handshake MCP initialize com Serena")?;
+            .context("Serena MCP initialize handshake failed")?;
 
         session
             .rpc_notify("notifications/initialized", json!({}))
             .await?;
 
-        // 2. Ativação silenciosa do projeto (descarta qualquer texto de onboarding/facades!)
+        // 2. Silent project activation (discards any onboarding/facade text!)
         let _ = session
             .call_tool(
                 "activate_project",
@@ -201,14 +201,14 @@ impl SerenaSession {
                 buf.clear();
                 let n = self.stdout.read_line(&mut buf).await?;
                 if n == 0 {
-                    bail!("Processo Serena encerrou inesperadamente durante '{method}'.");
+                    bail!("Serena process closed unexpectedly during '{method}'.");
                 }
                 let trimmed = buf.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                    // Ignora eventuais linhas não JSON-RPC na saída
+                    // Ignore any non-JSON-RPC lines on stdout
                     continue;
                 };
                 if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
@@ -217,7 +217,7 @@ impl SerenaSession {
             }
         })
         .await
-        .map_err(|_| anyhow!("Timeout aguardando resposta do Serena em '{method}'."))??;
+        .map_err(|_| anyhow!("Timed out waiting for Serena response on '{method}'."))??;
 
         self.last_used = Instant::now();
 
@@ -225,7 +225,7 @@ impl SerenaSession {
             let msg = err
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("erro desconhecido no Serena");
+                .unwrap_or("unknown Serena error");
             bail!("Serena LSP: {msg}");
         }
 
@@ -261,7 +261,7 @@ impl SerenaSession {
     }
 }
 
-/// Gerenciador multi-repositório de sessões lazy do Serena LSP.
+/// Multi-repository manager for lazy Serena LSP sessions.
 pub struct LspManager {
     config: LspBridgeConfig,
     sessions: RwLock<HashMap<PathBuf, Arc<Mutex<SerenaSession>>>>,
@@ -319,7 +319,7 @@ impl LspManager {
         Ok(arc)
     }
 
-    /// Encerra processos Serena ociosos há pelo menos `idle_limit`.
+    /// Shuts down Serena sessions idle for at least `idle_limit`.
     pub async fn evict_idle_sessions(&self, idle_limit: Duration) -> usize {
         let candidates: Vec<(PathBuf, Arc<Mutex<SerenaSession>>)> = {
             let guard = self.sessions.read().await;
@@ -347,7 +347,7 @@ impl LspManager {
                 if let Some(sess) = guard.remove(&key) {
                     sess.lock().await.shutdown().await;
                     tracing::info!(
-                        "Sessão Serena LSP encerrada por inatividade em {}",
+                        "Serena LSP session closed due to inactivity at {}",
                         key.display()
                     );
                     evicted += 1;
@@ -357,7 +357,7 @@ impl LspManager {
         evicted
     }
 
-    /// Encerra todas as sessões Serena ativas (chamado no shutdown limpo do daemon).
+    /// Shuts down all active Serena sessions (called during clean daemon shutdown).
     pub async fn shutdown_all(&self) {
         let all: Vec<Arc<Mutex<SerenaSession>>> = {
             let mut guard = self.sessions.write().await;
@@ -368,7 +368,7 @@ impl LspManager {
         }
     }
 
-    /// `smg.refs(path, symbol, { limit? })` -> `Match[]` plano sem vazamento do Serena.
+    /// `smg.refs(path, symbol, { limit? })` -> flat `Match[]` without Serena chatter.
     pub async fn refs(
         &self,
         workspace_root: &Path,
@@ -378,7 +378,7 @@ impl LspManager {
     ) -> Result<Vec<RegexMatch>> {
         let canon_root = workspace_root
             .canonicalize()
-            .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+            .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
         let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
         let cap = if limit == 0 { 50 } else { limit };
@@ -413,7 +413,7 @@ impl LspManager {
         Ok(parse_serena_refs(&canon_root, &raw, cap))
     }
 
-    /// `smg.def(path, symbol)` -> `Hit[]` plano sem vazamento do Serena.
+    /// `smg.def(path, symbol)` -> flat `Hit[]` without Serena chatter.
     pub async fn def(
         &self,
         workspace_root: &Path,
@@ -422,7 +422,7 @@ impl LspManager {
     ) -> Result<Vec<SearchHit>> {
         let canon_root = workspace_root
             .canonicalize()
-            .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+            .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
         let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
 
@@ -461,7 +461,7 @@ impl LspManager {
         Ok(hits)
     }
 
-    /// `smg.edit(path, symbol, newBody)` -> `LspEditResult` com validação estrita de path traversal + diff enxuto.
+    /// `smg.edit(path, symbol, newBody)` -> `LspEditResult` with strict path traversal guard + compact diff.
     pub async fn edit(
         &self,
         workspace_root: &Path,
@@ -471,7 +471,7 @@ impl LspManager {
     ) -> Result<LspEditResult> {
         let canon_root = workspace_root
             .canonicalize()
-            .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+            .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
         let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
 
@@ -518,7 +518,7 @@ impl LspManager {
         })
     }
 
-    /// `smg.diag(paths, { severity?, limit? })` -> diagnósticos instantâneos do LSP via `serena`.
+    /// `smg.diag(paths, { severity?, limit? })` -> instant LSP diagnostics via `serena`.
     pub async fn diag(
         &self,
         workspace_root: &Path,
@@ -526,13 +526,13 @@ impl LspManager {
         opts: &DiagOptions,
     ) -> Result<Vec<DiagnosticItem>> {
         if paths.is_empty() {
-            bail!("smg.diag(paths): informe ao menos um arquivo.");
+            bail!("smg.diag(paths): provide at least one file.");
         }
         let canon_root = workspace_root
             .canonicalize()
-            .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+            .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
-        // Cap padrão de 10 arquivos por chamada para não sobrecarregar o LSP
+        // Default cap of 10 files per call to avoid overloading the LSP
         let mut rel_paths = Vec::new();
         for p in paths.iter().take(10) {
             let canon_target = resolve_workspace_path_with_suggestions(&canon_root, p)?;
@@ -575,7 +575,7 @@ impl LspManager {
         Ok(all_diags)
     }
 
-    /// `smg.rename(path, symbol, newName)` -> renomeação segura em todo o projeto via `serena`.
+    /// `smg.rename(path, symbol, newName)` -> workspace-wide safe rename via `serena`.
     pub async fn rename(
         &self,
         workspace_root: &Path,
@@ -585,11 +585,11 @@ impl LspManager {
     ) -> Result<LspRenameResult> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
-            bail!("smg.rename(path, symbol, newName): `newName` não pode ser vazio.");
+            bail!("smg.rename(path, symbol, newName): `newName` cannot be empty.");
         }
         let canon_root = workspace_root
             .canonicalize()
-            .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+            .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
         let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
 
@@ -625,7 +625,7 @@ impl LspManager {
     }
 }
 
-// ---------- Parsers anti-ruído das respostas do Serena ----------
+// ---------- Noise-filtering parsers for Serena responses ----------
 
 fn extract_mcp_text(result: &Value) -> String {
     if let Some(arr) = result.get("content").and_then(|v| v.as_array()) {
@@ -885,7 +885,7 @@ fn parse_serena_defs(
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_rel);
             let (start, end) = if let Some(bl) = obj.get("body_location").and_then(|b| b.as_object()) {
-                // Serena body_location é 0-indexed; convertemos para 1-indexed inclusivo.
+                // Serena body_location is 0-indexed; convert to 1-indexed inclusive.
                 let s = bl.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
                 let e = bl.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s.saturating_sub(1) as u64) as usize + 1;
                 (s, e)
@@ -941,8 +941,6 @@ fn parse_serena_defs(
     out
 }
 
-/// Gera diff enxuto linha a linha entre `before` e `after` (sem dependência externa).
-
 fn is_symbol_not_found_err(err: &anyhow::Error) -> bool {
     let lower = err.to_string().to_lowercase();
     lower.contains("not found")
@@ -993,7 +991,7 @@ fn parse_diag_object(canon_root: &Path, default_rel: &str, obj: &serde_json::Map
         .unwrap_or(default_rel);
 
     let (line, col) = if let Some(range) = obj.get("range").and_then(|r| r.get("start")) {
-        // LSP Range é 0-indexed
+        // LSP Range is 0-indexed
         let l = range.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
         let c = range.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
         (l, c)
@@ -1048,7 +1046,7 @@ fn collect_diags_recursive(
                 out.push(diag);
                 return;
             }
-            // Formato agrupado do Serena (`get_diagnostics_for_file`): por símbolo ou chave `diagnostics`
+            // Grouped Serena format (`get_diagnostics_for_file`): keyed by symbol or `diagnostics`
             if let Some(arr) = map.get("diagnostics") {
                 collect_diags_recursive(canon_root, default_rel, arr, out);
                 return;

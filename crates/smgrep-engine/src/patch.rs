@@ -1,15 +1,15 @@
-//! Edição cirúrgica e simbólica nativa em Rust (`smg.patch` e `smg.edit`) — Etapa 4A endurecida.
+//! Native surgical and symbolic editing in Rust (`smg.patch` and `smg.edit`).
 //!
-//! Compartilha o mesmo pipeline atômico endurecido entre `smg.patch` e `smg.edit` (via Tree-sitter):
-//! - Validador único de caminho (`smgrep-core`) + sugestões autocorretivas (`suggest.rs`);
-//! - Bloqueio incondicional de escrita em `.git/**`, `.smgrep/**` e segredos padrão (`.env`, `.env.*`
-//!   exceto `.env.example`/`.env.sample`/`.env.template`), independente de `allow_ignored_read`;
-//! - Normalização CRLF/LF na comparação preservando BOM UTF-8 (`\u{FEFF}`) e EOL original na gravação;
-//! - Escrita atômica via `NamedTempFile::new_in(parent)` + `sync_all()` (`fsync`) + preservação de
-//!   permissões Unix + resolução segura de symlinks internos (sem sobrescrever symlink virando arquivo comum);
-//! - Proteção anti-TOCTOU via SHA-256 verificado imediatamente antes do `persist`;
-//! - Validação sintática pós-edição via Tree-sitter (`syntax_errors_delta` contando nós `ERROR`/`MISSING`);
-//! - Helper único `compute_compact_diff` compartilhado.
+//! Shares the same hardened atomic write pipeline between `smg.patch` and `smg.edit` (via Tree-sitter):
+//! - Canonical path validator (`smgrep-core`) + autocorrective suggestions (`suggest.rs`);
+//! - Unconditional write block on `.git/**`, `.smgrep/**`, and secret files (`.env`, `.env.*`
+//!   except `.env.example`/`.env.sample`/`.env.template`), regardless of `allow_ignored_read`;
+//! - CRLF/LF normalization on match while preserving UTF-8 BOM (`\u{FEFF}`) and original EOL on write;
+//! - Atomic write via `NamedTempFile::new_in(parent)` + `sync_all()` (`fsync`) + Unix permission
+//!   preservation + safe internal symlink resolution (never replacing a symlink with a plain file);
+//! - Anti-TOCTOU SHA-256 verification immediately before `persist`;
+//! - Post-edit Tree-sitter syntax validation (`syntax_errors_delta` counting `ERROR`/`MISSING` nodes);
+//! - Shared `compute_compact_diff` helper.
 
 use crate::ignore_rules::{is_secret_filename, ALWAYS_IGNORED_DIRS};
 use crate::language::Language;
@@ -27,8 +27,8 @@ use tree_sitter::{Node, Parser};
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// Bloqueio rígido de escrita em diretórios internos (`.git/**`, `.smgrep/**`) e segredos padrão,
-/// aplicado incondicionalmente independente de `allow_ignored_read`.
+/// Strict write block on internal directories (`.git/**`, `.smgrep/**`) and secret files,
+/// enforced unconditionally regardless of `allow_ignored_read`.
 pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> Result<()> {
     let rel_path = canon_target.strip_prefix(canon_root).unwrap_or(canon_target);
     let rel_display = normalize_rel_path(canon_root, canon_target)?;
@@ -36,21 +36,21 @@ pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> R
     for comp in rel_path.components() {
         let s = comp.as_os_str().to_string_lossy();
         if ALWAYS_IGNORED_DIRS.contains(&s.as_ref()) {
-            bail!("Escrita bloqueada em caminho interno protegido ({rel_display})");
+            bail!("Write blocked on protected internal path ({rel_display})");
         }
     }
 
     if let Some(fname) = canon_target.file_name().and_then(|s| s.to_str()) {
         if is_secret_filename(fname) {
-            bail!("Escrita bloqueada em arquivo de segredo ({rel_display})");
+            bail!("Write blocked on secret file ({rel_display})");
         }
     }
 
     Ok(())
 }
 
-/// Calcula diff unificado compacto e quantidade aproximada de linhas alteradas.
-/// Compartilhado entre `smg.patch`, `smg.edit` e `lsp.rs`.
+/// Computes a compact unified diff and approximate count of changed lines.
+/// Shared across `smg.patch`, `smg.edit`, and `lsp.rs`.
 pub fn compute_compact_diff(before: &str, after: &str) -> (usize, String) {
     let b_lines: Vec<&str> = before.lines().collect();
     let a_lines: Vec<&str> = after.lines().collect();
@@ -117,12 +117,12 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 fn load_file_preserving_format(path: &Path, rel: &str) -> Result<LoadedFile> {
     let raw = std::fs::read(path)
-        .with_context(|| format!("Falha ao ler arquivo '{rel}' para edição"))?;
+        .with_context(|| format!("Failed to read file '{rel}' for editing"))?;
     let raw_sha256 = sha256_bytes(&raw);
     let has_bom = raw.starts_with(UTF8_BOM);
     let body_bytes = if has_bom { &raw[UTF8_BOM.len()..] } else { &raw };
     let text = String::from_utf8(body_bytes.to_vec())
-        .with_context(|| format!("Arquivo '{rel}' não é UTF-8 válido"))?;
+        .with_context(|| format!("File '{rel}' is not valid UTF-8"))?;
 
     let crlf_count = text.matches("\r\n").count();
     let total_lf = text.bytes().filter(|&b| b == b'\n').count();
@@ -157,7 +157,7 @@ fn encode_preserving_format(text_lf: &str, has_bom: bool, uses_crlf: bool) -> Ve
     out
 }
 
-/// Conta nós `ERROR` e `MISSING` na AST Tree-sitter (0 para linguagens sem gramática suportada).
+/// Counts `ERROR` and `MISSING` nodes in the Tree-sitter AST (0 for languages without a supported grammar).
 fn count_syntax_errors(language: Language, source: &str) -> usize {
     if language == Language::Markdown {
         return 0;
@@ -184,8 +184,8 @@ fn count_error_nodes(node: Node) -> usize {
     count
 }
 
-/// Efetiva escrita atômica endurecida via `NamedTempFile::new_in`, `fsync`, preservação de
-/// permissões Unix e verificação SHA-256 anti-TOCTOU imediatamente antes do `persist`.
+/// Performs hardened atomic write via `NamedTempFile::new_in`, `fsync`, Unix permission
+/// preservation, and anti-TOCTOU SHA-256 verification immediately before `persist`.
 fn commit_atomic_edit<F>(
     canon_target: &Path,
     rel: &str,
@@ -198,40 +198,40 @@ where
 {
     let parent = canon_target
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("Diretório pai inválido para '{rel}'"))?;
+        .ok_or_else(|| anyhow::anyhow!("Invalid parent directory for '{rel}'"))?;
 
     let orig_perms = std::fs::metadata(canon_target)
-        .with_context(|| format!("Falha ao ler metadados de '{rel}'"))?
+        .with_context(|| format!("Failed to read metadata for '{rel}'"))?
         .permissions();
 
     let mut tmp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Falha ao criar arquivo temporário atômico para '{rel}'"))?;
+        .with_context(|| format!("Failed to create atomic temp file for '{rel}'"))?;
     tmp.write_all(final_bytes)
-        .with_context(|| format!("Falha ao gravar conteúdo temporário para '{rel}'"))?;
+        .with_context(|| format!("Failed to write temporary content for '{rel}'"))?;
     tmp.as_file()
         .sync_all()
-        .with_context(|| format!("Falha no fsync do arquivo temporário para '{rel}'"))?;
+        .with_context(|| format!("Failed to fsync temporary file for '{rel}'"))?;
     std::fs::set_permissions(tmp.path(), orig_perms)
-        .with_context(|| format!("Falha ao preservar permissões em '{rel}'"))?;
+        .with_context(|| format!("Failed to preserve permissions on '{rel}'"))?;
 
-    // Hook determinístico para testes anti-TOCTOU (no-op em produção)
+    // Deterministic hook for anti-TOCTOU tests (no-op in production)
     before_persist_hook(canon_target);
 
-    // Verificação anti-TOCTOU imediatamente antes do persist
+    // Anti-TOCTOU verification immediately before persist
     let current_bytes = std::fs::read(canon_target)
-        .with_context(|| format!("Falha ao re-ler '{rel}' para validação anti-TOCTOU"))?;
+        .with_context(|| format!("Failed to re-read '{rel}' for anti-TOCTOU validation"))?;
     if sha256_bytes(&current_bytes) != *initial_sha256 {
         bail!(
-            "Conflito de concorrência (anti-TOCTOU): '{rel}' foi modificado externamente durante a edição. Releia o arquivo e tente novamente."
+            "Concurrency conflict (anti-TOCTOU): '{rel}' was modified externally during edit. Re-read the file and retry."
         );
     }
 
     tmp.persist(canon_target)
-        .map_err(|e| anyhow::anyhow!("Falha no persist atômico para '{rel}': {}", e.error))?;
+        .map_err(|e| anyhow::anyhow!("Atomic persist failed for '{rel}': {}", e.error))?;
     Ok(())
 }
 
-/// Aplica substituição exata e atômica de `old_text` por `new_text` em `path`.
+/// Applies exact atomic replacement of `old_text` with `new_text` in `path`.
 pub fn patch_file(
     workspace_root: &Path,
     path: &str,
@@ -242,7 +242,7 @@ pub fn patch_file(
     patch_file_with_hook(workspace_root, path, old_text, new_text, opts, |_| {})
 }
 
-/// Variante com hook pré-`persist` usada em testes determinísticos de proteção anti-TOCTOU.
+/// Pre-`persist` hook variant used in deterministic anti-TOCTOU protection tests.
 pub fn patch_file_with_hook<F>(
     workspace_root: &Path,
     path: &str,
@@ -255,13 +255,13 @@ where
     F: FnOnce(&Path),
 {
     if old_text.is_empty() {
-        bail!("oldText não pode ser vazio em smg.patch().");
+        bail!("oldText cannot be empty in smg.patch().");
     }
 
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
-    // Validador único resolve symlinks internos para o alvo real dentro do workspace e bloqueia externos
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    // Canonical validator resolves internal symlinks inside workspace and blocks external escapes
     let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
     check_path_allowed_for_write(&canon_root, &canon_target)?;
     let rel = normalize_rel_path(&canon_root, &canon_target)?;
@@ -338,11 +338,11 @@ where
     })
 }
 
-/// Edição simbólica 100% nativa em Rust via Tree-sitter (`smg.edit`), sem depender do `serena`.
+/// Native Rust symbolic editing via Tree-sitter (`smg.edit`), without requiring `serena`.
 ///
-/// Reutiliza exatamente o mesmo pipeline atômico endurecido de `smg.patch` (bloqueio `.git/**`/`.smgrep/**`/segredos,
-/// preservação de BOM e EOL, `NamedTempFile::new_in` + `fsync` + permissões, anti-TOCTOU,
-/// validação sintática Tree-sitter e `compute_compact_diff`).
+/// Reuses the exact same hardened atomic pipeline as `smg.patch` (`.git/**`/`.smgrep/**`/secret blocks,
+/// BOM and EOL preservation, `NamedTempFile::new_in` + `fsync` + permissions, anti-TOCTOU,
+/// Tree-sitter syntax validation, and `compute_compact_diff`).
 pub fn edit_symbol_native(
     workspace_root: &Path,
     path: &str,
@@ -352,12 +352,12 @@ pub fn edit_symbol_native(
 ) -> Result<LspEditResult> {
     let trimmed_sym = symbol.trim();
     if trimmed_sym.is_empty() {
-        bail!("symbol não pode ser vazio em smg.edit().");
+        bail!("symbol cannot be empty in smg.edit().");
     }
 
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
     check_path_allowed_for_write(&canon_root, &canon_target)?;
     let rel = normalize_rel_path(&canon_root, &canon_target)?;
@@ -365,10 +365,10 @@ pub fn edit_symbol_native(
     let loaded = load_file_preserving_format(&canon_target, &rel)?;
     let lang = Language::from_path(&canon_target);
     let syms = extract_outline_from_str(lang, &loaded.text_lf).with_context(|| {
-        format!("Edição simbólica Tree-sitter não suportada para '{rel}'. Use smg.patch().")
+        format!("Tree-sitter symbolic editing unsupported for '{rel}'. Use smg.patch().")
     })?;
 
-    // Suporta busca por nome exato ou sufixo após `/` (ex.: `Struct/method` -> `method`)
+    // Support exact symbol name or suffix after `/` (e.g. `Struct/method` -> `method`)
     let leaf_name = trimmed_sym.rsplit('/').next().unwrap_or(trimmed_sym);
     let matching: Vec<_> = syms
         .iter()
@@ -392,7 +392,7 @@ pub fn edit_symbol_native(
         }
         sym
     } else {
-        // Desambiguação via `startLine`
+        // Disambiguate via `startLine`
         if let Some(req_line) = start_line {
             let exact: Vec<_> = matching
                 .iter()
@@ -425,7 +425,7 @@ pub fn edit_symbol_native(
         }
     };
 
-    // Substitui o intervalo de linhas [start_line..=end_line] (1-indexed, inclusivo)
+    // Replace line range [start_line..=end_line] (1-indexed, inclusive)
     let had_trailing_nl = loaded.text_lf.ends_with('\n');
     let lines: Vec<&str> = loaded.text_lf.lines().collect();
     let start_idx = chosen.start_line.saturating_sub(1).min(lines.len());

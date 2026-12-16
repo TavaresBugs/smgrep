@@ -1,8 +1,8 @@
-//! Providers locais de embedding:
-//! - `LlamaServerEmbedder` (`qwen3-emb-0.6b-gguf`, via processo filho `llama-server --embedding --pooling last`)
+//! Local embedding providers:
+//! - `LlamaServerEmbedder` (`qwen3-emb-0.6b-gguf`, via managed `llama-server --embedding --pooling last`)
 //! - `MixedbreadOnnxEmbedder` (`mxbai-xsmall`, via `ort 2.0.0-rc.13` + `tokenizers` + `hf-hub`)
 //! - `FastEmbedProvider` (`bge-small`, `nomic-v1.5`, `jina-code`, `minilm`, `bge-small-q`)
-//! - `MockEmbedder` determinístico para testes unitários offline
+//! - `MockEmbedder` deterministic hasher for offline unit tests
 
 use crate::models::{resolve_model_spec, ModelProvider, ModelSpec};
 use anyhow::{anyhow, bail, Context, Result};
@@ -24,7 +24,7 @@ use tokenizers::Tokenizer;
 const MXBAI_ONNX_FILE: &str = "onnx/model_quantized.onnx";
 const MXBAI_TOKENIZER_FILE: &str = "tokenizer.json";
 
-/// Interface unificada de embedding (permite injeção de mock determinístico em testes).
+/// Unified embedding interface (allows deterministic mock injection in tests).
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
     fn dimensions(&self) -> usize;
@@ -32,7 +32,7 @@ pub trait Embedder: Send + Sync {
     fn embed_query(&mut self, query: &str) -> Result<Vec<f32>>;
 }
 
-/// Cria o embedder real para o preset/modelo informado.
+/// Builds the real embedder for the requested preset/model id.
 pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
     let spec = resolve_model_spec(model_id)?;
     match spec.provider {
@@ -42,8 +42,8 @@ pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
     }
 }
 
-/// Provider ONNX direto para `mixedbread-ai/mxbai-embed-xsmall-v1` (384 dims, 4096 tokens).
-/// Usa `.map_err(|e| anyhow!("{e}"))` para compatibilidade limpa com `ort 2.0.0-rc.13` (`!Sync`).
+/// Direct ONNX provider for `mixedbread-ai/mxbai-embed-xsmall-v1` (384 dims, 4096 tokens).
+/// Uses `.map_err(|e| anyhow!("{e}"))` for clean compatibility with `ort 2.0.0-rc.13` (`!Sync`).
 pub struct MixedbreadOnnxEmbedder {
     session: Session,
     tokenizer: Tokenizer,
@@ -56,19 +56,22 @@ impl MixedbreadOnnxEmbedder {
         let api = ApiBuilder::new()
             .with_progress(false)
             .build()
-            .context("Falha ao inicializar cliente hf-hub")?;
+            .context("Failed to initialize hf-hub client")?;
 
         let repo = api.repo(Repo::new(spec.hf_repo.to_string(), RepoType::Model));
-        let model_path = repo
-            .get(MXBAI_ONNX_FILE)
-            .with_context(|| format!("Falha ao baixar {MXBAI_ONNX_FILE} de {}", spec.hf_repo))?;
+        let model_path = repo.get(MXBAI_ONNX_FILE).with_context(|| {
+            format!("Failed to download {MXBAI_ONNX_FILE} from {}", spec.hf_repo)
+        })?;
         let tokenizer_path = repo.get(MXBAI_TOKENIZER_FILE).with_context(|| {
-            format!("Falha ao baixar {MXBAI_TOKENIZER_FILE} de {}", spec.hf_repo)
+            format!(
+                "Failed to download {MXBAI_TOKENIZER_FILE} from {}",
+                spec.hf_repo
+            )
         })?;
 
         let session = build_ort_session(&model_path)?;
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow!("Erro ao carregar tokenizer de {}: {e}", spec.hf_repo))?;
+            .map_err(|e| anyhow!("Failed to load tokenizer for {}: {e}", spec.hf_repo))?;
 
         let requires_token_type_ids = session
             .inputs()
@@ -93,7 +96,7 @@ impl MixedbreadOnnxEmbedder {
             let enc = self
                 .tokenizer
                 .encode(text.as_str(), true)
-                .map_err(|e| anyhow!("Falha no tokenizer: {e}"))?;
+                .map_err(|e| anyhow!("Tokenizer failed: {e}"))?;
             encodings.push(enc);
         }
 
@@ -135,25 +138,25 @@ impl MixedbreadOnnxEmbedder {
         }
 
         let ids_val = Value::from_array(([batch, seq_len], input_ids))
-            .map_err(|e| anyhow!("Erro ao construir tensor input_ids: {e}"))?;
+            .map_err(|e| anyhow!("Failed to build input_ids tensor: {e}"))?;
         let mask_val = Value::from_array(([batch, seq_len], attention_mask))
-            .map_err(|e| anyhow!("Erro ao construir tensor attention_mask: {e}"))?;
+            .map_err(|e| anyhow!("Failed to build attention_mask tensor: {e}"))?;
 
         let outputs = if let Some(tt) = token_types {
             let tt_val = Value::from_array(([batch, seq_len], tt))
-                .map_err(|e| anyhow!("Erro ao construir tensor token_type_ids: {e}"))?;
+                .map_err(|e| anyhow!("Failed to build token_type_ids tensor: {e}"))?;
             self.session
                 .run(ort::inputs![ids_val, mask_val, tt_val])
-                .map_err(|e| anyhow!("Erro na inferência ONNX ({}): {e}", self.spec.id))?
+                .map_err(|e| anyhow!("ONNX inference error ({}): {e}", self.spec.id))?
         } else {
             self.session
                 .run(ort::inputs![ids_val, mask_val])
-                .map_err(|e| anyhow!("Erro na inferência ONNX ({}): {e}", self.spec.id))?
+                .map_err(|e| anyhow!("ONNX inference error ({}): {e}", self.spec.id))?
         };
 
         let (shape, data) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Erro ao extrair tensor de saída: {e}"))?;
+            .map_err(|e| anyhow!("Failed to extract output tensor: {e}"))?;
 
         let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
         let out_dim = self.spec.dimensions;
@@ -168,14 +171,14 @@ impl MixedbreadOnnxEmbedder {
                 }
             }
             [b, s, d] => {
-                // CLS pooling (token 0 de cada sequência), alinhado ao ck-embed::mixedbread
+                // CLS pooling (token 0 of each sequence)
                 for row in 0..*b {
                     let start = row * s * d;
                     let slice = &data[start..start + (*d).min(out_dim)];
                     results.push(l2_normalize(slice, out_dim));
                 }
             }
-            other => anyhow::bail!("Formato inesperado do tensor de embedding: {other:?}"),
+            other => anyhow::bail!("Unexpected embedding tensor shape: {other:?}"),
         }
 
         Ok(results)
@@ -211,12 +214,12 @@ impl Embedder for MixedbreadOnnxEmbedder {
         let text = format!("{}{query}", self.spec.query_prefix);
         let mut res = self.embed_batch_raw(&[text])?;
         res.pop()
-            .ok_or_else(|| anyhow!("Embedder não retornou vetor para a query"))
+            .ok_or_else(|| anyhow!("Embedder returned no vector for query"))
     }
 }
 
-/// Cria uma sessão `ort::Session` tentando EP CUDA quando compilado com `--features cuda`,
-/// com fallback automático e seguro para CPU se a GPU/driver CUDA não estiver disponível em runtime.
+/// Builds an `ort::Session`, trying CUDA EP when built with `--features cuda`
+/// and safely falling back to CPU if no CUDA GPU/driver is available at runtime.
 pub(crate) fn build_ort_session_with_ep(model_path: &std::path::Path) -> Result<(Session, bool)> {
     let threads = num_cpus::get().max(1);
 
@@ -238,19 +241,19 @@ pub(crate) fn build_ort_session_with_ep(model_path: &std::path::Path) -> Result<
 
         match cuda_attempt {
             Ok(session) => {
-                tracing::info!("ONNX Runtime inicializado com CUDA Execution Provider");
+                tracing::info!("ONNX Runtime initialized with CUDA Execution Provider");
                 return Ok((session, true));
             }
             Err(err) => {
                 tracing::warn!(
-                    "CUDA Execution Provider indisponível em runtime ({err}); fazendo fallback seguro para CPU"
+                    "CUDA Execution Provider unavailable at runtime ({err}); falling back to CPU"
                 );
             }
         }
     }
 
     tracing::debug!(
-        "Inicializando ONNX Runtime em CPU ({threads} threads) para {}",
+        "Initializing ONNX Runtime on CPU ({threads} threads) for {}",
         model_path.display()
     );
     let session = Session::builder()
@@ -281,7 +284,7 @@ fn l2_normalize(slice: &[f32], target_dim: usize) -> Vec<f32> {
     vec
 }
 
-/// Provider via `fastembed::TextEmbedding` para `bge-small`, `nomic-v1.5`, `jina-code`, etc.
+/// Provider via `fastembed::TextEmbedding` for `bge-small`, `nomic-v1.5`, `jina-code`, etc.
 pub struct FastEmbedProvider {
     inner: TextEmbedding,
     spec: &'static ModelSpec,
@@ -295,12 +298,12 @@ impl FastEmbedProvider {
             "nomic-v1.5" => EmbeddingModel::NomicEmbedTextV15,
             "jina-code" => EmbeddingModel::JinaEmbeddingsV2BaseCode,
             "minilm" => EmbeddingModel::AllMiniLML6V2,
-            other => anyhow::bail!("Modelo FastEmbed não mapeado: {other}"),
+            other => anyhow::bail!("Unmapped FastEmbed model: {other}"),
         };
 
         let opts = InitOptions::new(model_enum).with_show_download_progress(false);
         let inner = TextEmbedding::try_new(opts)
-            .with_context(|| format!("Falha ao inicializar modelo FastEmbed '{}'", spec.id))?;
+            .with_context(|| format!("Failed to initialize FastEmbed model '{}'", spec.id))?;
 
         Ok(Self { inner, spec })
     }
@@ -335,11 +338,11 @@ impl Embedder for FastEmbedProvider {
         let text = format!("{}{query}", self.spec.query_prefix);
         let mut res = self.inner.embed(vec![text], None)?;
         res.pop()
-            .ok_or_else(|| anyhow!("FastEmbed não retornou vetor para a query"))
+            .ok_or_else(|| anyhow!("FastEmbed returned no vector for query"))
     }
 }
 
-/// Embedder determinístico leve (bag-of-tokens hashing) para testes 100% offline.
+/// Lightweight deterministic embedder (bag-of-tokens hashing) for 100% offline tests.
 pub struct MockEmbedder {
     model: String,
     dims: usize,
@@ -407,8 +410,8 @@ const QWEN3_MAX_DOC_TOKENS: usize = 500;
 const QWEN3_BATCH_TOKEN_BUDGET: usize = 1800;
 const QWEN3_MAX_BATCH_SIZE: usize = 16;
 
-/// Provider de embedding via processo filho `llama-server` (`--embedding --pooling last`)
-/// com `Qwen3-Embedding-0.6B-Q8_0.gguf` (1024d) em porta livre `127.0.0.1:0`.
+/// Embedding provider backed by a managed `llama-server` (`--embedding --pooling last`) child process
+/// running `Qwen3-Embedding-0.6B-Q8_0.gguf` (1024d) on an ephemeral `127.0.0.1:0` port.
 pub struct LlamaServerEmbedder {
     spec: &'static ModelSpec,
     port: u16,
@@ -429,7 +432,7 @@ impl LlamaServerEmbedder {
         let bin = resolve_llama_server_embed_bin()?;
 
         let listener = TcpListener::bind("127.0.0.1:0")
-            .context("Falha ao alocar porta livre 127.0.0.1:0 para llama-server embedder")?;
+            .context("Failed to allocate free 127.0.0.1:0 port for llama-server embedder")?;
         let port = listener.local_addr()?.port();
         drop(listener);
 
@@ -452,15 +455,15 @@ impl LlamaServerEmbedder {
             }
         }
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!("Falha ao iniciar processo filho llama-server ({bin}) para embeddings")
-        })?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn llama-server embedder child ({bin})"))?;
 
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
-                bail!("llama-server embedder encerrou prematuramente com status {status}");
+                bail!("llama-server embedder exited prematurely with status {status}");
             }
             if let Ok((code, body)) =
                 http_request_json(port, "GET", "/health", None, Duration::from_secs(2))
@@ -482,7 +485,7 @@ impl LlamaServerEmbedder {
         if !ready {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Timeout aguardando /health do llama-server embedder em 127.0.0.1:{port}");
+            bail!("Timed out waiting for llama-server embedder /health on 127.0.0.1:{port}");
         }
 
         let tokenizer = tokenizer_path.and_then(|p| Tokenizer::from_file(&p).ok());
@@ -494,12 +497,12 @@ impl LlamaServerEmbedder {
             tokenizer,
         };
         tracing::info!(
-            "LlamaServerEmbedder ativo em 127.0.0.1:{} (modelo={}, bin={})",
+            "LlamaServerEmbedder active on 127.0.0.1:{} (model={}, bin={})",
             inst.port,
             gguf_path.display(),
             bin
         );
-        // Warmup leve para estabilizar buffers antes do primeiro batch
+        // Light warmup to stabilize buffers before first batch
         let _ = inst.request_embeddings(&[format!("{}warmup", spec.query_prefix)]);
         Ok(inst)
     }
@@ -521,7 +524,7 @@ impl LlamaServerEmbedder {
                 }
             }
         }
-        // Fallback determinístico quando tokenizer.json não estiver presente: ~1500 chars (~<= 500 tokens)
+        // Deterministic fallback when tokenizer.json is absent: ~1500 chars (~<= 500 tokens)
         let mut end = full.len().min(1500);
         while end > 0 && !full.is_char_boundary(end) {
             end -= 1;
@@ -546,7 +549,7 @@ impl LlamaServerEmbedder {
             Duration::from_secs(120),
         )?;
         if code != 200 {
-            bail!("llama-server /v1/embeddings retornou HTTP {code}: {body}");
+            bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
         }
         parse_embeddings_json(&body, self.spec.dimensions, inputs.len())
     }
@@ -556,7 +559,7 @@ impl LlamaServerEmbedder {
             Ok(v) => Ok(v),
             Err(err) if inputs.len() > 1 => {
                 tracing::warn!(
-                    "Batch de {} falhou ({err}); dividindo ao meio",
+                    "Batch of {} failed ({err}); splitting in half",
                     inputs.len()
                 );
                 let mid = inputs.len() / 2;
@@ -595,7 +598,7 @@ impl Embedder for LlamaServerEmbedder {
             let vecs = self.request_embeddings_resilient(&batch_texts)?;
             if vecs.len() != batch.len() {
                 bail!(
-                    "Quantidade de vetores ({}) diferente do batch ({})",
+                    "Vector count ({}) mismatched batch size ({})",
                     vecs.len(),
                     batch.len()
                 );
@@ -611,7 +614,7 @@ impl Embedder for LlamaServerEmbedder {
         let prompt = format!("{}{query}", self.spec.query_prefix);
         let mut res = self.request_embeddings(&[prompt])?;
         res.pop()
-            .ok_or_else(|| anyhow!("LlamaServerEmbedder não retornou vetor para a query"))
+            .ok_or_else(|| anyhow!("LlamaServerEmbedder returned no vector for query"))
     }
 }
 
@@ -676,7 +679,7 @@ fn parse_embeddings_json(
     let items = body
         .get("data")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("Resposta /v1/embeddings sem campo array 'data'"))?;
+        .ok_or_else(|| anyhow!("/v1/embeddings response missing 'data' array"))?;
 
     let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(items.len());
     for (fallback_idx, item) in items.iter().enumerate() {
@@ -688,7 +691,7 @@ fn parse_embeddings_json(
         let raw_arr = item
             .get("embedding")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("Item de /v1/embeddings sem array 'embedding'"))?;
+            .ok_or_else(|| anyhow!("/v1/embeddings item missing 'embedding' array"))?;
         let raw_f32: Vec<f32> = raw_arr
             .iter()
             .map(|v| v.as_f64().unwrap_or(0.0) as f32)
@@ -698,7 +701,7 @@ fn parse_embeddings_json(
     indexed.sort_by_key(|(idx, _)| *idx);
     if indexed.len() != expected_len {
         bail!(
-            "Esperava {} embedding(s), recebeu {}",
+            "Expected {} embedding(s), got {}",
             expected_len,
             indexed.len()
         );
@@ -734,7 +737,7 @@ pub fn resolve_llama_server_embed_bin() -> Result<String> {
         }
     }
     bail!(
-        "Binário `llama-server` não encontrado para qwen3-emb-0.6b-gguf (defina SMGREP_LLAMA_SERVER ou instale em ~/.cache/smgrep/bin/llama-server)"
+        "`llama-server` binary not found for qwen3-emb-0.6b-gguf (set SMGREP_LLAMA_SERVER or install at ~/.cache/smgrep/bin/llama-server)"
     )
 }
 
@@ -756,7 +759,7 @@ fn ensure_qwen3_tokenizer_json() -> Option<PathBuf> {
         Ok(api) => api,
         Err(err) => {
             tracing::warn!(
-                "Falha ao inicializar hf-hub para tokenizer.json de {QWEN3_TOKENIZER_REPO}: {err}"
+                "Failed to initialize hf-hub for tokenizer.json from {QWEN3_TOKENIZER_REPO}: {err}"
             );
             return None;
         }
@@ -765,7 +768,7 @@ fn ensure_qwen3_tokenizer_json() -> Option<PathBuf> {
     let downloaded = match repo.get("tokenizer.json") {
         Ok(p) => p,
         Err(err) => {
-            tracing::warn!("Falha ao baixar tokenizer.json de {QWEN3_TOKENIZER_REPO}: {err}");
+            tracing::warn!("Failed to download tokenizer.json from {QWEN3_TOKENIZER_REPO}: {err}");
             return None;
         }
     };
@@ -793,7 +796,7 @@ fn resolve_qwen3_gguf_and_tokenizer(spec: &ModelSpec) -> Result<(PathBuf, Option
         if p.is_file() {
             return Ok((p, tok_candidate));
         }
-        bail!("SMGREP_EMBED_GGUF não encontrado: {}", p.display());
+        bail!("SMGREP_EMBED_GGUF not found: {}", p.display());
     }
 
     if let Ok(home) = std::env::var("HOME") {
@@ -811,19 +814,17 @@ fn resolve_qwen3_gguf_and_tokenizer(spec: &ModelSpec) -> Result<(PathBuf, Option
     let api = ApiBuilder::new()
         .with_progress(false)
         .build()
-        .context("Falha ao inicializar hf-hub para download do Qwen3 GGUF")?;
+        .context("Failed to initialize hf-hub for Qwen3 GGUF download")?;
     let repo = api.repo(Repo::new(spec.hf_repo.to_string(), RepoType::Model));
     let downloaded = repo.get(QWEN3_GGUF_FILENAME).with_context(|| {
         format!(
-            "Falha ao obter {QWEN3_GGUF_FILENAME} de {} (ou coloque manualmente em ~/.cache/smgrep/{QWEN3_GGUF_CACHE_DIR}/)",
+            "Failed to fetch {QWEN3_GGUF_FILENAME} from {} (or place manually in ~/.cache/smgrep/{QWEN3_GGUF_CACHE_DIR}/)",
             spec.hf_repo
         )
     })?;
     let sha = file_sha256_hex(&downloaded)?;
     if sha != QWEN3_GGUF_SHA256 {
-        bail!(
-            "SHA256 inválido para {QWEN3_GGUF_FILENAME}: esperado {QWEN3_GGUF_SHA256}, obtido {sha}"
-        );
+        bail!("Invalid SHA256 for {QWEN3_GGUF_FILENAME}: expected {QWEN3_GGUF_SHA256}, got {sha}");
     }
 
     if let Ok(home) = std::env::var("HOME") {
@@ -843,12 +844,12 @@ fn resolve_qwen3_gguf_and_tokenizer(spec: &ModelSpec) -> Result<(PathBuf, Option
 
 fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Result<()> {
     let mut f = std::fs::File::open(path)
-        .with_context(|| format!("Falha ao abrir GGUF {}", path.display()))?;
+        .with_context(|| format!("Failed to open GGUF {}", path.display()))?;
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)
-        .with_context(|| format!("Arquivo GGUF truncado: {}", path.display()))?;
+        .with_context(|| format!("Truncated GGUF file: {}", path.display()))?;
     if &magic != b"GGUF" {
-        bail!("Cabeçalho GGUF inválido em {}", path.display());
+        bail!("Invalid GGUF header in {}", path.display());
     }
     if std::env::var("SMGREP_VERIFY_GGUF_SHA256")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -857,7 +858,7 @@ fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Re
         let sha = file_sha256_hex(path)?;
         if sha != expected_sha {
             bail!(
-                "SHA256 inválido em {}: {sha} != {expected_sha}",
+                "Invalid SHA256 in {}: {sha} != {expected_sha}",
                 path.display()
             );
         }
@@ -918,7 +919,7 @@ fn http_request_json(
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| anyhow!("Resposta HTTP inválida de llama-server: {status_line}"))?;
+        .ok_or_else(|| anyhow!("Invalid HTTP response from llama-server: {status_line}"))?;
 
     let mut is_chunked = false;
     loop {
@@ -946,7 +947,7 @@ fn http_request_json(
     } else {
         serde_json::from_slice(&raw_body).with_context(|| {
             let preview = String::from_utf8_lossy(&raw_body[..raw_body.len().min(200)]);
-            format!("Falha ao parsear JSON de {path} (HTTP {status_code}): {preview}")
+            format!("Failed to parse JSON from {path} (HTTP {status_code}): {preview}")
         })?
     };
     Ok((status_code, json_val))
@@ -964,7 +965,7 @@ fn decode_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
             continue;
         }
         let size = usize::from_str_radix(hex, 16)
-            .with_context(|| format!("Tamanho de chunk HTTP inválido: {hex}"))?;
+            .with_context(|| format!("Invalid HTTP chunk size: {hex}"))?;
         if size == 0 {
             break;
         }
@@ -1002,13 +1003,13 @@ mod tests {
         let mut seen = Vec::new();
         for b in &batches {
             let sum: usize = b.iter().map(|&i| lengths[i]).sum();
-            assert!(sum <= 1800, "batch excedeu orçamento de tokens: {sum}");
+            assert!(sum <= 1800, "batch exceeded token budget: {sum}");
             assert!(b.len() <= 16);
             seen.extend(b.iter().copied());
         }
         seen.sort_unstable();
         assert_eq!(seen, vec![0, 1, 2, 3, 4, 5, 6]);
-        // Primeiro item do primeiro batch deve ser o mais curto (60 -> idx 3)
+        // First item in first batch must be the shortest (60 -> idx 3)
         assert_eq!(batches[0][0], 3);
     }
 

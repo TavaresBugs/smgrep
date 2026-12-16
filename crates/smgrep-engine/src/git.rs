@@ -1,13 +1,13 @@
-//! Módulo Git defensivo (`smg.diff` e `smg.recent`) — Etapa 4B.
+//! Defensive Git helper (`smg.diff` and `smg.recent`).
 //!
-//! Executa `git` diretamente via `tokio::process::Command` (zero `libgit2`, zero shell):
-//! - `.kill_on_drop(true)` + timeout rígido (`5 s`);
-//! - Cap estrito de leitura em stdout/stderr (`256 KiB` brutos);
-//! - Flags defensivas obrigatórias (`--no-pager`, `--no-optional-locks`, `--no-textconv`,
-//!   `--no-ext-diff`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null` ou `NUL`,
+//! Spawns `git` directly via `tokio::process::Command` (no `libgit2`, no shell):
+//! - `.kill_on_drop(true)` + hard timeout (`5 s`);
+//! - Strict read cap on stdout/stderr (`256 KiB` raw);
+//! - Mandatory defensive flags (`--no-pager`, `--no-optional-locks`, `--no-textconv`,
+//!   `--no-ext-diff`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null` or `NUL`,
 //!   `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `--end-of-options`, `--`);
-//! - Validação estrita de `base`/ref (rejeita `-*`, whitespace, NUL e caracteres de controle);
-//! - Redação automática de diffs de arquivos de segredo (`.env`, `.env.*` exceto templates).
+//! - Strict `base`/ref validation (rejects `-*`, whitespace, NUL, and control chars);
+//! - Automatic diff redaction for secret files (`.env`, `.env.*` except templates).
 
 use crate::ignore_rules::is_secret_filename;
 use anyhow::{bail, Context, Result};
@@ -38,15 +38,15 @@ struct GitOutput {
     truncated: bool,
 }
 
-/// Valida uma revisão ou range Git (`HEAD~3`, `main..HEAD`, `v1.0.0`).
-/// Rejeita qualquer valor vazio, começando com `-`, contendo whitespace, bytes NUL ou controle.
+/// Validates a Git revision or range (`HEAD~3`, `main..HEAD`, `v1.0.0`).
+/// Rejects empty values, leading `-`, whitespace, NUL bytes, or control characters.
 pub fn validate_git_ref(reference: &str) -> Result<&str> {
     if reference.is_empty() {
-        bail!("Referência Git inválida: valor vazio.");
+        bail!("Invalid Git reference: empty value.");
     }
     if reference.starts_with('-') {
         bail!(
-            "Referência Git rejeitada por segurança ('{reference}'): referências não podem começar com '-'."
+            "Git reference rejected for safety ('{reference}'): references cannot start with '-'."
         );
     }
     if reference
@@ -54,13 +54,13 @@ pub fn validate_git_ref(reference: &str) -> Result<&str> {
         .any(|c| c.is_whitespace() || c == '\0' || c.is_control())
     {
         bail!(
-            "Referência Git inválida ('{reference}'): espaços, NUL e caracteres de controle não são permitidos."
+            "Invalid Git reference ('{reference}'): spaces, NUL, and control characters are not allowed."
         );
     }
     Ok(reference)
 }
 
-/// Normaliza e valida filtro opcional de `path` usando o validador léxico único.
+/// Normalizes and validates optional `path` filter using the canonical lexical validator.
 fn validate_git_path_filter(path: Option<&str>) -> Result<Option<String>> {
     match path.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -124,21 +124,21 @@ async fn run_git_defensive(canon_root: &Path, subcommand_args: &[String]) -> Res
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("Git não encontrado no PATH. Instale o `git` para usar smg.diff() e smg.recent().");
+            bail!("Git not found in PATH. Install `git` to use smg.diff() and smg.recent().");
         }
         Err(e) => {
-            return Err(e).context("Falha ao iniciar processo `git`");
+            return Err(e).context("Failed to start `git` process");
         }
     };
 
     let stdout_pipe = child
         .stdout
         .take()
-        .context("Falha ao capturar stdout do `git`")?;
+        .context("Failed to capture `git` stdout")?;
     let stderr_pipe = child
         .stderr
         .take()
-        .context("Falha ao capturar stderr do `git`")?;
+        .context("Failed to capture `git` stderr")?;
 
     let io_future = async {
         let (out_res, err_res) = tokio::join!(
@@ -165,7 +165,7 @@ async fn run_git_defensive(canon_root: &Path, subcommand_args: &[String]) -> Res
         Err(_) => {
             let _ = child.kill().await;
             bail!(
-                "Comando `git` excedeu o timeout rígido de {}s e foi encerrado.",
+                "`git` command exceeded hard {}s timeout and was terminated.",
                 GIT_TIMEOUT_SECS
             );
         }
@@ -176,7 +176,7 @@ fn check_git_repo_error(stderr: &str) -> Option<anyhow::Error> {
     let low = stderr.to_lowercase();
     if low.contains("not a git repository") {
         return Some(anyhow::anyhow!(
-            "Workspace não é um repositório Git (execute `git init` ou abra um repositório Git)."
+            "Workspace is not a Git repository (run `git init` or open a Git repository)."
         ));
     }
     None
@@ -197,7 +197,7 @@ async fn resolve_branch_and_verify_repo(canon_root: &Path) -> Result<String> {
             return Err(err);
         }
         bail!(
-            "Workspace não é um repositório Git: {}",
+            "Workspace is not a Git repository: {}",
             inside.stderr.trim()
         );
     }
@@ -238,7 +238,7 @@ fn is_secret_rel_path(rel_path: &str) -> bool {
     is_secret_filename(fname)
 }
 
-/// Redige qualquer hunk de diff pertencente a arquivos de segredo (`.env`, `.env.*` exceto templates).
+/// Redacts any diff hunk belonging to secret files (`.env`, `.env.*` except templates).
 pub fn redact_secret_patch(raw_patch: &str) -> String {
     if raw_patch.is_empty() {
         return String::new();
@@ -248,7 +248,7 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
 
     for line in raw_patch.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
-            // Formato: diff --git a/<path> b/<path>
+            // Format: diff --git a/<path> b/<path>
             let parts: Vec<&str> = line.trim_end().split_whitespace().collect();
             let path_a = parts.get(2).map(|s| s.trim_start_matches("a/")).unwrap_or("");
             let path_b = parts.get(3).map(|s| s.trim_start_matches("b/")).unwrap_or("");
@@ -264,11 +264,11 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
     out
 }
 
-/// Executa `smg.diff({ base?, staged?, path?, patch?, limit? })` de forma defensiva e skim-first.
+/// Runs `smg.diff({ base?, staged?, path?, patch?, limit? })` defensively in skim-first mode.
 pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<GitDiffResult> {
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
     let base = match opts.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => Some(validate_git_ref(r)?.to_string()),
@@ -306,20 +306,20 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
         args
     };
 
-    // 1. Status por arquivo (--name-status)
+    // 1. Per-file status (--name-status)
     let ns_out = run_git_defensive(&canon_root, &build_diff_args(&["--name-status"])).await?;
     if !ns_out.success {
         if let Some(err) = check_git_repo_error(&ns_out.stderr) {
             return Err(err);
         }
         bail!(
-            "git diff falhou (exit {:?}): {}",
+            "git diff failed (exit {:?}): {}",
             ns_out.status_code,
             ns_out.stderr.trim()
         );
     }
 
-    // 2. Linhas adicionadas/removidas (--numstat)
+    // 2. Lines added/removed (--numstat)
     let num_out = run_git_defensive(&canon_root, &build_diff_args(&["--numstat"])).await?;
 
     let mut files_map: BTreeMap<String, GitDiffFile> = BTreeMap::new();
@@ -334,7 +334,7 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
         }
         let raw_status = cols[0].trim();
         let status = raw_status.chars().next().unwrap_or('M').to_string();
-        // Em rename (R100\told\tnew), usamos o caminho de destino
+        // On rename (R100\told\tnew), use the destination path
         let file_path = if cols.len() >= 3 && (status == "R" || status == "C") {
             cols[2].replace('\\', "/")
         } else {
@@ -360,12 +360,12 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
             let added = cols[0].trim().parse::<usize>().unwrap_or(0);
             let deleted = cols[1].trim().parse::<usize>().unwrap_or(0);
             let raw_path = cols[2].replace('\\', "/");
-            // Em rename com numstat pode vir `old => new`; tenta match direto primeiro
+            // On numstat rename we may see `old => new`; try direct match first
             if let Some(entry) = files_map.get_mut(&raw_path) {
                 entry.added = added;
                 entry.deleted = deleted;
             } else {
-                // Tenta casar pelo sufixo após " => " se houver
+                // Fall back to suffix after " => " when present
                 let clean_path = if let Some((_, rhs)) = raw_path.rsplit_once(" => ") {
                     rhs.trim_end_matches('}').to_string()
                 } else {
@@ -379,7 +379,7 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
         }
     }
 
-    // 3. No modo working tree (sem base e sem staged), incluir arquivos untracked (`?`)
+    // 3. In working-tree mode (no base, no staged), include untracked files (`?`)
     if base.is_none() && !opts.staged {
         let mut st_args = vec![
             "status".into(),
@@ -415,12 +415,12 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
     files.truncate(limit);
     let clean = files.is_empty();
 
-    // 4. Patch completo somente quando `patch: true`
+    // 4. Full patch only when `patch: true`
     let patch = if opts.patch {
         let p_out = run_git_defensive(&canon_root, &build_diff_args(&["--unified=3"])).await?;
         if !p_out.success {
             bail!(
-                "git diff --patch falhou (exit {:?}): {}",
+                "git diff --patch failed (exit {:?}): {}",
                 p_out.status_code,
                 p_out.stderr.trim()
             );
@@ -446,14 +446,14 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
     })
 }
 
-/// Executa `smg.recent({ limit?, path?, files? })` de forma defensiva.
+/// Runs `smg.recent({ limit?, path?, files? })` defensively.
 pub async fn git_recent(
     workspace_root: &Path,
     opts: &GitRecentOptions,
 ) -> Result<Vec<GitCommitEntry>> {
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
     let path_filter = validate_git_path_filter(opts.path.as_deref())?;
     let limit = if opts.limit == 0 {
@@ -491,7 +491,7 @@ pub async fn git_recent(
             return Err(err);
         }
         bail!(
-            "git log falhou (exit {:?}): {}",
+            "git log failed (exit {:?}): {}",
             out.status_code,
             out.stderr.trim()
         );

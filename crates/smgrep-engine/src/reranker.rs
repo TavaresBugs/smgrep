@@ -1,6 +1,6 @@
-//! Fusão híbrida RRF (Reciprocal Rank Fusion), Reranker neural cross-encoder ONNX FP16
-//! (`jinaai/jina-reranker-v2-base-multilingual` direto via `ort` com CUDA EP / fallback CPU)
-//! e calibração contrastiva de `% match`.
+//! Hybrid RRF (Reciprocal Rank Fusion), local ONNX FP16 cross-encoder reranker
+//! (`jinaai/jina-reranker-v2-base-multilingual` via direct `ort` with CUDA EP / CPU fallback),
+//! and contrastive `% match` calibration.
 
 use crate::embedder::{build_ort_session_with_ep, file_sha256_hex};
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,7 +16,7 @@ pub const DEFAULT_RRF_K: f32 = 60.0;
 pub const RERANK_WEIGHT: f32 = 1.0;
 pub const RRF_WEIGHT: f32 = 0.0;
 
-/// Parâmetros da calibração contrastiva para `jina-reranker-v2` (logits crus).
+/// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
 pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
 pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
 pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
@@ -67,12 +67,12 @@ pub fn rrf_fusion(
     fused
 }
 
-/// Sigmoid estável numericamente.
+/// Numerically stable sigmoid.
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-30.0, 30.0)).exp())
 }
 
-/// Converte o logit bruto do `jina-reranker-v2` em `% match` calibrado (`0.0..=100.0`).
+/// Maps raw `jina-reranker-v2` logit to calibrated `% match` (`0.0..=100.0`).
 pub fn calibrate_match_pct(raw_logit: f32) -> f32 {
     let pct = 100.0 * sigmoid(CALIBRATION_SIGMOID_A * raw_logit + CALIBRATION_SIGMOID_B);
     (pct * 100.0).round() / 100.0
@@ -107,9 +107,9 @@ pub fn z_normalize(values: &[f32]) -> Vec<f32> {
     }
 }
 
-/// Calibração contrastiva pura do `jina-reranker-v2` (`p = sigmoid(1.677 * logit + 1.766)`),
-/// preservando o RRF apenas como desempate em logits praticamente idênticos (`< 1e-4`).
-/// Retorna `(idx_original, calibrated_prob, match_pct)` ordenado de forma decrescente.
+/// Pure contrastive calibration for `jina-reranker-v2` (`p = sigmoid(1.677 * logit + 1.766)`),
+/// preserving RRF only as a tie-breaker on nearly identical logits (`< 1e-4`).
+/// Returns `(orig_idx, calibrated_prob, match_pct)` sorted descending.
 pub fn fuse_and_calibrate_rerank(
     rerank_scores: &[(usize, f32)],
     rrf_scores: &[f32],
@@ -139,7 +139,7 @@ pub fn fuse_and_calibrate_rerank(
         .collect()
 }
 
-/// Alias compatível para callers legados que esperam `(idx, score)`.
+/// Compatibility alias for callers expecting `(idx, score)`.
 pub fn blend_rerank_scores(
     rerank_scores: &[(usize, f32)],
     rrf_scores: &[f32],
@@ -150,13 +150,13 @@ pub fn blend_rerank_scores(
         .collect()
 }
 
-/// Interface de cross-encoder reranker (permite mock determinístico em testes).
+/// Cross-encoder reranker trait (allows deterministic mocks in tests).
 pub trait Reranker: Send + Sync {
     fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>>;
 }
 
-/// Reranker neural ONNX local padrão (`jinaai/jina-reranker-v2-base-multilingual` FP16) via `ort` direto.
-/// Usa CUDA EP automaticamente quando compilado com `--features cuda` (max_len=512), com fallback CPU (max_len=256).
+/// Default local ONNX neural reranker (`jinaai/jina-reranker-v2-base-multilingual` FP16) via `ort`.
+/// Uses CUDA EP automatically when built with `--features cuda` (max_len=512), falling back to CPU (max_len=256).
 pub struct NeuralReranker {
     session: Session,
     tokenizer: Tokenizer,
@@ -171,7 +171,7 @@ impl NeuralReranker {
         let (session, using_cuda) = build_ort_session_with_ep(&model_path)?;
         let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
             anyhow!(
-                "Erro ao carregar tokenizer do reranker em {}: {e}",
+                "Failed to load reranker tokenizer at {}: {e}",
                 tokenizer_path.display()
             )
         })?;
@@ -204,7 +204,7 @@ impl NeuralReranker {
             let enc = self
                 .tokenizer
                 .encode((query, doc.as_str()), true)
-                .map_err(|e| anyhow!("Falha ao tokenizar par do reranker: {e}"))?;
+                .map_err(|e| anyhow!("Failed to tokenize reranker pair: {e}"))?;
             encodings.push(enc);
         }
 
@@ -241,32 +241,32 @@ impl NeuralReranker {
         }
 
         let ids_val = Value::from_array(([batch, seq_len], input_ids))
-            .map_err(|e| anyhow!("Erro ao construir tensor input_ids do reranker: {e}"))?;
+            .map_err(|e| anyhow!("Failed to build reranker input_ids tensor: {e}"))?;
         let mask_val = Value::from_array(([batch, seq_len], attention_mask))
-            .map_err(|e| anyhow!("Erro ao construir tensor attention_mask do reranker: {e}"))?;
+            .map_err(|e| anyhow!("Failed to build reranker attention_mask tensor: {e}"))?;
 
         let outputs = if let Some(tt_vec) = token_types {
             let tt_val = Value::from_array(([batch, seq_len], tt_vec))
-                .map_err(|e| anyhow!("Erro ao construir tensor token_type_ids do reranker: {e}"))?;
+                .map_err(|e| anyhow!("Failed to build reranker token_type_ids tensor: {e}"))?;
             self.session
                 .run(ort::inputs![
                     "input_ids" => ids_val,
                     "attention_mask" => mask_val,
                     "token_type_ids" => tt_val
                 ])
-                .map_err(|e| anyhow!("Falha na inferência ONNX do reranker: {e}"))?
+                .map_err(|e| anyhow!("Reranker ONNX inference failed: {e}"))?
         } else {
             self.session
                 .run(ort::inputs![
                     "input_ids" => ids_val,
                     "attention_mask" => mask_val
                 ])
-                .map_err(|e| anyhow!("Falha na inferência ONNX do reranker: {e}"))?
+                .map_err(|e| anyhow!("Reranker ONNX inference failed: {e}"))?
         };
 
         let (shape, data) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Falha ao extrair logits do reranker: {e}"))?;
+            .map_err(|e| anyhow!("Failed to extract reranker logits: {e}"))?;
 
         let cols = if shape.len() >= 2 {
             shape[shape.len() - 1] as usize
@@ -288,7 +288,7 @@ impl NeuralReranker {
 }
 
 fn resolve_reranker_files() -> Result<(PathBuf, PathBuf)> {
-    // 1. Diretório explícito via env `SMGREP_RERANKER_DIR`
+    // 1. Explicit directory via `SMGREP_RERANKER_DIR`
     if let Ok(dir) = std::env::var("SMGREP_RERANKER_DIR") {
         let dir_p = PathBuf::from(dir.trim());
         if let Some(pair) = find_model_and_tokenizer(&dir_p) {
@@ -296,7 +296,7 @@ fn resolve_reranker_files() -> Result<(PathBuf, PathBuf)> {
         }
     }
 
-    // 2. Cache local materializado `~/.cache/smgrep/jina_reranker_v2_fp16/`
+    // 2. Materialized local cache `~/.cache/smgrep/jina_reranker_v2_fp16/`
     if let Ok(home) = std::env::var("HOME") {
         let cache_dir = PathBuf::from(&home)
             .join(".cache")
@@ -307,31 +307,31 @@ fn resolve_reranker_files() -> Result<(PathBuf, PathBuf)> {
         }
     }
 
-    // 3. Fallback via hf-hub (`jinaai/jina-reranker-v2-base-multilingual`) com materialização local
+    // 3. Fallback via hf-hub (`jinaai/jina-reranker-v2-base-multilingual`) with local materialization
     let api = ApiBuilder::new()
         .with_progress(false)
         .build()
-        .context("Falha ao inicializar cliente hf-hub para reranker")?;
+        .context("Failed to initialize hf-hub client for reranker")?;
     let repo = api.repo(Repo::new(JINA_RERANK_REPO.to_string(), RepoType::Model));
     let model_path = match repo.get("onnx/model_fp16.onnx") {
         Ok(p) => {
             let sha = file_sha256_hex(&p)?;
             if sha != JINA_FP16_SHA256 {
                 bail!(
-                    "SHA256 inválido para onnx/model_fp16.onnx ({JINA_RERANK_REPO}): esperado {JINA_FP16_SHA256}, obtido {sha}"
+                    "Invalid SHA256 for onnx/model_fp16.onnx ({JINA_RERANK_REPO}): expected {JINA_FP16_SHA256}, got {sha}"
                 );
             }
             p
         }
         Err(_) => repo.get("onnx/model.onnx").with_context(|| {
             format!(
-                "Falha ao obter modelo ONNX do reranker ({JINA_RERANK_REPO}). Defina SMGREP_RERANKER_DIR ou coloque model_fp16.onnx + tokenizer.json + config.json em ~/.cache/smgrep/{JINA_CACHE_DIR}/"
+                "Failed to fetch reranker ONNX model ({JINA_RERANK_REPO}). Set SMGREP_RERANKER_DIR or place model_fp16.onnx + tokenizer.json + config.json in ~/.cache/smgrep/{JINA_CACHE_DIR}/"
             )
         })?,
     };
     let tokenizer_path = repo
         .get("tokenizer.json")
-        .with_context(|| format!("Falha ao baixar tokenizer.json de {JINA_RERANK_REPO}"))?;
+        .with_context(|| format!("Failed to download tokenizer.json from {JINA_RERANK_REPO}"))?;
     let config_path = repo.get("config.json").ok();
 
     if let Ok(home) = std::env::var("HOME") {
@@ -419,7 +419,7 @@ impl Reranker for NeuralReranker {
     }
 }
 
-/// Reranker determinístico por sobreposição lexical para testes offline (sem download de modelo).
+/// Deterministic lexical-overlap reranker for offline tests (no model download).
 #[derive(Debug, Default)]
 pub struct MockReranker;
 
@@ -469,22 +469,22 @@ mod tests {
         assert_eq!(calibrated[0].0, 0);
         assert!(
             calibrated[0].2 > 80.0,
-            "Top hit deveria ser >80%, veio {}",
+            "Top hit should be >80%, got {}",
             calibrated[0].2
         );
         assert!(
             calibrated[1].2 > 75.0,
-            "Positivo mediano jina-v2 (-0.218) deveria ficar ~80%, veio {}",
+            "Median jina-v2 positive (-0.218) should be ~80%, got {}",
             calibrated[1].2
         );
         assert!(
             calibrated[2].2 < 30.0,
-            "Negativo mediano jina-v2 (-1.769) deveria ficar ~23%, veio {}",
+            "Median jina-v2 negative (-1.769) should be ~23%, got {}",
             calibrated[2].2
         );
         assert!(
             calibrated[3].2 < 10.0,
-            "Ruído forte deveria ficar <10%, veio {}",
+            "Strong noise should be <10%, got {}",
             calibrated[3].2
         );
         for w in calibrated.windows(2) {
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn sort_is_total_order_even_on_clustered_and_saturated_logits() {
-        // Garante que logits muito próximos ou saturados nunca quebrem a transitividade do sort
+        // Ensures clustered or saturated logits never break sort transitivity
         let mut rerank = Vec::new();
         let mut rrf = Vec::new();
         for i in 0..40 {

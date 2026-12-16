@@ -1,8 +1,8 @@
-//! `smgrep-engine` — Motor unificado local (Etapa 1A + Etapa 1B):
+//! `smgrep-engine` — Unified local code search engine:
 //! - Lexical (`regex`, `files`)
-//! - AST (`outline` 12 linguagens + Markdown via `tree-sitter-md`, chunker AST real)
-//! - Semântico + Híbrido (Tantivy BM25 + Arroy/Heed LMDB + `mxbai-xsmall`/presets `ck` + `NeuralReranker` lazy)
-//! - Leitura segura (`read`) e FileWatcher cross-platform (`watch`)
+//! - AST (`outline` across 12 languages + Markdown via `tree-sitter-md`, coherent AST chunker)
+//! - Semantic + Hybrid (Tantivy BM25 + Arroy/Heed LMDB + `qwen3-emb-0.6b-gguf` / `mxbai-xsmall` + lazy `NeuralReranker`)
+//! - Secure surgical reads (`read`) and cross-platform `FileWatcher` (`watch`)
 
 pub mod chunker;
 pub mod daemon;
@@ -37,7 +37,7 @@ use store::{
     index_status, index_workspace, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
 };
 
-/// Motor local por workspace (Etapas 1A + 1B).
+/// Local per-workspace search and indexing engine.
 pub struct LocalEngine {
     root: PathBuf,
 }
@@ -73,7 +73,7 @@ impl LocalEngine {
         index_status(&self.root)
     }
 
-    /// Indexa o workspace com o modelo real (ONNX) informado (default: `mxbai-xsmall`).
+    /// Indexes the workspace using the specified embedding model preset.
     pub fn index_sync(&self, model_id: &str, opts: &IndexOptions) -> Result<IndexReport> {
         let spec = models::resolve_model_spec(model_id)?;
         if !opts.force && !opts.switch_model {
@@ -81,7 +81,7 @@ impl LocalEngine {
             if let Some(manifest) = IndexManifest::load(&index_dir)? {
                 if manifest.model_id != spec.id || manifest.dimensions != spec.dimensions {
                     anyhow::bail!(
-                        "Mismatch de modelo no índice: o workspace foi indexado com '{}' ({}d), mas foi solicitado '{}' ({}d). Use --switch-model ou --force para reindexar do zero.",
+                        "Model mismatch in index: workspace is indexed with '{}' ({}d), requested '{}' ({}d). Use --switch-model or --force to rebuild from scratch.",
                         manifest.model_id,
                         manifest.dimensions,
                         spec.id,
@@ -94,7 +94,7 @@ impl LocalEngine {
         index_workspace(&self.root, emb.as_mut(), opts)
     }
 
-    /// Indexa o workspace usando um embedder injetado (útil para testes determinísticos ou daemon).
+    /// Indexes the workspace with an injected embedder (for deterministic tests or daemon).
     pub fn index_with_embedder(
         &self,
         embedder: &mut dyn Embedder,
@@ -103,7 +103,7 @@ impl LocalEngine {
         index_workspace(&self.root, embedder, opts)
     }
 
-    /// Busca híbrida usando o modelo gravado no manifesto do workspace e reranker lazy (só carrega se `opts.rerank`).
+    /// Runs hybrid search using the model recorded in the workspace manifest and lazy reranker (only loads when `opts.rerank`).
     pub fn search_sync(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchHit>> {
         let index_dir = self.root.join(INDEX_DIR_NAME);
         let model_id = IndexManifest::load(&index_dir)?
@@ -118,7 +118,7 @@ impl LocalEngine {
         }
     }
 
-    /// Busca híbrida com embedder e reranker injetados (testes determinísticos ou daemon quente).
+    /// Runs hybrid search with injected embedder and reranker (deterministic tests or warm daemon).
     pub fn search_with_backends(
         &self,
         query: &str,
@@ -364,7 +364,7 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
         let vec_hits = vec![(10, 0.9), (20, 0.8), (30, 0.7)];
         let bm25_hits = vec![(20, 12.0), (10, 8.0), (40, 5.0)];
         let fused = rrf_fusion(&vec_hits, &bm25_hits, DEFAULT_RRF_K);
-        // Chunk 10 e 20 aparecem em ambas as listas e lideram com empate (chunk_id menor desempata)
+        // Chunk 10 and 20 appear in both lists and tie-break by smaller chunk_id
         assert_eq!(fused[0].chunk_id, 10);
         assert_eq!(fused[1].chunk_id, 20);
         assert!(fused[0].rrf_score > fused[2].rrf_score);
@@ -373,13 +373,13 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
     #[test]
     fn hybrid_search_per_file_content_flag_rerank_incremental_and_mismatch() {
         let dir = setup_fixture();
-        // Remove arquivo temporário dentro de .smgrep antes de indexar
+        // Remove temporary file inside .smgrep before indexing
         let _ = fs::remove_dir_all(dir.path().join(".smgrep"));
 
         let engine = LocalEngine::new(dir.path()).unwrap();
         let mut emb = MockEmbedder::new("mock-xsmall", 32);
 
-        // 1. Primeira indexação completa
+        // 1. First full index pass
         let r1 = engine
             .index_with_embedder(&mut emb, &IndexOptions::default())
             .unwrap();
@@ -394,14 +394,14 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
         assert_eq!(st.indexed_files, 4);
         assert!(st.index_size_bytes > 0);
 
-        // 2. Segunda indexação sem alterações → incremental pula tudo
+        // 2. Second index with no changes -> incremental pass skips everything
         let r2 = engine
             .index_with_embedder(&mut emb, &IndexOptions::default())
             .unwrap();
         assert_eq!(r2.files_indexed, 0);
         assert_eq!(r2.files_skipped, 4);
 
-        // 3. Modificação de 1 arquivo → reindexa somente ele
+        // 3. Modifying 1 file -> reindexes only that file
         fs::write(
             dir.path().join("src/worker.py"),
             "def bootstrap_v2() -> None:\n    return None\n",
@@ -413,16 +413,16 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
         assert_eq!(r3.files_indexed, 1);
         assert_eq!(r3.files_skipped, 3);
 
-        // 4. Detecção de mismatch de modelo bloqueia sem --switch-model / --force
+        // 4. Model mismatch detection blocks without --switch-model / --force
         let mut other_emb = MockEmbedder::new("other-model", 64);
         let mismatch = engine.index_with_embedder(&mut other_emb, &IndexOptions::default());
         assert!(mismatch.is_err());
         assert!(mismatch
             .unwrap_err()
             .to_string()
-            .contains("Mismatch de modelo"));
+            .contains("Model mismatch"));
 
-        // 5. Busca skim-first (`content: false` por padrão) + cap `per_file: 1`
+        // 5. Skim-first search (`content: false` by default) + `per_file: 1` cap
         let hits_skim = engine
             .search_with_backends(
                 "verify_token secret session",
@@ -441,7 +441,7 @@ Bloqueio de path traversal e symlinks fora da raiz do workspace.
         let auth_count = hits_skim.iter().filter(|h| h.path == "src/auth.rs").count();
         assert!(auth_count <= 1);
 
-        // 6. Busca com `content: true` + `--rerank` (MockReranker)
+        // 6. Search with `content: true` + `--rerank` (MockReranker)
         let mut mock_rr = MockReranker;
         let hits_full = engine
             .search_with_backends(

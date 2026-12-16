@@ -177,8 +177,8 @@ async fn patch_single_ambiguous_replace_all_missing_traversal_and_immediate_rein
         .unwrap_err();
     let msg_trav = err_trav.to_string();
     assert!(
-        msg_trav.contains("Acesso negado") && !msg_trav.contains("Closest:"),
-        "Path traversal não deve sugerir arquivos: {msg_trav}"
+        msg_trav.contains("Access denied") && !msg_trav.contains("Closest:"),
+        "Path traversal must not suggest files: {msg_trav}"
     );
 
     // 5. Substituição única inserindo novo símbolo e verificando reindexação imediata no search!
@@ -227,10 +227,10 @@ async fn patch_single_ambiguous_replace_all_missing_traversal_and_immediate_rein
         "Erro autocorretivo esperado em read: {msg_read}"
     );
 
-    // E recusa seca em read com ../ (jamais sugerir Closest:)
+    // Never suggest Closest: on ../ traversal read either
     let err_read_trav = client.read(&ws, "../secret.txt", 1, 5).await.unwrap_err();
     assert!(
-        err_read_trav.to_string().contains("Acesso negado")
+        err_read_trav.to_string().contains("Access denied")
             && !err_read_trav.to_string().contains("Closest:")
     );
 
@@ -302,8 +302,8 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
             .unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("Escrita bloqueada"),
-            "Deveria bloquear escrita em {protected}, recebeu: {msg}"
+            msg.contains("Write blocked"),
+            "Should block write to {protected}, got: {msg}"
         );
     }
 

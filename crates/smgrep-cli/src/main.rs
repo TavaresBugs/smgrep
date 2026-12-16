@@ -18,31 +18,31 @@ use std::time::Duration;
 
 #[derive(clap::Args, Debug, Clone)]
 struct SearchArgs {
-    /// Ativa cross-encoder ONNX local (jina-reranker-v2-base-multilingual FP16) sobre os top candidatos do RRF
+    /// Enable local ONNX cross-encoder reranking (jina-reranker-v2-base-multilingual FP16, CC-BY-NC-4.0) over top RRF candidates
     #[arg(long)]
     rerank: bool,
-    /// Quantidade de candidatos RRF enviados ao reranker neural
+    /// Number of RRF candidates passed to the neural reranker
     #[arg(long, default_value_t = 40)]
     rerank_top: usize,
-    /// Aplica corte adaptativo de score (>= 48% match), mantendo ao menos 1 resultado
+    /// Apply adaptive score cutoff (>= 48% match), preserving at least 1 hit
     #[arg(long)]
     strict: bool,
-    /// Renderiza recorte centrado de N linhas na parte sensível do chunk (âncora + janela deslizante)
+    /// Render a centered N-line anchor snippet around the matching region
     #[arg(long)]
     snippet: Option<usize>,
-    /// Inclui o conteúdo completo dos chunks (padrão: false / skim-first)
+    /// Include full chunk contents (default: false / skim-first)
     #[arg(long)]
     content: bool,
-    /// Limite máximo de resultados por arquivo (padrão: 1 quando limit <= 8, senão 2)
+    /// Maximum hits per file (default: 1 when limit <= 8, otherwise 2)
     #[arg(long)]
     per_file: Option<usize>,
-    /// Quantidade máxima de resultados retornados (padrão: 8 na busca semântica, 20 com -r)
+    /// Maximum hits returned (default: 8 for semantic search, 20 with -r)
     #[arg(short = 'm', long)]
     limit: Option<usize>,
-    /// Filtra resultados sob um prefixo de caminho relativo
+    /// Filter results by relative path prefix (repeatable on semantic search; supports !prefix exclusion)
     #[arg(long)]
     path: Vec<String>,
-    /// Emite saída em JSON compacto (padrão: formato limpo ./path:start-end (XX.X% match))
+    /// Emit compact JSON output (default: clean ./path:start-end (XX.X% match) lines)
     #[arg(long)]
     json: bool,
 }
@@ -56,31 +56,31 @@ struct SearchArgs {
     subcommand_precedence_over_arg = true
 )]
 struct Cli {
-    /// Diretório raiz do workspace (default: diretório atual)
+    /// Workspace root directory (default: current directory)
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
 
-    /// Executa diretamente in-process sem usar nem iniciar o daemon HTTP
+    /// Run directly in-process without starting or connecting to the HTTP daemon
     #[arg(long, global = true, default_value_t = false)]
     no_daemon: bool,
 
-    /// Diretório de runtime para daemon.json (sobrescreve SMGREP_RUNTIME_DIR)
+    /// Runtime directory for daemon.json (overrides SMGREP_RUNTIME_DIR)
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// Consulta direta estilo mgrep (ou padrão regex quando combinada com -r/--regex)
+    /// Direct semantic search query (or regex pattern when combined with -r/--regex)
     #[arg(value_name = "QUERY")]
     query: Option<String>,
 
-    /// Ativa busca regex determinística nativa (atalho para `smgrep regex`)
+    /// Enable built-in deterministic regex search (shortcut for `smgrep regex`)
     #[arg(short = 'r', long = "regex")]
     regex_mode: bool,
 
-    /// Busca regex case-insensitive (usado com -r/--regex)
+    /// Case-insensitive regex search (used with -r/--regex)
     #[arg(short = 'i', long)]
     case_insensitive: bool,
 
-    /// Filtro glob para busca regex (usado com -r/--regex, ex.: "*.rs")
+    /// Glob filter for regex search (used with -r/--regex, e.g. "*.rs")
     #[arg(long)]
     glob: Option<String>,
 
@@ -93,7 +93,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Lista arquivos respeitando .gitignore, .ckignore e .smgrepignore
+    /// List workspace files respecting .gitignore, .ckignore, and .smgrepignore
     Files {
         #[arg(long)]
         glob: Option<String>,
@@ -102,7 +102,7 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
-    /// Busca determinística (ripgrep / grep-searcher) com saída enxuta
+    /// Deterministic regex search (ripgrep / grep-searcher) with compact output
     Regex {
         pattern: String,
         #[arg(long)]
@@ -114,76 +114,76 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Extrai árvore de símbolos (Tree-sitter + Markdown headings) sem carregar corpo das funções
+    /// Extract AST symbol outline (Tree-sitter + Markdown headings) without loading function bodies
     Outline { file: String },
-    /// Leitura cirúrgica por intervalo de linhas (1-indexed, com trava contra path traversal)
+    /// Surgical 1-indexed line-range read (with path traversal guard)
     Read {
         file: String,
         start_line: usize,
         end_line: usize,
     },
-    /// Indexa o workspace (BM25 Tantivy + vetores Arroy/Heed) com suporte incremental
+    /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Modelo/preset de embedding (padrão: qwen3-emb-0.6b-gguf; também: mxbai-xsmall, bge-small, nomic-v1.5, jina-code)
+        /// Embedding preset (default: qwen3-emb-0.6b-gguf on CUDA, mxbai-xsmall on CPU; also: bge-small, nomic-v1.5, jina-code)
         #[arg(long, default_value = DEFAULT_MODEL_ID)]
         model: String,
-        /// Força reindexação completa ignorando cache incremental
+        /// Force full reindex ignoring incremental cache
         #[arg(long)]
         force: bool,
-        /// Permite trocar o modelo de embedding recriando o índice do zero
+        /// Allow switching embedding model by rebuilding the index from scratch
         #[arg(long)]
         switch_model: bool,
     },
-    /// Exibe status e metadados do índice do workspace
+    /// Show workspace index readiness and metadata
     Status,
-    /// Busca híbrida (BM25 + vetores + RRF) com formato limpo estilo mgrep, --rerank e --snippet opcionais
+    /// Hybrid semantic search (BM25 + vectors + RRF) with mgrep-style output, --rerank, and --snippet
     Search {
         query: String,
         #[command(flatten)]
         args: SearchArgs,
     },
-    /// Diagnóstico rápido do ambiente (SO, arquitetura, ONNX/GPU e daemon)
+    /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, daemon, cached models)
     Doctor,
-    /// Gerencia o daemon HTTP multi-repositório (start | stop | status)
+    /// Manage the multi-repository HTTP daemon (start | stop | status)
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Resumo Git skim-first (ou diff com --patch) via daemon
+    /// Skim-first Git status summary (or secret-redacted diff with --patch)
     Diff {
-        /// Revisão ou range base (ex.: HEAD~3, main..HEAD)
+        /// Base revision or range (e.g. HEAD~3, main..HEAD)
         #[arg(long)]
         base: Option<String>,
-        /// Inspecionar alterações staged (--cached)
+        /// Inspect staged changes (--cached)
         #[arg(long, default_value_t = false)]
         staged: bool,
-        /// Restringir diff a um arquivo ou subdiretório relativo
+        /// Restrict diff to a relative file or subdirectory
         #[arg(long)]
         path: Option<String>,
-        /// Incluir hunks completos do diff (com redação automática de segredos)
+        /// Include full diff hunks (with automatic secret redaction)
         #[arg(long, default_value_t = false)]
         patch: bool,
-        /// Limite de arquivos listados (padrão: 30)
+        /// Maximum changed files listed (default: 30)
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
-    /// Lista commits recentes do repositório Git via daemon
+    /// List recent Git commits for the repository
     Recent {
-        /// Quantidade de commits (padrão: 10, máximo: 30)
+        /// Number of commits (default: 10, max: 30)
         #[arg(long, default_value_t = 10)]
         limit: usize,
-        /// Restringir histórico a um arquivo ou subdiretório relativo
+        /// Restrict history to a relative file or subdirectory
         #[arg(long)]
         path: Option<String>,
-        /// Incluir arquivos modificados em cada commit
+        /// Include modified files per commit
         #[arg(long, default_value_t = false)]
         files: bool,
     },
-    /// Servidor Code Mode MCP (stdio) expondo a tool `execute` com namespace `smg.*`
+    /// Start stdio Code Mode MCP server exposing `execute` with `smg.*`
     Mcp {
         #[arg(long, default_value = "stdio")]
         transport: String,
-        /// Diretórios adicionais explicitamente autorizados para acesso na sessão MCP (repetível)
+        /// Additional workspace roots explicitly permitted during MCP sessions (repeatable)
         #[arg(
             long = "allow-root",
             env = "SMGREP_ALLOWED_ROOTS",
@@ -195,29 +195,29 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum DaemonAction {
-    /// Inicia o daemon multi-repositório (em background por padrão, ou --foreground)
+    /// Start the multi-repository daemon (background by default, or --foreground)
     Start {
         #[arg(long, env = "SMGREP_PORT", default_value_t = DEFAULT_DAEMON_PORT)]
         port: u16,
-        /// Timeout de inatividade global em segundos (0 = desativado; padrão: 1800)
+        /// Global idle shutdown timeout in seconds (0 = disabled; default: 1800)
         #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_SECS)]
         idle_secs: u64,
-        /// Timeout para descarregar NeuralReranker ocioso (padrão: 300)
+        /// Idle timeout before unloading NeuralReranker (default: 300)
         #[arg(long, default_value_t = DEFAULT_RERANKER_IDLE_SECS)]
         reranker_idle_secs: u64,
-        /// Timeout para encerrar watcher de workspace ocioso (padrão: 600)
+        /// Idle timeout before closing inactive workspace watchers (default: 600)
         #[arg(long, default_value_t = DEFAULT_WORKSPACE_IDLE_SECS)]
         workspace_idle_secs: u64,
-        /// Timeout para encerrar bridge Serena LSP ociosa (padrão: 600)
+        /// Idle timeout before closing on-demand Serena LSP bridge (default: 600)
         #[arg(long, env = "SMGREP_LSP_IDLE_SECS", default_value_t = DEFAULT_LSP_IDLE_SECS)]
         lsp_idle_secs: u64,
-        /// Mantém o daemon anexado ao terminal atual
+        /// Keep daemon attached to the current terminal
         #[arg(long, default_value_t = false)]
         foreground: bool,
     },
-    /// Encerra o daemon em execução de forma limpa
+    /// Gracefully stop the running daemon
     Stop,
-    /// Exibe saúde, modelos carregados e workspaces ativos no daemon
+    /// Show daemon health, loaded models, and active workspaces
     Status,
 }
 
@@ -334,6 +334,11 @@ async fn main() -> Result<()> {
     let Some(command) = cli.command else {
         if let Some(query) = cli.query {
             if cli.regex_mode {
+                if cli.search.path.len() > 1 {
+                    anyhow::bail!(
+                        "-r/--regex accepts a single --path prefix; pass one path or combine with --glob"
+                    );
+                }
                 let opts = RegexOptions {
                     path: cli.search.path.into_iter().next(),
                     glob: cli.glob,
@@ -393,7 +398,7 @@ async fn main() -> Result<()> {
             DaemonAction::Stop => {
                 if let Some((_, client)) = DaemonClient::discover_healthy(&runtime_dir).await {
                     let resp = client.shutdown().await?;
-                    // Aguardar breve encerramento limpo
+                    // Wait briefly for graceful shutdown
                     for _ in 0..25 {
                         if DaemonClient::discover_healthy(&runtime_dir).await.is_none() {
                             break;
@@ -405,7 +410,7 @@ async fn main() -> Result<()> {
                     remove_discovery_force(&runtime_dir);
                     print_compact_json(&serde_json::json!({
                         "ok": true,
-                        "message": "Daemon já estava parado"
+                        "message": "Daemon was already stopped"
                     }))?;
                 }
             }
@@ -642,7 +647,7 @@ async fn main() -> Result<()> {
             allow_roots,
         } => {
             if transport != "stdio" {
-                anyhow::bail!("Transporte MCP não suportado: '{transport}'. Use 'stdio'.");
+                anyhow::bail!("Unsupported MCP transport: '{transport}'. Use 'stdio'.");
             }
             let workspace_root = std::env::var("SMGREP_ROOT")
                 .ok()
@@ -715,7 +720,7 @@ mod tests {
                 assert_eq!(args.limit, Some(3));
                 assert!(args.strict);
             }
-            _ => panic!("esperava Commands::Search"),
+            _ => panic!("expected Commands::Search"),
         }
 
         let idx = Cli::try_parse_from(["smgrep", "--no-daemon", "--root", ".", "index"]).unwrap();

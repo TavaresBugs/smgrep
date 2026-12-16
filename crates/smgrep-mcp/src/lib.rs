@@ -1,8 +1,8 @@
-//! Servidor Code Mode MCP (`rmcp`, transporte `stdio`) do `smgrep`.
+//! Code Mode MCP server (`rmcp`, `stdio` transport) for `smgrep`.
 //!
-//! Expõe **1 tool (`execute`)** com descrição `.d.ts` enxuta,
-//! executando scripts JavaScript no sandbox `rquickjs` (`smg.*`) conectados ao daemon
-//! HTTP multi-repositório (com auto-start transparente).
+//! Exposes **1 tool (`execute`)** with a compact `.d.ts` schema,
+//! running JavaScript inside `rquickjs` (`smg.*`) connected to the
+//! multi-repository HTTP daemon (with transparent auto-start).
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -63,7 +63,7 @@ declare const smg:{
   recent(o?:{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;
 };"#;
 
-/// Backend do sandbox conectado ao daemon HTTP multi-repositório (com auto-start transparente).
+/// Sandbox backend backed by the multi-repository HTTP daemon (with transparent auto-start).
 pub struct DaemonSandboxBackend {
     runtime_dir: PathBuf,
     fixed_client: Option<DaemonClient>,
@@ -357,7 +357,7 @@ impl ServerHandler for SmgrepMcpService {
     }
 }
 
-/// Inicia o servidor MCP em transporte `stdio` (logs sempre em `stderr`).
+/// Starts the MCP server over `stdio` transport (logs always go to `stderr`).
 pub async fn run_mcp_stdio(
     default_root: PathBuf,
     runtime_dir: PathBuf,

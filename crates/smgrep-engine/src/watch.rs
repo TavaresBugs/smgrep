@@ -1,7 +1,7 @@
-//! File watcher cross-platform (Linux `inotify`, macOS `FSEvents`, Windows `ReadDirectoryChangesW`).
+//! Cross-platform file watcher (Linux `inotify`, macOS `FSEvents`, Windows `ReadDirectoryChangesW`).
 //!
-//! Unifica as regras de ignore (`.gitignore`, `.ckignore`, `.smgrepignore`, `.osgrepignore`)
-//! e inclui debounce configurável por workspace.
+//! Unifies ignore rules (`.gitignore`, `.ckignore`, `.smgrepignore`, `.osgrepignore`)
+//! with configurable per-workspace debouncing.
 
 use crate::ignore_rules::{build_ignore_matcher, is_ignored_by_watcher};
 use anyhow::{anyhow, Result};
@@ -38,23 +38,23 @@ impl FileWatcher {
         }
     }
 
-    /// Inicia monitoramento recursivo com debounce usando o backend nativo do sistema operacional.
+    /// Starts recursive debounced file watching via the OS native backend.
     pub fn start(&mut self, debounce_ms: u64) -> Result<()> {
         let (tx, rx) = channel();
         let mut debouncer = new_debouncer(Duration::from_millis(debounce_ms), None, tx)
-            .map_err(|e| anyhow!("Falha ao inicializar FileWatcher nativo: {e}"))?;
+            .map_err(|e| anyhow!("Failed to initialize native FileWatcher: {e}"))?;
 
         debouncer
             .watcher()
             .watch(&self.root, RecursiveMode::Recursive)
-            .map_err(|e| anyhow!("Falha ao monitorar diretório {}: {e}", self.root.display()))?;
+            .map_err(|e| anyhow!("Failed to watch directory {}: {e}", self.root.display()))?;
 
         self.debouncer = Some(debouncer);
         self.receiver = Some(rx);
         Ok(())
     }
 
-    /// Para o monitoramento liberando descritores de arquivo do SO.
+    /// Stops watching and releases OS file descriptors.
     pub fn stop(&mut self) {
         self.debouncer = None;
         self.receiver = None;
@@ -64,7 +64,7 @@ impl FileWatcher {
         self.debouncer.is_some()
     }
 
-    /// Drena eventos pendentes filtrados pelas regras unificadas de ignore (não-bloqueante).
+    /// Drains pending events filtered by the unified ignore rules (non-blocking).
     pub fn poll_events(&self) -> Vec<FileEvent> {
         let Some(ref rx) = self.receiver else {
             return Vec::new();

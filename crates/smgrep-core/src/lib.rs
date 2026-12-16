@@ -1,4 +1,4 @@
-//! Contratos de dados, daemon multi-repositório, guardrails de saída e trait do motor do `smgrep`.
+//! Shared data contracts, multi-repo daemon types, output guardrails, and core traits for `smgrep`.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-/// Limite padrão de bytes na resposta serializada do Code Mode (~2.000 tokens).
+/// Default byte cap on serialized Code Mode responses (~2,000 tokens).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8192;
 
-/// Informações gravadas no arquivo de descoberta automática do daemon multi-repositório (`daemon.json`).
+/// Metadata written to the multi-repo daemon auto-discovery file (`daemon.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonDiscoveryInfo {
     pub pid: u32,
@@ -27,7 +27,7 @@ impl DaemonDiscoveryInfo {
     }
 }
 
-/// Resposta de saúde e telemetria do daemon multi-repositório (`GET /v1/health`).
+/// Health and telemetry payload returned by the multi-repo daemon (`GET /v1/health`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonHealthResponse {
     pub ok: bool,
@@ -49,7 +49,7 @@ pub struct DaemonHealthResponse {
     pub active_lsp_sessions: Vec<String>,
 }
 
-/// Diagnóstico individual do compilador/LSP (`smg.diag`).
+/// Individual compiler/LSP diagnostic (`smg.diag`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticItem {
     pub path: String,
@@ -61,7 +61,7 @@ pub struct DiagnosticItem {
     pub message: String,
 }
 
-/// Opções para consulta de diagnósticos (`smg.diag`).
+/// Options for diagnostic queries (`smg.diag`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagOptions {
     pub severity: Option<String>,
@@ -82,14 +82,14 @@ impl Default for DiagOptions {
     }
 }
 
-/// Contagem de edições por arquivo em `smg.rename`.
+/// Per-file edit count returned by `smg.rename`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameFileEdit {
     pub path: String,
     pub count: usize,
 }
 
-/// Resultado plano de renomeação simbólica em todo o workspace (`smg.rename`).
+/// Flat workspace-wide symbol rename result (`smg.rename`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LspRenameResult {
@@ -101,8 +101,7 @@ pub struct LspRenameResult {
     pub edits: Vec<RenameFileEdit>,
 }
 
-/// Opções para edição cirúrgica nativa (`smg.patch`).
-/// Opções para `smg.diff({ base?, staged?, path?, patch?, limit? })`.
+/// Options for `smg.diff({ base?, staged?, path?, patch?, limit? })`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffOptions {
@@ -134,7 +133,7 @@ impl Default for GitDiffOptions {
     }
 }
 
-/// Entrada plana de arquivo alterado em `smg.diff`.
+/// Flat changed-file entry in `smg.diff`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffFile {
@@ -144,7 +143,7 @@ pub struct GitDiffFile {
     pub deleted: usize,
 }
 
-/// Resultado plano skim-first de `smg.diff`.
+/// Flat skim-first result for `smg.diff`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffResult {
@@ -155,7 +154,7 @@ pub struct GitDiffResult {
     pub patch: Option<String>,
 }
 
-/// Opções para `smg.recent({ limit?, path?, files? })`.
+/// Options for `smg.recent({ limit?, path?, files? })`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitRecentOptions {
@@ -181,7 +180,7 @@ impl Default for GitRecentOptions {
     }
 }
 
-/// Commit recente plano retornado por `smg.recent`.
+/// Flat recent commit entry returned by `smg.recent`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommitEntry {
@@ -204,7 +203,7 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-/// Resultado plano de edição cirúrgica (`smg.patch`).
+/// Flat result for surgical literal patching (`smg.patch`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchResult {
@@ -218,7 +217,7 @@ pub struct PatchResult {
     pub syntax_errors_delta: usize,
 }
 
-/// Resultado plano de edição simbólica nativa via Tree-sitter (`smg.edit`).
+/// Flat result for Tree-sitter symbol editing (`smg.edit`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LspEditResult {
@@ -232,7 +231,7 @@ pub struct LspEditResult {
     pub syntax_errors_delta: usize,
 }
 
-/// Envelope de requisição HTTP multi-repositório (todo endpoint recebe `root`).
+/// Multi-repository HTTP request envelope (every endpoint takes `root`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRequest<T> {
     pub root: PathBuf,
@@ -282,9 +281,9 @@ pub struct FileEntry {
     pub language: Option<String>,
 }
 
-/// Filtro de escopo flexível para `smg.search`:
-/// aceita `string` única (ex.: `"crates/"`, `"!docs/"`) ou lista `string[]`
-/// (ex.: `["src/", "lib/"]`, `["src/", "!src/generated/"]`).
+/// Flexible scope filter for `smg.search`:
+/// accepts either a single `string` (e.g. `"crates/"`, `"!docs/"`) or a `string[]` list
+/// (e.g. `["src/", "lib/"]`, `["src/", "!src/generated/"]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum PathFilter {
@@ -335,20 +334,20 @@ pub struct SearchOptions {
     pub rerank: bool,
     #[serde(default = "default_rerank_top")]
     pub rerank_top: usize,
-    /// Skim-first por padrão (estilo mgrep): omite corpo completo do código.
+    /// Skim-first by default (`mgrep` style): omits full chunk bodies.
     #[serde(default)]
     pub content: bool,
     #[serde(default = "default_per_file")]
     pub per_file: usize,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
-    /// Aplica corte adaptativo de score (`match_pct >= 48%`), preservando ao menos 1 resultado.
+    /// Applies adaptive score cutoff (`match_pct >= 48%`), always preserving at least 1 hit.
     #[serde(default)]
     pub strict: bool,
-    /// Quando definido, inclui recorte centrado de `N` linhas na parte sensível do chunk.
+    /// When set, includes a centered `N`-line snippet around the sensitive anchor region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet_lines: Option<usize>,
-    /// Termos/símbolos extras (ex.: do Planner) para centrar a janela deslizante de `--snippet`.
+    /// Extra terms/symbols used to center the sliding `--snippet` window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snippet_terms: Vec<String>,
 }
@@ -421,7 +420,7 @@ pub struct IndexStatus {
     pub index_size_bytes: u64,
 }
 
-/// Interface principal do motor por workspace (in-process na Etapa 1A/1B ou via daemon multi-repo na Etapa 1C).
+/// Primary workspace engine interface (in-process or via the multi-repo HTTP daemon).
 #[async_trait]
 pub trait CodeEngine: Send + Sync {
     async fn regex(&self, pattern: &str, opts: RegexOptions) -> Result<Vec<RegexMatch>>;
@@ -432,7 +431,7 @@ pub trait CodeEngine: Send + Sync {
     async fn status(&self) -> Result<IndexStatus>;
 }
 
-/// Normaliza um caminho para formato relativo com `/` (portável entre Linux, macOS e Windows).
+/// Normalizes a path to forward-slash relative form (portable across Linux, macOS, and Windows).
 pub fn normalize_rel_path(workspace_root: &Path, target: &Path) -> Result<String> {
     let rel = target.strip_prefix(workspace_root).unwrap_or(target);
     let mut parts = Vec::new();
@@ -440,24 +439,24 @@ pub fn normalize_rel_path(workspace_root: &Path, target: &Path) -> Result<String
         match comp {
             Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
             Component::CurDir => {}
-            Component::ParentDir => anyhow::bail!("Caminho fora do workspace não permitido"),
+            Component::ParentDir => anyhow::bail!("Path outside workspace is not allowed"),
             Component::RootDir | Component::Prefix(_) => {}
         }
     }
     Ok(parts.join("/"))
 }
 
-/// Mensagem única de erro para qualquer tentativa de escape de workspace (zero oráculo de existência).
-pub const WORKSPACE_ESCAPE_ERR: &str = "Acesso negado: caminho fora da raiz do workspace";
+/// Uniform error message for any workspace escape attempt (prevents existence oracles).
+pub const WORKSPACE_ESCAPE_ERR: &str = "Access denied: path outside workspace root";
 
-/// Erro estruturado retornado pelo validador único de caminhos do workspace.
+/// Structured error returned by the canonical workspace path validator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspacePathError {
-    /// Tentativa de escape léxico (`..`, absoluto, drive Windows, NUL) ou symlink externo/quebrado.
+    /// Lexical escape attempt (`..`, absolute path, Windows drive, NUL) or external/broken symlink.
     Escape,
-    /// Caminho léxica e simbolicamente válido dentro do workspace, mas inexistente no disco.
+    /// Lexically and symlink-valid path inside the workspace that does not exist on disk.
     NotFound { rel: String },
-    /// Raiz do workspace inválida ou inacessível.
+    /// Invalid or inaccessible workspace root.
     InvalidWorkspace(String),
 }
 
@@ -473,11 +472,11 @@ impl std::fmt::Display for WorkspacePathError {
 
 impl std::error::Error for WorkspacePathError {}
 
-/// Validação léxica pura ANTES de qualquer syscall (`stat`/`lstat`/`canonicalize`).
+/// Pure lexical validation BEFORE any filesystem syscall (`stat`/`lstat`/`canonicalize`).
 ///
-/// Rejeita `..` (`Component::ParentDir`), caminhos absolutos (`/` ou `\`), prefixos de drive
-/// Windows (`C:\`, `\\?\`, UNC) e bytes NUL com erro único idêntico (zero oráculo de existência),
-/// preservando nomes legítimos com `..` interno como `a..b.rs`.
+/// Rejects `..` (`Component::ParentDir`), absolute paths (`/` or `\`), Windows drive/UNC prefixes
+/// (`C:\`, `\\?\`, UNC), and NUL bytes with one uniform error (zero existence oracle),
+/// while preserving legitimate filenames containing `..` such as `a..b.rs`.
 pub fn validate_rel_path_lexical(raw: &str) -> Result<PathBuf> {
     if raw.contains('\0') {
         anyhow::bail!("{WORKSPACE_ESCAPE_ERR}");
@@ -488,16 +487,16 @@ pub fn validate_rel_path_lexical(raw: &str) -> Result<PathBuf> {
     }
 
     let bytes = trimmed.as_bytes();
-    // Bloqueia caminhos absolutos Unix/Windows, UNC (\server, //server) e extended-length (\?\)
+    // Block Unix/Windows absolute paths, UNC (\server, //server), and extended-length (\?\)
     if trimmed.starts_with('/') || trimmed.starts_with('\\') {
         anyhow::bail!("{WORKSPACE_ESCAPE_ERR}");
     }
-    // Bloqueia prefixos de drive Windows (ex.: C:oo, D:bar) em qualquer SO
+    // Block Windows drive prefixes (e.g. C:\foo, D:bar) on any OS
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         anyhow::bail!("{WORKSPACE_ESCAPE_ERR}");
     }
 
-    // Checagem pelos componentes nativos do std::path
+    // Check native std::path components
     for comp in Path::new(trimmed).components() {
         if matches!(
             comp,
@@ -507,7 +506,7 @@ pub fn validate_rel_path_lexical(raw: &str) -> Result<PathBuf> {
         }
     }
 
-    // Checagem agnóstica de separador (`/` e `\`) para bloquear `..oo` também no Linux/macOS
+    // Separator-agnostic check (`/` and `\`) to block `..\foo` on Linux/macOS too
     let mut clean = PathBuf::new();
     for seg in trimmed.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
@@ -522,11 +521,11 @@ pub fn validate_rel_path_lexical(raw: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// Resolve um caminho relativo dentro do workspace usando o validador único:
-/// 1. Checagem léxica pura antes de qualquer syscall (fecha oráculo de existência);
-/// 2. Checagem de symlinks em cada componente ancestral e no destino (symlinks externos ou quebrados
-///    retornam exatamente o mesmo `WorkspacePathError::Escape`);
-/// 3. Retorna `WorkspacePathError::NotFound` somente quando o arquivo não existe dentro do workspace.
+/// Resolves a relative path inside the workspace through the single canonical validator:
+/// 1. Pure lexical check before any syscall (closes existence oracle);
+/// 2. Symlink checks on every ancestor component and the target (external or broken symlinks
+///    return the exact same `WorkspacePathError::Escape`);
+/// 3. Returns `WorkspacePathError::NotFound` only when the file does not exist inside the workspace.
 pub fn resolve_workspace_path_checked(
     workspace_root: &Path,
     raw: &str,
@@ -534,7 +533,7 @@ pub fn resolve_workspace_path_checked(
     let clean_rel = validate_rel_path_lexical(raw).map_err(|_| WorkspacePathError::Escape)?;
     let canon_root = workspace_root.canonicalize().map_err(|e| {
         WorkspacePathError::InvalidWorkspace(format!(
-            "Workspace inválido '{}': {e}",
+            "Invalid workspace '{}': {e}",
             workspace_root.display()
         ))
     })?;
@@ -543,7 +542,7 @@ pub fn resolve_workspace_path_checked(
         return Ok(canon_root);
     }
 
-    // Valida cada componente ancestral para evitar escape via symlink de diretório (mesmo com destino inexistente)
+    // Validate each ancestor component to prevent directory symlink escape even if target does not exist
     let mut cur = canon_root.clone();
     for comp in clean_rel.components() {
         cur.push(comp);
@@ -579,12 +578,12 @@ pub fn resolve_workspace_path_checked(
     Err(WorkspacePathError::NotFound { rel: rel_display })
 }
 
-/// Resolve um caminho relativo dentro do workspace impedindo path traversal e oráculo de existência.
+/// Resolves a relative path inside the workspace while preventing path traversal and existence oracles.
 pub fn resolve_workspace_path(workspace_root: &Path, rel: &str) -> Result<PathBuf> {
     resolve_workspace_path_checked(workspace_root, rel).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Remove chaves `null`, strings vazias e arrays vazios recursivamente (Guardrail #2).
+/// Recursively strips `null` keys, empty strings, and empty arrays.
 pub fn strip_empty_json(value: Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -607,7 +606,7 @@ pub fn strip_empty_json(value: Value) -> Value {
     }
 }
 
-/// Aplica os guardrails de limpeza e orçamento rígido de bytes na saída do Code Mode.
+/// Applies cleanup and hard byte-budget guardrails to Code Mode output.
 pub fn apply_output_guard(value: Value, max_bytes: usize) -> String {
     let cleaned = strip_empty_json(value);
     let serialized = serde_json::to_string(&cleaned).unwrap_or_else(|_| "null".to_string());
@@ -624,7 +623,7 @@ pub fn apply_output_guard(value: Value, max_bytes: usize) -> String {
         "truncated": true,
         "originalBytes": serialized.len(),
         "maxBytes": max_bytes,
-        "hint": "Saída excedeu o orçamento de tokens. Filtre, selecione menos campos ou reduza `limit` no script antes do return.",
+        "hint": "Output exceeded the token budget. Filter, select fewer fields, or lower `limit` in your script before returning.",
         "preview": preview
     })
     .to_string()

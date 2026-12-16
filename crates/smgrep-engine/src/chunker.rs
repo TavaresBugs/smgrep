@@ -1,6 +1,6 @@
-//! Chunker coerente estilo mgrep (~65 linhas: min=30, target=65, max=100, overlap=10)
-//! preservando fronteiras de funções/classes/headings AST (Tree-sitter + fallback estrutural)
-//! e metadados de símbolo para boosts léxicos e `--snippet`.
+//! Coherent `mgrep`-style chunker (~65 lines: min=30, target=65, max=100, overlap=10)
+//! preserving AST function/class/heading boundaries (Tree-sitter + structural fallback)
+//! and symbol metadata for lexical boosts and `--snippet`.
 
 use crate::language::Language;
 use crate::outline::extract_outline_from_str;
@@ -9,15 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Mínimo de linhas antes de aceitar uma fronteira de fechamento de chunk.
+/// Minimum lines before accepting a chunk closing boundary.
 pub const DEFAULT_MIN_CHUNK_LINES: usize = 30;
-/// Alvo de linhas por chunk (~65 linhas estilo mgrep).
+/// Target lines per chunk (~65 lines `mgrep`-style).
 pub const DEFAULT_TARGET_CHUNK_LINES: usize = 65;
-/// Máximo de linhas por chunk antes de quebrar na fronteira mais próxima do alvo.
+/// Maximum lines per chunk before breaking at the boundary closest to target.
 pub const DEFAULT_MAX_CHUNK_LINES: usize = 100;
-/// Linhas de sobreposição entre chunks consecutivos de arquivos longos.
+/// Overlapping lines between consecutive chunks of long files.
 pub const DEFAULT_OVERLAP_LINES: usize = 10;
-/// Teto de segurança de caracteres por chunk (evita estouro em linhas minificadas longas).
+/// Safety character cap per chunk (prevents overflow on long minified lines).
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 8000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,8 +52,8 @@ impl Default for ChunkerConfig {
     }
 }
 
-/// Segmenta um arquivo em chunks coerentes de ~65 linhas (`min_lines=30..max_lines=100`, `overlap=10`),
-/// agrupando definições pequenas adjacentes e preservando fronteiras AST / estruturais sempre que possível.
+/// Splits a file into coherent ~65-line chunks (`min_lines=30..max_lines=100`, `overlap=10`),
+/// grouping small adjacent definitions and preserving AST/structural boundaries whenever possible.
 pub fn chunk_file_content(
     rel_path: &str,
     source: &str,
@@ -83,7 +83,7 @@ pub fn chunk_file_content(
         .filter(|s| !(s.kind == "impl" && has_methods))
         .collect();
 
-    // Arquivo inteiro cabe em 1 chunk coerente (<= 100 linhas e <= teto de caracteres).
+    // Whole file fits in 1 coherent chunk (<= 100 lines and <= character cap).
     if n <= max_lines && source.len() <= max_chars {
         let content = lines.join("\n");
         if content.trim().is_empty() {
@@ -101,7 +101,7 @@ pub fn chunk_file_content(
         }];
     }
 
-    // Coleta fronteiras estruturais (0-based): símbolos AST + declarações de topo/baixa indentação.
+    // Collect structural boundaries (0-based): AST symbols + top/low-indentation declarations.
     let mut b_set: BTreeSet<usize> = BTreeSet::new();
     b_set.insert(0);
     for sym in &symbols {
@@ -130,7 +130,7 @@ pub fn chunk_file_content(
             let lo = i + min_lines;
             let hi = (i + max_lines).min(n);
 
-            // Prefere fronteira estrutural (AST/bloco) dentro de [i + min_lines, i + max_lines] mais próxima do alvo.
+            // Prefer structural (AST/block) boundary within [i + min_lines, i + max_lines] closest to target.
             let best_boundary = boundaries
                 .iter()
                 .copied()
@@ -140,7 +140,7 @@ pub fn chunk_file_content(
             if let Some(b) = best_boundary {
                 b
             } else {
-                // Fallback: linha em branco próxima do alvo dentro de [lo, hi].
+                // Fallback: blank line closest to target within [lo, hi].
                 let best_blank = (lo..hi)
                     .filter(|&idx| lines[idx].trim().is_empty())
                     .min_by_key(|&idx| idx.abs_diff(ideal));
@@ -155,7 +155,7 @@ pub fn chunk_file_content(
             end = (i + target_lines).min(n);
         }
 
-        // Garante que o trecho não estoure o teto de caracteres em arquivos de linhas longas/minificadas.
+        // Ensure slice does not exceed character cap on files with long/minified lines.
         let mut chars = 0usize;
         for (offset, line) in lines[i..end].iter().enumerate() {
             chars += line.len() + 1;
@@ -211,7 +211,7 @@ fn pick_chunk_metadata(
     start_line: usize,
     end_line: usize,
 ) -> ChunkMeta {
-    // 1. Prefere o símbolo que começa dentro do chunk (ou com maior interseção com o intervalo).
+    // 1. Prefer symbol starting inside the chunk (or with largest line overlap).
     let starting_inside = symbols
         .iter()
         .filter(|s| s.start_line >= start_line && s.start_line <= end_line)
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn groups_adjacent_small_functions_into_coherent_65_line_chunks() {
-        // 24 funções pequenas de ~7 linhas cada = ~192 linhas
+        // 24 small functions of ~7 lines each = ~192 lines
         let mut src = String::new();
         for idx in 0..24 {
             src.push_str(&format!(
@@ -313,19 +313,19 @@ mod tests {
         let chunks = chunk_file_content("src/rules.ts", &src, ChunkerConfig::default());
         assert!(
             chunks.len() >= 2 && chunks.len() <= 6,
-            "Esperava 2..6 chunks coerentes (~65 linhas), gerou {}",
+            "Expected 2..6 coherent chunks (~65 lines), got {}",
             chunks.len()
         );
         for (idx, ch) in chunks.iter().enumerate() {
             let span = ch.end_line - ch.start_line + 1;
             assert!(
                 span <= DEFAULT_MAX_CHUNK_LINES,
-                "Chunk {idx} excedeu max_lines ({span} > {DEFAULT_MAX_CHUNK_LINES})"
+                "Chunk {idx} exceeded max_lines ({span} > {DEFAULT_MAX_CHUNK_LINES})"
             );
             if idx + 1 < chunks.len() {
                 assert!(
                     span >= DEFAULT_MIN_CHUNK_LINES,
-                    "Chunk não-final {idx} ficou micro ({span} < {DEFAULT_MIN_CHUNK_LINES})"
+                    "Non-final chunk {idx} became micro ({span} < {DEFAULT_MIN_CHUNK_LINES})"
                 );
             }
         }

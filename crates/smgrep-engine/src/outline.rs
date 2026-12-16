@@ -1,5 +1,5 @@
-//! Extração instantânea de árvore de símbolos (`code.outline`) via Tree-sitter nativo
-//! (12 linguagens de código + Markdown via `tree-sitter-md`, sem LSP e sem corpo).
+//! Instant AST symbol outline extraction (`smg.outline`) via native Tree-sitter
+//! (12 programming languages plus Markdown via `tree-sitter-md`, without LSP or function bodies).
 
 use crate::language::Language;
 use crate::suggest::resolve_workspace_path_with_suggestions;
@@ -20,31 +20,31 @@ pub fn extract_outline(workspace_root: &Path, path: &str) -> Result<Vec<SymbolOu
         crate::ignore_rules::allow_ignored_read_from_env(),
     )?;
     if !resolved.is_file() {
-        bail!("Caminho não é um arquivo regular: {path}");
+        bail!("Path is not a regular file: {path}");
     }
 
     let language = Language::from_path(&resolved);
-    let raw_bytes = fs::read(&resolved).with_context(|| format!("Falha ao ler arquivo: {path}"))?;
+    let raw_bytes = fs::read(&resolved).with_context(|| format!("Failed to read file: {path}"))?;
     let source = String::from_utf8_lossy(&raw_bytes);
 
     extract_outline_from_str(language, &source)
-        .with_context(|| format!("Outline Tree-sitter não suportado para {path}"))
+        .with_context(|| format!("Tree-sitter outline unsupported for {path}"))
 }
 
-/// Extrai símbolos AST diretamente de uma string (reutilizado pelo chunker AST).
+/// Extracts AST symbols directly from a string (reused by the AST chunker).
 pub fn extract_outline_from_str(language: Language, source: &str) -> Result<Vec<SymbolOutline>> {
     let Some(ts_lang) = load_ts_language(language) else {
-        bail!("Linguagem sem gramática Tree-sitter suportada: {language:?}");
+        bail!("No supported Tree-sitter grammar for language: {language:?}");
     };
 
     let mut parser = Parser::new();
     parser
         .set_language(&ts_lang)
-        .context("Falha ao configurar gramática Tree-sitter")?;
+        .context("Failed to configure Tree-sitter grammar")?;
 
     let tree = parser
         .parse(source, None)
-        .context("Falha ao fazer parse AST do arquivo")?;
+        .context("Failed to parse AST for file")?;
 
     let mut symbols = Vec::new();
     if language == Language::Markdown {
@@ -75,7 +75,7 @@ pub(crate) fn load_ts_language(lang: Language) -> Option<TsLanguage> {
     }
 }
 
-/// Percorre nós `section` do `tree-sitter-md` extraindo headings h1..h6 com intervalo completo da seção.
+/// Walks `tree-sitter-md` `section` nodes to extract h1..h6 headings with full section line spans.
 fn collect_markdown_sections(node: Node, source: &[u8], out: &mut Vec<SymbolOutline>) {
     if node.kind() == "section" {
         let mut cursor = node.walk();
@@ -122,7 +122,7 @@ fn parse_markdown_heading(node: Node, source: &[u8]) -> Option<(usize, String, S
         return Some((hashes, title.to_string(), sig));
     }
 
-    // setext_heading (linha de título + === ou ---)
+    // setext_heading (title line + === or ---)
     let mut lines = raw.lines();
     let title = lines.next()?.trim();
     let underline = lines.next().unwrap_or("").trim();

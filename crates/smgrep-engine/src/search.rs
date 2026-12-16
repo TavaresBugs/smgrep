@@ -1,5 +1,5 @@
-//! Pipeline de busca híbrida (Arroy vetorial + Tantivy BM25 + RRF + Reranker ONNX INT8 +
-//! penalidade pós-rerank + calibração `% match` + recorte sensível + Marcha 2 multi-query).
+//! Hybrid search pipeline (Arroy vector + Tantivy BM25 + RRF + optional ONNX FP16 reranker +
+//! post-rerank hygiene + `% match` scoring + centered anchor `--snippet`).
 
 use crate::chunker::CodeChunk;
 use crate::embedder::Embedder;
@@ -13,8 +13,8 @@ use smgrep_core::{SearchHit, SearchOptions};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Executa busca híbrida (Marcha 1) com cross-encoder ONNX INT8 opcional, penalidade pós-rerank
-/// para docs/dados/testes e recorte centrado `--snippet N`.
+/// Runs hybrid search with optional ONNX FP16 cross-encoder reranking, post-rerank
+/// docs/data/test hygiene penalties, and centered `--snippet N` output.
 pub fn hybrid_search(
     workspace_root: &Path,
     query: &str,
@@ -36,12 +36,12 @@ pub fn hybrid_search(
     )
 }
 
-/// Executa busca híbrida ponderada:
-/// - Combina busca vetorial e BM25 via RRF ponderado (`k = 60`), aplicando higiene pré-Top-40
-///   (`.md` 0.55, dados 0.45, testes 0.45 e `per_file_candidates = 2`).
-/// - Opcionalmente reordena os top candidatos com `jina-reranker-v2-base-multilingual` ONNX FP16.
-/// - Reaplica `post_rerank_multiplier` (`.md` 0.55, dados 0.45, testes 0.45) após calibração.
-/// - Aplica `per_file`, `--strict`, `limit` e `--snippet N` (âncora limpa + janela deslizante).
+/// Runs weighted hybrid search:
+/// - Combines vector search and BM25 via weighted RRF (`k = 60`), applying pre-Top-40 hygiene
+///   (`.md` 0.55, data 0.45, tests 0.45, and `per_file_candidates = 2`).
+/// - Optionally reranks top candidates with `jina-reranker-v2-base-multilingual` ONNX FP16.
+/// - Reapplies `post_rerank_multiplier` (`.md` 0.55, data 0.45, tests 0.45) after calibration.
+/// - Applies `per_file`, `--strict`, `limit`, and `--snippet N` (clean anchor + sliding window).
 #[allow(clippy::too_many_arguments)]
 pub fn hybrid_search_multi(
     workspace_root: &Path,
@@ -56,19 +56,19 @@ pub fn hybrid_search_multi(
 ) -> Result<Vec<SearchHit>> {
     let canon_root = workspace_root
         .canonicalize()
-        .with_context(|| format!("Workspace inválido: {}", workspace_root.display()))?;
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let index_dir = canon_root.join(INDEX_DIR_NAME);
 
     let Some(manifest) = IndexManifest::load(&index_dir)? else {
         bail!(
-            "Workspace ainda não indexado em {}. Execute `smgrep index` primeiro.",
+            "Workspace not yet indexed at {}. Run `smgrep index` first.",
             index_dir.display()
         );
     };
 
     if manifest.model_id != embedder.model_id() || manifest.dimensions != embedder.dimensions() {
         bail!(
-            "Mismatch de modelo na busca: índice usa '{}' ({}d), mas o embedder ativo é '{}' ({}d). Use o mesmo modelo ou reindexe com `smgrep index --switch-model`.",
+            "Model mismatch during search: index uses '{}' ({}d), but active embedder is '{}' ({}d). Use the same model or reindex with `smgrep index --switch-model`.",
             manifest.model_id,
             manifest.dimensions,
             embedder.model_id(),
@@ -95,7 +95,7 @@ pub fn hybrid_search_multi(
     let retrieve_k = (limit * 6).max(rerank_top * 4).max(150);
     let pre_filter_cap = retrieve_k.max(250);
 
-    // 1. Pré-filtro opcional por `path` (usuário + hint opcional do Planner quando usuário não passou filtro)
+    // 1. Optional `path` pre-filter (plus optional caller hint if user omitted path)
     let mut path_patterns: Vec<String> = opts
         .path
         .as_ref()
@@ -107,7 +107,7 @@ pub fn hybrid_search_multi(
         .collect();
     if path_patterns.is_empty() {
         if let Some(ep) = extra_path.map(str::trim).filter(|s| !s.is_empty()) {
-            // Aceita apenas filtros negativos seguros do Planner (ex.: "!docs/") para não mutilar recall
+            // Only honor safe negative scope hints (e.g. "!docs/") to avoid clipping recall
             if ep.starts_with('!') {
                 path_patterns.push(ep.to_string());
             }
@@ -142,7 +142,7 @@ pub fn hybrid_search_multi(
             || norm.ends_with(".csv")
     });
 
-    // 2. Recuperação híbrida multi-query + fusão RRF ponderada
+    // 2. Multi-query hybrid retrieval + weighted RRF fusion
     let mut combined_scores: HashMap<u32, f32> = HashMap::new();
     for (q_text, weight) in weighted_queries {
         if q_text.trim().is_empty() || *weight <= 0.0 {
@@ -165,7 +165,7 @@ pub fn hybrid_search_multi(
     let mut fused_sorted: Vec<(u32, f32)> = combined_scores.into_iter().collect();
     fused_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    // Termos combinados para match de símbolo e recorte `--snippet`
+    // Combined query terms for symbol boost and `--snippet` windowing
     let combined_query_for_sym = weighted_queries
         .iter()
         .map(|(q, _)| q.as_str())
@@ -176,7 +176,7 @@ pub fn hybrid_search_multi(
         .filter(|s| s.len() >= 3)
         .map(|s| s.to_ascii_lowercase());
 
-    // 3. Carrega metadados dos candidatos + higiene pré-Top-40 (.md=0.55, testes=0.45, dados=0.45)
+    // 3. Load candidate metadata + pre-Top-40 hygiene (.md=0.55, tests=0.45, data=0.45)
     let mut candidates: Vec<(CodeChunk, f32)> = Vec::new();
     for (chunk_id, rrf_score) in fused_sorted {
         let Some(chunk) = store.get_chunk(chunk_id)? else {
@@ -216,10 +216,10 @@ pub fn hybrid_search_multi(
         return Ok(Vec::new());
     }
 
-    // 4. Reranking neural ONNX FP16 opcional (lazy) com per_file_candidates=2 antes de fechar Top-40 + calibração
+    // 4. Optional lazy ONNX FP16 reranking with per_file_candidates=2 before Top-40 + calibration
     let mut ranked: Vec<(CodeChunk, f32, f32)> = if opts.rerank {
         let Some(rr) = reranker else {
-            bail!("--rerank solicitado, mas nenhum Reranker foi fornecido");
+            bail!("--rerank requested, but no Reranker was provided");
         };
         let mut rr_per_file: HashMap<String, usize> = HashMap::new();
         let mut slice: Vec<(CodeChunk, f32)> = Vec::with_capacity(rerank_top);
@@ -256,7 +256,7 @@ pub fn hybrid_search_multi(
             .collect()
     };
 
-    // 5. Penalidade pós-reranker para .md (0.55), dados (0.45) e testes (0.45) + reordenação final
+    // 5. Post-rerank penalty for .md (0.55), data (0.45), and tests (0.45) + final sort
     if opts.rerank {
         for (chunk, score, match_pct) in &mut ranked {
             let post_mult =
@@ -269,7 +269,7 @@ pub fn hybrid_search_multi(
         ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
     }
 
-    // 6. Aplica cap `per_file` + corte `--strict` opcional (mantendo ao menos 1 hit) + `limit` + `--snippet`
+    // 6. Apply `per_file` cap + optional `--strict` cutoff (keep >= 1 hit) + `limit` + `--snippet`
     let strict_cutoff_pct = DEFAULT_STRICT_THRESHOLD * 100.0;
     let mut per_file_counts: HashMap<String, usize> = HashMap::new();
     let mut deduped: Vec<(CodeChunk, f32, f32)> = Vec::with_capacity(limit);
@@ -301,7 +301,7 @@ pub fn hybrid_search_multi(
         deduped
     };
 
-    // Termos extras para centrar a janela do `--snippet`: termos explícitos + subqueries + regex_hint
+    // Extra terms for centering `--snippet`: explicit terms + subqueries + regex_hint
     let mut snippet_extra = opts.snippet_terms.clone();
     for (q, _) in weighted_queries {
         if q != orig_query {
@@ -350,8 +350,8 @@ pub fn hybrid_search_multi(
     Ok(hits)
 }
 
-/// Higiene unificada (pré-Top-40 e pós-rerank) para evitar que documentação (`.md`), dados
-/// ou blocos/arquivos de teste (`tests/`, `e2e/`, `*.test.*`, `*.spec.*`, `#[cfg(test)]`) sufoquem código real.
+/// Unified hygiene (pre-Top-40 and post-rerank) preventing docs (`.md`), data files,
+/// or test blocks/files (`tests/`, `e2e/`, `*.test.*`, `*.spec.*`, `#[cfg(test)]`) from crowding out source code.
 pub fn hygiene_multiplier(
     ch: &CodeChunk,
     query: &str,
@@ -439,7 +439,7 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
     head.contains("#[cfg(test)]") || head.contains("#[test]") || head.contains("fn test_")
 }
 
-/// Formata um chunk com cabeçalho `File: {rel_path}\n{body}` para o cross-encoder `jina-reranker-v2`.
+/// Formats a chunk with `File: {rel_path}\n{body}` header for the `jina-reranker-v2` cross-encoder.
 pub fn format_reranker_doc(ch: &CodeChunk) -> String {
     let body = truncate_utf8(&ch.content, 4096);
     format!("File: {}\n{}", ch.path, body)
@@ -464,8 +464,8 @@ fn normalize_filter_prefix(raw: &str) -> String {
         .to_string()
 }
 
-/// Atenua micro-chunks de 1–3 linhas (ex.: `const`, `pub mod`, declarações soltas)
-/// para evitar que vençam funções reais — exceto quando há match exato de símbolo na query.
+/// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`)
+/// so they do not outrank full functions unless the query explicitly names the symbol.
 pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
     if exact_symbol_match {
         return 1.0;
@@ -478,8 +478,8 @@ pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
     }
 }
 
-/// Aplica desempate sutil (`1.12`) apenas quando um identificador técnico exato da query (>= 6 chars)
-/// bate literalmente no `symbol` AST, evitando que palavras comuns de frases naturais distorçam o RRF.
+/// Applies a subtle tie-breaker (`1.12`) only when an exact technical query identifier (>= 6 chars)
+/// matches the AST `symbol` literally, keeping common natural-language words from distorting RRF.
 fn symbol_match_multiplier(query: &str, ch: &CodeChunk) -> f32 {
     let is_code_symbol = matches!(
         ch.kind.as_deref(),
@@ -507,7 +507,7 @@ fn symbol_match_multiplier(query: &str, ch: &CodeChunk) -> f32 {
     }
 }
 
-/// Expande tokens de query (camelCase, snake_case, fronteiras letra↔número) para pontuação de linhas.
+/// Expands query tokens (camelCase, snake_case, letter/digit boundaries) for line scoring.
 fn expand_query_tokens(query: &str, extra_terms: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |tok: String| {
@@ -556,7 +556,7 @@ fn is_trivial_or_comment_line(line: &str) -> bool {
     if t.is_empty() {
         return true;
     }
-    // Chaves/delimitadores isolados (ex.: `}`, `{`, `});`, `},`, `);`, `];`)
+    // Isolated braces/delimiters (e.g. `}`, `{`, `});`, `},`, `);`, `];`)
     if t.chars().all(|c| {
         matches!(
             c,
@@ -565,7 +565,7 @@ fn is_trivial_or_comment_line(line: &str) -> bool {
     }) {
         return true;
     }
-    // Comentários soltos (preserva headings Markdown `# ` / `## `)
+    // Standalone comments (preserves Markdown headings `# ` / `## `)
     if t.starts_with("//")
         || t.starts_with("/*")
         || t.starts_with('*')
@@ -612,9 +612,9 @@ fn is_declaration_line(line: &str) -> bool {
     PREFIXES.iter().any(|p| t.starts_with(p))
 }
 
-/// Extrai recorte centrado na parte mais sensível do chunk:
-/// 1 linha âncora limpa (assinatura/declaração real — nunca `}` solto nem comentário) +
-/// `...` (se distante) + janela deslizante de `window_lines` centrada no pico de relevância.
+/// Extracts a snippet centered on the most relevant region of a chunk:
+/// 1 clean anchor line (signature/declaration — never an isolated `}` or comment) +
+/// `...` (when separated) + sliding window of `window_lines` around peak relevance.
 pub fn extract_centered_snippet(
     content: &str,
     chunk_start_line: usize,
@@ -665,10 +665,10 @@ pub fn extract_centered_snippet(
     }
     let win_end = (best_start + n).min(lines.len());
 
-    // Seleciona âncora limpa estritamente ANTES da janela:
-    // 1) linha que bate com `signature` (se assinatura não for trivial);
-    // 2) primeira linha de declaração real (`fn`/`pub`/`struct`/`impl`/`class`/`def`/heading);
-    // 3) nunca usa chaves isoladas (`}`, `{`), linhas em branco ou comentários soltos.
+    // Select clean anchor strictly BEFORE the window:
+    // 1) line matching `signature` (when non-trivial);
+    // 2) first real declaration line (`fn`/`pub`/`struct`/`impl`/`class`/`def`/heading);
+    // 3) never use isolated braces (`}`, `{`), blank lines, or standalone comments.
     let clean_sig = signature
         .map(str::trim)
         .filter(|s| !is_trivial_or_comment_line(s));
@@ -709,7 +709,7 @@ pub fn extract_centered_snippet(
             out_lines.push("  ...".to_string());
         }
     } else if best_start > 0 {
-        // Se há assinatura limpa no metadado do chunk (mesmo que o chunk comece em `}`), exibe sem número falso
+        // If chunk metadata has a clean signature (even if chunk starts on `}`), display without fake line number
         if let Some(sig) = clean_sig {
             let sig_line = sig.lines().next().unwrap_or(sig).trim();
             let win_already_has_sig = lines[best_start..win_end]
@@ -789,8 +789,8 @@ mod tests {
             "h2",
             5,
             14,
-            Some("Recursos"),
-            "## Recursos\n...",
+            Some("Features"),
+            "## Features\n...",
         );
         let rs = dummy_chunk(
             "crates/smgrep-engine/src/store.rs",
@@ -827,10 +827,10 @@ mod tests {
         assert!((rs_mult - 1.0).abs() < 1e-6);
         assert!((test_mult - 0.45).abs() < 1e-6);
         assert!((spec_mult - 0.45).abs() < 1e-6);
-        // Mesmo que README ou teste tenham 84% bruto vs store.rs 50% bruto, após penalidade store.rs vence!
+        // Even if README or test has 84% raw vs store.rs 50% raw, store.rs wins after penalty!
         assert!(50.0 * rs_mult > 84.0 * md_mult);
         assert!(50.0 * rs_mult > 84.0 * test_mult);
-        // Se a query pede teste explicitamente, não penaliza bloco/spec de teste
+        // If query explicitly asks for tests, do not penalize test blocks/specs
         assert!(
             (post_rerank_multiplier(&test_fn, "unit test file watcher", false, false) - 1.0).abs()
                 < 1e-6
@@ -872,10 +872,7 @@ mod tests {
             snippet.contains("342 | pub async fn evict_if_idle"),
             "snippet:\n{snippet}"
         );
-        assert!(
-            snippet.contains("  ..."),
-            "deveria conter ellipsis:\n{snippet}"
-        );
+        assert!(snippet.contains("  ..."), "expected ellipsis:\n{snippet}");
         assert!(
             snippet.contains("349 |     let should_evict"),
             "snippet:\n{snippet}"
@@ -886,7 +883,7 @@ mod tests {
     fn centered_snippet_never_uses_isolated_brace_as_anchor() {
         let body = [
             "    }",
-            "    // comentario solto",
+            "    // standalone comment",
             "    let x = 1;",
             "    let y = 2;",
             "    let z = 3;",
@@ -906,11 +903,11 @@ mod tests {
         );
         assert!(
             !snippet.contains("269 |"),
-            "não pode usar `}}` solto como âncora:\n{snippet}"
+            "must not use isolated `}}` as anchor:\n{snippet}"
         );
         assert!(
             snippet.contains("check_file_needs_reindex"),
-            "deveria focar no pico:\n{snippet}"
+            "expected focus on relevance peak:\n{snippet}"
         );
     }
 }

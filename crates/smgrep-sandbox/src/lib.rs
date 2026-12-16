@@ -1,8 +1,8 @@
-//! Sandbox QuickJS (`rquickjs`) embarcado para o Code Mode MCP do `smgrep`.
+//! Embedded QuickJS (`rquickjs`) sandbox for SMGrep Code Mode MCP.
 //!
-//! Expõe exclusivamente o namespace plano `smg.*` com workspace implícito, limites rígidos
-//! de memória (`32 MB`), timeout (`15 s`), zero acesso a `fs`/`net`/`process` e
-//! auto-renderização de texto compacto com orçamento de `8 KB`.
+//! Exposes solely the flat `smg.*` namespace scoped to the workspace with strict
+//! memory (`32 MB`) and CPU timeout (`15 s`) limits, zero `fs`/`net`/`process` access,
+//! and compact auto-rendered text output capped at `8 KB`.
 
 pub mod render;
 
@@ -25,26 +25,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Proteção de CPU / loop infinito no JS (15 s de execução JS efetiva, pausada durante `await`).
+/// JS CPU / infinite-loop protection (15 s effective JS execution time, paused during `await`).
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
-/// Prazo wall-clock padrão para operações rápidas (`search`, `regex`, `files`, `outline`, `read`, `status`).
+/// Default wall-clock deadline for fast operations (`search`, `regex`, `files`, `outline`, `read`, `status`).
 pub const DEFAULT_WALL_TIMEOUT_MS: u64 = 30_000;
-/// Prazo wall-clock automático quando o script chama operações LSP (`smg.refs`, `smg.def`, `smg.edit`).
+/// Automatic wall-clock deadline when a script invokes LSP operations (`smg.refs`, `smg.def`, `smg.edit`).
 pub const DEFAULT_LSP_WALL_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
-    /// Limite de tempo de CPU JS (proteção contra loops infinitos no QuickJS).
+    /// JS CPU time limit (protection against infinite loops in QuickJS).
     pub timeout_ms: u64,
-    /// Limite wall-clock padrão para chamadas assíncronas rápidas.
+    /// Default wall-clock limit for fast async host calls.
     pub default_wall_timeout_ms: u64,
-    /// Limite wall-clock estendido automaticamente ao aguardar `smg.refs`/`smg.def`/`smg.edit`.
+    /// Extended wall-clock limit when awaiting `smg.refs`/`smg.def`/`smg.edit`.
     pub lsp_wall_timeout_ms: u64,
     pub memory_limit_bytes: usize,
     pub max_output_bytes: usize,
-    /// Workspaces adicionais explicitamente autorizados pelo host (`--allow-root` / `allowed_roots`).
-    /// Vazio por padrão: scripts JS nunca podem arbitrar `root` fora do workspace ativo.
+    /// Extra workspace roots explicitly authorized by the host (`--allow-root` / `allowed_roots`).
+    /// Empty by default: JS scripts can never pick a `root` outside the active workspace.
     pub allowed_roots: Vec<PathBuf>,
 }
 
@@ -61,8 +61,7 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Rastreia tempo efetivo de CPU JS, pausando o relógio enquanto o script aguarda
-/// operações assíncronas no host Rust (LSP, HTTP).
+/// Tracks effective JS CPU time, pausing the clock while awaiting async Rust host operations (LSP, HTTP).
 struct JsCpuBudget {
     inner: Mutex<JsCpuState>,
 }
@@ -117,7 +116,7 @@ impl JsCpuBudget {
     }
 }
 
-/// Backend assíncrono chamado pelos bindings `smg.*` dentro do QuickJS.
+/// Async backend invoked by `smg.*` bindings inside QuickJS.
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
     async fn search(&self, root: &Path, query: &str, opts: SearchOptions)
@@ -395,8 +394,8 @@ impl SandboxRunner {
         let code = code.to_string();
 
         tokio::task::spawn_blocking(move || {
-            // Serializa o ciclo de vida do QuickJS C runtime para evitar race/SIGSEGV em
-            // execuções concorrentes de AsyncRuntime + OOM limit na mesma JVM/processo.
+            // Serialize QuickJS C runtime lifecycles to avoid race/SIGSEGV under concurrent
+            // AsyncRuntime + OOM-limit execution in the same process.
             static QUICKJS_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
             let _guard = QUICKJS_LOCK
                 .get_or_init(|| Mutex::new(()))
@@ -405,11 +404,11 @@ impl SandboxRunner {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|e| anyhow!("Falha ao criar runtime local do sandbox: {e}"))?;
+                .map_err(|e| anyhow!("Failed to create local sandbox runtime: {e}"))?;
             rt.block_on(execute_in_quickjs(backend, default_root, config, code))
         })
         .await
-        .map_err(|e| anyhow!("Falha na thread isolada do sandbox QuickJS: {e}"))?
+        .map_err(|e| anyhow!("Failed on QuickJS sandbox worker thread: {e}"))?
     }
 }
 
@@ -424,15 +423,15 @@ async fn execute_in_quickjs(
     let cpu_budget = Arc::new(JsCpuBudget::new());
     let cpu_for_interrupt = Arc::clone(&cpu_budget);
 
-    // Wall-clock dinâmico (ms relativos a start_instant):
-    // começa em default_wall_timeout_ms (ou >= timeout_ms) e expande automaticamente
-    // para lsp_wall_timeout_ms (60 s) em smg.refs/def/edit/diag/rename.
+    // Dynamic wall-clock (ms relative to start_instant):
+    // starts at default_wall_timeout_ms (or >= timeout_ms) and auto-expands to lsp_wall_timeout_ms (60 s)
+    // for smg.refs/def/edit/diag/rename.
     let initial_wall_ms = config.default_wall_timeout_ms.max(config.timeout_ms);
     let wall_deadline_ms = Arc::new(AtomicU64::new(initial_wall_ms));
     let wall_for_calls = Arc::clone(&wall_deadline_ms);
     let lsp_window_ms = config.lsp_wall_timeout_ms;
 
-    let rt = AsyncRuntime::new().map_err(|e| anyhow!("Falha ao criar runtime QuickJS: {e}"))?;
+    let rt = AsyncRuntime::new().map_err(|e| anyhow!("Failed to create QuickJS runtime: {e}"))?;
     rt.set_memory_limit(config.memory_limit_bytes).await;
     rt.set_max_stack_size(1024 * 1024).await;
     rt.set_interrupt_handler(Some(Box::new(move || {
@@ -442,7 +441,7 @@ async fn execute_in_quickjs(
 
     let ctx = AsyncContext::full(&rt)
         .await
-        .map_err(|e| anyhow!("Falha ao criar contexto QuickJS: {e}"))?;
+        .map_err(|e| anyhow!("Failed to create QuickJS context: {e}"))?;
 
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_for_js = Arc::clone(&logs);
@@ -452,7 +451,7 @@ async fn execute_in_quickjs(
     let eval_future = async_with!(ctx => |ctx| {
         let globals = ctx.globals();
 
-        // Registrar __smg_log
+        // Register __smg_log
         let log_fn = Function::new(ctx.clone(), move |msg: String| {
             if let Ok(mut buf) = logs_for_js.lock() {
                 if buf.len() < 200 {
@@ -460,12 +459,12 @@ async fn execute_in_quickjs(
                 }
             }
         })
-        .map_err(|e| anyhow!("Falha ao registrar __smg_log: {e}"))?;
+        .map_err(|e| anyhow!("Failed to register __smg_log: {e}"))?;
         globals
             .set("__smg_log", log_fn)
-            .map_err(|e| anyhow!("Falha ao expor __smg_log: {e}"))?;
+            .map_err(|e| anyhow!("Failed to expose __smg_log: {e}"))?;
 
-        // Registrar __smg_call assíncrono (suporta Promise.all concorrente e pausa CPU JS durante await)
+        // Register async __smg_call (supports concurrent Promise.all and pauses JS CPU during await)
         let allowed_roots_outer = config.allowed_roots.clone();
         let call_fn = Function::new(
             ctx.clone(),
@@ -499,16 +498,16 @@ async fn execute_in_quickjs(
                 }
             }),
         )
-        .map_err(|e| anyhow!("Falha ao registrar __smg_call: {e}"))?;
+        .map_err(|e| anyhow!("Failed to register __smg_call: {e}"))?;
         globals
             .set("__smg_call", call_fn)
-            .map_err(|e| anyhow!("Falha ao expor __smg_call: {e}"))?;
+            .map_err(|e| anyhow!("Failed to expose __smg_call: {e}"))?;
 
         // Bootstrap console + smg.*
         ctx.eval::<(), _>(BOOTSTRAP_JS)
             .map_err(|e| format_js_error(&ctx, e))?;
 
-        // Executar código do usuário com suporte a top-level await e return
+        // Execute user script with top-level await and return support
         let wrapped = format!(
             "(async () => {{\n{user_code}\n}})().then(v => JSON.stringify(v === undefined ? null : v, (_k, val) => (Array.isArray(val) && val.__smg_kind === \"diag\" && val.length === 0) ? {{ __smg_empty_diag: true }} : val))"
         );
@@ -530,7 +529,7 @@ async fn execute_in_quickjs(
         Ok::<JsonValue, anyhow::Error>(parsed)
     });
 
-    // Aguarda conclusão respeitando deadline wall-clock dinâmico
+    // Await completion honoring the dynamic wall-clock deadline
     let wall_waiter = async {
         loop {
             let target_ms = wall_deadline_ms.load(Ordering::SeqCst);
@@ -549,7 +548,7 @@ async fn execute_in_quickjs(
             Err(err) => {
                 if cpu_budget.js_elapsed() >= cpu_limit {
                     anyhow::bail!(
-                        "Timeout de CPU JS ({} ms) excedido no sandbox QuickJS.",
+                        "JS CPU timeout ({} ms) exceeded in QuickJS sandbox.",
                         config.timeout_ms
                     );
                 }
@@ -558,7 +557,7 @@ async fn execute_in_quickjs(
         },
         hit_ms = wall_waiter => {
             anyhow::bail!(
-                "Timeout wall-clock ({hit_ms} ms) excedido aguardando operação assíncrona no sandbox."
+                "Wall-clock timeout ({hit_ms} ms) exceeded waiting for async sandbox operation."
             );
         }
     };
@@ -576,16 +575,16 @@ fn format_js_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> anyhow::Error {
         CaughtError::Exception(exc) => {
             let msg = exc.message().unwrap_or_else(|| format!("{exc}"));
             if msg.contains("interrupted") {
-                anyhow!("Execução interrompida por timeout no sandbox QuickJS.")
+                anyhow!("Execution interrupted by QuickJS sandbox timeout.")
             } else if msg.contains("out of memory") {
-                anyhow!("Limite de memória do sandbox QuickJS (32 MB) excedido.")
+                anyhow!("QuickJS sandbox memory limit (32 MB) exceeded.")
             } else {
                 anyhow!("JS Error: {msg}")
             }
         }
         CaughtError::Value(val) => {
             if val.is_null() {
-                anyhow!("Limite de memória do sandbox QuickJS excedido.")
+                anyhow!("QuickJS sandbox memory limit exceeded.")
             } else {
                 anyhow!("JS Error: {val:?}")
             }
@@ -593,9 +592,9 @@ fn format_js_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> anyhow::Error {
         CaughtError::Error(e) => {
             let s = e.to_string();
             if s.contains("out of memory") {
-                anyhow!("Limite de memória do sandbox QuickJS (32 MB) excedido.")
+                anyhow!("QuickJS sandbox memory limit (32 MB) exceeded.")
             } else if s.contains("interrupted") {
-                anyhow!("Execução interrompida por timeout no sandbox QuickJS.")
+                anyhow!("Execution interrupted by QuickJS sandbox timeout.")
             } else {
                 anyhow!("JS Error: {s}")
             }
@@ -603,8 +602,8 @@ fn format_js_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> anyhow::Error {
     }
 }
 
-/// Erro único retornado quando um script JS tenta acessar um `root` não autorizado pelo host.
-pub const UNAUTHORIZED_ROOT_ERR: &str = "Acesso negado: workspace root não autorizado";
+/// Uniform error returned when a JS script attempts to access an unauthorized `root`.
+pub const UNAUTHORIZED_ROOT_ERR: &str = "Access denied: unauthorized workspace root";
 
 fn resolve_target_root(
     default_root: &Path,
@@ -1050,7 +1049,7 @@ async fn dispatch_smg_call(
             let res = backend.git_recent(&root, recent_opts).await?;
             Ok(serde_json::to_value(res)?)
         }
-        other => anyhow::bail!("Método desconhecido em smg.*: {other}"),
+        other => anyhow::bail!("Unknown method on smg.*: {other}"),
     }
 }
 
@@ -1364,8 +1363,8 @@ mod tests {
         let err = runner.execute("while (true) {}").await.unwrap_err();
         let msg = err.to_string().to_lowercase();
         assert!(
-            msg.contains("timeout") || msg.contains("interrompida"),
-            "erro inesperado: {msg}"
+            msg.contains("timeout") || msg.contains("interrupted"),
+            "unexpected error: {msg}"
         );
     }
 
@@ -1379,10 +1378,7 @@ mod tests {
             .await
             .unwrap_err();
         let msg = err.to_string().to_lowercase();
-        assert!(
-            msg.contains("memória") || msg.contains("memory"),
-            "erro inesperado: {msg}"
-        );
+        assert!(msg.contains("memory"), "unexpected error: {msg}");
     }
 
     #[tokio::test]
@@ -1423,7 +1419,7 @@ mod tests {
         let dir_extra = tempfile::TempDir::new().unwrap();
         let backend = Arc::new(MockBackend);
 
-        // 1. Sem allowed_roots: smg.read("etc/hostname", 1, 5, { root: "/" }) DEVE falhar
+        // 1. Without allowed_roots: smg.read("etc/hostname", 1, 5, { root: "/" }) MUST fail
         let runner = SandboxRunner::new(
             backend.clone(),
             dir_main.path().to_path_buf(),
@@ -1436,10 +1432,10 @@ mod tests {
             .to_string();
         assert!(
             err.contains(UNAUTHORIZED_ROOT_ERR),
-            "Esperado erro de root não autorizado, obtido: {err}"
+            "Expected unauthorized root error, got: {err}"
         );
 
-        // 2. Com allowed_roots explícito: permite apenas dir_extra, continua bloqueando "/"
+        // 2. With explicit allowed_roots: permits only dir_extra, still blocks "/"
         let cfg = SandboxConfig {
             allowed_roots: vec![dir_extra.path().to_path_buf()],
             ..SandboxConfig::default()
@@ -1451,7 +1447,7 @@ mod tests {
                 serde_json::to_string(&dir_extra.path().to_string_lossy()).unwrap()
             ))
             .await
-            .expect("allowed_root explícito deve ser permitido");
+            .expect("explicit allowed_root should be permitted");
         assert!(ok.contains("1|"));
 
         let err2 = runner_multi

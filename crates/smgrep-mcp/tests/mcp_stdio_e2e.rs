@@ -1,10 +1,10 @@
-//! Teste E2E real do servidor MCP via stdio (JSON-RPC):
+//! Real E2E test for the stdio MCP server (JSON-RPC):
 //! 1. initialize -> notifications/initialized
-//! 2. tools/list (exatamente 1 tool `execute`, schema compacto <= 2600 bytes / <= 650 tokens)
-//! 3. resources/list (contendo `skill://smgrep/SKILL.md` com mimeType, size e sha256)
-//! 4. resources/read (retornando conteúdo exato da skill embutida + digest SHA-256 válido)
-//! 5. tools/call encadeando `smg.regex` + `smg.search` + `smg.outline`
-//! 6. tools/call encadeando `smg.diff()` + `smg.recent()` + `smg.outline()` em um único script.
+//! 2. tools/list (exactly 1 tool `execute`, compact schema <= 2600 bytes / <= 650 tokens)
+//! 3. resources/list (contains `skill://smgrep/SKILL.md` with mimeType, size, and sha256)
+//! 4. resources/read (returns exact embedded skill contents + valid SHA-256 digest)
+//! 5. tools/call chaining `smg.regex` + `smg.search` + `smg.outline`
+//! 6. tools/call chaining `smg.diff()` + `smg.recent()` + `smg.outline()` in one script.
 
 use smgrep_engine::daemon::{
     start_daemon, DaemonClient, DaemonConfig, EmbedderFactory, IndexRequest, ModelPool,
@@ -45,10 +45,10 @@ fn run_git(dir: &Path, args: &[&str]) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(args)
         .output()
-        .expect("git deve estar disponível");
+        .expect("git must be available");
     assert!(
         out.status.success(),
-        "git {:?} falhou: {}",
+        "git {:?} failed: {}",
         args,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -61,11 +61,11 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     fs::create_dir_all(ws.path().join("src")).unwrap();
     fs::write(
         ws.path().join("src/auth.rs"),
-        "/// Valida token de sessao e bloqueia path traversal\npub fn validate_session_token(tok: &str) -> bool { !tok.is_empty() }\n",
+        "/// Validate session token and block path traversal\npub fn validate_session_token(tok: &str) -> bool { !tok.is_empty() }\n",
     )
     .unwrap();
 
-    // Inicializar repo Git real no workspace de teste + 1 commit + 1 alteração local
+    // Initialize real Git repo in test workspace + 1 commit + 1 local modification
     run_git(ws.path(), &["init", "-b", "main"]);
     run_git(ws.path(), &["add", "src/auth.rs"]);
     run_git(
@@ -74,11 +74,11 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     );
     fs::write(
         ws.path().join("src/auth.rs"),
-        "/// Valida token de sessao e bloqueia path traversal\npub fn validate_session_token(tok: &str) -> bool { tok.len() >= 8 }\n",
+        "/// Validate session token and block path traversal\npub fn validate_session_token(tok: &str) -> bool { tok.len() >= 8 }\n",
     )
     .unwrap();
 
-    // 1. Subir daemon multi-repo real em porta livre + indexar workspace
+    // 1. Start multi-repo daemon on an ephemeral port + index workspace
     let daemon = start_daemon(
         DaemonConfig {
             host: "127.0.0.1".into(),
@@ -181,10 +181,10 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
         tools_schema_bytes <= 2600,
-        "Schema tools/list muito grande: {tools_schema_bytes} bytes"
+        "tools/list schema too large: {tools_schema_bytes} bytes"
     );
 
-    // 4b. resources/list -> contém skill://smgrep/SKILL.md com sha256 e size
+    // 4b. resources/list -> contains skill://smgrep/SKILL.md with sha256 and size
     send_rpc(
         &mut writer,
         &json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {} }),
@@ -202,10 +202,10 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
             .as_str()
             .unwrap()
             .contains(&expected_sha),
-        "Descrição do resource deve incluir digest SHA-256"
+        "Resource description must include SHA-256 digest"
     );
 
-    // 4c. resources/read -> retorna conteúdo exato da skill + digest SHA-256 em _meta
+    // 4c. resources/read -> returns exact skill text + SHA-256 digest in _meta
     send_rpc(
         &mut writer,
         &json!({
@@ -224,7 +224,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert_eq!(contents[0]["text"], EMBEDDED_SKILL_MD);
     assert_eq!(contents[0]["_meta"]["digest"], expected_sha);
 
-    // 5. tools/call executando Promise.all([smg.regex, smg.search, smg.outline])
+    // 5. tools/call executing Promise.all([smg.regex, smg.search, smg.outline])
     send_rpc(
         &mut writer,
         &json!({
@@ -249,7 +249,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert!(text.contains("## syms (1)\n2-2 [function validate_session_token]"));
     assert!(!text.contains("## logs"));
 
-    // 6. tools/call encadeando smg.diff() + smg.recent() + smg.outline() em um único script
+    // 6. tools/call chaining smg.diff() + smg.recent() + smg.outline() in a single script
     send_rpc(
         &mut writer,
         &json!({
@@ -273,16 +273,16 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         .unwrap();
     assert!(
         git_text.contains("## diff\nbranch=main | 1 changed\nM  src/auth.rs (+1/-1)"),
-        "Renderização inesperada de smg.diff: {git_text}"
+        "Unexpected smg.diff rendering: {git_text}"
     );
     assert!(
         git_text.contains("## recent (1)")
             && git_text.contains("E2E Dev | feat: add session token validator"),
-        "Renderização inesperada de smg.recent: {git_text}"
+        "Unexpected smg.recent rendering: {git_text}"
     );
     assert!(git_text.contains("## outline (1)\n2-2 [function validate_session_token]"));
 
-    // Encerrar transporte e daemon limpos
+    // Cleanly shut down transport and daemon
     drop(writer);
     let _ = server_task.await;
     client.shutdown().await.unwrap();

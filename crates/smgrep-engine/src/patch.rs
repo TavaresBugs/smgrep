@@ -115,6 +115,7 @@ pub fn compute_compact_diff(before: &str, after: &str) -> (usize, String) {
 }
 
 pub(crate) struct LoadedFile {
+    pub(crate) raw_bytes: Vec<u8>,
     pub(crate) raw_sha256: [u8; 32],
     pub(crate) has_bom: bool,
     pub(crate) uses_crlf: bool,
@@ -155,6 +156,7 @@ pub(crate) fn load_file_preserving_format(path: &Path, rel: &str) -> Result<Load
     };
 
     Ok(LoadedFile {
+        raw_bytes: raw,
         raw_sha256,
         has_bom,
         uses_crlf,

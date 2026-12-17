@@ -312,3 +312,116 @@ async fn serena_missing_binary_returns_clean_error_without_crashing_daemon() {
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_rust_analyzer_multi_file_rename_and_diag_clears_all_references() {
+    let has_ra = std::process::Command::new("rust-analyzer")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_ra {
+        return;
+    }
+
+    let runtime = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"ra_rename_e2e\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub mod a;\npub mod b;\n\n/// compute_total stays in docs\npub fn compute_total(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/a.rs"),
+        "use crate::compute_total;\n\npub fn run() -> i32 {\n    compute_total(1) + compute_total(2)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/b.rs"),
+        "pub fn go() -> i32 {\n    // legacy comment: compute_total\n    let label = \"compute_total\";\n    let _ = label.len();\n    crate::compute_total(3)\n}\n",
+    )
+    .unwrap();
+
+    let daemon = start_daemon(
+        DaemonConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            auto_port_fallback: true,
+            runtime_dir: runtime.path().to_path_buf(),
+            debounce_ms: 80,
+            daemon_idle_secs: 0,
+            reranker_idle_secs: 0,
+            workspace_idle_secs: 0,
+            idle_check_interval_ms: 200,
+            lsp: LspBridgeConfig::default(),
+        },
+        mock_model_pool(),
+    )
+    .await
+    .unwrap();
+
+    let client = DaemonClient::from_info(&daemon.info);
+    let ren = client
+        .lsp_rename(ws.path(), "src/lib.rs", "compute_total", "sum_double")
+        .await
+        .unwrap();
+    assert!(ren.ok);
+    assert_eq!(ren.files_changed, 3);
+    assert_eq!(ren.edits.iter().map(|e| e.count).sum::<usize>(), 5);
+
+    let lib_src = fs::read_to_string(ws.path().join("src/lib.rs")).unwrap();
+    let a_src = fs::read_to_string(ws.path().join("src/a.rs")).unwrap();
+    let b_src = fs::read_to_string(ws.path().join("src/b.rs")).unwrap();
+
+    assert!(lib_src.contains("pub fn sum_double("), "lib_src={lib_src}");
+    assert!(
+        lib_src.contains("/// compute_total stays in docs"),
+        "doc comment preserved"
+    );
+    assert!(a_src.contains("use crate::sum_double;"), "a_src={a_src}");
+    assert!(
+        a_src.contains("sum_double(1) + sum_double(2)"),
+        "a_src={a_src}"
+    );
+    assert!(
+        b_src.contains("// legacy comment: compute_total"),
+        "comment preserved"
+    );
+    assert!(b_src.contains("\"compute_total\""), "string preserved");
+    assert!(b_src.contains("crate::sum_double(3)"), "b_src={b_src}");
+
+    let diags = client
+        .lsp_diag(
+            ws.path(),
+            vec!["src/lib.rs".into(), "src/a.rs".into(), "src/b.rs".into()],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let errs: Vec<_> = diags.iter().filter(|d| d.severity == "error").collect();
+    assert!(
+        errs.is_empty(),
+        "unexpected diagnostics after rename: {errs:?}"
+    );
+
+    let check = std::process::Command::new("cargo")
+        .arg("check")
+        .arg("--offline")
+        .current_dir(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "cargo check failed after rename: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    client.shutdown().await.unwrap();
+    daemon.join_handle.await.unwrap().unwrap();
+}

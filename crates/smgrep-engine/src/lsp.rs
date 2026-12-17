@@ -2114,32 +2114,38 @@ fn lsp_pos_to_byte_offset(text_lf: &str, line0: usize, utf16_char0: usize) -> us
     line_start + line_str.len()
 }
 
-fn apply_workspace_edit(
-    canon_root: &Path,
-    symbol: &str,
-    new_name: &str,
+struct StagedRenameFile {
+    canon_target: PathBuf,
+    rel: String,
+    orig_sha256: [u8; 32],
+    orig_bytes: Vec<u8>,
+    final_sha256: [u8; 32],
+    final_bytes: Vec<u8>,
+    edit_count: usize,
+}
+
+fn collect_workspace_edit_targets(
     workspace_edit: &Value,
-) -> Result<LspRenameResult> {
+    symbol: &str,
+) -> Result<Vec<(PathBuf, Vec<TextEditSpan>)>> {
     if workspace_edit.is_null() {
         bail!("LSP rename returned null WorkspaceEdit for '{symbol}'.");
     }
 
-    let mut per_file: BTreeMap<PathBuf, Vec<TextEditSpan>> = BTreeMap::new();
-
-    if let Some(changes) = workspace_edit.get("changes").and_then(|v| v.as_object()) {
-        for (uri, edits_val) in changes {
-            if let Some(abs) = file_uri_to_path(uri) {
-                let entry = per_file.entry(abs).or_default();
-                collect_text_edits(edits_val, entry);
-            }
-        }
-    }
+    let mut targets: Vec<(PathBuf, Vec<TextEditSpan>)> = Vec::new();
+    let mut had_doc_changes = false;
 
     if let Some(doc_changes) = workspace_edit
         .get("documentChanges")
         .and_then(|v| v.as_array())
     {
+        had_doc_changes = true;
         for dc in doc_changes {
+            if let Some(kind) = dc.get("kind").and_then(|v| v.as_str()) {
+                bail!(
+                    "LSP rename returned unsupported workspace operation '{kind}' for '{symbol}'."
+                );
+            }
             let Some(uri) = dc
                 .get("textDocument")
                 .and_then(|td| td.get("uri"))
@@ -2148,56 +2154,182 @@ fn apply_workspace_edit(
                 continue;
             };
             if let (Some(abs), Some(edits_val)) = (file_uri_to_path(uri), dc.get("edits")) {
-                let entry = per_file.entry(abs).or_default();
-                collect_text_edits(edits_val, entry);
+                let mut spans = Vec::new();
+                collect_text_edits(edits_val, &mut spans);
+                if !spans.is_empty() {
+                    targets.push((abs, spans));
+                }
             }
         }
     }
 
-    if per_file.is_empty() {
-        bail!("LSP rename returned zero edits for '{symbol}'.");
+    // Per LSP spec, fall back to `changes` only when `documentChanges` is absent or empty.
+    if targets.is_empty() && !had_doc_changes {
+        if let Some(changes) = workspace_edit.get("changes").and_then(|v| v.as_object()) {
+            for (uri, edits_val) in changes {
+                if let Some(abs) = file_uri_to_path(uri) {
+                    let mut spans = Vec::new();
+                    collect_text_edits(edits_val, &mut spans);
+                    if !spans.is_empty() {
+                        targets.push((abs, spans));
+                    }
+                }
+            }
+        }
     }
 
-    let mut file_edits = Vec::new();
-    for (abs_path, mut spans) in per_file {
-        if spans.is_empty() {
-            continue;
-        }
+    Ok(targets)
+}
+
+fn apply_workspace_edit(
+    workspace_root: &Path,
+    symbol: &str,
+    new_name: &str,
+    workspace_edit: &Value,
+) -> Result<LspRenameResult> {
+    apply_workspace_edit_with_hook(workspace_root, symbol, new_name, workspace_edit, |_, _| {})
+}
+
+/// Validates and stages all multi-file `WorkspaceEdit` mutations in memory before
+/// committing each file atomically; rolls back previously modified files in reverse
+/// order if any file fails during Phase 2.
+fn apply_workspace_edit_with_hook<F>(
+    workspace_root: &Path,
+    symbol: &str,
+    new_name: &str,
+    workspace_edit: &Value,
+    mut before_persist_hook: F,
+) -> Result<LspRenameResult>
+where
+    F: FnMut(usize, &Path),
+{
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    let raw_targets = collect_workspace_edit_targets(workspace_edit, symbol)?;
+
+    // Phase 1a: Canonicalize, enforce workspace boundaries/write guards, and merge by canonical path.
+    let mut per_canon_file: BTreeMap<PathBuf, Vec<TextEditSpan>> = BTreeMap::new();
+    for (abs_path, spans) in raw_targets {
         let canon_target = abs_path
             .canonicalize()
             .with_context(|| format!("Invalid rename target {}", abs_path.display()))?;
-        check_path_allowed_for_write(canon_root, &canon_target)?;
-        let rel = normalize_rel_path(canon_root, &canon_target)?;
+        if !canon_target.starts_with(&canon_root) {
+            bail!("Write blocked outside workspace ({})", abs_path.display());
+        }
+        check_path_allowed_for_write(&canon_root, &canon_target)?;
+        per_canon_file
+            .entry(canon_target)
+            .or_default()
+            .extend(spans);
+    }
 
+    if per_canon_file.is_empty() {
+        bail!("LSP rename returned zero edits for '{symbol}'.");
+    }
+
+    // Phase 1b: Load every target file, verify spans do not invert or overlap, and encode all writes in memory.
+    let mut staged: Vec<StagedRenameFile> = Vec::with_capacity(per_canon_file.len());
+    for (canon_target, mut spans) in per_canon_file {
+        let rel = normalize_rel_path(&canon_root, &canon_target)?;
         let loaded = load_file_preserving_format(&canon_target, &rel)?;
         let mut content = loaded.text_lf.clone();
 
-        // Sort reverse by (start_line, start_char) so byte offsets remain valid across edits.
+        for sp in &spans {
+            if sp.end_line < sp.start_line
+                || (sp.end_line == sp.start_line && sp.end_char < sp.start_char)
+            {
+                bail!("Invalid inverted LSP edit range in '{rel}' for '{symbol}'.");
+            }
+        }
+
+        // Sort reverse by start position so earlier byte offsets remain valid as spans are replaced.
         spans.sort_by(|a, b| {
             b.start_line
                 .cmp(&a.start_line)
                 .then_with(|| b.start_char.cmp(&a.start_char))
+                .then_with(|| b.end_line.cmp(&a.end_line))
+                .then_with(|| b.end_char.cmp(&a.end_char))
         });
 
+        let mut prev_applied_start: Option<usize> = None;
         for sp in &spans {
             let start_b = lsp_pos_to_byte_offset(&content, sp.start_line, sp.start_char);
-            let end_b = lsp_pos_to_byte_offset(&content, sp.end_line, sp.end_char).max(start_b);
+            let end_b = lsp_pos_to_byte_offset(&content, sp.end_line, sp.end_char);
+            if end_b < start_b {
+                bail!("Invalid LSP edit byte range in '{rel}' for '{symbol}'.");
+            }
+            if let Some(prev_start) = prev_applied_start {
+                if end_b > prev_start {
+                    bail!("Overlapping LSP edit ranges in '{rel}' for '{symbol}'.");
+                }
+            }
             let new_lf = sp.new_text.replace("\r\n", "\n");
             content.replace_range(start_b..end_b, &new_lf);
+            prev_applied_start = Some(start_b);
         }
 
         let final_bytes = encode_preserving_format(&content, loaded.has_bom, loaded.uses_crlf);
-        commit_atomic_edit(
-            &canon_target,
-            &rel,
-            &loaded.raw_sha256,
-            &final_bytes,
-            |_| {},
-        )?;
-        file_edits.push(RenameFileEdit {
-            path: rel,
-            count: spans.len(),
+        let final_sha256 = sha256_bytes(&final_bytes);
+        staged.push(StagedRenameFile {
+            canon_target,
+            rel,
+            orig_sha256: loaded.raw_sha256,
+            orig_bytes: loaded.raw_bytes,
+            final_sha256,
+            final_bytes,
+            edit_count: spans.len(),
         });
+    }
+
+    // Phase 2: Commit staged files atomically; roll back already-written files in reverse on any failure.
+    let mut committed: Vec<usize> = Vec::with_capacity(staged.len());
+    let mut file_edits: Vec<RenameFileEdit> = Vec::with_capacity(staged.len());
+    for (idx, file) in staged.iter().enumerate() {
+        let res = commit_atomic_edit(
+            &file.canon_target,
+            &file.rel,
+            &file.orig_sha256,
+            &file.final_bytes,
+            |p| before_persist_hook(idx, p),
+        );
+        match res {
+            Ok(()) => {
+                committed.push(idx);
+                file_edits.push(RenameFileEdit {
+                    path: file.rel.clone(),
+                    count: file.edit_count,
+                });
+            }
+            Err(err) => {
+                let mut rolled_back = 0usize;
+                let mut rollback_errs = Vec::new();
+                for &prev_idx in committed.iter().rev() {
+                    let prev = &staged[prev_idx];
+                    match commit_atomic_edit(
+                        &prev.canon_target,
+                        &prev.rel,
+                        &prev.final_sha256,
+                        &prev.orig_bytes,
+                        |_| {},
+                    ) {
+                        Ok(()) => rolled_back += 1,
+                        Err(rb_err) => rollback_errs.push(format!("{}: {rb_err}", prev.rel)),
+                    }
+                }
+                if rollback_errs.is_empty() {
+                    return Err(err.context(format!(
+                        "Rename aborted at '{}' (rolled back {rolled_back} file(s))",
+                        file.rel
+                    )));
+                }
+                return Err(err.context(format!(
+                    "Rename aborted at '{}'; rollback failed after restoring {rolled_back} file(s): {}",
+                    file.rel,
+                    rollback_errs.join("; ")
+                )));
+            }
+        }
     }
 
     Ok(LspRenameResult {
@@ -2802,6 +2934,151 @@ mod tests {
         assert_eq!(res.edits[0].count, 2);
         let updated = std::fs::read_to_string(&file).unwrap();
         assert_eq!(updated, "export function bar() { return bar(); }\n");
+    }
+
+    #[test]
+    fn workspace_edit_rejects_protected_second_file_before_writing_first() {
+        let dir = TempDir::new().unwrap();
+        let src_a = dir.path().join("a.rs");
+        let secret = dir.path().join(".env");
+        std::fs::write(&src_a, "pub fn foo() {}\n").unwrap();
+        std::fs::write(&secret, "SECRET=foo\n").unwrap();
+
+        let edit = json!({
+            "changes": {
+                path_to_file_uri(&src_a): [{
+                    "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                    "newText": "bar"
+                }],
+                path_to_file_uri(&secret): [{
+                    "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                    "newText": "bar"
+                }]
+            }
+        });
+
+        let err = apply_workspace_edit(dir.path(), "foo", "bar", &edit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Write blocked"), "err={err}");
+        assert_eq!(
+            std::fs::read_to_string(&src_a).unwrap(),
+            "pub fn foo() {}\n"
+        );
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET=foo\n");
+    }
+
+    #[test]
+    fn workspace_edit_rejects_external_path_overlapping_spans_and_resource_ops() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let src_a = dir.path().join("a.rs");
+        let ext_f = outside.path().join("ext.rs");
+        std::fs::write(&src_a, "pub fn foo() {}\n").unwrap();
+        std::fs::write(&ext_f, "pub fn foo() {}\n").unwrap();
+
+        // 1. Outside workspace boundary
+        let ext_edit = json!({
+            "changes": {
+                path_to_file_uri(&src_a): [{
+                    "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                    "newText": "bar"
+                }],
+                path_to_file_uri(&ext_f): [{
+                    "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                    "newText": "bar"
+                }]
+            }
+        });
+        let err = apply_workspace_edit(dir.path(), "foo", "bar", &ext_edit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outside workspace"), "err={err}");
+        assert_eq!(
+            std::fs::read_to_string(&src_a).unwrap(),
+            "pub fn foo() {}\n"
+        );
+
+        // 2. Overlapping spans
+        let overlap_edit = json!({
+            "changes": {
+                path_to_file_uri(&src_a): [
+                    {
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                        "newText": "bar"
+                    },
+                    {
+                        "range": { "start": { "line": 0, "character": 8 }, "end": { "line": 0, "character": 12 } },
+                        "newText": "baz"
+                    }
+                ]
+            }
+        });
+        let err = apply_workspace_edit(dir.path(), "foo", "bar", &overlap_edit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Overlapping"), "err={err}");
+        assert_eq!(
+            std::fs::read_to_string(&src_a).unwrap(),
+            "pub fn foo() {}\n"
+        );
+
+        // 3. Unsupported resource operation in documentChanges
+        let res_op_edit = json!({
+            "documentChanges": [{ "kind": "delete", "uri": path_to_file_uri(&src_a) }]
+        });
+        let err = apply_workspace_edit(dir.path(), "foo", "bar", &res_op_edit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported workspace operation"), "err={err}");
+    }
+
+    #[test]
+    fn workspace_edit_rolls_back_first_file_when_second_file_fails_phase2() {
+        let dir = TempDir::new().unwrap();
+        let file_a = dir.path().join("a.rs");
+        let file_b = dir.path().join("b.rs");
+        let orig_a_bytes = b"\xEF\xBB\xBFpub fn foo() {}\r\n";
+        std::fs::write(&file_a, orig_a_bytes).unwrap();
+        std::fs::write(&file_b, "pub fn use_foo() { foo(); }\n").unwrap();
+
+        let edit = json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": path_to_file_uri(&file_a) },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                        "newText": "bar"
+                    }]
+                },
+                {
+                    "textDocument": { "uri": path_to_file_uri(&file_b) },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 19 }, "end": { "line": 0, "character": 22 } },
+                        "newText": "bar"
+                    }]
+                }
+            ]
+        });
+
+        let err = apply_workspace_edit_with_hook(dir.path(), "foo", "bar", &edit, |idx, path| {
+            if idx == 1 {
+                // Simulate external write on the 2nd file immediately before persist.
+                std::fs::write(path, b"pub fn external_change() {}\n").unwrap();
+            }
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Concurrency conflict"), "msg={msg}");
+        assert!(msg.contains("rolled back 1 file(s)"), "msg={msg}");
+
+        // 1st file must be restored byte-for-byte (BOM + CRLF + original identifier).
+        assert_eq!(std::fs::read(&file_a).unwrap(), orig_a_bytes);
+        // 2nd file must keep the concurrent external write intact.
+        assert_eq!(
+            std::fs::read_to_string(&file_b).unwrap(),
+            "pub fn external_change() {}\n"
+        );
     }
 
     #[test]

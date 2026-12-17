@@ -9,7 +9,7 @@ Detailed recipes and edge cases for `execute` (`smg.*`). Keep `SKILL.md` for rou
 - **Literal patch mode `smg.edit(path, { oldText, newText, replaceAll? }, opts?)`:** use for formats without symbol bodies (`TOML`, `JSON`, `YAML`, `SQL`, `Markdown`) or isolated line edits.
   - `oldText` cannot be empty; if it matches 0 times, `smg.edit` returns `Closest line N: ...`; inspect that range with `smg.read(path, start, end)`.
   - Pass `replaceAll: true` only when every occurrence should change.
-- **Cross-file `smg.rename(path, symbol, newName)`:** uses the language server (`WorkspaceEdit`) and preserves the same write protections.
+- **Cross-file `smg.rename(path, symbol, newName)`:** uses the language server (`WorkspaceEdit`) in two phases (validates every target in memory before committing, rolling back already-written files in reverse order if any write fails) and triggers incremental reindexing. Unlike `smg.edit`, `rename` does not run a syntax/type check on its own—always follow with `smg.diag(ren.edits.map(e => e.path))`, and run `grep({ pattern: oldName })` to inspect comments, docstrings, string literals, config keys, or cross-language bindings (e.g., JNI/FFI/RPC) that language servers intentionally leave untouched.
 - **Blocked paths:** writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and secret `.env*` files (`.env.example` / `.env.sample` / `.env.template` remain readable/writable) are unconditionally rejected.
 
 ## 2. Verification & Workspace Trust (`smgrep trust`)

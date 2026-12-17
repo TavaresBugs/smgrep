@@ -1318,6 +1318,26 @@ async fn handle_lsp_def(
     Ok(Json(hits))
 }
 
+async fn reindex_workspace_if_indexed(state: &DaemonState, ws: &WorkspaceEntry) {
+    let index_dir = ws.root.join(INDEX_DIR_NAME);
+    if let Ok(Some(manifest)) = IndexManifest::load(&index_dir) {
+        if let Ok(emb_arc) = state.models.get_or_load_embedder(&manifest.model_id).await {
+            let _write_guard = ws.index_lock.write().await;
+            let mut emb_guard = emb_arc.lock().await;
+            let _ = index_workspace(
+                &ws.root,
+                emb_guard.as_mut(),
+                &IndexOptions {
+                    force: false,
+                    switch_model: false,
+                },
+            );
+        }
+    }
+    ws.reset_stale_check_timer();
+    ws.touch();
+}
+
 async fn handle_edit_symbol(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<LspEditRequest>,
@@ -1335,25 +1355,7 @@ async fn handle_edit_symbol(
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    // Immediate incremental reindex when workspace is already indexed
-    let index_dir = ws.root.join(INDEX_DIR_NAME);
-    if let Ok(Some(manifest)) = IndexManifest::load(&index_dir) {
-        if let Ok(emb_arc) = state.models.get_or_load_embedder(&manifest.model_id).await {
-            let _write_guard = ws.index_lock.write().await;
-            let mut emb_guard = emb_arc.lock().await;
-            let _ = index_workspace(
-                &ws.root,
-                emb_guard.as_mut(),
-                &IndexOptions {
-                    force: false,
-                    switch_model: false,
-                },
-            );
-        }
-    }
-
-    ws.reset_stale_check_timer();
-    ws.touch();
+    reindex_workspace_if_indexed(&state, &ws).await;
     Ok(Json(res))
 }
 
@@ -1439,6 +1441,7 @@ async fn handle_lsp_rename(
         .rename(&ws.root, &req.path, &req.symbol, &req.new_name)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    reindex_workspace_if_indexed(&state, &ws).await;
     Ok(Json(res))
 }
 
@@ -1464,25 +1467,7 @@ async fn handle_patch(
             .map_err(|e| ApiError::internal(anyhow!("{e}")))?
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    // If workspace is already indexed, trigger immediate incremental reindex
-    let index_dir = ws.root.join(INDEX_DIR_NAME);
-    if let Ok(Some(manifest)) = IndexManifest::load(&index_dir) {
-        if let Ok(emb_arc) = state.models.get_or_load_embedder(&manifest.model_id).await {
-            let _write_guard = ws.index_lock.write().await;
-            let mut emb_guard = emb_arc.lock().await;
-            let _ = index_workspace(
-                &ws.root,
-                emb_guard.as_mut(),
-                &IndexOptions {
-                    force: false,
-                    switch_model: false,
-                },
-            );
-        }
-    }
-
-    ws.reset_stale_check_timer();
-    ws.touch();
+    reindex_workspace_if_indexed(&state, &ws).await;
     Ok(Json(res))
 }
 

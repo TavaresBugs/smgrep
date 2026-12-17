@@ -66,6 +66,7 @@ Say what the code does, as you would ask a teammate. One idea per query, roughly
 - **Git-aware context (CLI, not `smg.*`):** `smgrep diff` and `smgrep recent` show what changed; `smgrep verify` runs the configured checks.
 - **Large multi-file audits:** locate candidates with `search` / `grep`, run batch `smg.outline(["a.rs", "b.kt"])` to get exact symbol line bounds, and then read only those targeted slices with `smg.read(p, sym)` (or parallel host `read_file(startLine, endLine)` for >150-line ranges). Avoid dumping entire 800-line files blindly unless small.
 - **Unified `smg.edit`:** use `smg.edit(path, symbol, newBody, { startLine? })` for AST symbols; use `smg.edit(path, { oldText, newText, replaceAll? })` for TOML/JSON/Markdown or small literal edits (both validate `syntaxErrorsDelta` and reindex immediately).
+- **Workspace `smg.rename`:** validates all targets before committing with rollback on failure, then run `smg.diag(editedPaths)` to typecheck. Language servers skip comments, strings, docs, config keys, and cross-language bindings (JNI/FFI/RPC)—check those with `grep`.
 
 ## Recipes
 
@@ -96,6 +97,13 @@ Edit (AST or literal) and typecheck in one call:
 ```js
 const edit = await smg.edit(path, symbol, newBody);
 return { edit, diag: await smg.diag(path) };
+```
+
+Rename across workspace and typecheck every touched file in one call:
+
+```js
+const ren = await smg.rename(path, oldSym, newSym);
+return { ren, diag: await smg.diag(ren.edits.map(e => e.path)) };
 ```
 
 ## When it fails

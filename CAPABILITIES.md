@@ -17,7 +17,7 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | `smg.refs` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`, `default limit=25`) with cold-start readiness |
 | `smg.def` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline + default `hover: true` (`textDocument/hover`) type/doc summary |
 | `smg.diag` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`, up to 25 files, `default limit=25`) |
-| `smg.rename` | Exposed | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` (disabled in `--read-only` MCP mode) |
+| `smg.rename` | Exposed | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with two-phase staged `WorkspaceEdit`, reverse rollback on failure & immediate reindex (disabled in `--read-only` MCP mode) |
 | `smg.edit` | Exposed | SMGrep (`patch.rs`) | Unified AST symbol edit (`edit(p, sym, body)`) + literal patch (`edit(p, { oldText, newText, replaceAll? })` or `{ literal: true }`) with BOM/EOL/anti-TOCTOU, `syntax_errors_delta`, immediate reindex & protected path guards (disabled in `--read-only`) |
 
 *(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files` -> `grep`; `readSymbol` -> `smg.read(p, sym)`; `hover` -> `smg.def(..., { hover })`; `patch` -> `smg.edit(p, { oldText, newText })`. Legacy QuickJS helpers + `diff`/`recent`/`verify` remain available via CLI or runtime compatibility without bloating `tools/list`.)*

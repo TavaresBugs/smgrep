@@ -924,6 +924,11 @@ mod tests {
             "rs"
         );
         assert_eq!(fence_lang_from_path("scripts/run.py"), "py");
+        assert_eq!(
+            fence_lang_from_path("app/src/LiveRecoveryPolicy.kt"),
+            "kotlin"
+        );
+        assert_eq!(fence_lang_from_path("app/build.gradle.kts"), "kotlin");
         assert_eq!(fence_lang_from_path("README"), "");
     }
 

@@ -271,6 +271,20 @@ fn looks_like_structural_boundary(stripped: &str) -> bool {
         "CREATE TABLE ",
         "CREATE INDEX ",
         "CREATE VIEW ",
+        "fun ",
+        "suspend fun ",
+        "inline fun ",
+        "private fun ",
+        "internal fun ",
+        "override fun ",
+        "data class ",
+        "sealed class ",
+        "sealed interface ",
+        "enum class ",
+        "annotation class ",
+        "object ",
+        "companion object",
+        "typealias ",
         "# ",
         "## ",
         "### ",
@@ -339,5 +353,28 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].start_line, 1);
         assert!(chunks[0].symbol.is_some());
+    }
+
+    #[test]
+    fn kotlin_file_chunks_carry_ast_symbol_metadata() {
+        let mut src = String::from("package demo.player\n\nclass RecoveryController {\n");
+        for idx in 0..26 {
+            src.push_str(&format!(
+                "    fun handleDrop{idx}(code: Int): Boolean {{\n        val retry = code > {idx}\n        return retry\n    }}\n\n"
+            ));
+        }
+        src.push_str("}\n");
+        let chunks = chunk_file_content(
+            "app/src/RecoveryController.kt",
+            &src,
+            ChunkerConfig::default(),
+        );
+        assert!(chunks.len() >= 2);
+        assert!(chunks
+            .iter()
+            .any(|c| c.symbol.as_deref() == Some("RecoveryController")
+                || c.symbol
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("handleDrop"))));
     }
 }

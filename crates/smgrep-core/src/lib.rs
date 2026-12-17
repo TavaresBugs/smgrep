@@ -526,6 +526,7 @@ pub fn fence_lang_from_path(path: &str) -> &'static str {
         "py" | "pyi" => "py",
         "go" => "go",
         "java" => "java",
+        "kt" | "kts" => "kotlin",
         "cs" => "csharp",
         "c" | "h" => "c",
         "cpp" | "hpp" | "cc" | "cxx" => "cpp",

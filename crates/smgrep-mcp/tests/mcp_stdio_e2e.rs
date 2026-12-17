@@ -438,10 +438,15 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         "Unexpected declarative lex search output: {lex_txt}"
     );
 
-    // 11. Declarative `search` and `grep` enforce workspace root allowlist
+    // 11. Declarative `search`, `grep`, and `execute` enforce workspace root allowlist
     for (id, name, args) in [
         (11, "search", json!({ "query": "passwd", "root": "/etc" })),
         (12, "grep", json!({ "pattern": "root:", "root": "/etc" })),
+        (
+            13,
+            "execute",
+            json!({ "code": "return 1;", "root": "/etc" }),
+        ),
     ] {
         send_rpc(
             &mut writer,
@@ -465,6 +470,40 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
             "{name} should reject unauthorized root /etc, got: {err_txt}"
         );
     }
+
+    // 12. `execute` accepts top-level `root` override for allowed workspaces
+    let ws_root_str = ws
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "code": "return await smg.outline('src/auth.rs');",
+                    "root": ws_root_str
+                }
+            }
+        }),
+    )
+    .await;
+    let exec_root_resp = recv_rpc(&mut reader).await;
+    assert_eq!(exec_root_resp["id"], 14);
+    assert_ne!(exec_root_resp["result"]["isError"], json!(true));
+    let exec_root_txt = exec_root_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        exec_root_txt.contains("pub fn validate_session_token"),
+        "execute top-level root should outline src/auth.rs cleanly, got: {exec_root_txt}"
+    );
 
     // Cleanly shut down transport and daemon
     drop(writer);

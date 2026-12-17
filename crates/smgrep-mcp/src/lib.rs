@@ -350,6 +350,8 @@ pub struct GrepToolRequest {
 pub struct ExecuteRequest {
     /// JavaScript code using `smg.*` (top-level await, Promise.all, and return).
     pub code: String,
+    /// Optional workspace root override for `smg.*` calls omitting `root`.
+    pub root: Option<String>,
 }
 
 #[derive(Clone)]
@@ -470,7 +472,11 @@ impl SmgrepMcpService {
         &self,
         Parameters(req): Parameters<ExecuteRequest>,
     ) -> Result<CallToolResult, McpError> {
-        render_tool_result(self.runner.execute(&req.code).await)
+        render_tool_result(
+            self.runner
+                .execute_with_root(&req.code, req.root.as_deref())
+                .await,
+        )
     }
 }
 

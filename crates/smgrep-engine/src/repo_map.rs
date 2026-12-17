@@ -331,9 +331,84 @@ fn extract_internal_imports(
                 }
             }
         }
+        Language::Kotlin | Language::Java => {
+            for line in text.lines() {
+                let t = line.trim();
+                let Some(rest) = t.strip_prefix("import ") else {
+                    continue;
+                };
+                if let Some(resolved) = resolve_jvm_import(from_rel, rest, file_set) {
+                    if resolved != from_rel {
+                        targets.insert(resolved);
+                    }
+                }
+            }
+        }
         _ => {}
     }
     targets.into_iter().collect()
+}
+
+fn resolve_jvm_import(
+    from_rel: &str,
+    raw_spec: &str,
+    file_set: &HashSet<String>,
+) -> Option<String> {
+    let spec = raw_spec
+        .trim()
+        .strip_prefix("static ")
+        .unwrap_or(raw_spec.trim())
+        .split(" as ")
+        .next()?
+        .trim()
+        .trim_end_matches(';');
+    if spec.is_empty() || spec.ends_with(".*") || !spec.contains('.') {
+        return None;
+    }
+    if [
+        "java.",
+        "javax.",
+        "kotlin.",
+        "kotlinx.",
+        "android.",
+        "androidx.",
+        "org.junit.",
+        "org.json.",
+    ]
+    .iter()
+    .any(|p| spec.starts_with(p))
+    {
+        return None;
+    }
+    let rel_path = spec.replace('.', "/");
+    let mut candidates = vec![rel_path.clone()];
+    if let Some((parent, _)) = rel_path.rsplit_once('/') {
+        if parent.contains('/') {
+            candidates.push(parent.to_string());
+        }
+    }
+    let module_prefix = from_rel.find("/src/").map(|idx| &from_rel[..idx + 5]);
+    for cand in candidates {
+        for ext in ["kt", "kts", "java"] {
+            let exact = format!("{cand}.{ext}");
+            if file_set.contains(&exact) {
+                return Some(exact);
+            }
+            let suffix = format!("/{cand}.{ext}");
+            if let Some(prefix) = module_prefix {
+                if let Some(hit) = file_set
+                    .iter()
+                    .find(|f| f.starts_with(prefix) && f.ends_with(&suffix))
+                {
+                    return Some(hit.clone());
+                }
+            }
+            if let Some(hit) = file_set.iter().find(|f| f.ends_with(&suffix)) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    None
 }
 
 fn extract_quoted_literals(line: &str) -> Vec<String> {
@@ -462,5 +537,36 @@ mod tests {
         assert_eq!(res.items[0].refs, 2);
         assert!(res.estimated_tokens <= 400);
         assert!(res.text.contains("coreHelper"));
+    }
+
+    #[test]
+    fn repo_map_ranks_kotlin_modules_by_jvm_imports() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/src/main/java/demo/net")).unwrap();
+        fs::write(
+            root.join("app/src/main/java/demo/net/Policy.kt"),
+            "package demo.net\nclass Policy {\n    enum class Drop { NETWORK }\n    fun decide(): Int = 1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/src/main/java/demo/net/Player.kt"),
+            "package demo.net\nimport demo.net.Policy.Drop\nfun runPlayer(): Drop = Drop.NETWORK\n",
+        )
+        .unwrap();
+
+        let res = build_repo_map(
+            root,
+            &RepoMapOptions {
+                scope: None,
+                max_tokens: Some(400),
+                max_sigs: Some(4),
+            },
+        )
+        .unwrap();
+        assert_eq!(res.total_files, 2);
+        assert_eq!(res.items[0].path, "app/src/main/java/demo/net/Policy.kt");
+        assert_eq!(res.items[0].refs, 1);
+        assert!(res.text.contains("class Policy"));
     }
 }

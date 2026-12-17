@@ -656,6 +656,36 @@ pub fn standalone() -> i32 {
         "smg.edit nativo deveria reportar syntax_errors_delta > 0"
     );
 
+    // 6. Native Tree-sitter Kotlin edit + syntax validation
+    std::fs::write(
+        ws.path().join("src/Policy.kt"),
+        "class Policy {\n    fun creditMs(): Long = 30_000L\n}\n",
+    )
+    .unwrap();
+    let kt_edit = client
+        .edit_symbol(
+            ws.path(),
+            "src/Policy.kt",
+            "creditMs",
+            "    fun creditMs(): Long = 45_000L",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(kt_edit.ok);
+    assert_eq!(kt_edit.syntax_errors_delta, 0);
+    let kt_broken = client
+        .edit_symbol(
+            ws.path(),
+            "src/Policy.kt",
+            "creditMs",
+            "    fun creditMs( -> Long = {{{",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(kt_broken.syntax_errors_delta > 0);
+
     running.trigger_shutdown();
     let _ = running.join_handle.await;
 }

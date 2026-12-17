@@ -604,9 +604,20 @@ impl SandboxRunner {
     /// Executa `code` em um contexto QuickJS isolado (em thread dedicada `Send`-safe para
     /// nunca bloquear workers Tokio em loops infinitos) e retorna texto compacto pronto para o MCP.
     pub async fn execute(&self, code: &str) -> Result<String> {
+        self.execute_with_root(code, None).await
+    }
+
+    /// Executes `code` in QuickJS with an optional default workspace `root` override for calls omitting `{ root }`.
+    pub async fn execute_with_root(&self, code: &str, root: Option<&str>) -> Result<String> {
         let backend = Arc::clone(&self.backend);
-        let default_root = self.default_root.clone();
-        let config = self.config.clone();
+        let default_root =
+            resolve_target_root(&self.default_root, &self.config.allowed_roots, root)?;
+        let mut config = self.config.clone();
+        if default_root != self.default_root
+            && !config.allowed_roots.iter().any(|r| r == &self.default_root)
+        {
+            config.allowed_roots.push(self.default_root.clone());
+        }
         let code = code.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -2861,5 +2872,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(escape_err.to_string().contains(UNAUTHORIZED_ROOT_ERR));
+
+        let secondary = tempfile::TempDir::new().unwrap();
+        let scoped_runner = SandboxRunner::new(
+            Arc::new(UnindexedLookupBackend),
+            dir.path().to_path_buf(),
+            SandboxConfig {
+                allowed_roots: vec![secondary.path().to_path_buf()],
+                ..SandboxConfig::default()
+            },
+        );
+        let sec_str = secondary.path().to_string_lossy().to_string();
+        let pri_str = dir.path().to_string_lossy().to_string();
+        let override_out = scoped_runner
+            .execute_with_root(
+                &format!(
+                    "const pri = await smg.lookup('check_path_guard', {{ root: {pri_json} }}); const sec = await smg.lookup('check_path_guard'); return {{ pri, sec }};",
+                    pri_json = serde_json::to_string(&pri_str).unwrap(),
+                ),
+                Some(&sec_str),
+            )
+            .await
+            .unwrap();
+        assert!(override_out.contains("## pri"));
+        assert!(override_out.contains("src/patch.rs:12-14"));
+
+        let exec_escape = scoped_runner
+            .execute_with_root("return 1;", Some("/etc"))
+            .await
+            .unwrap_err();
+        assert!(exec_escape.to_string().contains(UNAUTHORIZED_ROOT_ERR));
     }
 }

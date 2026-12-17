@@ -107,7 +107,7 @@ return { edit, diag: await smg.diag(path) };
 - **`refs`, `def` or `diag` fail:** the language server is missing (`smgrep doctor`) or blocked by workspace trust (`smgrep trust`). Fall back to `smg.regex`.
 - **Visual/PDF/audio hits (`kind: "visual:*" | "audio:clip"`):** never call `read` or `outline`; open the reported file at the reported page or timestamp.
 - **`[truncated: ...]`:** lower `limit`, set `snippetLines: 0`, omit `content: true`, or return fewer fields.
-- **Multi-repo:** pass `{ root: "/other/repo" }` for allowlisted repositories. See `references/workflows.md` for advanced troubleshooting.
+- **Multi-repo:** pass `root: "/other/repo"` on `search`/`grep`/`execute` (or `{ root: "/other/repo" }` inside `smg.*`) for allowlisted repositories. See `references/workflows.md` for advanced troubleshooting.
 
 ## Safety
 

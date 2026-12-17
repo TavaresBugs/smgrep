@@ -38,5 +38,5 @@ Detailed recipes and edge cases for `execute` (`smg.*`). Keep `SKILL.md` for rou
 
 ## 5. Multi-Repo & Output Budget (`24 KB`)
 
-- Secondary repositories require explicit `--allow-root` (or `SMGREP_ALLOWED_ROOTS`) at MCP startup; pass `{ root: "/abs/path" }` on every `smg.*` call targeting that repo.
+- Secondary repositories require explicit `--allow-root` (or `SMGREP_ALLOWED_ROOTS`) at MCP startup; pass `root: "/abs/path"` on `search`/`grep`/`execute` (or `{ root: "/abs/path" }` on individual `smg.*` calls).
 - Truncation cuts from the **end** of the rendered output (`24 KB` default, overridable via `SMGREP_MAX_OUTPUT_BYTES` — e.g. `9500` on hosts that spill >10 KB responses into temporary files). When combining multiple calls in one `return { ... }`, place compact candidate lists and counts first, and detailed code snippets last. For deep multi-file audits on hosts with native `read_file`, run `search`/`grep` -> `execute` (`smg.outline`) first, and pass those exact discovered function/symbol line bounds to parallel `read_file(startLine, endLine)` instead of reading whole 800-line files blindly.

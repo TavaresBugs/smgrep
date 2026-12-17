@@ -14,7 +14,7 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | `smg.lookup` | Exposta | SMGrep (`sandbox`, `search.rs`, `regex_search.rs`, `read.rs`) | One-call locate + line-numbered definition/chunk reader (combines semantic `content: true` + declaration `regex` + `readSymbol`, with automatic unindexed fallback) |
 | `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
 | `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing (`default limit=60`, `.gitignore`, `.smgrepignore`, noise guard) |
-| `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |
+| `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (13 code langs incl. Kotlin + TS arrow functions + Markdown) |
 | `smg.read` | Exposta | SMGrep (`read.rs`) | Surgical 1-indexed line-range read (`150`-line cap, traversal guard, blocks binary/visual/audio files) |
 | `smg.readSymbol` | Exposta | SMGrep (`read.rs`, `outline.rs`) | Native Tree-sitter symbol body read, hard cap `150` lines |
 | `smg.status` | Exposta | SMGrep (`store.rs`) | Index readiness, model, dims, chunk & byte counts |

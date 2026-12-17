@@ -64,6 +64,7 @@ pub(crate) fn load_ts_language(lang: Language) -> Option<TsLanguage> {
         Language::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         Language::Go => Some(tree_sitter_go::LANGUAGE.into()),
         Language::Java => Some(tree_sitter_java::LANGUAGE.into()),
+        Language::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
         Language::C => Some(tree_sitter_c::LANGUAGE.into()),
         Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
         Language::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
@@ -158,7 +159,7 @@ fn collect_symbols(node: Node, source: &[u8], lang: Language, out: &mut Vec<Symb
             let span_node = outer_js_const_span(node);
             let start_line = span_node.start_position().row + 1;
             let end_line = span_node.end_position().row + 1;
-            let signature = extract_signature(node, source);
+            let signature = extract_signature(node, source, lang);
             out.push(SymbolOutline {
                 name,
                 kind: kind_label.to_string(),
@@ -241,6 +242,18 @@ fn classify_definition(node: Node, lang: Language) -> Option<&'static str> {
             "method_declaration" | "constructor_declaration" => Some("method"),
             _ => None,
         },
+        Language::Kotlin => match k {
+            "class_declaration" => Some(classify_kotlin_class(node)),
+            "object_declaration" | "companion_object" => Some("object"),
+            "type_alias" => Some("type"),
+            "secondary_constructor" => Some("method"),
+            "function_declaration" => Some(if is_kotlin_member_function(node) {
+                "method"
+            } else {
+                "function"
+            }),
+            _ => None,
+        },
         Language::C | Language::Cpp => match k {
             "function_definition" => Some("function"),
             "struct_specifier" => Some("struct"),
@@ -280,7 +293,68 @@ fn has_ancestor(mut node: Node, kind: &str) -> bool {
     false
 }
 
+fn classify_kotlin_class(node: Node) -> &'static str {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "interface" {
+            return "interface";
+        }
+        if child.kind() == "modifiers" {
+            let mut m_cursor = child.walk();
+            for mod_node in child.children(&mut m_cursor) {
+                if mod_node.kind() == "class_modifier"
+                    && (0..mod_node.child_count())
+                        .any(|i| mod_node.child(i).is_some_and(|c| c.kind() == "enum"))
+                {
+                    return "enum";
+                }
+            }
+        }
+    }
+    "class"
+}
+
+fn is_kotlin_member_function(mut node: Node) -> bool {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "class_body" | "enum_class_body" => return true,
+            "function_body" | "block" | "lambda_literal" => return false,
+            _ => node = parent,
+        }
+    }
+    false
+}
+
+fn find_child_by_kind<'a>(node: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {
+    (0..node.child_count())
+        .filter_map(|i| node.child(i))
+        .find(|child| kinds.contains(&child.kind()))
+}
+
 fn extract_name(node: Node, source: &[u8], lang: Language) -> Option<String> {
+    if lang == Language::Kotlin {
+        match node.kind() {
+            "type_alias" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    let trimmed = ty.utf8_text(source).ok()?.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            "companion_object" => {
+                let explicit = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return Some(explicit.unwrap_or("Companion").to_string());
+            }
+            "secondary_constructor" => return Some("constructor".to_string()),
+            _ => {}
+        }
+    }
+
     if lang == Language::Rust && node.kind() == "impl_item" {
         let ty = node
             .child_by_field_name("type")
@@ -330,7 +404,7 @@ fn find_first_identifier(node: Node, source: &[u8]) -> Option<String> {
     None
 }
 
-fn extract_signature(node: Node, source: &[u8]) -> Option<String> {
+fn extract_signature(node: Node, source: &[u8], lang: Language) -> Option<String> {
     let span_node = outer_js_const_span(node);
     let start_byte = span_node.start_byte();
     let end_byte = node
@@ -338,6 +412,16 @@ fn extract_signature(node: Node, source: &[u8]) -> Option<String> {
         .or_else(|| {
             node.child_by_field_name("value")
                 .and_then(|v| v.child_by_field_name("body"))
+        })
+        .or_else(|| {
+            if lang == Language::Kotlin {
+                find_child_by_kind(
+                    node,
+                    &["class_body", "enum_class_body", "function_body", "block"],
+                )
+            } else {
+                None
+            }
         })
         .map(|b| b.start_byte())
         .unwrap_or_else(|| span_node.end_byte());
@@ -474,5 +558,73 @@ mod tests {
         assert_eq!(syms[1].name, "fmt");
         assert_eq!(syms[1].start_line, 2);
         assert_eq!(syms[1].end_line, 4);
+    }
+
+    #[test]
+    fn outline_extracts_kotlin_classes_interfaces_objects_and_functions() {
+        let src = r#"package demo.player
+
+typealias DropReason = String
+
+interface SourceSwitch {
+    fun canSwitch(): Boolean
+}
+
+enum class DropKind {
+    NETWORK,
+    OTHER,
+}
+
+class LivePolicy(private val creditMs: Long = 30_000L) {
+    companion object {
+        const val DEFAULT_MS = 30_000L
+    }
+
+    constructor(flag: Boolean) : this(if (flag) 10_000L else 30_000L)
+
+    fun onDrop(nowMs: Long): Int {
+        fun helper(): Int = 1
+        return helper()
+    }
+}
+
+object Registry {
+    fun topReset() = Unit
+}
+
+suspend fun topLevelLoad(url: String) = url
+"#;
+        let syms = extract_outline_from_str(Language::Kotlin, src).unwrap();
+        let summary: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("type", "DropReason"),
+                ("interface", "SourceSwitch"),
+                ("method", "canSwitch"),
+                ("enum", "DropKind"),
+                ("class", "LivePolicy"),
+                ("object", "Companion"),
+                ("method", "constructor"),
+                ("method", "onDrop"),
+                ("function", "helper"),
+                ("object", "Registry"),
+                ("method", "topReset"),
+                ("function", "topLevelLoad"),
+            ]
+        );
+        let policy = syms.iter().find(|s| s.name == "LivePolicy").unwrap();
+        assert_eq!(
+            policy.signature.as_deref(),
+            Some("class LivePolicy(private val creditMs: Long = 30_000L)")
+        );
+        let expr_fn = syms.iter().find(|s| s.name == "topLevelLoad").unwrap();
+        assert_eq!(
+            expr_fn.signature.as_deref(),
+            Some("suspend fun topLevelLoad(url: String)")
+        );
     }
 }

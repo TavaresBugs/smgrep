@@ -124,7 +124,7 @@ Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `sm
 
 ### Held-Out Agentic Workflow (Hybrid `smgrep` vs. Raw Native)
 
-12 isolated subagent runs across 6 multi-file engineering tasks on two private repositories (1,238-file TypeScript/Next.js monorepo with TS LSP; 930-file Kotlin/Java/JNI C++/Rust app without Kotlin LSP, `embeddinggemma-2-q8-768`). Both arms achieved 100% primary-target coverage. These repositories are private, so this run is **not reproducible** by others and its prompts named identifiers (it measures context cost and latency, not semantic retrieval quality).
+12 isolated subagent runs across 6 multi-file engineering tasks on two private repositories (1,238-file TypeScript/Next.js monorepo with TS LSP; 930-file Kotlin/Java/JNI C++/Rust app with no LSP server active, `embeddinggemma-2-q8-768`). Both arms achieved 100% primary-target coverage. These repositories are private, so this run is **not reproducible** by others and its prompts named identifiers (it measures context cost and latency, not semantic retrieval quality).
 
 ![Agentic benchmark: SMGrep Hybrid vs. Raw Native](assets/benchmark-agentic.svg)
 

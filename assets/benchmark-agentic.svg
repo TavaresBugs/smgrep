@@ -107,6 +107,6 @@
   <text x="1000" y="629" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FB923C">+23.7%</text>
   <line x1="20" y1="650" x2="1000" y2="650" stroke="#27272A" stroke-width="1"/>
   <text x="20" y="668" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Hybrid = MCP tools search + grep + execute (9 smg.* helpers). Task payload excludes ~13 KB/subagent of cold-start schema reads.</text>
-  <text x="20" y="683" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Codebase B has no built-in Kotlin LSP, so cross-reference sweeps fall back to many sequential grep calls (slower wall time).</text>
+  <text x="20" y="683" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Codebase B had no LSP server active (Kotlin not built in; jdtls and clangd not installed), so reference sweeps used many sequential grep calls.</text>
   <text x="20" y="698" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Repository names, paths and symbols are intentionally omitted. Details: docs/BENCHMARK.md.</text>
 </svg>

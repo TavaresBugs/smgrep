@@ -168,3 +168,46 @@ Both private repositories were held out completely from repo fixtures; identifie
 2. **Compounded speedups where LSP is built in (`Codebase A`):** With TypeScript LSP active, `smg.refs` + batched `smg.read` (`58` calls in `A1`, `74` in `A2`) eliminated exploratory file reads and cut total wall time by **39.1%** (`537s → 327s`), turns by **34.4%**, and cache reads by **57.8%**.
 3. **Where Hybrid lost on latency (`Codebase B`, `+16.3%` wall time):** Because no language server was active for this repository (Kotlin has no built-in adapter, and the built-in `jdtls` and `clangd` adapters were not installed on the test machine), `smg.refs` returned an error and Kotlin/Java/C++ reference sweeps fell back to `smgrep:grep` (`34` calls on `B1`, `31` calls on `B3`). Combined with `+23.7%` output tokens to write tool arguments and per-subagent cold-start schema reads (`~13.1 KB`), small/non-LSP lookup chains can run slower than `rg` pipelining even while saving input tokens.
 4. **Trivial exact-literal lookups (`A3`):** On a single-module constant lookup, `Raw Native` (`42s`, `31.5 KB`) and `Hybrid` (`37s`, `31.7 KB` task / `44.8 KB` w/ meta) tied cleanly on turns (`7`), confirming that cold-start MCP schema loads do not pay off for one-shot literal checks alone—they amortize across longer multi-turn sessions.
+
+---
+
+## Agentic Benchmark Round 2: Zero-Identifier Semantic Reads & LSP Write/Refactor (`10` Runs)
+
+After introducing `smg.rename` `{ line? }`, batched `publishDiagnostics`, and the updated 3-tool routing skill (`search` for behavior, `grep` for exact tokens, `execute` for AST/LSP edits), we ran a second paired benchmark across **5 tasks (`10` isolated runs)** specifically designed to test the two gaps left open by Round 1:
+
+1. **Pure-behavioral semantic reads (`S1`–`S3`, `6` runs):** Task prompts contained **zero symbol names, file paths, or code identifiers**—only user-facing behavior across `Codebase A` (`S1`) and `Codebase B` (`S2`, `S3`). Measures whether Hybrid naturally selects `smgrep:search` first without prompt nudging.
+2. **Paired TypeScript write & refactor tasks (`W1`–`W2`, `4` runs):** Dispatched on isolated `Codebase A` clones and verified end-to-end with `tsc --noEmit` and `vitest run`:
+   - **`W1` (Cross-file refactor):** Rename an exported deduplication helper across `8` production and test files (plus test suite `describe(...)` labels) without modifying unrelated hash helpers or docs.
+   - **`W2` (Behavioral discovery + validation fix + regression tests):** Prompt gave zero file paths or symbols; find the maintenance purge helper, trim whitespace-only account IDs (`400` validation error vs. `"all"` vs. trimmed ID), and add `2` regression unit tests.
+
+![Agentic benchmark Round 2: Zero-identifier semantic reads and TS write refactors](../assets/benchmark-agentic-round2.svg)
+
+### Round 2 Aggregate Results
+
+| Slice | Arm | Total wall | Median wall | Turns | Calls (task / total) | Payload KB (task / total) | Fresh input tokens | Cache-read tokens | Output tokens | First-call tool & outcome |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Pure semantic reads (`S1`–`S3`, `6` runs)** | Raw Native | **289.0s** | 101.0s | 46 | **119** / 119 | 787.9 / 787.9 | **499,990** | 2,928,671 | **34,621** | `3/3` shell (`rg`/`find`); `3/3` complete |
+| | **SMGrep Hybrid** | 300.0s (+3.8%) | **94.0s** | 46 | 142 / 151 | **735.3 (-6.7%)** / 775.5 | 578,888 (+15.8%) | **2,784,925 (-4.9%)** | 41,164 (+18.9%) | **`3/3` (`100%`) `smgrep:search` first**; `3/3` complete |
+| **Write & refactor (`W1`–`W2`, `4` runs)** | Raw Native | 153.0s | 76.5s | **21** | 45 / 45 | 141.9 / 141.9 | **136,653** | 720,358 | 12,924 | `2/2` `tsc` + `vitest` pass |
+| | **SMGrep Hybrid** | **150.0s (-2.0%)** | **75.0s** | 22 | **28 (-37.8%)** / 33 | **70.5 (-50.3%)** / 95.7 | 152,999 (+12.0%) | **627,492 (-12.9%)** | **12,693 (-1.8%)** | **`W1` `grep` first, `W2` `search` first**; `2/2` `tsc` + `vitest` pass |
+
+### Round 2 Per-Task Breakdown
+
+| Task | Arm | Wall | Turns | Task calls (ops) | Payload KB (task / total) | Fresh input | Cache-read | Output | Verification note |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| **S1** (`Codebase A` dedup semantics) | Raw | **103.0s** | **17** | **43** (`9` shell, `34` reads) | **234.8** / 234.8 | **189,302** | **993,273** | **12,085** | Complete (`0` errors) |
+| | Hybrid | 120.0s | 19 | 57 (`3` search, `14` grep, `12` exec w/ `39` `smg.read`, `28` reads; `+4` meta) | 280.1 / 295.1 | 229,430 | 1,282,193 | 15,482 | Complete (`1` non-existent pkg path probe recovered) |
+| **S2** (`Codebase B` stream recovery) | Raw | 101.0s | 15 | 38 (`11` shell, `27` reads) | 246.8 / 246.8 | **117,436** | 981,328 | 12,360 | Complete |
+| | **Hybrid** | **86.0s** | **11** | **36** (`3` search, `6` grep, `3` exec, `24` reads; `+4` meta) | **197.3** / 212.3 | 154,959 | **487,753** | **11,559** | Complete (**-50.3%** cache reads, **-14.9%** wall) |
+| **S3** (`Codebase B` health & persistence) | Raw | **85.0s** | **14** | **38** (`12` shell, `26` reads) | 306.3 / 306.3 | **193,252** | **954,070** | **10,176** | Complete |
+| | Hybrid | 94.0s | 16 | 49 (`4` search, `18` grep, `27` reads; `+1` meta) | **257.9** / 268.1 | 194,499 | 1,014,979 | 14,123 | Complete (`smg.execute` not needed once located) |
+| **W1** (`Codebase A` 8-file TS rename) | Raw | **68.0s** | **9** | 26 (`6` shell, `12` reads, `8` edits) | 61.8 / 61.8 | **55,588** | **264,719** | 5,353 | `tsc` + `63/63` vitest pass |
+| | **Hybrid** | 76.0s | 12 | **13** (`5` grep, `4` exec [`rename`, `edit`, `diag`, `refs`, `outline`], `1` read, `3` shell; `+4` meta) | **20.1** / 35.1 | 68,458 | 331,214 | **5,098** | `tsc` + `63/63` vitest pass; AST-identical diff (**-67.5%** task KB) |
+| **W2** (`Codebase A` validation + tests) | Raw | 85.0s | 12 | 19 (`8` shell, `8` reads, `3` edits) | 80.1 / 80.1 | **81,065** | 455,639 | 7,571 | `tsc` + `25/25` vitest pass |
+| | **Hybrid** | **74.0s** | **10** | **15** (`1` search, `1` grep, `4` exec [`outline`x2, `refs`, `read`, `diag`], `4` reads, `2` edits, `3` shell; `+1` meta) | **50.4** / 60.6 | 84,541 | **296,278** | 7,595 | `tsc` + `25/25` vitest pass (**-12.9%** wall, **-37.0%** task KB) |
+
+### Round 2 Takeaways
+
+1. **Routing problem fixed:** On prompts without identifiers (`S1`, `S2`, `S3`, `W2`), Hybrid opened with `smgrep:search` on **4/4 (`100%`)** runs (up from `~5%` overall before), while still choosing `smgrep:grep` first (`1/1`) when the identifier was known (`W1`).
+2. **Code Mode write workflows pay off immediately on cross-file refactors (`W1`–`W2`):** Atomic `smg.rename(..., { line })` updated all `8` TypeScript files (`22` bindings) in a single JS step, and `smg.diag` validated all touched files together—cutting task calls by **37.8%**, task payload by **50.3%** (`-67.5%` on `W1`), and cache reads by **12.9%** with **100%** compiler/test parity.
+3. **Honest tradeoff on exhaustive non-LSP audits (`S1`, `S3`):** When a read prompt demands citing every file, constant, and adapter across 15+ parsers (`S1`), `search` eliminates blind directory discovery on turn 1, but both arms still spend most turns reading source lines exhaustively (`289s` Raw vs. `300s` Hybrid; `+15.8%` fresh input tokens from cold skill/schema `meta_read`s). Hybrid shines clearest when `execute` batches multiple AST reads/diagnostics (`S2`, `W1`, `W2`) rather than only locating targets before plain line-by-line reads.

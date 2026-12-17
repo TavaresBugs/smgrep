@@ -157,18 +157,20 @@ fn render_object(map: &Map<String, Value>) -> String {
         return format_git_diff(map);
     }
 
+    // 1h. Single Hit or Diag object returned directly
+    if is_hit_obj_map(map) {
+        return format_hit(map);
+    }
+    if is_diag_obj_map(map) {
+        return fence_block("text", &format_diag(map));
+    }
+
     // 2. Grouping object combining multiple results (arrays, structured objects, or multiline code reads)
     let looks_grouped = map.values().any(|v| {
         v.is_array()
             || v.as_str()
                 .is_some_and(|s| s.contains('\n') || s.contains("```"))
-            || v.as_object().is_some_and(|o| {
-                is_status_obj(o)
-                    || is_git_diff_obj(o)
-                    || is_patch_result_obj(o)
-                    || is_edit_symbol_obj(o)
-                    || is_read_symbol_obj(o)
-            })
+            || v.as_object().is_some_and(is_known_structured_obj)
     });
     if looks_grouped {
         let mut sections = Vec::with_capacity(map.len());
@@ -317,14 +319,27 @@ fn format_status(map: &Map<String, Value>) -> String {
     smgrep_core::format_status_line(ready, model, dims, files, chunks, size_mb)
 }
 
-fn is_diag_obj(v: &Value) -> bool {
-    let Some(m) = v.as_object() else {
-        return false;
-    };
+fn is_known_structured_obj(map: &Map<String, Value>) -> bool {
+    is_status_obj(map)
+        || is_git_diff_obj(map)
+        || is_patch_result_obj(map)
+        || is_edit_symbol_obj(map)
+        || is_read_symbol_obj(map)
+        || is_lsp_rename_obj(map)
+        || is_hit_obj_map(map)
+        || is_diag_obj_map(map)
+        || map.get("__smg_empty_diag").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn is_diag_obj_map(m: &Map<String, Value>) -> bool {
     m.get("path").is_some_and(|x| x.is_string())
         && m.get("line").is_some_and(|x| x.is_number())
         && m.get("severity").is_some_and(|x| x.is_string())
         && m.get("message").is_some_and(|x| x.is_string())
+}
+
+fn is_diag_obj(v: &Value) -> bool {
+    v.as_object().is_some_and(is_diag_obj_map)
 }
 
 fn format_diag(m: &Map<String, Value>) -> String {
@@ -483,14 +498,15 @@ fn format_match_list(items: &[Value]) -> String {
         .join("\n\n")
 }
 
-fn is_hit_obj(v: &Value) -> bool {
-    let Some(m) = v.as_object() else {
-        return false;
-    };
+fn is_hit_obj_map(m: &Map<String, Value>) -> bool {
     m.get("path").is_some_and(|x| x.is_string())
         && m.get("start").is_some_and(|x| x.is_number())
         && m.get("end").is_some_and(|x| x.is_number())
         && m.get("score").is_some_and(|x| x.is_number())
+}
+
+fn is_hit_obj(v: &Value) -> bool {
+    v.as_object().is_some_and(is_hit_obj_map)
 }
 
 fn format_hit(m: &Map<String, Value>) -> String {
@@ -542,7 +558,8 @@ fn format_hit(m: &Map<String, Value>) -> String {
         } else {
             format!("./{path}")
         };
-        format!("{display_path}:{start}-{end} ({pct:.1}% match)")
+        let sym_tag = symbol.map(|s| format!(" [{s}]")).unwrap_or_default();
+        format!("{display_path}:{start}-{end}{sym_tag} ({pct:.1}% match)")
     } else {
         let tag = match (kind, symbol) {
             (Some(k), Some(s)) => format!(" [{k} {s}]"),
@@ -861,10 +878,21 @@ mod tests {
                 "score": 1.15,
                 "matchPct": 72.8,
                 "snippet": "  10 | pub fn hybrid_search() {\n  ...\n  25 |   let score = 0.60 * z_rerank;"
+            },
+            {
+                "path": "src/auth.rs",
+                "start": 1,
+                "end": 12,
+                "symbol": "verify_token",
+                "kind": "function",
+                "score": 1.05,
+                "matchPct": 68.4,
+                "snippet": "   1 | pub fn verify_token(tok: &str) -> bool {"
             }
         ]);
         let rendered = render_compact_output(&hits, &[], 8192);
         assert!(rendered.starts_with("./src/search.rs:10-42 (72.8% match)\n"));
+        assert!(rendered.contains("./src/auth.rs:1-12 [verify_token] (68.4% match)\n"));
         assert!(rendered.contains("25 |   let score = 0.60 * z_rerank;"));
         assert!(rendered.contains("```rs\n"));
     }
@@ -931,5 +959,28 @@ mod tests {
             reads_rendered.starts_with("## hygiene\ncrates/smgrep-engine/src/search.rs:360-362\n")
         );
         assert!(reads_rendered.contains("## other\ncrates/smgrep-engine/src/models.rs:1-2\n"));
+
+        // Grouping object containing a single Hit + Status renders sections instead of minified JSON
+        let single_hit_group = json!({
+            "best": {
+                "path": "src/auth.rs",
+                "start": 10,
+                "end": 22,
+                "symbol": "check_token",
+                "score": 0.92,
+                "matchPct": 88.0
+            },
+            "status": {
+                "ready": true,
+                "model": "mxbai-xsmall",
+                "dims": 384,
+                "files": 12,
+                "chunks": 48,
+                "sizeMb": 0.4
+            }
+        });
+        let grouped_hit = render_compact_output(&single_hit_group, &[], 8192);
+        assert!(grouped_hit.contains("## best\n./src/auth.rs:10-22 [check_token] (88.0% match)"));
+        assert!(grouped_hit.contains("## status\nready | model=mxbai-xsmall (384d)"));
     }
 }

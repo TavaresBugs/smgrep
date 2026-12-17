@@ -4,6 +4,7 @@
 //! and filters stdout/stderr down to summary lines, compiler errors, and failed tests.
 
 use crate::repo_config::{detect_stacks, RepoConfig};
+use crate::trust::{check_workspace_trust_at, trust_store_path};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -38,10 +39,26 @@ pub struct VerifyResult {
 }
 
 /// Runs configured or auto-detected verification commands and returns compact filtered output.
+///
+/// Requires explicit workspace trust (`smgrep trust`) whenever commands come from `.smgrep.toml`
+/// or repository auto-detection (`opts.command.is_none()`).
 pub fn run_verify(workspace_root: &Path, opts: &VerifyOptions) -> Result<VerifyResult> {
+    let trust_file = trust_store_path()?;
+    run_verify_with_trust_file(workspace_root, opts, &trust_file)
+}
+
+/// Runs verification commands while validating repository trust against an explicit `trust_file`.
+pub fn run_verify_with_trust_file(
+    workspace_root: &Path,
+    opts: &VerifyOptions,
+    trust_file: &Path,
+) -> Result<VerifyResult> {
     let canon_root = workspace_root
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    if opts.command.is_none() {
+        check_workspace_trust_at(&canon_root, trust_file)?;
+    }
     let cfg = RepoConfig::load(&canon_root);
 
     let base_commands: Vec<String> = if let Some(ref single) = opts.command {
@@ -249,45 +266,75 @@ fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::trust_workspace_at;
     use tempfile::TempDir;
 
     #[test]
-    fn verify_runs_configured_commands_and_filters_failures() {
+    fn verify_rejects_untrusted_workspace_and_runs_after_trust() {
         let dir = TempDir::new().unwrap();
-        let root = dir.path();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let trust_file = dir.path().join("cache/trusted.json");
+
         std::fs::write(
             root.join(".smgrep.toml"),
             "[verify]\ncommands = [\n  \"echo test result: ok. 2 passed\"\n]\n",
         )
         .unwrap();
-        let res = run_verify(root, &VerifyOptions::default()).unwrap();
+
+        // Untrusted workspace must be rejected before running .smgrep.toml commands
+        let err = run_verify_with_trust_file(&root, &VerifyOptions::default(), &trust_file)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not trusted"), "err={err}");
+
+        // Explicit trust unlocks verify
+        trust_workspace_at(&root, &trust_file).unwrap();
+        let res =
+            run_verify_with_trust_file(&root, &VerifyOptions::default(), &trust_file).unwrap();
         assert!(res.ok);
         assert!(res.text.contains("VERIFY PASS"));
 
-        let fail = run_verify(
-            root,
+        let fail = run_verify_with_trust_file(
+            &root,
             &VerifyOptions {
                 command: Some("echo error TS2322: bad type && exit 1".into()),
                 ..VerifyOptions::default()
             },
+            &trust_file,
         )
         .unwrap();
         assert!(!fail.ok);
         assert!(fail.text.contains("error TS2322"));
         assert!(fail.text.contains("VERIFY FAIL"));
 
-        // Filter selects a subset of configured commands without allowing arbitrary command strings
+        // Modifying .smgrep.toml invalidates trust until re-approved
         std::fs::write(
             root.join(".smgrep.toml"),
             "[verify]\ncommands = [\n  \"echo lint ok\",\n  \"echo test result: ok. 1 passed\"\n]\n",
         )
         .unwrap();
-        let filtered = run_verify(
-            root,
+        let stale_err = run_verify_with_trust_file(
+            &root,
             &VerifyOptions {
                 filter: Some("lint".into()),
                 ..VerifyOptions::default()
             },
+            &trust_file,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale_err.contains("stale"), "err={stale_err}");
+
+        // Re-approving allows filtered execution of updated .smgrep.toml
+        trust_workspace_at(&root, &trust_file).unwrap();
+        let filtered = run_verify_with_trust_file(
+            &root,
+            &VerifyOptions {
+                filter: Some("lint".into()),
+                ..VerifyOptions::default()
+            },
+            &trust_file,
         )
         .unwrap();
         assert!(filtered.ok);

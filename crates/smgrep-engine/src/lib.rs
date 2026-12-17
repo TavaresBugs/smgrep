@@ -24,6 +24,7 @@ pub mod reranker;
 pub mod search;
 pub mod store;
 pub mod suggest;
+pub mod trust;
 pub mod verify;
 pub mod visual;
 pub mod watch;

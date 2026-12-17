@@ -26,6 +26,9 @@ use smgrep_engine::models::{
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::repo_map::RepoMapOptions;
 use smgrep_engine::store::IndexOptions;
+use smgrep_engine::trust::{
+    list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
+};
 use smgrep_engine::verify::VerifyOptions;
 use smgrep_engine::visual::detect_pdftoppm_bin;
 use smgrep_engine::LocalEngine;
@@ -339,6 +342,35 @@ enum Commands {
             value_delimiter = ','
         )]
         allow_roots: Vec<PathBuf>,
+        /// Disable write operations (`smg.patch`, `smg.edit`, `smg.rename`) inside MCP
+        #[arg(
+            long = "read-only",
+            env = "SMGREP_MCP_READ_ONLY",
+            default_value_t = false
+        )]
+        read_only: bool,
+        /// Disable `smg.verify` inside MCP
+        #[arg(
+            long = "no-verify",
+            env = "SMGREP_MCP_NO_VERIFY",
+            default_value_t = false
+        )]
+        no_verify: bool,
+    },
+    /// Authorize (or inspect/revoke) execution of repository commands (.smgrep.toml, verify, local LSP)
+    Trust {
+        /// Revoke trust for the workspace
+        #[arg(long, conflicts_with_all = ["list", "status"])]
+        revoke: bool,
+        /// List all trusted workspaces
+        #[arg(long, conflicts_with_all = ["revoke", "status"])]
+        list: bool,
+        /// Show trust status for the workspace without modifying it
+        #[arg(long, conflicts_with_all = ["revoke", "list"])]
+        status: bool,
+        /// Emit compact JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -926,6 +958,11 @@ fn main() -> Result<()> {
                 };
                 println!("  {}: {}", report.ignore_path, state(report.created_ignore));
                 println!("  {}: {}", report.config_path, state(report.created_config));
+                if report.created_config {
+                    println!(
+                        "  next: review .smgrep.toml and run `smgrep trust` to allow verify/custom LSP commands"
+                    );
+                }
             }
         }
         Commands::RepoMap {
@@ -988,6 +1025,8 @@ fn main() -> Result<()> {
         Commands::Mcp {
             transport,
             allow_roots,
+            read_only,
+            no_verify,
         } => {
             if transport != "stdio" {
                 anyhow::bail!("Unsupported MCP transport: '{transport}'. Use 'stdio'.");
@@ -1002,11 +1041,84 @@ fn main() -> Result<()> {
                 .into_iter()
                 .filter_map(|p| p.canonicalize().ok())
                 .collect();
-            block_on_server(smgrep_mcp::run_mcp_stdio(
+            block_on_server(smgrep_mcp::run_mcp_stdio_with_options(
                 workspace_root,
                 runtime_dir,
-                canon_allowed,
+                smgrep_mcp::McpServerOptions {
+                    allowed_roots: canon_allowed,
+                    read_only,
+                    allow_verify: !no_verify,
+                },
             ))?;
+        }
+        Commands::Trust {
+            revoke,
+            list,
+            status,
+            json,
+        } => {
+            if list {
+                let entries = list_trusted_workspaces()?;
+                if json {
+                    let mapped: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
+                    print_compact_json(&mapped)?;
+                } else if entries.is_empty() {
+                    println!("No trusted workspaces recorded.");
+                } else {
+                    for (path, rec) in entries {
+                        let sha = rec.config_sha256.as_deref().unwrap_or("none");
+                        println!("{path} (.smgrep.toml sha256={sha})");
+                    }
+                }
+            } else if revoke {
+                let removed = untrust_workspace(&cli.root)?;
+                if json {
+                    print_compact_json(&serde_json::json!({
+                        "root": cli.root.canonicalize().unwrap_or(cli.root),
+                        "revoked": removed
+                    }))?;
+                } else if removed {
+                    println!("Revoked workspace trust.");
+                } else {
+                    println!("Workspace was not trusted.");
+                }
+            } else if status {
+                let st = workspace_trust_status(&cli.root)?;
+                if json {
+                    print_compact_json(&st)?;
+                } else {
+                    println!(
+                        "trust: {} ({})",
+                        if st.trusted { "trusted" } else { "untrusted" },
+                        st.reason
+                    );
+                    println!("  root: {}", st.root);
+                    if !st.verify_commands.is_empty() {
+                        println!("  [verify].commands: {}", st.verify_commands.join("; "));
+                    }
+                    if !st.custom_lsp_servers.is_empty() {
+                        println!("  [lsp.*]: {}", st.custom_lsp_servers.join("; "));
+                    }
+                }
+            } else {
+                let st = trust_workspace(&cli.root)?;
+                if json {
+                    print_compact_json(&st)?;
+                } else {
+                    println!("Trusted workspace: {}", st.root);
+                    if let Some(ref sha) = st.config_sha256 {
+                        println!("  .smgrep.toml sha256: {sha}");
+                    } else {
+                        println!("  .smgrep.toml: absent");
+                    }
+                    if !st.verify_commands.is_empty() {
+                        println!("  [verify].commands: {}", st.verify_commands.join("; "));
+                    }
+                    if !st.custom_lsp_servers.is_empty() {
+                        println!("  [lsp.*]: {}", st.custom_lsp_servers.join("; "));
+                    }
+                }
+            }
         }
         other => {
             block_on_client(run_async_command(
@@ -1356,6 +1468,8 @@ async fn run_async_command(
             let stacks = detect_stacks(&ws_canon);
             let has_ignore = ws_canon.join(IGNORE_FILENAME).is_file();
             let has_config = ws_canon.join(CONFIG_FILENAME).is_file();
+            let trust_st = workspace_trust_status(&ws_canon).ok();
+            let workspace_trusted = trust_st.as_ref().is_some_and(|s| s.trusted);
             let legacy_ignores: Vec<&str> = [".ckignore", ".osgrepignore"]
                 .into_iter()
                 .filter(|f| ws_canon.join(f).is_file())
@@ -1404,6 +1518,7 @@ async fn run_async_command(
                         "stacks": stacks,
                         "hasSmgrepIgnore": has_ignore,
                         "hasSmgrepToml": has_config,
+                        "trusted": workspace_trusted,
                         "legacyIgnores": legacy_ignores
                     }
                 });
@@ -1509,11 +1624,12 @@ async fn run_async_command(
                 }
             }
             println!(
-                "  {:<15} stacks=[{}] .smgrepignore={} .smgrep.toml={}",
+                "  {:<15} stacks=[{}] .smgrepignore={} .smgrep.toml={} trusted={}",
                 "workspace:",
                 stacks.join(", "),
                 has_ignore,
-                has_config
+                has_config,
+                workspace_trusted
             );
             if !legacy_ignores.is_empty() {
                 println!(
@@ -1570,7 +1686,10 @@ async fn run_async_command(
             };
             render_recent_output(&res, json)?;
         }
-        Commands::Init { .. } | Commands::Regex { .. } | Commands::Mcp { .. } => unreachable!(),
+        Commands::Init { .. }
+        | Commands::Regex { .. }
+        | Commands::Mcp { .. }
+        | Commands::Trust { .. } => unreachable!(),
     }
     Ok(())
 }

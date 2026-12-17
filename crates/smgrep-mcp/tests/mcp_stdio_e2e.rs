@@ -156,6 +156,10 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let init_resp = recv_rpc(&mut reader).await;
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "smgrep");
+    assert_eq!(
+        init_resp["result"]["instructions"],
+        smgrep_mcp::SERVER_INSTRUCTIONS
+    );
     assert!(
         init_resp["result"]["capabilities"]["resources"].is_object(),
         "Capacidade resources deve estar habilitada no MCP"
@@ -177,6 +181,11 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1, "MCP deve expor exatamente 1 tool");
     assert_eq!(tools[0]["name"], "execute");
+    assert_eq!(
+        tools[0]["_meta"]["anthropic/alwaysLoad"],
+        json!(true),
+        "execute tool must include anthropic/alwaysLoad meta"
+    );
     assert_eq!(
         tools[0]["description"],
         smgrep_mcp::EXECUTE_TOOL_DESCRIPTION
@@ -253,7 +262,11 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert_ne!(call_resp["result"]["isError"], json!(true));
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("## rx (1)\nsrc/auth.rs (1 match)\n```rs\n2 |"));
-    assert!(text.contains("## hits (1)\n./src/auth.rs:") && text.contains("% match)"));
+    assert!(
+        text.contains("## hits (1)\n./src/auth.rs:")
+            && text.contains("[validate_session_token]")
+            && text.contains("% match)")
+    );
     assert!(text.contains(
         "## syms (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"
     ));
@@ -304,6 +317,17 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
 #[test]
 fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
     let caps = include_str!("../../../CAPABILITIES.md");
+    let skill = include_str!("../../../skills/smgrep/SKILL.md");
+    let mirror = include_str!("../../../configs/antigravity.skill.md");
+    assert_eq!(
+        skill, mirror,
+        "skills/smgrep/SKILL.md and configs/antigravity.skill.md must remain identical"
+    );
+    assert!(
+        skill.lines().count() <= 200,
+        "SKILL.md should stay concise (<= 200 lines, got {})",
+        skill.lines().count()
+    );
     let desc = smgrep_mcp::EXECUTE_TOOL_DESCRIPTION;
 
     // Parse every declared method inside `declare const smg:{ ... };`
@@ -334,6 +358,11 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
         assert!(
             caps.contains(&needle),
             "Method {needle} exposed in MCP tools/list is missing from CAPABILITIES.md"
+        );
+        let skill_needle = format!("smg.{method}");
+        assert!(
+            skill.contains(&skill_needle),
+            "Method {skill_needle} exposed in MCP tools/list is missing from skills/smgrep/SKILL.md"
         );
     }
 }

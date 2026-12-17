@@ -18,17 +18,17 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | `smg.def` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline |
 | `smg.hover` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/hover`) type/doc summary |
 | `smg.diag` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`, `default limit=25`) |
-| `smg.rename` | Exposta | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` |
-| `smg.edit` | Exposta | SMGrep (`patch.rs`) | Native Rust Tree-sitter symbol replacement + `syntax_errors_delta` |
-| `smg.patch` | Exposta | SMGrep (`patch.rs`) | Native Rust atomic surgical replacement + BOM/EOL/anti-TOCTOU + `syntax_errors_delta` |
+| `smg.rename` | Exposta | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` (disabled in `--read-only` MCP mode) |
+| `smg.edit` | Exposta | SMGrep (`patch.rs`) | Native Rust Tree-sitter symbol replacement + `syntax_errors_delta` (blocks `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `.smgrep.toml`, `.smgrepignore`, `.env*`; disabled in `--read-only`) |
+| `smg.patch` | Exposta | SMGrep (`patch.rs`) | Native Rust atomic surgical replacement + BOM/EOL/anti-TOCTOU + `syntax_errors_delta` (same write guards; disabled in `--read-only`) |
 | `smg.diff` | Exposta | SMGrep (`git.rs`) | Skim-first Git status summary + secret-redacted patch |
 | `smg.recent` | Exposta | SMGrep (`git.rs`) | Recent Git commits |
 | `smg.repoMap` | Exposta | SMGrep (`repo_map.rs`) | Multi-language AST + import centrality map capped to `maxTokens` (default `1500`) |
-| `smg.verify` | Exposta | SMGrep (`verify.rs`) | Filtered runner executing `.smgrep.toml` `[verify].commands` (supports `{ filter }`) |
+| `smg.verify` | Exposta | SMGrep (`verify.rs`, `trust.rs`) | Filtered runner executing `.smgrep.toml` `[verify].commands` (supports `{ filter }`; requires `smgrep trust`, disabled by `--no-verify`) |
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 
-- `init` (generates `.smgrepignore` + `.smgrep.toml`), `index`, `clean`, `doctor [--json]`, `daemon`, `mcp`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
+- `init` (generates `.smgrepignore` + `.smgrep.toml`), `trust` (`--status | --revoke | --list`), `index`, `clean`, `doctor [--json]`, `daemon`, `mcp [--read-only] [--no-verify]`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
 
 ## 3. Internal Engine Modules (Not Exposed as Tools)
 

@@ -36,7 +36,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const SKILL_RESOURCE_URI: &str = "skill://smgrep/SKILL.md";
-pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../configs/antigravity.skill.md");
+pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../skills/smgrep/SKILL.md");
 
 pub fn skill_sha256_hex() -> String {
     let mut h = Sha256::new();
@@ -44,14 +44,22 @@ pub fn skill_sha256_hex() -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first; search is 1-shot hybrid by default).
+/// Sent in the `initialize` response. Clients that defer tool definitions show the agent
+/// only the tool name and this text at session start, so it says when to reach for smgrep.
+pub const SERVER_INSTRUCTIONS: &str = "smgrep searches this repository's code by meaning, and reads and edits it, through the `execute` tool (plain JS calling `smg.*`, no TS syntax). \
+Use it before grep or before opening whole files whenever you need to find where something is done, how a feature or flow works, or where a bug could come from. \
+Ask with a short sentence describing behavior: return await smg.search(\"where do we retry failed requests\"). With the default CPU model, write queries in English. \
+For an exact identifier or string use smg.regex. Search returns the best few places, not all of them: use smg.regex or smg.refs when you need every occurrence. \
+`% match` ranks hits within one query and is not a confidence score. Full workflow: resource skill://smgrep/SKILL.md.";
+
+pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Search this codebase by meaning, then read or edit it. Use smg.search("how does X work") before grep; smg.regex for exact names. Plain JS (await/return, no TS syntax), 8KB max.
 type O={root?:string};
-// Media hits use kind:"visual:pdf_page"|"visual:image"|"audio:clip" (inspect/play file directly; never call read/outline).
+// Media kind "visual:pdf_page"|"visual:image"|"audio:clip" -> open file; no read/outline.
 type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};
 type Match={path:string;line:number;col:number;text:string};
 type DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};
 declare const smg:{
-  search(q:string,o?:O&{strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[];/*legacy*/rerank?:boolean;rerankTop?:number}):Promise<Hit[]>;
+  search(q:string,o?:O&{strict?:boolean/*top only*/;snippetLines?:number;snippetTerms?:string[]/*anchors*/;content?:boolean/*full text*/;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;
   regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;
   files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;
   outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;
@@ -67,7 +75,7 @@ declare const smg:{
   patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;
   diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;
   recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;
-  repoMap(o?:O&{scope?:string;maxTokens?:number}):Promise<string>;
+  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;
   verify(o?:O&{filter?:string}):Promise<string>;
 };"#;
 
@@ -297,15 +305,21 @@ impl SmgrepMcpService {
         default_root: PathBuf,
         config: SandboxConfig,
     ) -> Self {
+        let mut tool_router = Self::tool_router();
+        if let Some(route) = tool_router.map.get_mut("execute") {
+            let mut meta_map = serde_json::Map::new();
+            meta_map.insert("anthropic/alwaysLoad".into(), serde_json::json!(true));
+            route.attr.meta = Some(MetaObject(meta_map));
+        }
         Self {
-            tool_router: Self::tool_router(),
+            tool_router,
             runner: Arc::new(SandboxRunner::new(backend, default_root, config)),
         }
     }
 
     #[tool(
         name = "execute",
-        description = "Run JS (top-level await, Promise.all, return) in QuickJS. Compact text (max 8KB, skim-first; search is 1-shot hybrid by default).\ntype O={root?:string};\n// Media hits use kind:\"visual:pdf_page\"|\"visual:image\"|\"audio:clip\" (inspect/play file directly; never call read/outline).\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:O&{strict?:boolean;snippetLines?:number;snippetTerms?:string[];content?:boolean;perFile?:number;limit?:number;path?:string|string[];/*legacy*/rerank?:boolean;rerankTop?:number}):Promise<Hit[]>;\n  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number,o?:O):Promise<string>;\n  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O):Promise<Hit[]>;\n  hover(p:string,sym:string,o?:O):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:O&{scope?:string;maxTokens?:number}):Promise<string>;\n  verify(o?:O&{filter?:string}):Promise<string>;\n};"
+        description = "Search this codebase by meaning, then read or edit it. Use smg.search(\"how does X work\") before grep; smg.regex for exact names. Plain JS (await/return, no TS syntax), 8KB max.\ntype O={root?:string};\n// Media kind \"visual:pdf_page\"|\"visual:image\"|\"audio:clip\" -> open file; no read/outline.\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:O&{strict?:boolean/*top only*/;snippetLines?:number;snippetTerms?:string[]/*anchors*/;content?:boolean/*full text*/;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number,o?:O):Promise<string>;\n  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O):Promise<Hit[]>;\n  hover(p:string,sym:string,o?:O):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;\n  verify(o?:O&{filter?:string}):Promise<string>;\n};"
     )]
     async fn execute(
         &self,
@@ -332,6 +346,7 @@ impl ServerHandler for SmgrepMcpService {
         .with_server_info(
             Implementation::new("smgrep", env!("CARGO_PKG_VERSION")).with_title("smgrep"),
         )
+        .with_instructions(SERVER_INSTRUCTIONS)
     }
 
     async fn list_resources(
@@ -344,7 +359,7 @@ impl ServerHandler for SmgrepMcpService {
         let res = Resource::new(SKILL_RESOURCE_URI, "smgrep")
             .with_title("smgrep Workflow Skill (SEP-2640)")
             .with_description(format!(
-                "Anti-grep workflow skill for smgrep execute (smg.*); bytes={byte_len}; sha256:{digest}"
+                "Semantic-first workflow skill for smgrep execute (smg.*); bytes={byte_len}; sha256:{digest}"
             ))
             .with_mime_type("text/markdown")
             .with_size(byte_len as u64);
@@ -383,15 +398,42 @@ impl ServerHandler for SmgrepMcpService {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct McpServerOptions {
+    pub allowed_roots: Vec<PathBuf>,
+    pub read_only: bool,
+    pub allow_verify: bool,
+}
+
 /// Starts the MCP server over `stdio` transport (logs always go to `stderr`).
 pub async fn run_mcp_stdio(
     default_root: PathBuf,
     runtime_dir: PathBuf,
     allowed_roots: Vec<PathBuf>,
 ) -> Result<()> {
+    run_mcp_stdio_with_options(
+        default_root,
+        runtime_dir,
+        McpServerOptions {
+            allowed_roots,
+            read_only: false,
+            allow_verify: true,
+        },
+    )
+    .await
+}
+
+/// Starts the MCP server over `stdio` transport with explicit sandbox policy options.
+pub async fn run_mcp_stdio_with_options(
+    default_root: PathBuf,
+    runtime_dir: PathBuf,
+    opts: McpServerOptions,
+) -> Result<()> {
     let backend = Arc::new(DaemonSandboxBackend::with_auto_start(runtime_dir));
     let mut cfg = SandboxConfig {
-        allowed_roots,
+        allowed_roots: opts.allowed_roots,
+        read_only: opts.read_only,
+        allow_verify: opts.allow_verify,
         ..SandboxConfig::default()
     };
     if let Ok(max_bytes) = std::env::var("SMGREP_MAX_OUTPUT_BYTES") {

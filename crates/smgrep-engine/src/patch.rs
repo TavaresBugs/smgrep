@@ -2,7 +2,8 @@
 //!
 //! Shares the same hardened atomic write pipeline between `smg.patch` and `smg.edit` (via Tree-sitter):
 //! - Canonical path validator (`smgrep-core`) + autocorrective suggestions (`suggest.rs`);
-//! - Unconditional write block on `.git/**`, `.smgrep/**`, and secret files (`.env`, `.env.*`
+//! - Unconditional write block on `.git/**`, `.smgrep/**`, `node_modules/**`, `.venv/**`,
+//!   `venv/**`, `.smgrep.toml`, `.smgrepignore`, and secret files (`.env`, `.env.*`
 //!   except `.env.example`/`.env.sample`/`.env.template`), regardless of `allow_ignored_read`;
 //! - CRLF/LF normalization on match while preserving UTF-8 BOM (`\u{FEFF}`) and original EOL on write;
 //! - Atomic write via `NamedTempFile::new_in(parent)` + `sync_all()` (`fsync`) + Unix permission
@@ -25,8 +26,16 @@ use tree_sitter::{Node, Parser};
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// Strict write block on internal directories (`.git/**`, `.smgrep/**`) and secret files,
-/// enforced unconditionally regardless of `allow_ignored_read`.
+/// Internal or dependency directories always blocked from agent writes.
+const PROTECTED_WRITE_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
+
+/// Configuration and ignore files always blocked from agent writes to prevent
+/// sandbox bypass via `[verify].commands`, `[lsp.*]`, or ignore-rule tampering.
+const PROTECTED_CONFIG_FILES: &[&str] = &[".smgrep.toml", ".smgrepignore"];
+
+/// Strict write block on internal/dependency directories (`.git/**`, `.smgrep/**`,
+/// `node_modules/**`, `.venv/**`, `venv/**`), smgrep config files (`.smgrep.toml`,
+/// `.smgrepignore`), and secret files, enforced unconditionally regardless of `allow_ignored_read`.
 pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> Result<()> {
     let rel_path = canon_target
         .strip_prefix(canon_root)
@@ -35,12 +44,18 @@ pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> R
 
     for comp in rel_path.components() {
         let s = comp.as_os_str().to_string_lossy();
-        if ALWAYS_IGNORED_DIRS.contains(&s.as_ref()) {
+        if ALWAYS_IGNORED_DIRS.contains(&s.as_ref()) || PROTECTED_WRITE_DIRS.contains(&s.as_ref()) {
             bail!("Write blocked on protected internal path ({rel_display})");
         }
     }
 
     if let Some(fname) = canon_target.file_name().and_then(|s| s.to_str()) {
+        if PROTECTED_CONFIG_FILES
+            .iter()
+            .any(|cfg| fname.eq_ignore_ascii_case(cfg))
+        {
+            bail!("Write blocked on protected configuration file ({rel_display})");
+        }
         if is_secret_filename(fname) {
             bail!("Write blocked on secret file ({rel_display})");
         }

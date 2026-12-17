@@ -1,16 +1,103 @@
 ---
 name: smgrep
-description: Local-first semantic code search, AST reading, safe editing, direct LSP checks, and Git context via smgrep execute (smg.*).
+description: Find and understand code by meaning in this repository with smgrep (`execute`, smg.*). Use BEFORE grep or opening whole files when you need to locate where something is done, how a feature or flow works, or where a bug may come from, and you do not know the exact identifier. Also covers AST symbol reads, LSP navigation/diagnostics, safe edits, verification, and Git context.
 ---
-# SMGrep Workflow
+# SMGrep: search by meaning first, confirm with exact tools
 
-Always use the single MCP `execute` tool (`smg.*`) as your primary code interface — pick the right entry point instead of following a rigid sequence:
+Everything goes through one MCP tool, `execute`: you write plain JavaScript (no TypeScript syntax) calling `smg.*`. Return values auto-render as compact Markdown capped at 8 KB.
 
-1. **Do NOT fall back to native IDE file/search tools when `smg.*` covers it:** never use `read_file`/`view_file` or shell `rg`/`grep`/`find` to explore or inspect code; pass `{ root: "/other/repo" }` on any `smg.*` call for allowlisted sibling repos.
-2. **Lead with semantic intent (`smg.search`):** for bugs, symptoms, error traces, or PT/EN behavior questions, craft focused semantic queries in `smg.search` (combine 2–3 angles in `Promise.all` and scope via `path`; 1-shot hybrid search needs no `rerank: true`). Use `smg.repoMap()` for unfamiliar subsystems, `smg.regex` for exact literals/codes, and `smg.files` for paths.
-3. **Composite 1-turn recipes in QuickJS (`Promise.all`, 8 KB cap):**
-   - *Discover + read in 1 turn:* `const hits = await smg.search("..."); const out = await smg.outline(hits[0].path); const sym = await smg.readSymbol(hits[0].path, hits[0].symbol); return { hits, out, sym };`
-   - *Visual/PDF/Audio hits (`[page N, visual]`, `[visual WxH]`, or `[MM:SS-MM:SS, audio]`):* **never** call `smg.read` or `smg.outline` on image/PDF/audio hits; open/inspect/play the reported file path (and page number for PDFs or timestamp range for audio) directly.
-   - *Edit + validate in 1 turn:* `const edit = await smg.edit(p, sym, body); const diag = await smg.diag(p); return { edit, diag };`
-   - Never dump whole files: use `smg.outline(p)` + `smg.readSymbol(p, sym)` or bounded `smg.read(p, start, end)` (both capped at 150 lines).
-4. **Cross-file LSP & verification:** use direct native LSP (`smg.refs`, `smg.def`, `smg.hover`, `smg.rename`, `smg.diag` — zero Python wrapper across TS/JS, Rust, Python, Go, C/C++, Java, C#, or `.smgrep.toml` `[lsp.*]`), and `smg.verify({ filter })` to run `.smgrep.toml` checks selectively. Use `smg.diff()` / `smg.recent()` for secret-redacted Git context.
+## Pick the tool by what you need
+
+| You have / need | Use |
+| --- | --- |
+| A behavior, symptom or idea, but no name | `smg.search(question)` |
+| An exact identifier, literal, error code or config key | `smg.regex(pattern)` |
+| A file name or path pattern | `smg.files(glob)` |
+| An unfamiliar repository or folder | `smg.repoMap({ scope })` |
+| A file's structure, or one symbol's body | `smg.outline(path)`, then `smg.readSymbol(path, name)` |
+| A known line range (`1-based`, up to 150 lines) | `smg.read(path, start, end)` |
+| Callers, definition or type docs of a symbol (LSP) | `smg.refs` / `smg.def` / `smg.hover(path, symbol)` |
+| Compiler or type diagnostics (LSP) | `smg.diag(paths)` |
+| Edit a symbol body, a text slice, or rename across files | `smg.edit` / `smg.patch` / `smg.rename` |
+| Run project tests or checks (`.smgrep.toml`) | `smg.verify({ filter })` |
+| Working tree changes or recent commits | `smg.diff()` / `smg.recent()` |
+| Index readiness, active model or chunk count | `smg.status()` |
+
+Start with `smg.search` whenever the request describes what code does. If you are about to guess identifier names for a grep, search by meaning instead.
+
+**Search is not exhaustive.** It returns the best few places. For "every place that...", renames, audits, or before saying something does not exist, confirm with `smg.regex` or `smg.refs`.
+
+**Only `smg.search` requires an index.** `smg.regex`, `smg.files`, `smg.repoMap`, `smg.outline`, `smg.read`, `smg.readSymbol`, `smg.lsp.*`, `smg.diff`, `smg.recent`, and `smg.verify` all work without indexing.
+
+## How to write a query
+
+Say what the code does, as you would ask a teammate. One idea per query, roughly 4 to 15 words.
+
+| Weak | Better |
+| --- | --- |
+| `"auth"` | `"where is the bearer token checked on incoming requests"` |
+| `"retry config error"` | `"retry with backoff when a request fails"` |
+| a pasted stack trace | `"opening the index fails after switching embedding model"` |
+| `"MAX_OUTPUT_LINES_PER_STEP"` | `smg.regex("MAX_OUTPUT_LINES_PER_STEP")` |
+
+- Prefer words the code is likely to use. With the default CPU model, write queries in English; the GPU preset also handles Portuguese well.
+- Unsure of the wording? Send 2 or 3 angles in `Promise.all`: what it does, what the user sees, what triggers it.
+- Narrow with `path: "src/auth/"`, or exclude with `path: "!docs/"`.
+- Optional `smg.search` flags: `strict: true` drops low-rank tail hits (keeping at least 1); `snippetTerms: ["term"]` centers snippets around extra keywords; `content: true` returns full chunk text.
+- Tests, Markdown and data files rank lower. Put `"test"` in the query to find tests; pass `path: "docs/"` to find docs.
+
+## Read and edit correctly
+
+- **`% match` is relative to one query**, not a confidence score: a query with no real answer still has a top hit. Read the code before concluding.
+- **Field names differ:** `smg.search` hits expose `h.symbol` (optional—missing on plain text chunks); `smg.outline` items expose `s.name`.
+- **Return shapes differ:** `read`, `hover`, `repoMap`, and `verify` return formatted strings; `readSymbol` returns `{ content }` (lines already numbered); `search`/`regex`/`outline`/`diag` return arrays.
+- **Defaults & caps:** `read` / `readSymbol` cap at 150 lines; `regex` defaults to 20 matches (escape `(`, `.`, `[`); `files` defaults to 60; `search` returns 1 hit per file (`2` if `limit > 8`, override via `perFile`).
+- **`edit` vs `patch`:** use `smg.edit(path, symbol, newBody)` for functions/types (pass `{ startLine }` when homonyms exist); use `smg.patch(path, oldText, newText)` for TOML/JSON/Markdown or small literal edits.
+
+## Recipes
+
+Output is capped at 8 KB and truncated from the end, so return the short list first.
+
+Find, then read the best text hit in one call:
+
+```js
+const hits = await smg.search("where do we reject paths outside the workspace", { limit: 5 });
+const best = hits.find(h => !/^(visual|audio):/.test(h.kind ?? ""));
+return {
+  candidates: hits.map(h => `${h.path}:${h.start}-${h.end} ${h.symbol ?? ""}`),
+  best: best ? await smg.read(best.path, best.start, best.end) : "no text hit: rephrase or use smg.regex",
+};
+```
+
+Several angles at once, then check callers if a symbol hit was found:
+
+```js
+const angles = ["retry with backoff when a request fails", "what happens after an HTTP 429 response"];
+const hits = (await Promise.all(angles.map(q => smg.search(q, { limit: 4, snippetLines: 0 })))).flat();
+const target = hits.find(h => h.symbol);
+return {
+  candidates: [...new Set(hits.map(h => `${h.path}:${h.start}-${h.end} ${h.symbol ?? ""}`))],
+  refs: target ? await smg.refs(target.path, target.symbol) : "no symbol on hit: inspect with smg.outline",
+};
+```
+
+Edit and typecheck in one call:
+
+```js
+const edit = await smg.edit(path, symbol, newBody);
+return { edit, diag: await smg.diag(path) };
+```
+
+## When it fails
+
+- **"not yet indexed":** no `smg.*` call builds the semantic index. Run `smgrep index` in a shell (or ask the user) and use `smg.regex`, `smg.repoMap`, `smg.outline`, `smg.read`, `smg.readSymbol`, and `smg.lsp.*` meanwhile.
+- **"Model mismatch":** the existing index used a different embedder (`smg.status()` shows it); run `smgrep index --switch-model`.
+- **Stale results:** the workspace file watcher unloads after 10 minutes idle; after a pull, branch switch, or break, run `smgrep index`.
+- **`refs`, `def` or `diag` fail:** the language server is missing (`smgrep doctor`) or blocked by workspace trust (`smgrep trust`). Fall back to `smg.regex`.
+- **Visual/PDF/audio hits (`kind: "visual:*" | "audio:clip"`):** never call `read` or `outline`; open the reported file at the reported page or timestamp.
+- **`[truncated: ...]`:** lower `limit`, set `snippetLines: 0`, omit `content: true`, or return fewer fields.
+- **Multi-repo:** pass `{ root: "/other/repo" }` for allowlisted repositories. See `references/workflows.md` for advanced troubleshooting.
+
+## Safety
+
+`smg.verify()` runs the shell commands listed in `.smgrep.toml` (or auto-detected repo checks). In an untrusted repository (`smgrep trust`), `verify`, custom `[lsp.*]` servers, and repo-local `node_modules/.bin` LSP binaries are blocked—ask the user to review `.smgrep.toml` and run `smgrep trust` instead of working around it. Writes to `.smgrep.toml`, `.smgrepignore`, `node_modules/`, `.venv/`, `venv/`, `.git/`, `.smgrep/`, and secret `.env*` files are blocked. The server can also run with `--read-only` (blocks `edit`, `patch`, `rename`) or `--no-verify` (blocks `verify`): if a call is refused for that reason, say so instead of working around it.

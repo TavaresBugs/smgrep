@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use smgrep_core::resolve_workspace_path_checked;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -144,10 +145,16 @@ impl Default for RepoConfig {
 }
 
 impl RepoConfig {
-    /// Loads `.smgrep.toml` from `workspace_root` if present, otherwise returns defaults.
+    /// Loads `.smgrep.toml` from `workspace_root` if present (and confined inside `workspace_root`),
+    /// otherwise returns defaults.
     pub fn load(workspace_root: &Path) -> Self {
-        let path = workspace_root.join(CONFIG_FILENAME);
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(canon_root) = workspace_root.canonicalize() else {
+            return Self::default();
+        };
+        let Ok(checked) = resolve_workspace_path_checked(&canon_root, CONFIG_FILENAME) else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(checked) else {
             return Self::default();
         };
         parse_smgrep_toml(&raw)

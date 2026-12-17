@@ -278,6 +278,7 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     let ws = TempDir::new().unwrap();
     std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
     std::fs::create_dir_all(ws.path().join(".smgrep")).unwrap();
+    std::fs::create_dir_all(ws.path().join("node_modules/.bin")).unwrap();
     std::fs::create_dir_all(ws.path().join("src")).unwrap();
     std::fs::create_dir_all(ws.path().join("ignored_dir")).unwrap();
 
@@ -289,7 +290,24 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     )
     .unwrap();
     std::fs::write(ws.path().join(".smgrep/manifest.json"), "{\"v\":1}\n").unwrap();
+    std::fs::write(
+        ws.path().join(".smgrep.toml"),
+        "[verify]\ncommands = [\"cargo test\"]\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join(".smgrepignore"), "*.log\n").unwrap();
+    std::fs::write(
+        ws.path().join("node_modules/.bin/tsc"),
+        "#!/bin/sh\necho ok\n",
+    )
+    .unwrap();
     std::fs::write(ws.path().join(".env"), "API_KEY=super_secret\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        ws.path().join(".smgrep.toml"),
+        ws.path().join("src/config_alias.toml"),
+    )
+    .unwrap();
     std::fs::write(
         ws.path().join("ignored_dir/secret_notes.rs"),
         "fn hidden() {}\n",
@@ -326,8 +344,18 @@ async fn patch_hardening_protected_paths_bom_crlf_perms_toctou_syntax_and_sugges
     let running = start_daemon(cfg, mock_pool()).await.unwrap();
     let client = DaemonClient::from_info(&running.info);
 
-    // 1. Bloqueio rígido de escrita em .git/**, .smgrep/** e .env
-    for protected in [".git/hooks/pre-commit", ".smgrep/manifest.json", ".env"] {
+    // 1. Bloqueio rígido de escrita em .git/**, .smgrep/**, node_modules/**, .smgrep.toml, .smgrepignore e .env
+    let mut protected_paths = vec![
+        ".git/hooks/pre-commit",
+        ".smgrep/manifest.json",
+        ".smgrep.toml",
+        ".smgrepignore",
+        "node_modules/.bin/tsc",
+        ".env",
+    ];
+    #[cfg(unix)]
+    protected_paths.push("src/config_alias.toml");
+    for protected in protected_paths {
         let err = client
             .patch(
                 ws.path(),

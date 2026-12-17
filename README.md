@@ -83,6 +83,26 @@ smgrep init                                 # optional: per-project ignore rules
 
 Your agent gets a single `execute` tool that can search, read symbols, follow references, edit and verify in one call.
 
+### Teach your agent when to use it
+
+Agents reach for grep by habit. Install the [workflow skill](skills/smgrep/SKILL.md) (plus its [troubleshooting reference](skills/smgrep/references/workflows.md)) so yours knows when to search by meaning and how to use all 18 `smg.*` calls:
+
+| Agent | Copy `skills/smgrep/` to |
+| :--- | :--- |
+| Claude Code | `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
+| Antigravity | `.agents/skills/smgrep/` |
+
+*(Single-file mirror: [`configs/antigravity.skill.md`](configs/antigravity.skill.md). For read-only auto-approved MCP sessions, pass `["mcp", "--root", ".", "--read-only", "--no-verify"]`.)*
+
+If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
+
+```markdown
+## Code search
+Use smgrep (`execute`) before grep. When you do not know the name, ask what the code does:
+`smg.search("where do we retry failed requests")`. Use `smg.regex` for exact identifiers.
+Search is not exhaustive: confirm "every place" with `smg.regex` or `smg.refs`.
+```
+
 ## Why SMGrep
 
 - **Your code stays on your machine.** No uploads, no telemetry.

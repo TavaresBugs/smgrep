@@ -48,6 +48,10 @@ pub struct SandboxConfig {
     /// Extra workspace roots explicitly authorized by the host (`--allow-root` / `allowed_roots`).
     /// Empty by default: JS scripts can never pick a `root` outside the active workspace.
     pub allowed_roots: Vec<PathBuf>,
+    /// Disables write operations (`smg.patch`, `smg.edit`, `smg.rename`) inside QuickJS.
+    pub read_only: bool,
+    /// Allows `smg.verify` inside QuickJS (still gated by workspace trust in the engine).
+    pub allow_verify: bool,
 }
 
 impl Default for SandboxConfig {
@@ -59,6 +63,8 @@ impl Default for SandboxConfig {
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             allowed_roots: Vec::new(),
+            read_only: false,
+            allow_verify: true,
         }
     }
 }
@@ -511,6 +517,8 @@ async fn execute_in_quickjs(
 
         // Register async __smg_call (supports concurrent Promise.all and pauses JS CPU during await)
         let allowed_roots_outer = config.allowed_roots.clone();
+        let read_only = config.read_only;
+        let allow_verify = config.allow_verify;
         let call_fn = Function::new(
             ctx.clone(),
             Async(move |method: String, payload_json: String| {
@@ -531,9 +539,16 @@ async fn execute_in_quickjs(
                     }
 
                     cpu_tracker.enter_host_call();
-                    let res =
-                        dispatch_smg_call(backend.as_ref(), &default_root, &allowed_roots, &method, &payload_json)
-                            .await;
+                    let res = dispatch_smg_call(
+                        backend.as_ref(),
+                        &default_root,
+                        &allowed_roots,
+                        read_only,
+                        allow_verify,
+                        &method,
+                        &payload_json,
+                    )
+                    .await;
                     cpu_tracker.exit_host_call();
 
                     match res {
@@ -684,20 +699,40 @@ fn format_numbered_lines(content: &str, start_line: usize) -> String {
     smgrep_core::format_numbered_lines(content, start_line)
 }
 
+fn req_str<'a>(payload: &'a JsonValue, sig: &str, field: &str) -> Result<&'a str> {
+    payload
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("{sig}: `{field}` must be a string"))
+}
+
+fn req_usize(payload: &JsonValue, sig: &str, field: &str) -> Result<usize> {
+    payload
+        .get(field)
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .ok_or_else(|| anyhow!("{sig}: `{field}` must be an integer"))
+}
+
 async fn dispatch_smg_call(
     backend: &dyn SandboxBackend,
     default_root: &Path,
     allowed_roots: &[PathBuf],
+    read_only: bool,
+    allow_verify: bool,
     method: &str,
     payload_json: &str,
 ) -> Result<JsonValue> {
+    if read_only && matches!(method, "edit" | "patch" | "rename") {
+        anyhow::bail!("Write operation 'smg.{method}' is disabled in --read-only MCP mode.");
+    }
+    if !allow_verify && method == "verify" {
+        anyhow::bail!("Verification 'smg.verify' is disabled in --no-verify MCP mode.");
+    }
     let payload: JsonValue = serde_json::from_str(payload_json)?;
     match method {
         "search" => {
-            let query = payload
-                .get("query")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.search(query, opts?): `query` deve ser string"))?;
+            let query = req_str(&payload, "smg.search(query, opts?)", "query")?;
             let opts: JsSearchOpts = payload
                 .get("opts")
                 .cloned()
@@ -753,10 +788,7 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(flat)?)
         }
         "regex" => {
-            let pattern = payload
-                .get("pattern")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.regex(pattern, opts?): `pattern` deve ser string"))?;
+            let pattern = req_str(&payload, "smg.regex(pattern, opts?)", "pattern")?;
             let opts: JsRegexOpts = payload
                 .get("opts")
                 .cloned()
@@ -805,10 +837,7 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(paths)?)
         }
         "outline" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.outline(path, opts?): `path` deve ser string"))?;
+            let path = req_str(&payload, "smg.outline(path, opts?)", "path")?;
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -831,20 +860,10 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(flat)?)
         }
         "read" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.read(path, start, end): `path` deve ser string"))?;
-            let start = payload
-                .get("start")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("smg.read(path, start, end): `start` deve ser inteiro"))?
-                as usize;
-            let end = payload
-                .get("end")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("smg.read(path, start, end): `end` deve ser inteiro"))?
-                as usize;
+            const SIG: &str = "smg.read(path, start, end)";
+            let path = req_str(&payload, SIG, "path")?;
+            let start = req_usize(&payload, SIG, "start")?;
+            let end = req_usize(&payload, SIG, "end")?;
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -884,18 +903,9 @@ async fn dispatch_smg_call(
             Ok(JsonValue::String(rendered))
         }
         "read_symbol" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.readSymbol(path, symbol, opts?): `path` deve ser string")
-                })?;
-            let symbol = payload
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.readSymbol(path, symbol, opts?): `symbol` deve ser string")
-                })?;
+            const SIG: &str = "smg.readSymbol(path, symbol, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let symbol = req_str(&payload, SIG, "symbol")?;
             let opts: JsReadSymbolOpts = payload
                 .get("opts")
                 .cloned()
@@ -930,16 +940,9 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(flat)?)
         }
         "refs" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.refs(path, symbol, opts?): `path` deve ser string"))?;
-            let symbol = payload
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.refs(path, symbol, opts?): `symbol` deve ser string")
-                })?;
+            const SIG: &str = "smg.refs(path, symbol, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let symbol = req_str(&payload, SIG, "symbol")?;
             let opts: JsRefsOpts = payload
                 .get("opts")
                 .cloned()
@@ -962,14 +965,9 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(flat)?)
         }
         "def" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.def(path, symbol, opts?): `path` deve ser string"))?;
-            let symbol = payload
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.def(path, symbol, opts?): `symbol` deve ser string"))?;
+            const SIG: &str = "smg.def(path, symbol, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let symbol = req_str(&payload, SIG, "symbol")?;
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -996,24 +994,10 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(flat)?)
         }
         "edit" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.edit(path, symbol, newBody, opts?): `path` deve ser string")
-                })?;
-            let symbol = payload
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.edit(path, symbol, newBody, opts?): `symbol` deve ser string")
-                })?;
-            let new_body = payload
-                .get("newBody")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.edit(path, symbol, newBody, opts?): `newBody` deve ser string")
-                })?;
+            const SIG: &str = "smg.edit(path, symbol, newBody, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let symbol = req_str(&payload, SIG, "symbol")?;
+            let new_body = req_str(&payload, SIG, "newBody")?;
             let opts: JsEditOpts = payload
                 .get("opts")
                 .cloned()
@@ -1033,7 +1017,7 @@ async fn dispatch_smg_call(
                     .iter()
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect(),
-                _ => anyhow::bail!("smg.diag(paths, opts?): `paths` deve ser string ou string[]"),
+                _ => anyhow::bail!("smg.diag(paths, opts?): `paths` must be a string or string[]"),
             };
             let opts: JsDiagOpts = payload
                 .get("opts")
@@ -1050,24 +1034,10 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(diags)?)
         }
         "rename" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.rename(path, symbol, newName, opts?): `path` deve ser string")
-                })?;
-            let symbol = payload
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.rename(path, symbol, newName, opts?): `symbol` deve ser string")
-                })?;
-            let new_name = payload
-                .get("newName")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.rename(path, symbol, newName, opts?): `newName` deve ser string")
-                })?;
+            const SIG: &str = "smg.rename(path, symbol, newName, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let symbol = req_str(&payload, SIG, "symbol")?;
+            let new_name = req_str(&payload, SIG, "newName")?;
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -1079,16 +1049,9 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(res)?)
         }
         "hover" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("smg.hover(path, symbol, opts?): `path` deve ser string"))?;
-            let symbol = payload
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.hover(path, symbol, opts?): `symbol` deve ser string")
-                })?;
+            const SIG: &str = "smg.hover(path, symbol, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let symbol = req_str(&payload, SIG, "symbol")?;
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -1157,24 +1120,10 @@ async fn dispatch_smg_call(
             Ok(JsonValue::String(render::fence_block("text", &res.text)))
         }
         "patch" => {
-            let path = payload
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.patch(path, oldText, newText, opts?): `path` deve ser string")
-                })?;
-            let old_text = payload
-                .get("oldText")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.patch(path, oldText, newText, opts?): `oldText` deve ser string")
-                })?;
-            let new_text = payload
-                .get("newText")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    anyhow!("smg.patch(path, oldText, newText, opts?): `newText` deve ser string")
-                })?;
+            const SIG: &str = "smg.patch(path, oldText, newText, opts?)";
+            let path = req_str(&payload, SIG, "path")?;
+            let old_text = req_str(&payload, SIG, "oldText")?;
+            let new_text = req_str(&payload, SIG, "newText")?;
             let opts: JsPatchOpts = payload
                 .get("opts")
                 .cloned()
@@ -1911,5 +1860,64 @@ mod tests {
         assert_eq!(vopts.len(), 1);
         assert_eq!(vopts[0].command, None);
         assert_eq!(vopts[0].filter.as_deref(), Some("tsc"));
+    }
+
+    #[tokio::test]
+    async fn read_only_and_no_verify_flags_block_mutating_and_verify_calls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend);
+        let cfg = SandboxConfig {
+            read_only: true,
+            allow_verify: false,
+            ..SandboxConfig::default()
+        };
+        let runner = SandboxRunner::new(backend, dir.path().to_path_buf(), cfg);
+
+        // Read/search operations still work
+        let out = runner
+            .execute(r#"return await smg.read("src/a.rs", 1, 5);"#)
+            .await
+            .unwrap();
+        assert!(out.contains("src/a.rs"));
+
+        // Write operations are blocked
+        for script in [
+            r#"return await smg.patch("src/a.rs", "old", "new");"#,
+            r#"return await smg.edit("src/a.rs", "fn_a", "fn fn_a() {}");"#,
+            r#"return await smg.rename("src/a.rs", "fn_a", "fn_b");"#,
+        ] {
+            let err = runner.execute(script).await.unwrap_err().to_string();
+            assert!(err.contains("--read-only"), "err={err}");
+        }
+
+        // Verify is blocked when allow_verify=false
+        let verify_err = runner
+            .execute(r#"return await smg.verify();"#)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(verify_err.contains("--no-verify"), "err={verify_err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_rerank_options_still_accepted_without_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(MockBackend);
+        let runner =
+            SandboxRunner::new(backend, dir.path().to_path_buf(), SandboxConfig::default());
+        let out = runner
+            .execute(
+                r#"return await smg.search("session token", { rerank: true, rerankTop: 20 });"#,
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("src/read.rs"));
+
+        let err = runner
+            .execute(r#"return await smg.read("src/read.rs");"#)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be an integer"), "err={err}");
     }
 }

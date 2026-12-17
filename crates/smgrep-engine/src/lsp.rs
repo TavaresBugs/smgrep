@@ -22,6 +22,7 @@ use crate::suggest::{
     check_symbol_in_local_outline, resolve_workspace_path_with_suggestions,
     suggest_symbol_not_found,
 };
+use crate::trust::{check_workspace_trust_at, trust_store_path, workspace_trust_status};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use smgrep_core::{
@@ -165,14 +166,28 @@ impl NativeServerKind {
     }
 
     fn resolve_binary(self, workspace_root: &Path) -> Result<(PathBuf, Vec<String>)> {
+        let trust_file = trust_store_path()?;
+        self.resolve_binary_with_trust(workspace_root, &trust_file)
+    }
+
+    fn resolve_binary_with_trust(
+        self,
+        workspace_root: &Path,
+        trust_file: &Path,
+    ) -> Result<(PathBuf, Vec<String>)> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut blocked_local_ts = false;
         match self {
             Self::TypeScript => {
-                candidates.push((
-                    workspace_root.join("node_modules/.bin/typescript-language-server"),
-                    vec!["--stdio".into()],
-                ));
+                let local_ts = workspace_root.join("node_modules/.bin/typescript-language-server");
+                if local_ts.is_file() {
+                    if check_workspace_trust_at(workspace_root, trust_file).is_ok() {
+                        candidates.push((local_ts, vec!["--stdio".into()]));
+                    } else {
+                        blocked_local_ts = true;
+                    }
+                }
                 if let Some(bin) = find_in_path("typescript-language-server") {
                     candidates.push((bin, vec!["--stdio".into()]));
                 }
@@ -245,6 +260,13 @@ impl NativeServerKind {
             return Ok((path, args));
         }
 
+        if blocked_local_ts {
+            bail!(
+                "Workspace-local 'node_modules/.bin/typescript-language-server' requires workspace trust. Review the workspace and run: smgrep trust --root \"{}\"",
+                workspace_root.display()
+            );
+        }
+
         let missing = match self {
             Self::TypeScript => "typescript-language-server",
             Self::Rust => "rust-analyzer (install via `rustup component add rust-analyzer`)",
@@ -313,14 +335,26 @@ impl LspServerSpec {
     }
 
     fn resolve_binary(&self, workspace_root: &Path) -> Result<(PathBuf, Vec<String>)> {
+        let trust_file = trust_store_path()?;
+        self.resolve_binary_with_trust(workspace_root, &trust_file)
+    }
+
+    fn resolve_binary_with_trust(
+        &self,
+        workspace_root: &Path,
+        trust_file: &Path,
+    ) -> Result<(PathBuf, Vec<String>)> {
         match self {
-            Self::Native(kind) => kind.resolve_binary(workspace_root),
+            Self::Native(kind) => kind.resolve_binary_with_trust(workspace_root, trust_file),
             Self::Custom {
                 name,
                 command,
                 args,
                 ..
-            } => resolve_custom_binary(workspace_root, name, command, args),
+            } => {
+                check_workspace_trust_at(workspace_root, trust_file)?;
+                resolve_custom_binary(workspace_root, name, command, args)
+            }
         }
     }
 }
@@ -376,13 +410,17 @@ pub fn detected_native_lsp_servers(workspace_root: &Path) -> Vec<(String, String
 /// Reports custom `[lsp.*]` servers configured in `.smgrep.toml` for `smgrep doctor`.
 pub fn detected_custom_lsp_servers(workspace_root: &Path) -> Vec<(String, String, Vec<String>)> {
     let repo_cfg = RepoConfig::load(workspace_root);
+    let trusted = workspace_trust_status(workspace_root)
+        .map(|s| s.trusted)
+        .unwrap_or(false);
     let mut out = Vec::new();
     for entry in repo_cfg.lsp_servers.values() {
-        let spec = LspServerSpec::from_custom(entry);
-        let status = match spec.resolve_binary(workspace_root) {
-            Ok((bin, _)) => bin.display().to_string(),
-            Err(_) => format!("missing ({})", entry.command),
-        };
+        let status =
+            match resolve_custom_binary(workspace_root, &entry.name, &entry.command, &entry.args) {
+                Ok((bin, _)) if trusted => bin.display().to_string(),
+                Ok((bin, _)) => format!("untrusted ({}; run `smgrep trust`)", bin.display()),
+                Err(_) => format!("missing ({})", entry.command),
+            };
         out.push((entry.name.clone(), status, entry.extensions.clone()));
     }
     out
@@ -2728,6 +2766,7 @@ language_id = "kotlin"
         assert_eq!(custom_detected[0].0, "kotlin");
         assert!(custom_detected[0].1.starts_with("missing ("));
 
+        let trust_file = dir.path().join("trusted.json");
         let rs_spec = LspServerSpec::resolve(root, &root.join("src/lib.rs"), "src/lib.rs").unwrap();
         assert!(matches!(
             rs_spec,
@@ -2737,9 +2776,36 @@ language_id = "kotlin"
                 ..
             } if command == "__smgrep_missing_rust_lsp__" && language_id == "rust-custom"
         ));
-        // Missing custom binary returns a clean Err, never panics.
-        let missing_err = rs_spec.resolve_binary(root).unwrap_err().to_string();
+        // Untrusted workspace is blocked before resolving/spawning custom [lsp.*]
+        let untrusted_err = rs_spec
+            .resolve_binary_with_trust(root, &trust_file)
+            .unwrap_err()
+            .to_string();
+        assert!(untrusted_err.contains("not trusted"), "err={untrusted_err}");
+
+        // After explicit trust, missing custom binary returns a clean Err, never panics.
+        crate::trust::trust_workspace_at(root, &trust_file).unwrap();
+        let missing_err = rs_spec
+            .resolve_binary_with_trust(root, &trust_file)
+            .unwrap_err()
+            .to_string();
         assert!(missing_err.contains("not found"), "err={missing_err}");
+
+        // Workspace-local node_modules/.bin/typescript-language-server is also gated on trust
+        let local_ts_dir = root.join("node_modules/.bin");
+        std::fs::create_dir_all(&local_ts_dir).unwrap();
+        let local_ts = local_ts_dir.join("typescript-language-server");
+        std::fs::write(&local_ts, "#!/bin/sh\n").unwrap();
+        let resolved_trusted = NativeServerKind::TypeScript
+            .resolve_binary_with_trust(root, &trust_file)
+            .unwrap();
+        assert_eq!(resolved_trusted.0, local_ts);
+        crate::trust::untrust_workspace_at(root, &trust_file).unwrap();
+        if let Ok((resolved_untrusted, _)) =
+            NativeServerKind::TypeScript.resolve_binary_with_trust(root, &trust_file)
+        {
+            assert_ne!(resolved_untrusted, local_ts);
+        }
 
         // Fallback to NativeServerKind when not overridden in .smgrep.toml.
         let go_spec = LspServerSpec::resolve(root, &root.join("main.go"), "main.go").unwrap();

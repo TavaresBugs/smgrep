@@ -12,6 +12,9 @@ smgrep doctor --json
 # 2. Detect stack + non-code asset floods and generate .smgrepignore & .smgrep.toml
 smgrep init
 
+# 2b. Review .smgrep.toml and explicitly trust the workspace for verify / custom LSP / local binaries
+smgrep trust
+
 # 3. Build 1-shot semantic + BM25 index (respecting built-in noise guard + .smgrepignore)
 smgrep index
 
@@ -126,6 +129,15 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
   }
 }
 ```
+
+### Security & Workspace Trust (`smgrep trust`, `--read-only`, `--no-verify`)
+
+- **Out-of-repo workspace trust:** `smg.verify`, `.smgrep.toml` `[verify].commands`, `[lsp.*]` custom servers, and repo-local `node_modules/.bin/typescript-language-server` refuse to run until you explicitly approve the workspace with `smgrep trust` (stored in `~/.cache/smgrep/trusted.json` keyed by canonical path and `.smgrep.toml` SHA-256; any edit to `.smgrep.toml` invalidates trust until re-approved).
+- **Protected write paths:** `smg.patch`, `smg.edit`, and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and `.env*` secret files.
+- **Auto-approve hardening:** if you configure your MCP client to auto-approve `execute` for read-only research—or want to prevent an agent from modifying test files and running `smg.verify`—pass `--read-only` (and/or `--no-verify`) to `smgrep mcp` (see [`skills/smgrep/SKILL.md`](../skills/smgrep/SKILL.md) for the agent workflow skill and `python3 scripts/package-skill.py` to build a `.skill` bundle):
+  ```json
+  "args": ["mcp", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
+  ```
 
 Example composite `execute` call combining index status, semantic search, and bounded file read in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](../CAPABILITIES.md)):
 

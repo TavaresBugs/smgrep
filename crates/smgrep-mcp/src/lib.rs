@@ -25,8 +25,8 @@ use smgrep_core::{
     SearchOptions, SymbolOutline,
 };
 use smgrep_engine::daemon::{
-    DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
-    DEFAULT_WORKSPACE_IDLE_SECS,
+    current_binary_fingerprint, DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT,
+    DEFAULT_RERANKER_IDLE_SECS, DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
@@ -102,8 +102,14 @@ impl DaemonSandboxBackend {
         {
             let guard = self.cached_client.lock().await;
             if let Some(ref c) = *guard {
-                if c.health().await.is_ok() {
-                    return Ok(c.clone());
+                if let Ok(health) = c.health().await {
+                    let local_fp = current_binary_fingerprint();
+                    let stale = local_fp
+                        .as_deref()
+                        .is_some_and(|fp| health.binary_fingerprint.as_deref() != Some(fp));
+                    if !stale {
+                        return Ok(c.clone());
+                    }
                 }
             }
         }

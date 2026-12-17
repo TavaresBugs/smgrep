@@ -6,8 +6,9 @@
 
 use smgrep_core::{DaemonDiscoveryInfo, FilesOptions, RegexOptions, SearchOptions};
 use smgrep_engine::daemon::{
-    discovery_file_path, start_daemon, write_discovery_atomic, DaemonClient, DaemonConfig,
-    EmbedderFactory, IndexRequest, ModelPool, RerankerFactory,
+    current_binary_fingerprint, discovery_file_path, is_daemon_binary_stale, start_daemon,
+    write_discovery_atomic, DaemonClient, DaemonConfig, EmbedderFactory, IndexRequest, ModelPool,
+    RerankerFactory,
 };
 use smgrep_engine::embedder::{Embedder, MockEmbedder};
 use smgrep_engine::reranker::{MockReranker, Reranker};
@@ -306,9 +307,19 @@ async fn orphan_daemon_json_recovery() {
         started_at: 1,
         version: "0.0.0".into(),
         token: "orphan-token".into(),
+        binary_fingerprint: None,
     };
     let path = write_discovery_atomic(runtime.path(), &orphan).unwrap();
     assert!(path.exists());
+
+    // discover_healthy_readonly nunca deve remover daemon.json órfão
+    assert!(DaemonClient::discover_healthy_readonly(runtime.path())
+        .await
+        .is_none());
+    assert!(
+        path.exists(),
+        "discover_healthy_readonly não deveria remover daemon.json"
+    );
 
     // discover_healthy deve detectar órfão, retornar None e limpar o arquivo
     let discovered = DaemonClient::discover_healthy(runtime.path()).await;
@@ -462,4 +473,59 @@ async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_mode
 
     c2.shutdown().await.unwrap();
     d2.join_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_daemon_binary_fingerprint_triggers_clean_shutdown_and_replacement_readiness() {
+    let runtime = TempDir::new().unwrap();
+    let daemon = start_daemon(test_daemon_config(runtime.path()), mock_model_pool())
+        .await
+        .unwrap();
+
+    let local_fp = current_binary_fingerprint().expect("current binary fingerprint");
+    assert!(!is_daemon_binary_stale(&daemon.info, Some(&local_fp)));
+    assert_eq!(
+        daemon.info.binary_fingerprint.as_deref(),
+        Some(local_fp.as_str())
+    );
+
+    let (_, discovered_client) = DaemonClient::discover_healthy(runtime.path())
+        .await
+        .expect("healthy daemon");
+    let health = discovered_client.health().await.unwrap();
+    assert_eq!(
+        health.binary_fingerprint.as_deref(),
+        Some(local_fp.as_str())
+    );
+
+    let mut legacy_info = daemon.info.clone();
+    legacy_info.binary_fingerprint = None;
+    assert!(is_daemon_binary_stale(&legacy_info, Some(&local_fp)));
+    assert!(
+        !DaemonClient::stop_stale_daemon_if_mismatched(
+            runtime.path(),
+            &daemon.info,
+            &discovered_client,
+            Some(&local_fp),
+        )
+        .await
+    );
+
+    let mut stale_info = daemon.info.clone();
+    stale_info.binary_fingerprint = Some("1.2.0:1234:1".to_string());
+    write_discovery_atomic(runtime.path(), &stale_info).unwrap();
+
+    let replaced = DaemonClient::stop_stale_daemon_if_mismatched(
+        runtime.path(),
+        &stale_info,
+        &discovered_client,
+        Some(&local_fp),
+    )
+    .await;
+    assert!(
+        replaced,
+        "mismatched daemon fingerprint must trigger shutdown"
+    );
+    assert!(!discovery_file_path(runtime.path()).exists());
+    daemon.join_handle.await.unwrap().unwrap();
 }

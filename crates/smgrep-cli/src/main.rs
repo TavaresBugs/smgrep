@@ -6,8 +6,9 @@ use smgrep_core::{
 };
 use smgrep_engine::audio::detect_ffmpeg_bin;
 use smgrep_engine::daemon::{
-    default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
-    IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
+    current_binary_fingerprint, default_runtime_dir, is_daemon_binary_stale,
+    remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig, IndexRequest,
+    DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::embedder::{
@@ -1178,7 +1179,9 @@ async fn run_async_command(
                 }
             }
             DaemonAction::Status => {
-                if let Some((_, client)) = DaemonClient::discover_healthy(&runtime_dir).await {
+                if let Some((_, client)) =
+                    DaemonClient::discover_healthy_readonly(&runtime_dir).await
+                {
                     let health = client.health().await?;
                     print_compact_json(&health)?;
                 } else {
@@ -1331,10 +1334,16 @@ async fn run_async_command(
                 "cpu (portable default)"
             };
             let (daemon_state, daemon_version_mismatch) =
-                match DaemonClient::discover_healthy(&runtime_dir).await {
+                match DaemonClient::discover_healthy_readonly(&runtime_dir).await {
                     Some((info, _)) => {
-                        let mismatch = (info.version != env!("CARGO_PKG_VERSION"))
-                            .then_some(info.version.clone());
+                        let local_fp = current_binary_fingerprint();
+                        let mismatch = if info.version != env!("CARGO_PKG_VERSION") {
+                            Some(info.version.clone())
+                        } else if is_daemon_binary_stale(&info, local_fp.as_deref()) {
+                            Some(format!("{} (rebuilt binary on disk)", info.version))
+                        } else {
+                            None
+                        };
                         (
                             format!(
                                 "running at {} (pid {}, v{})",

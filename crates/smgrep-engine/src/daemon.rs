@@ -252,6 +252,61 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn resolve_current_exe_clean() -> Result<PathBuf> {
+    let exe_raw =
+        std::env::current_exe().context("Could not locate current smgrep binary for auto-start")?;
+    if !exe_raw.exists() {
+        let s = exe_raw.to_string_lossy();
+        if let Some(clean) = s.strip_suffix(" (deleted)") {
+            let candidate = PathBuf::from(clean);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(exe_raw)
+}
+
+/// Fingerprint of the on-disk `smgrep` executable used to detect stale background daemons.
+pub fn current_binary_fingerprint() -> Option<String> {
+    let exe = resolve_current_exe_clean().ok()?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    let len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!(
+        "{}:{}:{}",
+        env!("CARGO_PKG_VERSION"),
+        len,
+        modified_ns
+    ))
+}
+
+/// Returns `true` when `info` belongs to an older or different `smgrep` executable build.
+pub fn is_daemon_binary_stale(info: &DaemonDiscoveryInfo, local_fp: Option<&str>) -> bool {
+    let Some(expected) = local_fp else {
+        return false;
+    };
+    info.binary_fingerprint.as_deref() != Some(expected)
+}
+
+fn is_connection_refused_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
+}
+
 // ---------- Contratos HTTP dos endpoints /v1/* ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -940,6 +995,7 @@ impl DaemonState {
             workspace_idle_secs: self.config.workspace_idle_secs,
             lsp_idle_secs: self.lsp.idle_secs(),
             active_lsp_sessions: self.lsp.try_active_session_roots(),
+            binary_fingerprint: current_binary_fingerprint(),
         }
     }
 }
@@ -1596,6 +1652,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         started_at: started_epoch,
         version: env!("CARGO_PKG_VERSION").to_string(),
         token: auth_token.clone(),
+        binary_fingerprint: current_binary_fingerprint(),
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -1848,9 +1905,27 @@ impl DaemonClient {
 
     /// Discovers a healthy daemon via `daemon.json`, automatically cleaning stale files.
     pub async fn discover_healthy(runtime_dir: &Path) -> Option<(DaemonDiscoveryInfo, Self)> {
+        Self::discover_healthy_inner(runtime_dir, true).await
+    }
+
+    /// Discovers a healthy daemon via `daemon.json` without deleting `daemon.json`.
+    /// Used by read-only inspection commands (`daemon status`, `doctor`) so sandboxed
+    /// callers never unlink a live host daemon's discovery file.
+    pub async fn discover_healthy_readonly(
+        runtime_dir: &Path,
+    ) -> Option<(DaemonDiscoveryInfo, Self)> {
+        Self::discover_healthy_inner(runtime_dir, false).await
+    }
+
+    async fn discover_healthy_inner(
+        runtime_dir: &Path,
+        prune_stale: bool,
+    ) -> Option<(DaemonDiscoveryInfo, Self)> {
         let info = read_discovery(runtime_dir)?;
         if !is_pid_alive(info.pid) {
-            remove_discovery_if_pid(runtime_dir, info.pid);
+            if prune_stale {
+                remove_discovery_if_pid(runtime_dir, info.pid);
+            }
             return None;
         }
         let client = Self::from_info(&info);
@@ -1861,13 +1936,18 @@ impl DaemonClient {
                     .downcast_ref::<reqwest::Error>()
                     .is_some_and(reqwest::Error::is_connect) =>
             {
-                // Target PID exists (or was reused) but nothing is listening on its advertised port.
-                remove_discovery_if_pid(runtime_dir, info.pid);
+                // Target PID is dead/reused or its port actively refuses connections; never unlink
+                // a live host daemon's discovery file if sandbox/firewall returned EACCES/EPERM.
+                if prune_stale
+                    && (!is_pid_alive(info.pid) || is_connection_refused_error(err.as_ref()))
+                {
+                    remove_discovery_if_pid(runtime_dir, info.pid);
+                }
                 None
             }
             _ => {
                 // Never delete daemon.json on transient health timeouts while the daemon PID is alive.
-                if !is_pid_alive(info.pid) {
+                if prune_stale && !is_pid_alive(info.pid) {
                     remove_discovery_if_pid(runtime_dir, info.pid);
                 }
                 None
@@ -1875,7 +1955,36 @@ impl DaemonClient {
         }
     }
 
+    /// Shuts down `info.pid` gracefully when its binary fingerprint differs from `local_fp`.
+    pub async fn stop_stale_daemon_if_mismatched(
+        runtime_dir: &Path,
+        info: &DaemonDiscoveryInfo,
+        client: &Self,
+        local_fp: Option<&str>,
+    ) -> bool {
+        if !is_daemon_binary_stale(info, local_fp) {
+            return false;
+        }
+        tracing::info!(
+            "Detected stale smgrep daemon (pid {}, ver {}); restarting with current binary",
+            info.pid,
+            info.version
+        );
+        let _ = client.shutdown().await;
+        for _ in 0..75 {
+            let same_discovery = read_discovery(runtime_dir).is_some_and(|d| d.pid == info.pid);
+            let stopped = !is_pid_alive(info.pid) || client.health().await.is_err();
+            if !same_discovery && stopped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        remove_discovery_if_pid(runtime_dir, info.pid);
+        true
+    }
+
     /// Ensures a running daemon (reuses existing healthy instance or auto-starts in background).
+    /// Replaces a stale background daemon transparently when the on-disk `smgrep` executable changed.
     /// Serializes cold-start spawning across concurrent processes via `daemon.start.lock`.
     pub async fn ensure_running(
         runtime_dir: &Path,
@@ -1884,10 +1993,13 @@ impl DaemonClient {
         reranker_idle_secs: u64,
         workspace_idle_secs: u64,
     ) -> Result<(DaemonDiscoveryInfo, Self)> {
-        let overall_deadline = Instant::now() + Duration::from_secs(12);
+        let local_fp = current_binary_fingerprint();
+        let overall_deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < overall_deadline {
-            if let Some(found) = Self::discover_healthy(runtime_dir).await {
-                return Ok(found);
+            if let Some((info, client)) = Self::discover_healthy(runtime_dir).await {
+                if !is_daemon_binary_stale(&info, local_fp.as_deref()) {
+                    return Ok((info, client));
+                }
             }
 
             let Some(_lock_guard) = try_acquire_daemon_start_lock(runtime_dir)? else {
@@ -1895,27 +2007,20 @@ impl DaemonClient {
                 continue;
             };
 
-            if let Some(found) = Self::discover_healthy(runtime_dir).await {
-                return Ok(found);
+            if let Some((info, client)) = Self::discover_healthy(runtime_dir).await {
+                if !Self::stop_stale_daemon_if_mismatched(
+                    runtime_dir,
+                    &info,
+                    &client,
+                    local_fp.as_deref(),
+                )
+                .await
+                {
+                    return Ok((info, client));
+                }
             }
 
-            let exe_raw = std::env::current_exe()
-                .context("Could not locate current smgrep binary for auto-start")?;
-            let exe = if !exe_raw.exists() {
-                let s = exe_raw.to_string_lossy();
-                if let Some(clean) = s.strip_suffix(" (deleted)") {
-                    let candidate = PathBuf::from(clean);
-                    if candidate.is_file() {
-                        candidate
-                    } else {
-                        exe_raw
-                    }
-                } else {
-                    exe_raw
-                }
-            } else {
-                exe_raw
-            };
+            let exe = resolve_current_exe_clean()?;
             let mut cmd = std::process::Command::new(&exe);
             cmd.args([
                 "--runtime-dir",

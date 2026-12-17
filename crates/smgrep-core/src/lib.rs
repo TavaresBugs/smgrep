@@ -19,6 +19,8 @@ pub struct DaemonDiscoveryInfo {
     pub version: String,
     #[serde(default)]
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_fingerprint: Option<String>,
 }
 
 impl DaemonDiscoveryInfo {
@@ -47,6 +49,8 @@ pub struct DaemonHealthResponse {
     pub lsp_idle_secs: u64,
     #[serde(default)]
     pub active_lsp_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_fingerprint: Option<String>,
 }
 
 /// Individual compiler/LSP diagnostic (`smg.diag`).

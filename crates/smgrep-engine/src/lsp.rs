@@ -27,7 +27,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use smgrep_core::{
     normalize_rel_path, DiagOptions, DiagnosticItem, LspRenameResult, RegexMatch, RenameFileEdit,
-    SearchHit,
+    SearchHit, SymbolOutline,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -484,6 +484,16 @@ struct NativeLspSession {
 impl NativeLspSession {
     async fn spawn(canon_root: &Path, spec: LspServerSpec, call_timeout_secs: u64) -> Result<Self> {
         let (bin, args) = spec.resolve_binary(canon_root)?;
+        Self::spawn_with_resolved(canon_root, spec, bin, args, call_timeout_secs).await
+    }
+
+    async fn spawn_with_resolved(
+        canon_root: &Path,
+        spec: LspServerSpec,
+        bin: PathBuf,
+        args: Vec<String>,
+        call_timeout_secs: u64,
+    ) -> Result<Self> {
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .current_dir(canon_root)
@@ -690,41 +700,90 @@ impl NativeLspSession {
     }
 
     async fn lsp_call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))
-        .await?;
+        const MAX_TRANSIENT_RETRIES: usize = 4;
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.send_frame(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .await?;
 
-        let resp = tokio::time::timeout(timeout, async {
-            loop {
-                let msg = self.read_frame().await?;
-                if msg.get("id").and_then(|v| v.as_u64()) == Some(id) && msg.get("method").is_none()
-                {
-                    return Ok::<Value, anyhow::Error>(msg);
+            let resp = tokio::time::timeout(timeout, async {
+                loop {
+                    let msg = self.read_frame().await?;
+                    if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
+                        && msg.get("method").is_none()
+                    {
+                        return Ok::<Value, anyhow::Error>(msg);
+                    }
+                    self.handle_server_message(&msg).await?;
                 }
-                self.handle_server_message(&msg).await?;
+            })
+            .await
+            .map_err(|_| anyhow!("Timed out waiting for native LSP response on '{method}'."))??;
+
+            self.last_used = Instant::now();
+
+            if let Some(err) = resp.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown LSP error");
+                let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                // -32801 (ContentModified) and -32802 (ServerCancelled) are transient LSP errors
+                // while language servers (especially rust-analyzer) settle initial indexing.
+                if matches!(code, -32801 | -32802) && attempt < MAX_TRANSIENT_RETRIES {
+                    let backoff_ms = 200 + (attempt as u64) * 150;
+                    self.pump_idle_notifications(Duration::from_millis(backoff_ms))
+                        .await;
+                    continue;
+                }
+                bail!("LSP ({code}): {msg}");
             }
-        })
-        .await
-        .map_err(|_| anyhow!("Timed out waiting for native LSP response on '{method}'."))??;
 
-        self.last_used = Instant::now();
-
-        if let Some(err) = resp.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("unknown LSP error");
-            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-            bail!("LSP ({code}): {msg}");
+            return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
         }
+        unreachable!()
+    }
 
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    async fn pump_idle_notifications(&mut self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.read_frame()).await {
+                Ok(Ok(msg)) => {
+                    let _ = self.handle_server_message(&msg).await;
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    async fn ensure_open_and_wait(
+        &mut self,
+        canon_target: &Path,
+        wait_ready: Duration,
+    ) -> Result<String> {
+        let uri = self.ensure_open(canon_target).await?;
+        if !self.workspace_ready && !self.diagnostics_by_uri.contains_key(&uri) {
+            self.pump_notifications_until(&uri, true, wait_ready).await;
+        }
+        Ok(uri)
+    }
+
+    fn cold_retry_attempts(&self) -> usize {
+        if !self.workspace_ready || self.spawned_at.elapsed() < Duration::from_secs(6) {
+            3
+        } else {
+            1
+        }
     }
 
     async fn pump_notifications_until(
@@ -1223,18 +1282,11 @@ impl LspManager {
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
-            let uri = sess.ensure_open(&canon_target).await?;
-            if !sess.workspace_ready && !sess.diagnostics_by_uri.contains_key(&uri) {
-                sess.pump_notifications_until(&uri, true, Duration::from_secs(10))
-                    .await;
-            }
+            let uri = sess
+                .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
+                .await?;
             let mut matches = Vec::new();
-            let attempts =
-                if !sess.workspace_ready || sess.spawned_at.elapsed() < Duration::from_secs(6) {
-                    3
-                } else {
-                    1
-                };
+            let attempts = sess.cold_retry_attempts();
             for attempt in 0..attempts {
                 let raw = sess
                     .lsp_call(
@@ -1251,7 +1303,8 @@ impl LspManager {
                 if !matches.is_empty() || attempt + 1 >= attempts {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(450)).await;
+                sess.pump_idle_notifications(Duration::from_millis(450))
+                    .await;
             }
             return Ok(matches);
         }
@@ -1298,25 +1351,49 @@ impl LspManager {
 
         if self.is_native_mode() {
             let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
-            let (line0, char0) =
-                locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+            let (chosen, line0, char0) =
+                locate_symbol_outline_and_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
-            let uri = sess.ensure_open(&canon_target).await?;
-            let raw = sess
-                .lsp_call(
-                    "textDocument/definition",
-                    json!({
-                        "textDocument": { "uri": uri },
-                        "position": { "line": line0, "character": char0 }
-                    }),
-                    timeout,
-                )
+            let uri = sess
+                .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
                 .await?;
-            let hits = parse_lsp_locations_as_hits(&canon_root, symbol, &raw);
+            let attempts = sess.cold_retry_attempts();
+            let mut hits = Vec::new();
+            for attempt in 0..attempts {
+                let raw = sess
+                    .lsp_call(
+                        "textDocument/definition",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": { "line": line0, "character": char0 }
+                        }),
+                        timeout,
+                    )
+                    .await?;
+                hits = parse_lsp_locations_as_hits(&canon_root, symbol, &raw);
+                if !hits.is_empty() || attempt + 1 >= attempts {
+                    break;
+                }
+                sess.pump_idle_notifications(Duration::from_millis(450))
+                    .await;
+            }
             if hits.is_empty() {
-                bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
+                // `chosen` was already confirmed in `rel`'s local AST outline; fall back to its
+                // declaration span instead of falsely claiming the symbol does not exist.
+                hits.push(SearchHit {
+                    path: rel,
+                    start_line: chosen.start_line,
+                    end_line: chosen.end_line,
+                    symbol: Some(chosen.name),
+                    kind: Some(chosen.kind),
+                    signature: chosen.signature,
+                    score: 1.0,
+                    match_pct: None,
+                    snippet: None,
+                    content: None,
+                });
             }
             return Ok(hits);
         }
@@ -1376,18 +1453,30 @@ impl LspManager {
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
-            let uri = sess.ensure_open(&canon_target).await?;
-            let raw = sess
-                .lsp_call(
-                    "textDocument/hover",
-                    json!({
-                        "textDocument": { "uri": uri },
-                        "position": { "line": line0, "character": char0 }
-                    }),
-                    timeout,
-                )
+            let uri = sess
+                .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
                 .await?;
-            return Ok(extract_lsp_hover_text(&raw));
+            let attempts = sess.cold_retry_attempts().min(2);
+            let mut parsed = None;
+            for attempt in 0..attempts {
+                let raw = sess
+                    .lsp_call(
+                        "textDocument/hover",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": { "line": line0, "character": char0 }
+                        }),
+                        timeout,
+                    )
+                    .await?;
+                parsed = extract_lsp_hover_text(&raw);
+                if parsed.is_some() || attempt + 1 >= attempts {
+                    break;
+                }
+                sess.pump_idle_notifications(Duration::from_millis(450))
+                    .await;
+            }
+            return Ok(parsed);
         }
 
         let hits = self.def(workspace_root, path, symbol).await?;
@@ -1539,11 +1628,9 @@ impl LspManager {
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let workspace_edit = {
                 let mut sess = sess_arc.lock().await;
-                let uri = sess.ensure_open(&canon_target).await?;
-                if !sess.workspace_ready && !sess.diagnostics_by_uri.contains_key(&uri) {
-                    sess.pump_notifications_until(&uri, true, Duration::from_secs(10))
-                        .await;
-                }
+                let uri = sess
+                    .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
+                    .await?;
                 sess.lsp_call(
                     "textDocument/rename",
                     json!({
@@ -1594,12 +1681,12 @@ impl LspManager {
 
 // ---------- Native LSP Coordinate, Parsing & WorkspaceEdit Helpers ----------
 
-fn locate_symbol_cursor_utf16(
+fn locate_symbol_outline_and_cursor_utf16(
     canon_root: &Path,
     canon_target: &Path,
     rel: &str,
     symbol: &str,
-) -> Result<(usize, usize)> {
+) -> Result<(SymbolOutline, usize, usize)> {
     let raw = std::fs::read(canon_target)
         .with_context(|| format!("Failed to read '{rel}' for symbol location"))?;
     let text = String::from_utf8_lossy(&raw);
@@ -1607,7 +1694,11 @@ fn locate_symbol_cursor_utf16(
     let syms = extract_outline_from_str(lang, &text)
         .with_context(|| format!("Tree-sitter outline unsupported for '{rel}'"))?;
     let chosen = resolve_symbol_outline(canon_root, rel, &syms, symbol, None)?;
-    let leaf = symbol.trim().rsplit('/').next().unwrap_or(symbol.trim());
+    let leaf = symbol
+        .trim()
+        .rsplit(&['/', '.'][..])
+        .next()
+        .unwrap_or(symbol.trim());
 
     let lines: Vec<&str> = text.lines().collect();
     let start_idx = chosen.start_line.saturating_sub(1);
@@ -1616,11 +1707,22 @@ fn locate_symbol_cursor_utf16(
     for (idx, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
         if let Some(byte_col) = find_identifier_byte_offset(line, leaf) {
             let utf16_col: usize = line[..byte_col].encode_utf16().count();
-            return Ok((idx, utf16_col));
+            return Ok((chosen, idx, utf16_col));
         }
     }
 
-    Ok((start_idx, 0))
+    Ok((chosen, start_idx, 0))
+}
+
+fn locate_symbol_cursor_utf16(
+    canon_root: &Path,
+    canon_target: &Path,
+    rel: &str,
+    symbol: &str,
+) -> Result<(usize, usize)> {
+    let (_, line0, char0) =
+        locate_symbol_outline_and_cursor_utf16(canon_root, canon_target, rel, symbol)?;
+    Ok((line0, char0))
 }
 
 fn find_identifier_byte_offset(line: &str, ident: &str) -> Option<usize> {
@@ -1896,10 +1998,22 @@ fn parse_lsp_locations_as_hits(canon_root: &Path, symbol: &str, result: &Value) 
         let mut sym_name = symbol.to_string();
         let mut kind = None;
         let mut sig = None;
+        let leaf = symbol
+            .trim()
+            .rsplit(&['/', '.'][..])
+            .next()
+            .unwrap_or(symbol.trim());
         if let Ok(outline) = extract_outline(canon_root, &rel) {
             if let Some(found) = outline
                 .iter()
-                .find(|s| start_line >= s.start_line && start_line <= s.end_line)
+                .filter(|s| start_line >= s.start_line && start_line <= s.end_line)
+                .min_by_key(|s| {
+                    (
+                        s.name != leaf,
+                        s.end_line.saturating_sub(s.start_line),
+                        s.start_line,
+                    )
+                })
             {
                 sym_name = found.name.clone();
                 kind = Some(found.kind.clone());
@@ -2858,5 +2972,177 @@ language_id = "kotlin"
             path_to_file_uri(verbatim_win),
             "file:///C:/Users/runneradmin/mod.ts"
         );
+    }
+
+    #[test]
+    fn parse_lsp_locations_as_hits_prefers_innermost_method_over_outer_impl() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let file = dir.path().join("src/lib.rs");
+        std::fs::write(
+            &file,
+            "pub struct Runner;\nimpl Runner {\n    pub fn grep_direct(&self) -> usize {\n        1\n    }\n}\n",
+        )
+        .unwrap();
+        let canon_root = dir.path().canonicalize().unwrap();
+        let uri = path_to_file_uri(&file.canonicalize().unwrap());
+        let raw = json!([{
+            "uri": uri,
+            "range": {
+                "start": { "line": 2, "character": 11 },
+                "end": { "line": 2, "character": 22 }
+            }
+        }]);
+        let hits = parse_lsp_locations_as_hits(&canon_root, "grep_direct", &raw);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].symbol.as_deref(), Some("grep_direct"));
+        assert_eq!(hits[0].kind.as_deref(), Some("method"));
+        assert_eq!(hits[0].start_line, 3);
+        assert_eq!(hits[0].end_line, 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_lsp_def_and_hover_recover_from_transient_errors_and_empty_cold_reply() {
+        let python = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "python3"
+        } else {
+            return;
+        };
+
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let rs_file = dir.path().join("src/lib.rs");
+        std::fs::write(
+            &rs_file,
+            "/// Validates token\npub fn verify_token(x: &str) -> bool {\n    !x.is_empty()\n}\n",
+        )
+        .unwrap();
+
+        let mock_lsp = dir.path().join("mock_lsp.py");
+        std::fs::write(
+            &mock_lsp,
+            r#"import json, sys
+
+def read_msg():
+    content_len = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("utf-8").strip()
+        if stripped == "":
+            break
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            if k.strip().lower() == "content-length":
+                content_len = int(v.strip())
+    body = sys.stdin.buffer.read(content_len)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("utf-8") + raw)
+    sys.stdout.buffer.flush()
+
+def_calls = 0
+hover_calls = 0
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {}}})
+    elif method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": []},
+        })
+    elif method == "textDocument/definition":
+        def_calls += 1
+        if def_calls == 1:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32801, "message": "content modified"},
+            })
+        else:
+            # Empty LSP reply after retry: LspManager::def must fall back cleanly to local AST span.
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": []})
+    elif method == "textDocument/hover":
+        hover_calls += 1
+        if hover_calls == 1:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32802, "message": "server busy"},
+            })
+        else:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": {
+                        "kind": "markdown",
+                        "value": "```rust\npub fn verify_token(x: &str) -> bool\n```\n\nValidates token."
+                    }
+                },
+            })
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+        break
+"#,
+        )
+        .unwrap();
+
+        let canon_root = dir.path().canonicalize().unwrap();
+        let spec = LspServerSpec::Native(NativeServerKind::Rust);
+        let sess = NativeLspSession::spawn_with_resolved(
+            &canon_root,
+            spec.clone(),
+            PathBuf::from(python),
+            vec![mock_lsp.to_string_lossy().to_string()],
+            5,
+        )
+        .await
+        .unwrap();
+
+        let mgr = LspManager::new(LspBridgeConfig::default());
+        {
+            let mut map = mgr.native_sessions.write().await;
+            map.insert((canon_root.clone(), spec), Arc::new(Mutex::new(sess)));
+        }
+
+        let hits = mgr
+            .def(&canon_root, "src/lib.rs", "verify_token")
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "src/lib.rs");
+        assert_eq!(hits[0].symbol.as_deref(), Some("verify_token"));
+        assert_eq!(hits[0].start_line, 2);
+        assert_eq!(hits[0].end_line, 4);
+
+        let hovered = mgr
+            .hover(&canon_root, "src/lib.rs", "verify_token")
+            .await
+            .unwrap()
+            .expect("hover text after -32802 retry");
+        assert!(
+            hovered.contains("pub fn verify_token(x: &str) -> bool"),
+            "hovered={hovered}"
+        );
+        assert!(hovered.contains("Validates token."), "hovered={hovered}");
+
+        mgr.shutdown_all().await;
     }
 }

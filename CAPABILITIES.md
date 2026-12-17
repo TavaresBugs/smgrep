@@ -12,7 +12,7 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 | :--- | :--- | :--- | :--- |
 | `smg.repoMap` | Exposed | SMGrep (`repo_map.rs`) | Multi-language AST + import centrality map (incl. Kotlin/JVM) capped to `maxTokens` (default `1500`) |
 | `smg.outline` | Exposed | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (`string \| string[]` batch up to 25 files, 13 code langs incl. Kotlin + TS arrow functions + Markdown) |
-| `smg.read` | Exposed | SMGrep (`read.rs`, `outline.rs`) | Smart reader (`150`-line cap): `read(p)` (`1..150`), `read(p, start, end?)`, or `read(p, symbolName)` AST symbol body read; traversal & binary/media guards |
+| `smg.read` | Exposed | SMGrep (`read.rs`, `outline.rs`) | Smart reader (`150`-line cap): `read(p)` (`1..150`), `read(p, start, end?)`, or `read(p, sym \| sym[])` AST symbol body batch read; traversal & binary/media guards |
 | `smg.status` | Exposed | SMGrep (`store.rs`) | Index readiness, model, dims, chunk/byte counts & `staleFiles` |
 | `smg.refs` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`, `default limit=25`) with cold-start readiness |
 | `smg.def` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline + default `hover: true` (`textDocument/hover`) type/doc summary |

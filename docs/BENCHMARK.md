@@ -210,4 +210,19 @@ After introducing `smg.rename` `{ line? }`, batched `publishDiagnostics`, and th
 
 1. **Routing problem fixed:** On prompts without identifiers (`S1`, `S2`, `S3`, `W2`), Hybrid opened with `smgrep:search` on **4/4 (`100%`)** runs (up from `~5%` overall before), while still choosing `smgrep:grep` first (`1/1`) when the identifier was known (`W1`).
 2. **Code Mode write workflows pay off immediately on cross-file refactors (`W1`–`W2`):** Atomic `smg.rename(..., { line })` updated all `8` TypeScript files (`22` bindings) in a single JS step, and `smg.diag` validated all touched files together—cutting task calls by **37.8%**, task payload by **50.3%** (`-67.5%` on `W1`), and cache reads by **12.9%** with **100%** compiler/test parity.
-3. **Honest tradeoff on exhaustive non-LSP audits (`S1`, `S3`):** When a read prompt demands citing every file, constant, and adapter across 15+ parsers (`S1`), `search` eliminates blind directory discovery on turn 1, but both arms still spend most turns reading source lines exhaustively (`289s` Raw vs. `300s` Hybrid; `+15.8%` fresh input tokens from cold skill/schema `meta_read`s). Hybrid shines clearest when `execute` batches multiple AST reads/diagnostics (`S2`, `W1`, `W2`) rather than only locating targets before plain line-by-line reads.
+3. **Honest tradeoff on exhaustive non-LSP audits (`S1 v1`, `S3`):** Before the skill refinement, `S1 v1` ran a redundant `smg.repoMap` and duplicated reads across both `smg.read` and native `read_file` (`120.0s`, `280.1 KB`), while `S3` dropped `execute` after discovery (`0` `execute` calls).
+
+### Follow-Up After Hybrid Skill v2 + Multi-Symbol `smg.read(p, string[])` (`Codebase A`, `4` Runs)
+
+To test whether explicit anti-duplication routing (skip `repoMap` after `search` locates targets, never re-read the same slice in both `smg.read` and native `read_file`, let native reads handle full files once located) fixes the `S1 v1` regression, we re-ran `S1` (`S1 v2`, identical prompt) and added a new pure-behavioral cross-layer `Codebase A` query (`S4`, connecting core reconstruction logic, fees/excursions math, server rebuilds, and UI/API persistence—zero identifiers or paths in the prompt):
+
+| Slice / Task | Arm | Wall | Turns | Task calls (ops) | Payload KB (task / total) | Fresh input | Cache-read | Output | Note |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`Codebase A` semantic aggregate (`S1 v2` + `S4`, 4 runs)** | Raw Native | 263.0s | 49 | 115 / 115 | 689.3 / 689.3 | 401,938 | 4,546,097 | **30,927** | `1` error (`S4` Raw) |
+| | **SMGrep Hybrid v2** | **207.0s (-21.3%)** | **36 (-26.5%)** | **113 (-1.7%)** / 121 | **595.1 (-13.7%)** / 626.9 | **304,737 (-24.2%)** | **3,056,580 (-32.8%)** | 31,109 (+0.6%) | **`0` errors** (`-9.0%` KB incl. meta reads) |
+| **S1 v2** (`Codebase A` dedup re-test) | Raw (baseline) | 103.0s | 17 | **43** (`9` shell, `34` reads) | 234.8 / 234.8 | 189,302 | **993,273** | **12,085** | `0` errors |
+| | **Hybrid v2** | **84.0s (-18.4%)** | **16** | 46 (`3` search, `6` grep, `2` exec, `35` reads; `+4` meta) | **226.0** / 241.9 | **119,692 (-36.8%)** | 1,075,516 | 12,299 | `0` errors (`-30.0%` wall & `-47.8%` fresh vs `S1 v1`) |
+| **S4** (`Codebase A` cross-layer trade lifecycle) | Raw | 160.0s | 32 | 72 (`14` shell, `58` reads) | 454.5 / 454.5 | 212,636 | 3,552,824 | 18,842 | `1` error |
+| | **Hybrid v2** | **123.0s (-23.1%)** | **20 (-37.5%)** | **67** (`4` search, `16` grep, `1` exec [`repoMap`], `46` reads; `+4` meta) | **369.1** / 385.0 | **185,045 (-13.0%)** | **1,981,064 (-44.2%)** | **18,810** | `0` errors |
+
+**What changed:** Eliminating redundant `repoMap` calls and double-reads inside `S1 v2` turned a `-16.5%` wall-time loss (`120.0s` vs `103.0s`) into a **`-18.4%` win (`84.0s`)** with **`-36.8%` fewer fresh input tokens**. Across both zero-identifier semantic `Codebase A` tasks combined, Hybrid v2 finished **`21.3%` faster** (`207s` vs `263s`) in **`26.5%` fewer turns** while cutting fresh input tokens by **`24.2%`** and cache-read tokens by **`32.8%`**.

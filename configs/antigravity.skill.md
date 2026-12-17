@@ -20,7 +20,7 @@ Use SMGrep together with your native file tools—pick whichever path skips wast
 | A filtered file list by `glob` or `path` | `grep({ glob, path })` *(omit `pattern`)* |
 | An unfamiliar repository or folder overview | `execute`: `smg.repoMap({ scope })` |
 | Structure of 1 or multiple files (13 langs incl. Kotlin & Markdown) | `execute`: `smg.outline(path \| paths[])` |
-| Multiple symbol bodies or slices batched in 1 call (`1..150` lines/call) | `execute`: `smg.read(path, start \| "symbolName", end?)` |
+| Multiple symbol bodies or slices batched in 1 call (`1..150` lines/call) | `execute`: `smg.read(path, start \| "sym" \| ["sym1", "sym2"], end?)` |
 | Callers (`refs`) or definition + type/doc hover (`def`) | `execute`: `smg.refs` / `smg.def(path, symbol)` |
 | Compiler or type diagnostics across touched files (LSP, up to 25) | `execute`: `smg.diag(paths)` |
 | Rename a symbol safely across workspace (LSP w/ rollback) | `execute`: `smg.rename(path, symbol, newName, { line? })` |
@@ -34,7 +34,8 @@ Choose the lightest tool that gets an exact answer without guessing:
 - **Use host `read_file` / `edit_file` directly** when the target file path is already known for a single-file read or simple local edit, when reading slices larger than 150 lines once you have line bounds, or when reading files excluded by `.smgrepignore` (`*.json`, `*.yaml`, lockfiles). Do not wrap a single known-file read inside `execute`.
 - **Start with `search`** when the request describes behavior, intent, or a symptom ("where / how is X handled") and gives **no identifier**, when the repo is > ~30 files/unfamiliar, or whenever you catch yourself guessing names for a grep.
 - **Start with `grep`** when the request names exact identifiers, literals, or error codes without telling you the file, or when auditing strings, comments, docs, and FFI/JNI bindings that LSP skips. Call `grep` directly instead of wrapping `smg.regex` in `execute`.
-- **Reach for `execute` (`smg.*`)** when batching or semantics pay off: `Promise.all` over multiple `smg.outline` / `smg.read` slices, LSP `refs` / `def` / `diag`, atomic cross-file `smg.rename`, or AST `smg.edit`.
+- **Reach for `execute` (`smg.*`)** when batching or semantics pay off: `Promise.all` over multiple `smg.outline` / `smg.read` calls (or `smg.read(p, ["symA", "symB"])`), LSP `refs` / `def` / `diag`, atomic cross-file `smg.rename`, or AST `smg.edit`.
+- **Do not duplicate work:** skip `smg.repoMap` if `search({ lookup: true })` already surfaced the core files, and never re-read the same slice via host `read_file` after reading it with `smg.read` (or vice versa).
 
 **Search is not exhaustive.** It returns the top matches. For "every place that...", renames, audits, or before saying something does not exist, confirm with `grep` or `smg.refs`.
 
@@ -59,11 +60,11 @@ Describe what the code does as if asking a teammate—one idea per query, roughl
 ## Read and edit accurately
 
 - **`% match` is relative to one query**, not a confidence score: always read the code before concluding.
-- **Field names & return shapes:** `search` hits expose `h.symbol` (optional); `outline` items expose `s.name`. `smg.read(p)` (`1..150`), `smg.read(p, start, end?)`, and `smg.repoMap` return formatted Markdown strings; `smg.read(p, "sym")` returns `{ content }` (lines already numbered); `smg.outline`/`smg.diag` accept `string | string[]`.
+- **Field names & return shapes:** `search` hits expose `h.symbol` (optional); `outline` items expose `s.name`. `smg.read(p)` (`1..150`), `smg.read(p, start, end?)`, and `smg.repoMap` return formatted Markdown strings; `smg.read(p, "sym")` returns `{ content }` (and `smg.read(p, ["sym1", "sym2"])` renders compact blocks); `smg.outline`/`smg.diag` accept `string | string[]`.
 - **Defaults & caps:** `smg.read` caps at 150 lines (`smg.read(p)` reads `1..150`, `smg.read(p, 50)` reads `50..199`); `search` defaults to `8` hits (`4` when `lookup: true`); `grep` defaults to `20` matches (or `60` files when `pattern` omitted).
-- **Languages without an active LSP (Kotlin, Swift, or an uninstalled built-in server; check `smgrep doctor`):** `smg.refs` / `smg.def` return `"No native LSP adapter"`. Configure `[lsp.<lang>]` in `.smgrep.toml` (requires `smgrep trust`) or combine exact names into one regex (`grep({ pattern: "NameA|NameB|NameC", glob: "*.kt", context: 1 })`), then batch `smg.outline([...])` and read targeted slices (via `smg.read` or parallel `read_file`).
+- **Languages without an active LSP (Kotlin, Swift, or an uninstalled built-in server; check `smgrep doctor`):** `smg.refs` / `smg.def` return `"No native LSP adapter"`. Configure `[lsp.<lang>]` in `.smgrep.toml` (requires `smgrep trust`) or combine exact names into one regex (`grep({ pattern: "NameA|NameB|NameC", glob: "*.kt", context: 1 })`). Even without LSP, batch `smg.outline(["A.kt", "B.kt"])` on large (>200-line) files and read only the needed symbols via `smg.read(p, ["sym1", "sym2"])` (or targeted `read_file(StartLine, EndLine)`) instead of dumping whole `1..500` files.
 - **Git-aware context (CLI, not `smg.*`):** `smgrep diff`, `smgrep recent`, and `smgrep verify`.
-- **Large multi-file audits:** locate with `search` / `grep`, batch `smg.outline(["a.rs", "b.kt"])` to get exact symbol line bounds, and read only those targeted slices with `smg.read(p, sym)` or parallel host `read_file(StartLine, EndLine)`.
+- **Large multi-file audits:** locate with `search` / `grep`, batch `smg.outline(["a.rs", "b.kt"])` to get exact symbol line bounds, and read only those targeted slices with `smg.read(p, ["sym1", "sym2"])` or parallel host `read_file(StartLine, EndLine)`—never both on the same file.
 - **Unified `smg.edit`:** pass `(path, symbol, newBody, { startLine? })` for AST symbols, or `(path, { oldText, newText, replaceAll? })` for guarded literal patches (validates `syntaxErrorsDelta` and reindexes immediately).
 - **Workspace `smg.rename`:** checks pre-LSP file hashes and all targets before writing with rollback on failure (`{ line }` also handles locals/params and homonyms), then run `smg.diag(editedPaths)`. Check comments, strings, docs, config keys, and FFI/JNI bindings separately with `grep`.
 

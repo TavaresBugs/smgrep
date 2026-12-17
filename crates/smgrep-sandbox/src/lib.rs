@@ -428,6 +428,12 @@ globalThis.smg = Object.freeze({
   files: (glob = null, opts = {}) => __smg_invoke("files", { glob, opts }),
   outline: (paths, opts = {}) => __smg_invoke("outline", { paths, opts }),
   read: (path, target, endOrOpts, opts = {}) => {
+    if (Array.isArray(target)) {
+      const o = endOrOpts && typeof endOrOpts === "object" ? endOrOpts : opts;
+      return Promise.all(
+        target.map((sym) => __smg_invoke("read_symbol", { path, symbol: sym, opts: o }))
+      );
+    }
     if (typeof target === "string") {
       const o = endOrOpts && typeof endOrOpts === "object" ? endOrOpts : opts;
       return __smg_invoke("read_symbol", { path, symbol: target, opts: o });
@@ -2384,13 +2390,16 @@ mod tests {
                 r#"
                 const short = await smg.read('src/read.rs');
                 const bySym = await smg.read('src/read.rs', 'read_lines');
-                return { short, bySym };
+                const batchSym = await smg.read('src/read.rs', ['read_lines', 'verify']);
+                return { short, bySym, batchSym };
                 "#,
             )
             .await
             .unwrap();
         assert!(smart_reads.contains("## short\nsrc/read.rs:1-2"));
         assert!(smart_reads.contains("## bySym\nsrc/read.rs:10-11 [function read_lines]"));
+        assert!(smart_reads.contains("## batchSym (2)\nsrc/read.rs:10-11 [function read_lines]"));
+        assert!(smart_reads.contains("src/read.rs:10-11 [function verify]"));
     }
 
     #[tokio::test]

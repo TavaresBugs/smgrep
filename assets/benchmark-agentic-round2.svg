@@ -1,44 +1,44 @@
-<svg width="1020" height="650" viewBox="0 0 1020 650" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Agentic benchmark Round 2: Zero-identifier semantic reads and TypeScript write refactors">
-  <rect x="1" y="1" width="1018" height="648" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
+<svg width="1020" height="722" viewBox="0 0 1020 722" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Agentic benchmark Round 2: Zero-identifier semantic reads and TypeScript write refactors">
+  <rect x="1" y="1" width="1018" height="720" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
   <text x="20" y="28" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F4F4F5">Agentic Benchmark Round 2: <tspan fill="#10B981">SMGrep Hybrid</tspan> vs. <tspan fill="#71717A">Raw Native</tspan></text>
-  <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">5 tasks, 10 isolated subagent runs (zero-symbol reads S1–S3 + compiler/test-verified TS writes W1–W2) | same model &amp; prompts</text>
+  <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">Zero-identifier behavioral queries (S1–S4) + compiler/test-verified TS writes (W1–W2) | same model &amp; prompts</text>
   <text x="20" y="70" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#71717A">Bars are scaled per row to the Raw value (lower is better). <tspan fill="#6EE7B7">Green</tspan> = Hybrid better, <tspan fill="#FB923C">orange</tspan> = Hybrid worse.</text>
   <line x1="20" y1="84" x2="1000" y2="84" stroke="#27272A" stroke-width="1"/>
-  <text x="20" y="104" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">Pure semantic reads · S1–S3 (6 runs, zero identifiers in prompts; 3/3 opened with smgrep:search)</text>
-  <text x="20" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Task payload</text>
+  <text x="20" y="104" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">Codebase A · Zero-identifier semantic follow-up after hybrid skill v2 (S1 v2 + S4, 4 runs)</text>
+  <text x="20" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Cache-read tokens</text>
   <rect x="200" y="130" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="130" width="448.0" height="10" rx="3" fill="#71717A"/>
-  <text x="768" y="139" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 787.9 KB</text>
+  <text x="768" y="139" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 4.55M</text>
   <rect x="200" y="143" width="560" height="10" rx="3" fill="#18181B"/>
-  <rect x="200" y="143" width="418.1" height="10" rx="3" fill="#10B981"/>
-  <text x="768" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 735.3 KB</text>
-  <text x="1000" y="145" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-6.7%</text>
-  <text x="20" y="176" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Cache-read tokens</text>
+  <rect x="200" y="143" width="301.2" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 3.06M</text>
+  <text x="1000" y="145" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-32.8%</text>
+  <text x="20" y="176" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Fresh input tokens</text>
   <rect x="200" y="166" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="166" width="448.0" height="10" rx="3" fill="#71717A"/>
-  <text x="768" y="175" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 2.93M</text>
+  <text x="768" y="175" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 402k</text>
   <rect x="200" y="179" width="560" height="10" rx="3" fill="#18181B"/>
-  <rect x="200" y="179" width="426.0" height="10" rx="3" fill="#10B981"/>
-  <text x="768" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 2.78M</text>
-  <text x="1000" y="181" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-4.9%</text>
-  <text x="20" y="212" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Median wall time</text>
+  <rect x="200" y="179" width="339.7" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 305k</text>
+  <text x="1000" y="181" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-24.2%</text>
+  <text x="20" y="212" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Total wall time</text>
   <rect x="200" y="202" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="202" width="448.0" height="10" rx="3" fill="#71717A"/>
-  <text x="768" y="211" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 101 s</text>
+  <text x="768" y="211" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 263 s</text>
   <rect x="200" y="215" width="560" height="10" rx="3" fill="#18181B"/>
-  <rect x="200" y="215" width="417.0" height="10" rx="3" fill="#10B981"/>
-  <text x="768" y="224" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 94 s</text>
-  <text x="1000" y="217" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-6.9%</text>
-  <text x="20" y="248" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Fresh input tokens</text>
+  <rect x="200" y="215" width="352.6" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="224" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 207 s</text>
+  <text x="1000" y="217" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-21.3%</text>
+  <text x="20" y="248" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Task payload</text>
   <rect x="200" y="238" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="238" width="448.0" height="10" rx="3" fill="#71717A"/>
-  <text x="768" y="247" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 500k</text>
+  <text x="768" y="247" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 689.3 KB</text>
   <rect x="200" y="251" width="560" height="10" rx="3" fill="#18181B"/>
-  <rect x="200" y="251" width="518.7" height="10" rx="3" fill="#FB923C"/>
-  <text x="768" y="260" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#FB923C">Hybrid 579k</text>
-  <text x="1000" y="253" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FB923C">+15.8%</text>
+  <rect x="200" y="251" width="386.8" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="260" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 595.1 KB</text>
+  <text x="1000" y="253" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-13.7%</text>
   <line x1="20" y1="272" x2="1000" y2="272" stroke="#27272A" stroke-width="1"/>
-  <text x="20" y="292" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">TypeScript write &amp; refactor · W1–W2 (4 runs, tsc + vitest 100% pass)</text>
+  <text x="20" y="292" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">Codebase A · TypeScript write &amp; refactor (W1–W2, 4 runs, tsc + vitest 100% pass)</text>
   <text x="20" y="328" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Task payload</text>
   <rect x="200" y="318" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="318" width="448.0" height="10" rx="3" fill="#71717A"/>
@@ -72,25 +72,41 @@
   <text x="768" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 150 s</text>
   <text x="1000" y="441" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-2.0%</text>
   <line x1="20" y1="460" x2="1000" y2="460" stroke="#27272A" stroke-width="1"/>
-  <text x="20" y="480" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">W1 Cross-file 8-file TS rename (smg.rename + smg.edit + smg.diag)</text>
-  <text x="20" y="516" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Task payload</text>
+  <text x="20" y="480" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#E4E4E7">Round 2 baseline before skill v2 · Cross-repo semantic reads (S1 v1 + S2 + S3, 6 runs)</text>
+  <text x="20" y="516" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Median wall time</text>
   <rect x="200" y="506" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="506" width="448.0" height="10" rx="3" fill="#71717A"/>
-  <text x="768" y="515" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 61.8 KB</text>
+  <text x="768" y="515" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 101 s</text>
   <rect x="200" y="519" width="560" height="10" rx="3" fill="#18181B"/>
-  <rect x="200" y="519" width="145.7" height="10" rx="3" fill="#10B981"/>
-  <text x="768" y="528" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 20.1 KB</text>
-  <text x="1000" y="521" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-67.5%</text>
-  <text x="20" y="552" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Task tool calls</text>
+  <rect x="200" y="519" width="417.0" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="528" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 94 s</text>
+  <text x="1000" y="521" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-6.9%</text>
+  <text x="20" y="552" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Task payload</text>
   <rect x="200" y="542" width="560" height="10" rx="3" fill="#18181B"/>
   <rect x="200" y="542" width="448.0" height="10" rx="3" fill="#71717A"/>
-  <text x="768" y="551" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 26</text>
+  <text x="768" y="551" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 787.9 KB</text>
   <rect x="200" y="555" width="560" height="10" rx="3" fill="#18181B"/>
-  <rect x="200" y="555" width="224.0" height="10" rx="3" fill="#10B981"/>
-  <text x="768" y="564" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 13</text>
-  <text x="1000" y="557" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-50.0%</text>
-  <line x1="20" y1="578" x2="1000" y2="578" stroke="#27272A" stroke-width="1"/>
-  <text x="20" y="596" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">First-call routing: 4/4 (100%) zero-identifier tasks (S1–S3, W2) opened with smgrep:search; W1 (named symbol) opened with smgrep:grep.</text>
-  <text x="20" y="611" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Fresh input tokens (+15.8% S1–S3, +12.0% W1–W2) include cold-start skill/schema meta_reads (~10–15 KB/subagent).</text>
-  <text x="20" y="626" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Private repo names, paths and symbols are omitted. Full breakdown: docs/BENCHMARK.md.</text>
+  <rect x="200" y="555" width="418.1" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="564" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 735.3 KB</text>
+  <text x="1000" y="557" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-6.7%</text>
+  <text x="20" y="588" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Cache-read tokens</text>
+  <rect x="200" y="578" width="560" height="10" rx="3" fill="#18181B"/>
+  <rect x="200" y="578" width="448.0" height="10" rx="3" fill="#71717A"/>
+  <text x="768" y="587" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 2.93M</text>
+  <rect x="200" y="591" width="560" height="10" rx="3" fill="#18181B"/>
+  <rect x="200" y="591" width="426.0" height="10" rx="3" fill="#10B981"/>
+  <text x="768" y="600" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#6EE7B7">Hybrid 2.78M</text>
+  <text x="1000" y="593" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#6EE7B7">-4.9%</text>
+  <text x="20" y="624" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#E4E4E7">Fresh input tokens</text>
+  <rect x="200" y="614" width="560" height="10" rx="3" fill="#18181B"/>
+  <rect x="200" y="614" width="448.0" height="10" rx="3" fill="#71717A"/>
+  <text x="768" y="623" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#A1A1AA">Raw 500k</text>
+  <rect x="200" y="627" width="560" height="10" rx="3" fill="#18181B"/>
+  <rect x="200" y="627" width="518.7" height="10" rx="3" fill="#FB923C"/>
+  <text x="768" y="636" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#FB923C">Hybrid 579k</text>
+  <text x="1000" y="629" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#FB923C">+15.8%</text>
+  <line x1="20" y1="650" x2="1000" y2="650" stroke="#27272A" stroke-width="1"/>
+  <text x="20" y="668" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Anti-duplication hybrid routing in skill v2 eliminated double reads &amp; redundant repoMap calls in S1 v2 (120s -&gt; 84s, -47.8% fresh tokens vs v1).</text>
+  <text x="20" y="683" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Task payload excludes ~15 KB/subagent of cold-start skill/schema meta_reads (even including them, S1 v2 + S4 saves -9.0% KB total).</text>
+  <text x="20" y="698" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Private repo names, paths and symbols are omitted. Full breakdown: docs/BENCHMARK.md.</text>
 </svg>

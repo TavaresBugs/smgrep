@@ -133,7 +133,8 @@ Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `sm
 | **All 6 tasks (12 runs)** | **-41.6%** (1.45M → 844k) | **-41.9%** (11.1M → 6.46M) | **-33.5%** (2,092.5 → 1,392.1) | **-20.0%** (820s → 656s) | Includes +11.7% output tokens; -29.7% KB incl. cold-start schema reads |
 | **Codebase A** (TS/Next, LSP) | **-47.4%** (813k → 428k) | **-57.8%** (6.77M → 2.85M) | **-46.8%** (1,127.7 → 600.1) | **-39.1%** (537s → 327s) | -34.4% turns, -32.5% task calls |
 | **Codebase B** (Kotlin/JNI, no LSP) | **-34.1%** (632k → 417k) | **-17.2%** (4.36M → 3.61M) | **-17.9%** (964.8 → 792.0) | **+16.3%** (283s → 329s) | Granular `grep` fallback increased calls (+5.3%) & output tokens (+23.7%) |
-| **Round 2 — Semantic-only reads (`S1`–`S3`, 6 runs)** | +15.8% (500k → 579k) | **-4.9%** (2.93M → 2.78M) | **-6.7%** (787.9 → 735.3) | +3.8% (289s → 300s) | **100% (`4/4`)** first-call `search` on zero-symbol prompts (`S1`–`S3`, `W2`) |
+| **Round 2 baseline — Semantic reads (`S1`–`S3`, 6 runs)** | +15.8% (500k → 579k) | **-4.9%** (2.93M → 2.78M) | **-6.7%** (787.9 → 735.3) | +3.8% (289s → 300s) | Pre-skill-v2 baseline; **100%** (`4/4`) first-call `search` on zero-symbol prompts |
+| **Round 2 follow-up — `Codebase A` semantic (`S1 v2` + `S4`, 4 runs)** | **-24.2%** (402k → 305k) | **-32.8%** (4.55M → 3.06M) | **-13.7%** (689.3 → 595.1) | **-21.3%** (263s → 207s) | Skill v2 anti-duplication routing; **-26.5%** turns (`49` → `36`), `0` errors |
 | **Round 2 — TS write & refactor (`W1`–`W2`, 4 runs)** | +12.0% (137k → 153k) | **-12.9%** (720k → 627k) | **-50.3%** (141.9 → 70.5) | **-2.0%** (153s → 150s) | **-37.8%** calls (`smg.rename`/`diag`/`edit`); `2/2` `tsc` + `vitest` pass |
 
 [Method, all tools, per-task tables and how to reproduce](docs/BENCHMARK.md)

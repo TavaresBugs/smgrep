@@ -112,6 +112,19 @@ fn render_array(items: &[Value]) -> String {
         return format_sym_list(items);
     }
 
+    // 5. ReadSymbol[] (ex.: smg.read(path, ["symA", "symB"]))
+    if items
+        .iter()
+        .all(|v| v.as_object().is_some_and(is_read_symbol_obj))
+    {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object())
+            .map(format_read_symbol)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+
     // Fallback: minified JSON without nulls/empties
     let cleaned = strip_empty_json(Value::Array(items.to_vec()));
     serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
@@ -952,6 +965,35 @@ mod tests {
         assert!(rendered.contains("./src/auth.rs:1-12 [verify_token] (68.4% match)\n"));
         assert!(rendered.contains("25 |   let score = 0.60 * z_rerank;"));
         assert!(rendered.contains("```rs\n"));
+    }
+
+    #[test]
+    fn renders_read_symbol_array_as_compact_blocks() {
+        let items = json!([
+            {
+                "path": "src/a.kt",
+                "symbol": "alpha",
+                "kind": "function",
+                "start": 10,
+                "end": 12,
+                "truncated": false,
+                "content": "10 | fun alpha() = 1"
+            },
+            {
+                "path": "src/a.kt",
+                "symbol": "beta",
+                "kind": "function",
+                "start": 20,
+                "end": 22,
+                "truncated": false,
+                "content": "20 | fun beta() = 2"
+            }
+        ]);
+        let rendered = render_compact_output(&items, &[], 8192);
+        assert!(
+            rendered.contains("src/a.kt:10-12 [function alpha]\n```kotlin\n10 | fun alpha() = 1")
+        );
+        assert!(rendered.contains("src/a.kt:20-22 [function beta]\n```kotlin\n20 | fun beta() = 2"));
     }
 
     #[test]

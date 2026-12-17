@@ -4,6 +4,8 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 > **100% Local vs. Cloud Separation:** `rg`, `smgrep`, and `ck` execute completely offline on local hardware after one-time model caching. `mgrep` uploads repository files to Mixedbread's hosted cloud store (`mgrep search -s`) and executes queries over network API calls requiring authentication and account credits.
 
+> Looking for end-to-end coding agent telemetry? Jump to [Agentic Benchmark: Hybrid `smgrep` vs. Raw Native (Held-Out Repos)](#agentic-benchmark-hybrid-smgrep-vs-raw-native-held-out-repos).
+
 ---
 
 ## Visual Summary
@@ -109,3 +111,56 @@ python3 benchmarks/run.py --corpus /tmp/bench_whisper --tools mgrep-1shot --mgre
 # Regenerate SVGs directly from benchmarks/results.json
 python3 benchmarks/render_svgs.py --sample-id q22
 ```
+
+---
+
+## Agentic Benchmark: Hybrid `smgrep` vs. Raw Native (Held-Out Repos)
+
+To measure real-world coding-agent behavior beyond standalone retrieval, we evaluated **6 multi-file engineering tasks across 12 isolated subagent runs** comparing a **Raw Native** baseline (shell `rg`/`find` + built-in file reads) against **SMGrep Hybrid** (the 3 top-level MCP tools `search`, `grep`, `execute` exposing the 9 boosted `smg.*` helpers).
+
+Both private repositories were held out completely from repo fixtures; identifiers, file names, and domain names are intentionally omitted below.
+
+### Corpus & Harness Setup
+
+| Held-out repository | Stack & size (`smg.status`) | Index & model | Code Mode LSP coverage |
+| :--- | :--- | :--- | :--- |
+| **Codebase A** | TypeScript / Next.js fullstack monorepo (`1,238` files, `5,675` chunks) | `71.2 MB`, `embeddinggemma-2-q8-768` (`768d`) | Built-in TypeScript LSP (`refs`, `def`, `diag`, `rename`) |
+| **Codebase B** | Android Kotlin / Java + JNI C++ / Rust app (`930` files, `3,042` chunks) | `37.5 MB`, `embeddinggemma-2-q8-768` (`768d`) | Tree-sitter AST `outline`/`read`; no built-in Kotlin LSP (`grep` fallback) |
+
+- **Arms & fairness:** Each pair (`A1–A3`, `B1–B3`) ran identical task prompts in fresh subagent conversations on the same model and warm local indexes, with zero cross-arm tool leakage (`0` cancellations, `0` rule violations).
+- **Task payload vs. total w/ cold-start `meta_read`:** Fresh Hybrid subagents performed `4–5` lazy schema/skill reads (`SKILL.md` + `search.json` + `grep.json` + `execute.json`, plus `instructions.md` on `A2`), adding `13.1–13.8 KB` per subagent (`39.3–40.1 KB` per 3-task repo slice). Both task-only and total figures are shown below.
+
+### Aggregate Results
+
+| Slice | Arm | Total wall | Median wall | Turns | Calls (task / total) | Payload KB (task / total) | Fresh input tokens | Cache-read tokens | Output tokens |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **All 6 tasks** (`12` runs) | Raw Native | 820.0s | 105.0s | 119 | 317 / 317 | 2,092.5 / 2,092.5 | 1,445,249 | 11,133,253 | 127,452 |
+| | **SMGrep Hybrid** | **656.0s (-20.0%)** | 119.0s | **92 (-22.7%)** | **271 (-14.5%)** / 296 | **1,392.1 (-33.5%)** / 1,471.5 | **844,290 (-41.6%)** | **6,464,561 (-41.9%)** | 142,425 (+11.7%) |
+| **Codebase A** (`3` TS/Next tasks) | Raw Native | 537.0s | 209.0s | 64 | 166 / 166 | 1,127.7 / 1,127.7 | 813,382 | 6,769,562 | 62,077 |
+| | **SMGrep Hybrid** | **327.0s (-39.1%)** | **144.0s** | **42 (-34.4%)** | **112 (-32.5%)** / 125 | **600.1 (-46.8%)** / 640.2 | **427,699 (-47.4%)** | **2,853,510 (-57.8%)** | **61,538 (-0.9%)** |
+| **Codebase B** (`3` Kotlin/JNI tasks) | Raw Native | 283.0s | 103.0s | 55 | 151 / 151 | 964.8 / 964.8 | 631,867 | 4,363,691 | 65,375 |
+| | **SMGrep Hybrid** | 329.0s (+16.3%) | 106.0s | **50 (-9.1%)** | 159 (+5.3%) / 171 | **792.0 (-17.9%)** / 831.3 | **416,591 (-34.1%)** | **3,611,051 (-17.2%)** | 80,887 (+23.7%) |
+
+### Per-Task Breakdown
+
+| Task (anonymized archetype) | Arm | Wall | Turns | Task calls (breakdown) | Payload KB (task / total) | Fresh input tokens | Cache-read tokens | Output tokens | Accuracy note |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| **A1** Multi-module deduplication, hashing & batch validation trace | Raw | 286.0s | 25 | 83 (`24` shell, `59` reads) | 502.6 / 502.6 | 496,636 | 2,499,483 | 31,972 | Complete (`16` shared basenames) |
+| | **Hybrid** | **144.0s** | **16** | **48** (`3` search, `18` grep, `27` execute; `+4` meta) | **247.7** / 260.9 | **183,531** | **1,041,920** | **26,787** | Complete (batched `58` `smg.read` calls) |
+| **A2** Shared formatting helper & cross-module UI consumer fan-out | Raw | 209.0s | 32 | 76 (`20` shell, `56` reads) | 593.6 / 593.6 | 274,050 | 4,123,133 | 25,373 | Complete (`6/6` primary UI consumers) |
+| | **Hybrid** | **146.0s** | **19** | **54** (`5` search, `20` grep, `29` execute w/ `8` `refs`; `+5` meta) | **320.7** / 334.5 | **167,218** | **1,662,468** | 25,954 | Complete (`6/6` primary UI consumers) |
+| **A3** Exact literal & config constant control lookup | Raw | 42.0s | 7 | 7 (`4` shell, `3` reads) | 31.5 / 31.5 | 42,696 | 146,946 | 4,732 | Complete |
+| | **Hybrid** | **37.0s** | 7 | 10 (`1` search, `6` grep, `3` execute; `+4` meta) | 31.7 / 44.8 | 76,950 | 149,122 | 8,797 | Complete (`1` unrelated harness `send_message` retry) |
+| **B1** Cross-layer managed + native (Kotlin/Java/JNI C++) pipeline trace | Raw | 73.0s | 13 | 36 (`9` shell, `27` reads) | 264.0 / 264.0 | 212,100 | 812,838 | 23,546 | Complete |
+| | **Hybrid** | 91.0s | 14 | 58 (`2` search, `34` grep, `11` execute, `11` reads; `+4` meta) | 282.7 / 295.8 | **135,879** | 1,032,252 | 30,295 | Complete (heavy sequential `grep` fan-out) |
+| **B2** Stateful retry/recovery decision machine & caller orchestration | Raw | 103.0s | 18 | 35 (`13` shell, `22` reads) | 306.3 / 306.3 | 121,503 | 1,300,033 | 16,354 | Complete |
+| | **Hybrid** | 106.0s | **16** | 41 (`3` search, `20` grep, `18` execute; `+4` meta) | **189.0** / 202.1 | 129,561 | **905,996** | 18,624 | Complete |
+| **B3** Local storage repository, threshold constants & cross-feature call sites | Raw | 107.0s | 24 | 80 (`21` shell, `59` reads) | 394.5 / 394.5 | 298,264 | 2,250,820 | 25,475 | Complete (also noted an unused test import) |
+| | **Hybrid** | 132.0s | **20** | **60** (`2` search, `31` grep, `27` execute; `+4` meta) | **320.3** / 333.4 | **151,151** | **1,672,803** | 31,968 | Complete (also surfaced an additional numeric threshold) |
+
+### Key Takeaways & Honest Tradeoffs
+
+1. **Consistent context and token savings (`-41.6%` fresh tokens, `-41.9%` cache reads, `-33.5%` task payload):** Batching `smg.outline` + symbol/line-range `smg.read` inside `execute` cut returned byte volume across both codebases—even on Codebase B (`-34.1%` fresh input tokens).
+2. **Compounded speedups where LSP is built in (`Codebase A`):** With TypeScript LSP active, `smg.refs` + batched `smg.read` (`58` calls in `A1`, `74` in `A2`) eliminated exploratory file reads and cut total wall time by **39.1%** (`537s → 327s`), turns by **34.4%**, and cache reads by **57.8%**.
+3. **Where Hybrid lost on latency (`Codebase B`, `+16.3%` wall time):** Because built-in LSP currently targets TypeScript/JavaScript, Rust, and Python, Kotlin/C++ reference sweeps fell back to `smgrep:grep` (`34` calls on `B1`, `31` calls on `B3`). Combined with `+23.7%` output tokens to write tool arguments and per-subagent cold-start schema reads (`~13.1 KB`), small/non-LSP lookup chains can run slower than `rg` pipelining even while saving input tokens.
+4. **Trivial exact-literal lookups (`A3`):** On a single-module constant lookup, `Raw Native` (`42s`, `31.5 KB`) and `Hybrid` (`37s`, `31.7 KB` task / `44.8 KB` w/ meta) tied cleanly on turns (`7`), confirming that cold-start MCP schema loads do not pay off for one-shot literal checks alone—they amortize across longer multi-turn sessions.

@@ -1081,7 +1081,8 @@ async fn dispatch_smg_call(
     payload_json: &str,
 ) -> Result<JsonValue> {
     if read_only && matches!(method, "edit" | "patch" | "rename") {
-        anyhow::bail!("Write operation 'smg.{method}' is disabled in --read-only MCP mode.");
+        let display_op = if method == "patch" { "edit" } else { method };
+        anyhow::bail!("Write operation 'smg.{display_op}' is disabled in --read-only MCP mode.");
     }
     if !allow_verify && method == "verify" {
         anyhow::bail!("Verification 'smg.verify' is disabled in --no-verify MCP mode.");

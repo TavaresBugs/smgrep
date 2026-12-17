@@ -1,5 +1,5 @@
 //! Instant AST symbol outline extraction (`smg.outline`) via native Tree-sitter
-//! (12 programming languages plus Markdown via `tree-sitter-md`, without LSP or function bodies).
+//! (13 programming languages including Kotlin plus Markdown via `tree-sitter-md`, without LSP or function bodies).
 
 use crate::language::Language;
 use crate::suggest::resolve_workspace_path_with_suggestions;

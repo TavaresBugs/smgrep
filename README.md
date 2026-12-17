@@ -90,7 +90,7 @@ Agents reach for grep by habit. Install the [workflow skill](skills/smgrep/SKILL
 | Agent | Copy `skills/smgrep/` to |
 | :--- | :--- |
 | Claude Code | `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
-| Antigravity | `.agents/skills/smgrep/` |
+| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally) |
 
 *(Single-file mirror: [`configs/antigravity.skill.md`](configs/antigravity.skill.md). For read-only auto-approved MCP sessions, pass `["mcp", "--root", ".", "--read-only", "--no-verify"]`.)*
 
@@ -122,7 +122,17 @@ Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `sm
 ¹ 80 natural-language queries. The corpus is small (31 files), so read these as a sanity check, not a general ranking.
 ² All 104 queries; higher means the right file ranks closer to first.
 
-[Method, all tools and how to reproduce](docs/BENCHMARK.md)
+### Held-Out Agentic Workflow (Hybrid `smgrep` vs. Raw Native)
+
+12 isolated subagent runs across 6 multi-file engineering tasks on two private repositories (1,238-file TypeScript/Next.js monorepo with TS LSP; 930-file Kotlin/Java/JNI C++/Rust app without Kotlin LSP, `embeddinggemma-2-q8-768`). Both arms achieved 100% primary-target coverage.
+
+| Slice | Fresh input tokens | Cache-read tokens | Task payload (KB) | Total wall time | Note |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **All 6 tasks (12 runs)** | **-41.6%** (1.45M → 844k) | **-41.9%** (11.1M → 6.46M) | **-33.5%** (2,092.5 → 1,392.1) | **-20.0%** (820s → 656s) | Includes +11.7% output tokens; -29.7% KB incl. cold-start schema reads |
+| **Codebase A** (TS/Next, LSP) | **-47.4%** (813k → 428k) | **-57.8%** (6.77M → 2.85M) | **-46.8%** (1,127.7 → 600.1) | **-39.1%** (537s → 327s) | -34.4% turns, -32.5% task calls |
+| **Codebase B** (Kotlin/JNI, no LSP) | **-34.1%** (632k → 417k) | **-17.2%** (4.36M → 3.61M) | **-17.9%** (964.8 → 792.0) | **+16.3%** (283s → 329s) | Granular `grep` fallback increased calls (+5.3%) & output tokens (+23.7%) |
+
+[Method, all tools, per-task tables and how to reproduce](docs/BENCHMARK.md)
 
 ## GPU preset (optional)
 
@@ -139,7 +149,7 @@ smgrep doctor
 smgrep index --switch-model
 ```
 
-> **Upgrading:** if you previously installed a release binary (e.g. `~/.local/bin/smgrep`) and later run `cargo install` (`~/.cargo/bin/smgrep`), or vice versa, run `smgrep doctor` (or `which -a smgrep`) to remove duplicate older binaries, then run `smgrep daemon stop` and restart your MCP client.
+> **Upgrading:** if you previously installed a release binary (e.g. `~/.local/bin/smgrep`) and later run `cargo install` (`~/.cargo/bin/smgrep`), or vice versa, run `smgrep doctor` (or `which -a smgrep`) to remove duplicate older binaries. Updated CLI/MCP sessions auto-replace stale background daemons via `binary_fingerprint`; restart your MCP client after upgrading so updated schemas load.
 
 </details>
 

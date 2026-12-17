@@ -65,12 +65,12 @@ language_id = "kotlin"
 
 ### Stack Recipes
 
-- **TypeScript / Next.js Monorepo (e.g., TradeJournal):**
+- **TypeScript / Next.js Monorepo:**
   - Keep `.next/`, `next-env.d.ts`, `public/` icons, and `**/vendor/` in `.smgrepignore`.
-  - Set `[verify].commands` to your typecheck + architecture check + test runner (run selectively via `smg.verify({ filter: "tsc" })`).
-  - Use `smg.repoMap({ scope: "packages/vela/src", maxTokens: 1200 })` in MCP Code Mode to inspect a single subsystem (`smg.read` and `smg.readSymbol` both cap reads at 150 lines).
+  - Set `[verify].commands` to your typecheck + architecture check + test runner (run selectively via `smgrep verify --filter tsc`).
+  - Use `smg.repoMap({ scope: "packages/core/src", maxTokens: 1200 })` in MCP Code Mode to inspect a single subsystem (`smg.read(path)` and `smg.read(path, symbol)` both cap reads at 150 lines).
 - **Rust Workspace:**
-  - `rust-analyzer` is used automatically for `smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, and `smg.rename`.
+  - `rust-analyzer` is used automatically for `smg.refs`, `smg.def` (with hover type/doc summary), `smg.diag`, and `smg.rename`.
   - Default `[verify].commands`: `["cargo check --workspace", "cargo test --workspace"]`.
 - **Python Project:**
   - Install `basedpyright` or `pyright` for direct native LSP, and set `[verify].commands = ["pytest -q"]`.
@@ -132,9 +132,9 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
 
 ### Security & Workspace Trust (`smgrep trust`, `--read-only`, `--no-verify`)
 
-- **Out-of-repo workspace trust:** `smg.verify`, `.smgrep.toml` `[verify].commands`, `[lsp.*]` custom servers, and repo-local `node_modules/.bin/typescript-language-server` refuse to run until you explicitly approve the workspace with `smgrep trust` (stored in `~/.cache/smgrep/trusted.json` keyed by canonical path and `.smgrep.toml` SHA-256; any edit to `.smgrep.toml` invalidates trust until re-approved).
-- **Protected write paths:** `smg.patch`, `smg.edit`, and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and `.env*` secret files.
-- **Auto-approve hardening:** if you configure your MCP client to auto-approve `execute` for read-only research—or want to prevent an agent from modifying test files and running `smg.verify`—pass `--read-only` (and/or `--no-verify`) to `smgrep mcp` (see [`skills/smgrep/SKILL.md`](../skills/smgrep/SKILL.md) for the agent workflow skill and `python3 scripts/package-skill.py` to build a `.skill` bundle):
+- **Out-of-repo workspace trust:** `smgrep verify` (and legacy `smg.verify` runtime calls), `.smgrep.toml` `[verify].commands`, `[lsp.*]` custom servers, and repo-local `node_modules/.bin/typescript-language-server` refuse to run until you explicitly approve the workspace with `smgrep trust` (stored in `~/.cache/smgrep/trusted.json` keyed by canonical path and `.smgrep.toml` SHA-256; any edit to `.smgrep.toml` invalidates trust until re-approved).
+- **Protected write paths:** `smg.edit` (AST symbol or `{ oldText, newText }` literal patch) and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and `.env*` secret files.
+- **Auto-approve hardening:** if you configure your MCP client to auto-approve `execute` for read-only research—or want to prevent an agent from modifying test files and running legacy `verify`—pass `--read-only` (and/or `--no-verify`) to `smgrep mcp` (see [`skills/smgrep/SKILL.md`](../skills/smgrep/SKILL.md) for the agent workflow skill and `python3 scripts/package-skill.py` to build a `.skill` bundle):
   ```json
   "args": ["mcp", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
   ```
@@ -199,7 +199,7 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 
 ### Sample `smgrep doctor`, `index`, and `status` Output
 
-> **Upgrading tip:** `smgrep doctor` warns if multiple distinct `smgrep` binaries exist across `PATH`, `~/.cargo/bin`, and `~/.local/bin`, or if a background daemon is running an older version. Remove stale duplicate binaries, run `smgrep daemon stop`, and restart your MCP client.
+> **Upgrading tip:** `smgrep doctor` warns if multiple distinct `smgrep` binaries exist across `PATH`, `~/.cargo/bin`, and `~/.local/bin`, or if a background daemon has a mismatched version or `binary_fingerprint`. Updated CLI/MCP clients automatically replace stale background daemons on startup (while `daemon status` and `doctor` use `discover_healthy_readonly` so probes never delete host `daemon.json`); remove duplicate binaries if warned and restart your MCP client after upgrading.
 
 ```bash
 $ smgrep doctor

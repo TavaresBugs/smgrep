@@ -8,12 +8,12 @@ SMGrep runs a local HTTP daemon (`127.0.0.1`), an embedded QuickJS sandbox, and 
 - **Path Traversal Protection**: all relative file paths are resolved through canonical workspace verification (`resolve_workspace_path` / `normalize_rel_path`), blocking `..` segments and symlink escapes outside the workspace root (`WORKSPACE_ESCAPE_ERR`).
 - **Protected Paths & Secret Redaction**:
   - Reads and outlines unconditionally block `.git/**`, `.smgrep/**`, and `.env` / `.env.*` files (except `.env.example`, `.env.sample`, `.env.template`).
-  - Edits, patches, and LSP renames additionally block `.smgrep.toml`, `.smgrepignore`, `node_modules/**`, `.venv/**`, and `venv/**` (and `.smgrep.toml` is confined inside the workspace root against symlink escapes).
+  - Edits (`smg.edit` AST or `{ oldText, newText }` literal patch) and LSP renames (`smg.rename`) additionally block `.smgrep.toml`, `.smgrepignore`, `node_modules/**`, `.venv/**`, and `venv/**` (and `.smgrep.toml` is confined inside the workspace root against symlink escapes).
   - Diffs redact common credential patterns before returning output.
 - **Out-of-Repo Workspace Trust (`smgrep trust`)**:
-  - Repository command execution (`smg.verify`, `.smgrep.toml` `[verify].commands` and `[lsp.*]`, and repo-local `node_modules/.bin/typescript-language-server`) is denied until explicitly approved via `smgrep trust`.
-  - Approvals are stored outside the repo (`~/.cache/smgrep/trusted.json`, `0600` on Unix) keyed by canonical workspace path and `.smgrep.toml` SHA-256; any change to `.smgrep.toml` invalidates trust.
-- **QuickJS Sandbox Isolation & Restricted MCP Modes**: MCP `execute` scripts run inside `rquickjs` with a 32 MB memory cap, 15 s CPU execution budget, 24 KB default rendered output cap (`SMGREP_MAX_OUTPUT_BYTES`), and zero Node/browser/filesystem/network/process globals. Pass `--read-only` (`SMGREP_MCP_READ_ONLY`) to disable `edit`/`patch`/`rename`, and `--no-verify` (`SMGREP_MCP_NO_VERIFY`) to disable `verify`.
+  - Repository command execution (`smgrep verify`, legacy `smg.verify` runtime compat, `.smgrep.toml` `[verify].commands` and `[lsp.*]`, and repo-local `node_modules/.bin/typescript-language-server`) is denied until explicitly approved via `smgrep trust`.
+  - Approvals are stored outside the repo (`~/.cache/smgrep/trusted.json`, `0600` on Unix) keyed by canonical workspace path and `.smgrep.toml` SHA-256; any change to `.smgrep.toml` invalidates trust; read-only status checks use `discover_healthy_readonly()` so sandboxed probes never unlink host `daemon.json`.
+- **QuickJS Sandbox Isolation & Restricted MCP Modes**: MCP `execute` scripts run inside `rquickjs` with a 32 MB memory cap, 15 s CPU execution budget, 24 KB default rendered output cap (`SMGREP_MAX_OUTPUT_BYTES`), and zero Node/browser/filesystem/network/process globals. Pass `--read-only` (`SMGREP_MCP_READ_ONLY`) to disable `edit`/`rename` (and legacy `patch`), and `--no-verify` (`SMGREP_MCP_NO_VERIFY`) to disable legacy `verify`.
 
 ## Reporting a Vulnerability
 

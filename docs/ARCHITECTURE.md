@@ -7,7 +7,7 @@ The Rust workspace is organized into five crates:
 1. **`smgrep-core`**: serializable contracts (`SearchHit`, `SearchOptions`, `RegexMatch`, `PatchResult`, `LspEditResult`, `GitDiffResult`), path traversal guards (`normalize_rel_path`, `resolve_workspace_path`), and output/secret redaction guardrails (`guard_output`).
 2. **`smgrep-engine`**: local indexing and retrieval engine:
    - File walker and read guard with a built-in noise guard (skipping binary/media/PDF/audio/font/archive/DB assets, `*.tiktoken` BPE tables, minified bundles, and framework caches like `.next/`, `target/`, `node_modules/`), honoring `.gitignore` (root + nested), `.git/info/exclude`, global gitignore, `.smgrepignore` (plus legacy `.ckignore` / `.osgrepignore`), while unconditionally blocking `.git/**`, `.smgrep/**`, `.env*` secrets, and binary/visual/audio reads (`read.rs`).
-   - Workspace setup & primitives (`init`, `read_symbol`, `repo_map`, `verify`), opt-in visual indexing (`visual.rs`, images + Poppler `pdftoppm` PDF pages), and opt-in audio indexing (`audio.rs`, `ffmpeg` `16 kHz` mono WAV windows) reading optional `.smgrep.toml` configuration.
+   - Workspace setup & CLI/engine primitives (`init`, `outline`/`read-symbol` across 13 code languages incl. Kotlin + Markdown, `repo-map`, `verify`), opt-in visual indexing (`visual.rs`, images + Poppler `pdftoppm` PDF pages), and opt-in audio indexing (`audio.rs`, `ffmpeg` `16 kHz` mono WAV windows) reading optional `.smgrep.toml` configuration.
    - Tree-sitter AST chunker grouping small adjacent declarations coherently (`min_lines = 30`, `target_lines = 65`, `max_lines = 100`, `overlap = 10`) and formatting chunks cleanly (`title: <rel_path> | text: ` for `EmbeddingGemma 2`, or `File: <rel_path>` for other presets).
    - Vector index (`arroy` `f16` backed by `heed`/LMDB) + lexical BM25 (`tantivy` with `camelCase`/`snake_case` identifier splitting).
    - Multi-workspace local HTTP daemon (`127.0.0.1`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
@@ -31,7 +31,7 @@ The Rust workspace is organized into five crates:
 ## 3. Security & Direct Native LSP
 
 - Relative paths resolving outside the canonical workspace root fail with `WORKSPACE_ESCAPE_ERR`.
-- Code navigation & refactoring (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) connect directly via LSP JSON-RPC 2.0 to native language servers (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) or custom `--stdio` servers configured under `.smgrep.toml` `[lsp.<name>]`, with precedence `SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native servers, cold-start readiness tracking, and automatic idle shutdown (`SMGREP_LSP_IDLE_SECS`).
+- Code navigation & refactoring (`smg.refs`, `smg.def` with auto-hover, `smg.diag`, `smg.rename`, plus AST/literal `smg.edit`) connect directly via LSP JSON-RPC 2.0 to native language servers (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) or custom `--stdio` servers configured under `.smgrep.toml` `[lsp.<name>]`, with precedence `SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native servers, cold-start readiness tracking with automatic `-32801`/`-32802` retry, and automatic idle shutdown (`SMGREP_LSP_IDLE_SECS`).
 - Runtime capabilities vs. internal engine modules are specified in [CAPABILITIES.md](../CAPABILITIES.md) and verified against `tools/list` in `mcp_stdio_e2e`.
 
 ## 4. Pipeline & MCP Sandbox Diagrams
@@ -51,10 +51,10 @@ flowchart LR
 
   subgraph QRY["② 1-Shot Query (CLI or MCP)"]
     direction TB
-    IN["smgrep query<br/>or smg.search(...)"] --> RET["Hybrid Retrieve<br/>Vectors + BM25"]
+    IN["smgrep query<br/>or MCP search(...)"] --> RET["Hybrid Retrieve<br/>Vectors + BM25"]
     RET --> RRF["RRF k=60 + Hygiene<br/>1-shot · zero reranker"]
     RRF --> OUT["Ranked Hits<br/>path:lines · visual · audio"]
-    OUT --> NEXT["--snippet N · readSymbol · LSP"]
+    OUT --> NEXT["--snippet N · smg.read(p, sym) · LSP"]
   end
 
   IDX -.-> QRY

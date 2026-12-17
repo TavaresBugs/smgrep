@@ -274,7 +274,7 @@ where
     F: FnOnce(&Path),
 {
     if old_text.is_empty() {
-        bail!("oldText cannot be empty in smg.patch().");
+        bail!("oldText cannot be empty in smg.edit(path, {{ oldText, newText }}).");
     }
 
     let canon_root = workspace_root
@@ -381,7 +381,7 @@ pub fn edit_symbol_native(
     let loaded = load_file_preserving_format(&canon_target, &rel)?;
     let lang = Language::from_path(&canon_target);
     let syms = extract_outline_from_str(lang, &loaded.text_lf).with_context(|| {
-        format!("Tree-sitter symbolic editing unsupported for '{rel}'. Use smg.patch().")
+        format!("Tree-sitter symbolic editing unsupported for '{rel}'. Use smg.edit(\"{rel}\", {{ oldText, newText }}).")
     })?;
 
     let chosen = resolve_symbol_outline(&canon_root, &rel, &syms, trimmed_sym, start_line)?;

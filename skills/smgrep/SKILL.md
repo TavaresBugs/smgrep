@@ -22,6 +22,7 @@ SMGrep exposes **3 MCP tools** whose results auto-render as compact Markdown (`2
 | Small file (`1..150`), line slice, or AST symbol body | `smg.read(path, start \| "symbolName", end?)` |
 | Callers (`refs`) or definition + type/doc hover (`def`) | `smg.refs` / `smg.def(path, symbol)` |
 | Compiler or type diagnostics (LSP, up to 25 files) | `smg.diag(paths)` |
+| Rename a symbol safely across workspace (LSP) | `smg.rename(path, symbol, newName)` |
 | Replace a symbol AST body or patch literal text | `smg.edit(path, sym, body)` / `smg.edit(path, { oldText, newText })` |
 | Index readiness, active model or stale-file count | `smg.status()` |
 
@@ -51,7 +52,7 @@ Say what the code does, as you would ask a teammate. One idea per query, roughly
 ## Read and edit correctly
 
 - **`% match` is relative to one query**, not a confidence score: a query with no real answer still has a top hit. Read the code before concluding.
-- **Field names & return shapes:** `search` hits expose `h.symbol` (optional); `outline` items expose `s.name`. `smg.read(p, start, end)` and `smg.repoMap` return formatted Markdown strings; `smg.read(p, "sym")` returns `{ content }` (lines already numbered); `smg.outline`/`smg.diag` accept `string | string[]`.
+- **Field names & return shapes:** `search` hits expose `h.symbol` (optional); `outline` items expose `s.name`. `smg.read(p)` (`1..150`), `smg.read(p, start, end?)`, and `smg.repoMap` return formatted Markdown strings; `smg.read(p, "sym")` returns `{ content }` (lines already numbered); `smg.outline`/`smg.diag` accept `string | string[]`.
 - **Defaults & caps:** `smg.read` caps at 150 lines (`smg.read(p)` reads `1..150`, `smg.read(p, 50)` reads `50..199`); `search` defaults to `8` hits (`4` when `lookup: true`); `grep` defaults to `20` matches (or `60` files when `pattern` omitted).
 - **Large multi-file audits:** locate candidates with `search` / `grep`, run batch `smg.outline(["a.rs", "b.kt"])` to get exact symbol line bounds, and then read only those targeted slices with `smg.read(p, sym)` (or parallel host `read_file(startLine, endLine)` for >150-line ranges). Avoid dumping entire 800-line files blindly unless small.
 - **Unified `smg.edit`:** use `smg.edit(path, symbol, newBody, { startLine? })` for AST symbols; use `smg.edit(path, { oldText, newText, replaceAll? })` for TOML/JSON/Markdown or small literal edits (both validate `syntaxErrorsDelta` and reindex immediately).

@@ -1409,7 +1409,7 @@ impl LspManager {
             .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
         let mut targets = Vec::new();
-        for p in paths.iter().take(10) {
+        for p in paths.iter().take(25) {
             let canon_target = resolve_workspace_path_with_suggestions(&canon_root, p)?;
             let rel = normalize_rel_path(&canon_root, &canon_target)?;
             if !targets.iter().any(|(_, r)| r == &rel) {

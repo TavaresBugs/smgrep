@@ -81,11 +81,11 @@ smgrep init                                 # optional: per-project ignore rules
 }
 ```
 
-Your agent gets 3 tools: declarative read-only `search` and `grep` (zero JS boilerplate, parallel JSON calls honoring `.smgrepignore`), plus Code Mode `execute` (`smg.*`) to outline, read symbols, follow LSP references, edit safely and verify in one call.
+Your agent gets 3 tools: declarative read-only `search` and `grep` (zero JS boilerplate, `context`, and filtered file listing when omitting `pattern`), plus Code Mode `execute` (9 boosted `smg.*` methods) to `repoMap`, batch `outline`, smart `read` (lines or AST symbol), follow LSP `refs`/`def`(+hover)/`diag`/`rename`, and `edit` safely in one call.
 
 ### Teach your agent when to use it
 
-Agents reach for grep by habit. Install the [workflow skill](skills/smgrep/SKILL.md) (plus its [troubleshooting reference](skills/smgrep/references/workflows.md)) so yours knows when to search by meaning and how to use all 18 `smg.*` calls:
+Agents reach for grep by habit. Install the [workflow skill](skills/smgrep/SKILL.md) (plus its [troubleshooting reference](skills/smgrep/references/workflows.md)) so yours knows when to search by meaning and how to use `search`, `grep`, and the 9 `smg.*` calls:
 
 | Agent | Copy `skills/smgrep/` to |
 | :--- | :--- |
@@ -99,8 +99,8 @@ If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
 ```markdown
 ## Code search
 Use smgrep `search` before grep when you do not know exact symbol names (`search(query: "where do we retry failed requests")`, or `mode: "lex"` for fast BM25).
-Use `grep` for exact identifiers, strings, or exhaustive checks.
-Use `execute` (`smg.outline`, `smg.readSymbol`, `smg.refs`, `smg.edit`, `smg.verify`) to inspect symbols and make safe AST/LSP edits.
+Use `grep` for exact identifiers, context lines (`context`), or filtered file listing (omit `pattern`).
+Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `smg.edit`) to inspect symbols and make safe AST/LSP edits.
 ```
 
 ## Why SMGrep

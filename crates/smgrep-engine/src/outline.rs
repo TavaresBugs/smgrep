@@ -472,7 +472,10 @@ pub fn resolve_symbol_outline(
     if trimmed_sym.is_empty() {
         bail!("symbol cannot be empty.");
     }
-    let leaf_name = trimmed_sym.rsplit('/').next().unwrap_or(trimmed_sym);
+    let leaf_name = trimmed_sym
+        .rsplit(&['/', '.'][..])
+        .next()
+        .unwrap_or(trimmed_sym);
     let matching: Vec<&SymbolOutline> = syms
         .iter()
         .filter(|s| s.name == trimmed_sym || s.name == leaf_name)

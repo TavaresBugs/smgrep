@@ -49,37 +49,26 @@ pub fn skill_sha256_hex() -> String {
 /// Sent in the `initialize` response. Clients that defer tool definitions show the agent
 /// tool names and this text at session start, so it explains when to reach for each tool.
 pub const SERVER_INSTRUCTIONS: &str = "smgrep exposes three MCP tools for fast local code intelligence: \
-`search` (declarative semantic + BM25 code search; use first for behavior/concepts, pass `content: true` or `lookup: true` for line-numbered code), \
-`grep` (declarative filtered literal/regex search respecting `.gitignore`/`.smgrepignore`/noise filters; use for exact identifiers, strings, or exhaustive matches), and \
-`execute` (QuickJS Code Mode calling `smg.*`, plain JS, no TS syntax — use for AST `outline`/`readSymbol`, LSP `refs`/`def`/`diag`, safe `edit`/`patch`/`rename`, `repoMap`, Git `diff`/`recent`, and `verify`). \
-For deep multi-file audits, locate with `search`/`grep` -> `smg.outline` first, then read only the discovered function ranges instead of whole files. Full guide: resource skill://smgrep/SKILL.md.";
+`search` (declarative semantic + BM25 code search; pass `content: true` or `lookup: true` for numbered code, `mode: \"lex\"` for instant BM25), \
+`grep` (declarative filtered literal/regex search, `context`, or file listing by `glob`/`path` omitting `pattern`), and \
+`execute` (QuickJS Code Mode exposing 9 boosted AST/LSP/edit tools: `repoMap`, `outline(p|p[])`, `read(p, line|sym)`, `status`, `refs`, `def`(+hover), `diag`, `rename`, `edit`(AST symbol or `{oldText,newText}` patch)). \
+Use `search`/`grep` -> `outline` before reading code slices. Full guide: resource skill://smgrep/SKILL.md.";
 
-pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Code Mode (QuickJS `smg.*`) for AST outline/readSymbol, LSP refs/def/diag, safe edit/patch/rename, repoMap, Git, and verify. Use `search`/`grep` tools for simple searches. Plain JS (await/return, no TS syntax), 24KB default max.
+pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Code Mode (QuickJS `smg.*`) for AST outline/read, LSP refs/def/diag/rename, safe edit, and repoMap. Use `search`/`grep` tools first for search/file listing. Plain JS (await/return, no TS syntax), 24KB default max.
 type O={root?:string};
-// Media kind "visual:pdf_page"|"visual:image"|"audio:clip" -> open file; no read/outline.
-type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};
+type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string};
 type Match={path:string;line:number;col:number;text:string};
 type DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};
 declare const smg:{
-  search(q:string,o?:O&{strict?:boolean/*top only*/;snippetLines?:number;snippetTerms?:string[]/*anchors*/;content?:boolean/*full text*/;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;
-  lookup(q:string,o?:O&{limit?:number;path?:string|string[]}):Promise<Hit[]>;
-  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;
-  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;
-  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;
-  read(p:string,start:number,end:number,o?:O):Promise<string>;
-  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;
+  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;
+  outline(paths:string|string[],o?:O):Promise<{path?:string;kind:string;name:string;start:number;end:number;sig?:string}[]>;
+  read(p:string,target?:number|string,endOrOpts?:number|(O&{startLine?:number;maxLines?:number}),o?:O):Promise<string|{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;
   status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number;staleFiles?:number}>;
   refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;
-  def(p:string,sym:string,o?:O):Promise<Hit[]>;
-  hover(p:string,sym:string,o?:O):Promise<string>;
-  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;
-  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;
+  def(p:string,sym:string,o?:O&{hover?:boolean}):Promise<Hit[]>;
   diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;
-  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;
-  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;
-  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;
-  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;
-  verify(o?:O&{filter?:string}):Promise<string>;
+  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;
+  edit(p:string,target:string|{oldText:string;newText:string;replaceAll?:boolean},body?:string|O,o?:O&{startLine?:number;literal?:boolean;replaceAll?:boolean}):Promise<DiffRes&{symbol?:string;replacements?:number}>;
 };"#;
 
 /// Sandbox backend backed by the multi-repository HTTP daemon (with transparent auto-start).
@@ -326,8 +315,8 @@ pub struct SearchToolRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GrepToolRequest {
-    /// Regex or literal (`fixed: true`).
-    pub pattern: String,
+    /// Regex/literal, or omit to list filtered files.
+    pub pattern: Option<String>,
     /// Workspace root override.
     pub root: Option<String>,
     /// Relative dir or file scope.
@@ -342,7 +331,9 @@ pub struct GrepToolRequest {
     pub word: Option<bool>,
     /// Paths only (`-l`).
     pub files_only: Option<bool>,
-    /// Max matches (default 20).
+    /// Context lines around matches (0-5).
+    pub context: Option<usize>,
+    /// Max results (default 20 grep / 60 files).
     pub limit: Option<usize>,
 }
 
@@ -441,7 +432,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "grep",
-        description = "Fast filtered literal/regex search (`grep-searcher`) honoring `.gitignore`, `.smgrepignore`, and noise filters. Use for exact identifiers, strings, or exhaustive matches."
+        description = "Fast filtered literal/regex search (or file listing when `pattern` omitted), honoring `.gitignore`, `.smgrepignore`, and noise filters; supports `context`, `fixed`, `word`, `filesOnly`, `glob`, `path`."
     )]
     async fn grep(
         &self,
@@ -458,6 +449,7 @@ impl SmgrepMcpService {
                 case_insensitive: req.case_insensitive.unwrap_or(false),
                 word: req.word.unwrap_or(false),
                 files_only: req.files_only.unwrap_or(false),
+                context: req.context,
                 limit: req.limit,
             })
             .await;
@@ -466,7 +458,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "execute",
-        description = "Code Mode (QuickJS `smg.*`) for AST outline/readSymbol, LSP refs/def/diag, safe edit/patch/rename, repoMap, Git, and verify. Use `search`/`grep` tools for simple searches. Plain JS (await/return, no TS syntax), 24KB default max.\ntype O={root?:string};\n// Media kind \"visual:pdf_page\"|\"visual:image\"|\"audio:clip\" -> open file; no read/outline.\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:O&{strict?:boolean/*top only*/;snippetLines?:number;snippetTerms?:string[]/*anchors*/;content?:boolean/*full text*/;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  lookup(q:string,o?:O&{limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number,o?:O):Promise<string>;\n  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number;staleFiles?:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O):Promise<Hit[]>;\n  hover(p:string,sym:string,o?:O):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;\n  verify(o?:O&{filter?:string}):Promise<string>;\n};"
+        description = "Code Mode (QuickJS `smg.*`) for AST outline/read, LSP refs/def/diag/rename, safe edit, and repoMap. Use `search`/`grep` tools first for search/file listing. Plain JS (await/return, no TS syntax), 24KB default max.\ntype O={root?:string};\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;\n  outline(paths:string|string[],o?:O):Promise<{path?:string;kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,target?:number|string,endOrOpts?:number|(O&{startLine?:number;maxLines?:number}),o?:O):Promise<string|{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number;staleFiles?:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O&{hover?:boolean}):Promise<Hit[]>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  edit(p:string,target:string|{oldText:string;newText:string;replaceAll?:boolean},body?:string|O,o?:O&{startLine?:number;literal?:boolean;replaceAll?:boolean}):Promise<DiffRes&{symbol?:string;replacements?:number}>;\n};"
     )]
     async fn execute(
         &self,

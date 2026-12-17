@@ -18,8 +18,8 @@ use serde_json::Value as JsonValue;
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchMode,
-    SearchOptions, SymbolOutline, DEFAULT_MAX_OUTPUT_BYTES,
+    PatchResult, PathFilter, ReadSymbolResult, RegexContextLine, RegexMatch, RegexOptions,
+    SearchHit, SearchMode, SearchOptions, SymbolOutline, DEFAULT_MAX_OUTPUT_BYTES,
 };
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
@@ -228,6 +228,10 @@ struct FlatMatch {
     line: usize,
     col: usize,
     text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<RegexContextLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    after: Vec<RegexContextLine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +307,13 @@ struct JsFilesOpts {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct JsRootOpts {
+    root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JsDefOpts {
+    hover: Option<bool>,
     root: Option<String>,
 }
 
@@ -406,14 +417,42 @@ globalThis.smg = Object.freeze({
   lookup: (query, opts = {}) => __smg_invoke("lookup", { query, opts }),
   regex: (pattern, opts = {}) => __smg_invoke("regex", { pattern, opts }),
   files: (glob = null, opts = {}) => __smg_invoke("files", { glob, opts }),
-  outline: (path, opts = {}) => __smg_invoke("outline", { path, opts }),
-  read: (path, start, end, opts = {}) => __smg_invoke("read", { path, start, end, opts }),
+  outline: (paths, opts = {}) => __smg_invoke("outline", { paths, opts }),
+  read: (path, target, endOrOpts, opts = {}) => {
+    if (typeof target === "string") {
+      const o = endOrOpts && typeof endOrOpts === "object" ? endOrOpts : opts;
+      return __smg_invoke("read_symbol", { path, symbol: target, opts: o });
+    }
+    if (target === undefined || target === null || typeof target === "object") {
+      const o = target && typeof target === "object" ? target : opts;
+      return __smg_invoke("read", { path, start: 1, end: 150, opts: o });
+    }
+    if (endOrOpts === undefined || endOrOpts === null || typeof endOrOpts === "object") {
+      const o = endOrOpts && typeof endOrOpts === "object" ? endOrOpts : opts;
+      return __smg_invoke("read", { path, start: target, end: target + 149, opts: o });
+    }
+    return __smg_invoke("read", { path, start: target, end: endOrOpts, opts });
+  },
   readSymbol: (path, symbol, opts = {}) => __smg_invoke("read_symbol", { path, symbol, opts }),
   read_symbol: (path, symbol, opts = {}) => __smg_invoke("read_symbol", { path, symbol, opts }),
   status: (opts = {}) => __smg_invoke("status", { opts }),
   refs: (path, symbol, opts = {}) => __smg_invoke("refs", { path, symbol, opts }),
   def: (path, symbol, opts = {}) => __smg_invoke("def", { path, symbol, opts }),
-  edit: (path, symbol, newBody, opts = {}) => __smg_invoke("edit", { path, symbol, newBody, opts }),
+  edit: (path, target, bodyOrOpts, opts = {}) => {
+    if (target && typeof target === "object") {
+      const o = bodyOrOpts && typeof bodyOrOpts === "object" ? bodyOrOpts : opts;
+      return __smg_invoke("patch", {
+        path,
+        oldText: target.oldText,
+        newText: target.newText,
+        opts: { replaceAll: target.replaceAll, ...o },
+      });
+    }
+    if (opts && opts.literal) {
+      return __smg_invoke("patch", { path, oldText: target, newText: bodyOrOpts, opts });
+    }
+    return __smg_invoke("edit", { path, symbol: target, newBody: bodyOrOpts, opts });
+  },
   rename: (path, symbol, newName, opts = {}) => __smg_invoke("rename", { path, symbol, newName, opts }),
   hover: (path, symbol, opts = {}) => __smg_invoke("hover", { path, symbol, opts }),
   repoMap: (opts = {}) => __smg_invoke("repo_map", { opts }),
@@ -449,7 +488,7 @@ pub struct DirectSearchOpts {
 /// Direct options for declarative MCP `grep` (skips QuickJS VM overhead).
 #[derive(Debug, Clone, Default)]
 pub struct DirectGrepOpts {
-    pub pattern: String,
+    pub pattern: Option<String>,
     pub root: Option<String>,
     pub path: Option<String>,
     pub glob: Option<String>,
@@ -457,6 +496,7 @@ pub struct DirectGrepOpts {
     pub case_insensitive: bool,
     pub word: bool,
     pub files_only: bool,
+    pub context: Option<usize>,
     pub limit: Option<usize>,
 }
 
@@ -557,42 +597,55 @@ impl SandboxRunner {
         ))
     }
 
-    /// Executes filtered `grep-searcher` regex/literal search directly via backend without spawning QuickJS.
+    /// Executes filtered `grep-searcher` regex/literal search (or filtered file listing when `pattern` is omitted)
+    /// directly via backend without spawning QuickJS.
     pub async fn grep_direct(&self, opts: DirectGrepOpts) -> Result<String> {
-        let trimmed = opts.pattern.trim();
-        if trimmed.is_empty() {
-            anyhow::bail!("grep: `pattern` cannot be empty");
-        }
         let root = resolve_target_root(
             &self.default_root,
             &self.config.allowed_roots,
             opts.root.as_deref(),
         )?;
-        let rx_opts = RegexOptions {
-            path: opts.path,
-            glob: opts.glob,
-            case_insensitive: opts.case_insensitive,
-            word_regexp: opts.word,
-            fixed_strings: opts.fixed,
-            files_with_matches: opts.files_only,
-            limit: opts.limit.unwrap_or(20).clamp(1, 200),
-            ..RegexOptions::default()
-        };
-        let matches = self.backend.regex(&root, &opts.pattern, rx_opts).await?;
-        let val = if opts.files_only {
-            let paths: Vec<String> = matches.into_iter().map(|m| m.path).collect();
-            serde_json::to_value(paths)?
+        let pattern = opts
+            .pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let val = if let Some(pat) = pattern {
+            let ctx = opts.context.unwrap_or(0).min(5);
+            let rx_opts = RegexOptions {
+                path: opts.path,
+                glob: opts.glob,
+                case_insensitive: opts.case_insensitive,
+                word_regexp: opts.word,
+                fixed_strings: opts.fixed,
+                files_with_matches: opts.files_only,
+                before_context: ctx,
+                after_context: ctx,
+                limit: opts.limit.unwrap_or(20).clamp(1, 200),
+            };
+            let matches = self.backend.regex(&root, pat, rx_opts).await?;
+            if opts.files_only {
+                let paths: Vec<String> = matches.into_iter().map(|m| m.path).collect();
+                serde_json::to_value(paths)?
+            } else {
+                let flat: Vec<FlatMatch> = matches.into_iter().map(match_to_flat).collect();
+                serde_json::to_value(flat)?
+            }
         } else {
-            let flat: Vec<FlatMatch> = matches
-                .into_iter()
-                .map(|m| FlatMatch {
-                    path: m.path,
-                    line: m.line,
-                    col: m.column,
-                    text: m.text,
-                })
-                .collect();
-            serde_json::to_value(flat)?
+            let entries = self
+                .backend
+                .files(
+                    &root,
+                    FilesOptions {
+                        glob: opts.glob,
+                        path: opts.path,
+                        limit: opts.limit.unwrap_or(60).clamp(1, 200),
+                    },
+                )
+                .await?;
+            let paths: Vec<String> = entries.into_iter().map(|e| e.path).collect();
+            serde_json::to_value(paths)?
         };
         Ok(render::render_compact_output(
             &val,
@@ -1106,15 +1159,7 @@ async fn dispatch_smg_call(
                 ..RegexOptions::default()
             };
             let matches = backend.regex(&root, pattern, rx_opts).await?;
-            let flat: Vec<FlatMatch> = matches
-                .into_iter()
-                .map(|m| FlatMatch {
-                    path: m.path,
-                    line: m.line,
-                    col: m.column,
-                    text: m.text,
-                })
-                .collect();
+            let flat: Vec<FlatMatch> = matches.into_iter().map(match_to_flat).collect();
             Ok(serde_json::to_value(flat)?)
         }
         "files" => {
@@ -1139,7 +1184,27 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(paths)?)
         }
         "outline" => {
-            let path = req_str(&payload, "smg.outline(path, opts?)", "path")?;
+            let target_val = payload.get("paths").or_else(|| payload.get("path"));
+            let paths: Vec<String> = match target_val {
+                Some(JsonValue::String(s)) => vec![s.trim().to_string()],
+                Some(JsonValue::Array(arr)) => {
+                    let mut uniq = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !uniq.iter().any(|u| u == s) {
+                                uniq.push(s.to_string());
+                            }
+                        }
+                    }
+                    uniq
+                }
+                _ => {
+                    anyhow::bail!("smg.outline(paths, opts?): `paths` must be a string or string[]")
+                }
+            };
+            if paths.is_empty() || paths.iter().any(|p| p.is_empty()) {
+                anyhow::bail!("smg.outline(paths, opts?): `paths` cannot be empty");
+            }
             let opts: JsRootOpts = payload
                 .get("opts")
                 .cloned()
@@ -1147,18 +1212,18 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let syms = backend.outline(&root, path).await?;
-            let flat: Vec<FlatSym> = syms
-                .into_iter()
-                .map(|s| FlatSym {
-                    path: Some(path.to_string()),
+            let mut flat = Vec::new();
+            for p in paths.into_iter().take(25) {
+                let syms = backend.outline(&root, &p).await?;
+                flat.extend(syms.into_iter().map(|s| FlatSym {
+                    path: Some(p.clone()),
                     kind: s.kind,
                     name: s.name,
                     start: s.start_line,
                     end: s.end_line,
                     sig: s.signature,
-                })
-                .collect();
+                }));
+            }
             Ok(serde_json::to_value(flat)?)
         }
         "read" => {
@@ -1256,30 +1321,31 @@ async fn dispatch_smg_call(
             let matches = backend
                 .lsp_refs(&root, path, symbol, opts.limit.unwrap_or(25))
                 .await?;
-            let flat: Vec<FlatMatch> = matches
-                .into_iter()
-                .map(|m| FlatMatch {
-                    path: m.path,
-                    line: m.line,
-                    col: m.column,
-                    text: m.text,
-                })
-                .collect();
+            let flat: Vec<FlatMatch> = matches.into_iter().map(match_to_flat).collect();
             Ok(serde_json::to_value(flat)?)
         }
         "def" => {
             const SIG: &str = "smg.def(path, symbol, opts?)";
             let path = req_str(&payload, SIG, "path")?;
             let symbol = req_str(&payload, SIG, "symbol")?;
-            let opts: JsRootOpts = payload
+            let opts: JsDefOpts = payload
                 .get("opts")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let hits = backend.lsp_def(&root, path, symbol).await?;
-            let flat: Vec<FlatHit> = hits
+            let wants_hover = opts.hover.unwrap_or(true);
+            let (hits_res, hover_res) = if wants_hover {
+                tokio::join!(
+                    backend.lsp_def(&root, path, symbol),
+                    backend.lsp_hover(&root, path, symbol)
+                )
+            } else {
+                (backend.lsp_def(&root, path, symbol).await, Ok(None))
+            };
+            let hits = hits_res?;
+            let mut flat: Vec<FlatHit> = hits
                 .into_iter()
                 .map(|h| FlatHit {
                     path: h.path,
@@ -1294,6 +1360,9 @@ async fn dispatch_smg_call(
                     content: None,
                 })
                 .collect();
+            if let (Ok(Some(hover_raw)), Some(first)) = (hover_res, flat.first_mut()) {
+                apply_hover_enrichment(first, &hover_raw);
+            }
             Ok(serde_json::to_value(flat)?)
         }
         "edit" => {
@@ -1480,6 +1549,46 @@ async fn dispatch_smg_call(
     }
 }
 
+fn match_to_flat(m: RegexMatch) -> FlatMatch {
+    FlatMatch {
+        path: m.path,
+        line: m.line,
+        col: m.column,
+        text: m.text,
+        before: m.before,
+        after: m.after,
+    }
+}
+
+fn apply_hover_enrichment(hit: &mut FlatHit, hover_raw: &str) {
+    let trimmed = hover_raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (h_sig, h_doc) = if let Some((s, d)) = trimmed.split_once("\n---\n") {
+        (s.trim(), d.trim())
+    } else if let Some(d) = trimmed.strip_prefix("DOC:") {
+        ("", d.trim())
+    } else {
+        (trimmed, "")
+    };
+
+    if hit.sig.is_none() && !h_sig.is_empty() {
+        hit.sig = Some(h_sig.to_string());
+    }
+    if hit.snippet.is_none() {
+        let extra = match (h_sig.is_empty(), h_doc.is_empty()) {
+            (false, false) if hit.sig.as_deref() != Some(h_sig) => format!("{h_sig}\n{h_doc}"),
+            (_, false) => h_doc.to_string(),
+            (false, true) if hit.sig.as_deref() != Some(h_sig) => h_sig.to_string(),
+            _ => String::new(),
+        };
+        if !extra.is_empty() {
+            hit.snippet = Some(extra);
+        }
+    }
+}
+
 fn hits_to_flat(hits: Vec<SearchHit>) -> Vec<FlatHit> {
     hits.into_iter()
         .map(|h| {
@@ -1631,6 +1740,26 @@ async fn resolve_match_to_hit(
                     .min_by_key(|s| s.start_line.abs_diff(m.line))
             });
         if let Some(sym) = best_sym {
+            let sym_span = sym.end_line.saturating_sub(sym.start_line) + 1;
+            if sym_span > 120 && m.line >= sym.start_line + 100 {
+                let start = m.line.saturating_sub(20).max(sym.start_line);
+                let end = (start + 119).min(sym.end_line);
+                if let Ok(text) = backend.read(root, &m.path, start, end).await {
+                    let count = text.lines().count().max(1);
+                    return Some(FlatHit {
+                        path: m.path.clone(),
+                        start,
+                        end: start + count - 1,
+                        symbol: Some(sym.name.clone()),
+                        kind: Some(sym.kind.clone()),
+                        sig: sym.signature.clone(),
+                        score: 1.0,
+                        match_pct: None,
+                        snippet: None,
+                        content: Some(format_numbered_lines(&text, start)),
+                    });
+                }
+            }
             if let Ok(res) = backend
                 .read_symbol(root, &m.path, &sym.name, Some(sym.start_line), Some(120))
                 .await
@@ -2210,6 +2339,39 @@ mod tests {
             .unwrap();
         assert!(patched.contains("patched src/lib.rs (1 replacements, 1 lines changed)"));
         assert!(patched.contains("```diff"));
+
+        let unified_patch = runner
+            .execute("return await smg.edit('src/lib.rs', { oldText: 'a', newText: 'b' });")
+            .await
+            .unwrap();
+        assert!(unified_patch.contains("patched src/lib.rs (1 replacements, 1 lines changed)"));
+
+        let batch_outlines = runner
+            .execute("return await smg.outline(['src/read.rs', 'src/lib.rs']);")
+            .await
+            .unwrap();
+        assert!(batch_outlines.contains("src/read.rs (1 symbol)"));
+        assert!(batch_outlines.contains("src/lib.rs (1 symbol)"));
+
+        let def_with_hover = runner
+            .execute("return await smg.def('src/lib.rs', 'verify');")
+            .await
+            .unwrap();
+        assert!(def_with_hover.contains("src/lib.rs:10-20 [function verify]"));
+        assert!(def_with_hover.contains("fn verify() -> bool"));
+
+        let smart_reads = runner
+            .execute(
+                r#"
+                const short = await smg.read('src/read.rs');
+                const bySym = await smg.read('src/read.rs', 'read_lines');
+                return { short, bySym };
+                "#,
+            )
+            .await
+            .unwrap();
+        assert!(smart_reads.contains("## short\nsrc/read.rs:1-2"));
+        assert!(smart_reads.contains("## bySym\nsrc/read.rs:10-11 [function read_lines]"));
     }
 
     #[tokio::test]
@@ -2530,7 +2692,7 @@ mod tests {
         assert!(out.contains("src/read.rs"));
 
         let err = runner
-            .execute(r#"return await smg.read("src/read.rs");"#)
+            .execute(r#"return await smg.read("src/read.rs", false);"#)
             .await
             .unwrap_err()
             .to_string();
@@ -2709,7 +2871,11 @@ mod tests {
                 }])
             }
             async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
-                Ok(Vec::new())
+                Ok(vec![FileEntry {
+                    path: "src/patch.rs".into(),
+                    size_bytes: 120,
+                    language: Some("rust".into()),
+                }])
             }
             async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
                 Ok(vec![SymbolOutline {
@@ -2844,7 +3010,7 @@ mod tests {
 
         let direct_grep = runner
             .grep_direct(DirectGrepOpts {
-                pattern: "check_path_guard".into(),
+                pattern: Some("check_path_guard".into()),
                 fixed: true,
                 ..DirectGrepOpts::default()
             })
@@ -2855,13 +3021,22 @@ mod tests {
 
         let direct_grep_files = runner
             .grep_direct(DirectGrepOpts {
-                pattern: "check_path_guard".into(),
+                pattern: Some("check_path_guard".into()),
                 files_only: true,
                 ..DirectGrepOpts::default()
             })
             .await
             .unwrap();
         assert_eq!(direct_grep_files, "```text\nsrc/patch.rs\n```");
+
+        let direct_list_files = runner
+            .grep_direct(DirectGrepOpts {
+                glob: Some("*.rs".into()),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(direct_list_files.contains("src/patch.rs"));
 
         let escape_err = runner
             .search_direct(DirectSearchOpts {

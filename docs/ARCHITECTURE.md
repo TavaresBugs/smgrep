@@ -73,10 +73,10 @@ sequenceDiagram
     C->>M: search(...) or grep(...)
     M->>D: Direct HTTP search / grep-searcher (zero QuickJS)
     D-->>M: Ranked hits or grouped matches
-  else Multi-step AST, LSP, Edit, Git, Verify
-    C->>M: execute(js)
-    M->>J: eval (32 MB RAM · 15s CPU)
-    J->>D: smg.outline / readSymbol / refs / edit / verify
+  else Multi-step AST, LSP, Edit
+    C->>M: execute(js, root?)
+    M->>J: eval (32 MB RAM · 15s CPU · 9 boosted smg.*)
+    J->>D: smg.repoMap / outline / read / refs / def / diag / edit
     D-->>J: structured AST slices, JSON-RPC 2.0 & diffs
     J-->>M: auto-rendered Markdown text
   end

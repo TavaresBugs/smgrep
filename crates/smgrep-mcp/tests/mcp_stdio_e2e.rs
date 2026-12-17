@@ -209,13 +209,13 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     );
     let desc_text = exec_tool["description"].as_str().unwrap();
     assert!(desc_text.contains("type O={root?:string};"));
-    assert!(desc_text.contains("lookup(q:string"));
-    assert!(desc_text.contains("outline(p:string,o?:O)"));
-    assert!(desc_text.contains("read(p:string,start:number,end:number,o?:O)"));
-    assert!(desc_text.contains("verify(o?:O&{filter?:string}):Promise<string>;"));
+    assert!(desc_text.contains("outline(paths:string|string[],o?:O)"));
+    assert!(desc_text.contains("read(p:string,target?:number|string"));
+    assert!(desc_text.contains("def(p:string,sym:string,o?:O&{hover?:boolean})"));
+    assert!(desc_text.contains("edit(p:string,target:string|{oldText:string;newText:string"));
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_schema_bytes <= 6000,
+        tools_schema_bytes <= 5000,
         "tools/list schema too large: {tools_schema_bytes} bytes ({list_resp})"
     );
 
@@ -505,6 +505,86 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         "execute top-level root should outline src/auth.rs cleanly, got: {exec_root_txt}"
     );
 
+    // 13. Boosted `grep` (file listing without `pattern` + `context` lines) and `execute` smart `read`/`outline`
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "grep",
+                "arguments": {
+                    "glob": "*.rs"
+                }
+            }
+        }),
+    )
+    .await;
+    let grep_files_resp = recv_rpc(&mut reader).await;
+    assert_eq!(grep_files_resp["id"], 15);
+    assert_ne!(grep_files_resp["result"]["isError"], json!(true));
+    let grep_files_txt = grep_files_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        grep_files_txt.contains("src/auth.rs"),
+        "grep without pattern should list filtered files: {grep_files_txt}"
+    );
+
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "grep",
+                "arguments": {
+                    "pattern": "validate_session_token",
+                    "context": 1
+                }
+            }
+        }),
+    )
+    .await;
+    let grep_ctx_resp = recv_rpc(&mut reader).await;
+    assert_eq!(grep_ctx_resp["id"], 16);
+    assert_ne!(grep_ctx_resp["result"]["isError"], json!(true));
+    let grep_ctx_txt = grep_ctx_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        grep_ctx_txt.contains("1 - /// Validate session token")
+            && grep_ctx_txt.contains("2 | pub fn validate_session_token"),
+        "grep with context=1 should render context line cleanly: {grep_ctx_txt}"
+    );
+
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "code": "const [fileHead, bySym, batchOut] = await Promise.all([smg.read('src/auth.rs'), smg.read('src/auth.rs', 'validate_session_token'), smg.outline(['src/auth.rs'])]); return { fileHead, bySym, batchOut };"
+                }
+            }
+        }),
+    )
+    .await;
+    let boosted_exec = recv_rpc(&mut reader).await;
+    assert_eq!(boosted_exec["id"], 17);
+    assert_ne!(boosted_exec["result"]["isError"], json!(true));
+    let boosted_txt = boosted_exec["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(boosted_txt.contains("## fileHead\nsrc/auth.rs:1-2"));
+    assert!(boosted_txt.contains("## bySym\nsrc/auth.rs:2-2 [function validate_session_token]"));
+    assert!(boosted_txt.contains("## batchOut (1)\nsrc/auth.rs (1 symbol)"));
+
     // Cleanly shut down transport and daemon
     drop(writer);
     let _ = server_task.await;
@@ -547,9 +627,16 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
         }
     }
 
-    assert!(
-        !declared.is_empty(),
-        "No smg.* methods parsed from EXECUTE_TOOL_DESCRIPTION"
+    assert_eq!(
+        declared.len(),
+        9,
+        "Expected exact 9 boosted smg.* methods in EXECUTE_TOOL_DESCRIPTION, got: {declared:?}"
+    );
+    let mut sorted = declared.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        vec!["def", "diag", "edit", "outline", "read", "refs", "rename", "repoMap", "status"]
     );
     for method in &declared {
         let needle = format!("`smg.{method}`");

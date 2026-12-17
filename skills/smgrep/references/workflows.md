@@ -2,34 +2,31 @@
 
 Detailed recipes and edge cases for `execute` (`smg.*`). Keep `SKILL.md` for routing; consult this file when an edit, verification, media hit, or output budget needs extra care.
 
-## 1. Editing Safely (`smg.edit` vs `smg.patch` vs `smg.rename`)
+## 1. Editing Safely (`smg.edit` AST & literal patch + `smg.rename`)
 
-- **Prefer `smg.edit(path, symbol, newBody, opts?)` for code symbols:** uses Tree-sitter AST boundaries and validates `syntaxErrorsDelta` automatically.
-  - If a file defines homonymous symbols (e.g., multiple `new` or `fmt` methods in `impl` blocks), `smg.edit` reports the candidate lines; inspect via `smg.outline(path)` and pass `{ startLine }`.
-  - If the language or file format has no AST symbol support (`TOML`, `JSON`, `YAML`, `SQL`), use `smg.patch`.
-- **Using `smg.patch(path, oldText, newText, opts?)`:**
-  - `oldText` cannot be empty.
-  - If `oldText` matches 0 times, `smg.patch` returns `Closest line N: ...`; inspect that range with `smg.read(path, start, end)`.
-  - If `oldText` matches multiple times, include more surrounding context or pass `{ replaceAll: true }` only when every occurrence should change.
-- **Cross-file `smg.rename(path, symbol, newName)`:** uses the language server (`WorkspaceEdit`) and preserves the same write protections as `smg.patch`.
+- **AST symbol mode `smg.edit(path, symbol, newBody, opts?)`:** uses Tree-sitter AST boundaries (13 languages incl. Kotlin) and validates `syntaxErrorsDelta` automatically.
+  - If a file defines homonymous symbols (e.g., multiple `new` or `fmt` methods in `impl` blocks), `smg.edit` reports candidate lines; inspect via `smg.outline(path)` and pass `{ startLine }`.
+- **Literal patch mode `smg.edit(path, { oldText, newText, replaceAll? }, opts?)`:** use for formats without symbol bodies (`TOML`, `JSON`, `YAML`, `SQL`, `Markdown`) or isolated line edits.
+  - `oldText` cannot be empty; if it matches 0 times, `smg.edit` returns `Closest line N: ...`; inspect that range with `smg.read(path, start, end)`.
+  - Pass `replaceAll: true` only when every occurrence should change.
+- **Cross-file `smg.rename(path, symbol, newName)`:** uses the language server (`WorkspaceEdit`) and preserves the same write protections.
 - **Blocked paths:** writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and secret `.env*` files (`.env.example` / `.env.sample` / `.env.template` remain readable/writable) are unconditionally rejected.
 
-## 2. Verification & Workspace Trust (`smgrep trust`, `smg.verify`)
+## 2. Verification & Workspace Trust (`smgrep trust`)
 
-- Always scope verification during iterative edits with `smg.verify({ filter: "tsc" })` or `smg.verify({ filter: "unit" })` so slow full suites do not waste wall-clock budget.
-- `smg.verify` never accepts arbitrary `command` strings from QuickJS; it executes only `[verify].commands` from `.smgrep.toml` or stack auto-detection.
-- Any modification to `.smgrep.toml` invalidates trust in `~/.cache/smgrep/trusted.json` until the user reviews the file and re-runs `smgrep trust`.
-- If MCP runs with `--read-only` or `--no-verify`, report the restriction directly to the user rather than attempting shell or filesystem workarounds.
+- Run tests via CLI (`smgrep verify --filter tsc` or native shell `cargo test` / `npm test`) so full check output stays visible without inflating MCP schemas.
+- `smgrep trust` governs custom `[lsp.*]` servers, `.smgrep.toml` `[verify].commands`, and repo-local `node_modules/.bin` binaries; any modification to `.smgrep.toml` invalidates trust in `~/.cache/smgrep/trusted.json` until re-approved.
+- If MCP runs with `--read-only`, report the restriction directly to the user rather than attempting workarounds.
 
 ## 3. Working Without an Index or After Idle Gaps
 
 - **No index yet (`Workspace not yet indexed`):**
-  - Explore structure with `smg.repoMap({ maxTokens: 1500, maxSigs: 8 })` and `smg.files()`.
-  - Find exact identifiers with `smg.regex(pat, { glob: "*.rs" })`.
-  - Inspect definitions/callers with `smg.outline`, `smg.readSymbol`, `smg.def`, and `smg.refs`.
+  - Explore structure with `smg.repoMap({ maxTokens: 1500, maxSigs: 8 })` and `grep({ glob: "*.kt" })` (omit `pattern` to list filtered files).
+  - Find exact identifiers with `grep({ pattern, context: 2 })`.
+  - Inspect definitions/callers with `smg.outline(paths)`, `smg.read(p, sym)`, `smg.def` (+hover), and `smg.refs`.
 - **Model mismatch (`Model mismatch during search`):**
   - `smg.status()` reports the index's `model` and `dims`. If the user switched between CPU (`mxbai-xsmall`) and GPU (`embeddinggemma-2-q8-768`) or changed Matryoshka dims, ask them to run `smgrep index --switch-model`.
-- **10-minute watcher unload:** after 600 s of inactivity (`DEFAULT_WORKSPACE_IDLE_SECS`), the daemon unloads the workspace watcher. Re-run `smgrep index` after large pulls or branch switches.
+- **10-minute watcher unload:** `smg.status()` reports `staleFiles` if files changed offline and triggers background catch-up automatically; `smgrep index` reuses the existing model automatically.
 
 ## 4. Media Hits (`[visual]` & `[audio]`)
 

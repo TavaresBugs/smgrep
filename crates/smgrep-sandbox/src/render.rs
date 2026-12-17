@@ -455,8 +455,15 @@ fn is_match_obj(v: &Value) -> bool {
         && m.get("text").is_some_and(|x| x.is_string())
 }
 
+#[derive(Debug, Clone)]
+struct MatchRow {
+    line: u64,
+    is_context: bool,
+    text: String,
+}
+
 fn format_match_list(items: &[Value]) -> String {
-    let mut groups: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<MatchRow>)> = Vec::new();
     for item in items {
         let Some(m) = item.as_object() else {
             continue;
@@ -473,26 +480,64 @@ fn format_match_list(items: &[Value]) -> String {
             .unwrap_or("")
             .trim_end()
             .to_string();
-        if let Some((_, rows)) = groups.iter_mut().find(|(p, _)| *p == path) {
-            rows.push((line, text));
+
+        let rows = if let Some((_, existing)) = groups.iter_mut().find(|(p, _)| *p == path) {
+            existing
         } else {
-            groups.push((path, vec![(line, text)]));
+            groups.push((path, Vec::new()));
+            &mut groups.last_mut().expect("pushed group").1
+        };
+
+        let push_ctx = |rows: &mut Vec<MatchRow>, arr_key: &str| {
+            if let Some(ctx_arr) = m.get(arr_key).and_then(|v| v.as_array()) {
+                for ctx in ctx_arr {
+                    if let (Some(cl), Some(ct)) = (
+                        ctx.get("line").and_then(|v| v.as_u64()),
+                        ctx.get("text").and_then(|v| v.as_str()),
+                    ) {
+                        if !rows.iter().any(|r| r.line == cl) {
+                            rows.push(MatchRow {
+                                line: cl,
+                                is_context: true,
+                                text: ct.trim_end().to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+        push_ctx(rows, "before");
+        if let Some(existing) = rows.iter_mut().find(|r| r.line == line) {
+            existing.is_context = false;
+            existing.text = text;
+        } else {
+            rows.push(MatchRow {
+                line,
+                is_context: false,
+                text,
+            });
         }
+        push_ctx(rows, "after");
     }
 
     groups
         .into_iter()
-        .map(|(path, rows)| {
-            let count = rows.len();
+        .map(|(path, mut rows)| {
+            rows.sort_by_key(|r| r.line);
+            let count = rows.iter().filter(|r| !r.is_context).count();
             let noun = if count == 1 { "match" } else { "matches" };
             let max_width = rows
                 .iter()
-                .map(|(line, _)| line.to_string().len())
+                .map(|r| r.line.to_string().len())
                 .max()
                 .unwrap_or(1);
             let body = rows
                 .into_iter()
-                .map(|(line, text)| format!("{line:>max_width$} | {text}"))
+                .map(|r| {
+                    let sep = if r.is_context { "-" } else { "|" };
+                    format!("{:>max_width$} {sep} {}", r.line, r.text)
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let inferred = fence_lang_from_path(&path);
@@ -612,30 +657,22 @@ fn is_sym_obj(v: &Value) -> bool {
 }
 
 fn format_sym_list(items: &[Value]) -> String {
-    let mut single_path: Option<&str> = None;
-    let mut mixed_paths = false;
-    let mut max_range_width = 1usize;
-    let mut rows = Vec::with_capacity(items.len());
+    type SymbolRows = Vec<(String, String)>;
+    let mut groups: Vec<(Option<String>, SymbolRows)> = Vec::new();
 
     for item in items {
         let Some(m) = item.as_object() else {
             continue;
         };
-        if let Some(p) = m
+        let path_key = m
             .get("path")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            match single_path {
-                None => single_path = Some(p),
-                Some(prev) if prev != p => mixed_paths = true,
-                _ => {}
-            }
-        }
+            .map(ToString::to_string);
         let start = m.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
         let end = m.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
         let range = format!("{start}-{end}");
-        max_range_width = max_range_width.max(range.len());
 
         let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -651,38 +688,40 @@ fn format_sym_list(items: &[Value]) -> String {
             None if !name.is_empty() => name.to_string(),
             None => kind.to_string(),
         };
-        rows.push((range, text));
-    }
 
-    let body = rows
-        .into_iter()
-        .map(|(range, text)| format!("{range:>max_range_width$} | {text}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let (header, lang) = match (single_path, mixed_paths) {
-        (Some(p), false) => {
-            let noun = if items.len() == 1 {
-                "symbol"
-            } else {
-                "symbols"
-            };
-            let inferred = fence_lang_from_path(p);
-            let lang = if inferred.is_empty() {
-                "text"
-            } else {
-                inferred
-            };
-            (Some(format!("{p} ({} {noun})", items.len())), lang)
+        if let Some((_, rows)) = groups.iter_mut().find(|(p, _)| *p == path_key) {
+            rows.push((range, text));
+        } else {
+            groups.push((path_key, vec![(range, text)]));
         }
-        _ => (None, "text"),
-    };
-
-    let fenced = fence_block(lang, &body);
-    match header {
-        Some(h) => format!("{h}\n{fenced}"),
-        None => fenced,
     }
+
+    groups
+        .into_iter()
+        .map(|(path_opt, rows)| {
+            let max_range_width = rows.iter().map(|(r, _)| r.len()).max().unwrap_or(1);
+            let count = rows.len();
+            let body = rows
+                .into_iter()
+                .map(|(range, text)| format!("{range:>max_range_width$} | {text}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let lang = path_opt
+                .as_deref()
+                .map(fence_lang_from_path)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("text");
+            let fenced = fence_block(lang, &body);
+            match path_opt {
+                Some(p) => {
+                    let noun = if count == 1 { "symbol" } else { "symbols" };
+                    format!("{p} ({count} {noun})\n{fenced}")
+                }
+                None => fenced,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
@@ -1005,5 +1044,29 @@ mod tests {
         let grouped_hit = render_compact_output(&single_hit_group, &[], 8192);
         assert!(grouped_hit.contains("## best\n./src/auth.rs:10-22 [check_token] (88.0% match)"));
         assert!(grouped_hit.contains("## status\nready | model=mxbai-xsmall (384d)"));
+    }
+
+    #[test]
+    fn renders_multi_file_outline_and_grep_context_cleanly() {
+        let multi_syms = json!([
+            { "path": "src/a.rs", "kind": "function", "name": "foo", "start": 1, "end": 4, "sig": "pub fn foo()" },
+            { "path": "src/b.kt", "kind": "class", "name": "Policy", "start": 3, "end": 12, "sig": "class Policy" }
+        ]);
+        let syms_out = render_compact_output(&multi_syms, &[], 8192);
+        assert!(syms_out.contains("src/a.rs (1 symbol)\n```rs\n1-4 | pub fn foo()"));
+        assert!(syms_out.contains("src/b.kt (1 symbol)\n```kotlin\n3-12 | class Policy"));
+
+        let ctx_matches = json!([
+            {
+                "path": "src/a.rs",
+                "line": 10,
+                "col": 1,
+                "text": "let ok = verify();",
+                "before": [{ "line": 9, "text": "// check token" }],
+                "after": [{ "line": 11, "text": "return ok;" }]
+            }
+        ]);
+        let ctx_out = render_compact_output(&ctx_matches, &[], 8192);
+        assert!(ctx_out.contains("src/a.rs (1 match)\n```rs\n 9 - // check token\n10 | let ok = verify();\n11 - return ok;\n```"));
     }
 }

@@ -139,15 +139,15 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
   "args": ["mcp", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
   ```
 
-Example composite `execute` call combining index status, semantic search, and bounded file read in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](../CAPABILITIES.md)):
+Example composite `execute` call combining index status, batch AST `outline`, and smart symbol `read` in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](../CAPABILITIES.md)):
 
 ```javascript
-const [st, hits, snippet] = await Promise.all([
+const [st, syms, body] = await Promise.all([
   smg.status(),
-  smg.search("validate workspace path traversal", { limit: 1 }),
-  smg.read("crates/smgrep-engine/src/models.rs", 37, 45)
+  smg.outline(["crates/smgrep-engine/src/models.rs", "crates/smgrep-mcp/src/lib.rs"]),
+  smg.read("crates/smgrep-mcp/src/lib.rs", "ExecuteRequest")
 ]);
-return { st, hits, snippet };
+return { st, syms, body };
 ```
 
 ## 6. Opt-In Multimodal Search (`[visual]` Images/PDFs & `[audio]` Recordings)

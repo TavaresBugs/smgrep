@@ -1330,10 +1330,23 @@ async fn run_async_command(
             } else {
                 "cpu (portable default)"
             };
-            let daemon_state = match DaemonClient::discover_healthy(&runtime_dir).await {
-                Some((info, _)) => format!("running at {} (pid {})", info.base_url(), info.pid),
-                None => "stopped (auto-start enabled)".to_string(),
-            };
+            let (daemon_state, daemon_version_mismatch) =
+                match DaemonClient::discover_healthy(&runtime_dir).await {
+                    Some((info, _)) => {
+                        let mismatch = (info.version != env!("CARGO_PKG_VERSION"))
+                            .then_some(info.version.clone());
+                        (
+                            format!(
+                                "running at {} (pid {}, v{})",
+                                info.base_url(),
+                                info.pid,
+                                info.version
+                            ),
+                            mismatch,
+                        )
+                    }
+                    None => ("stopped (auto-start enabled)".to_string(), None),
+                };
             let (llama_state, llama_pooling_mean, llama_flash_attn, llama_mmproj) =
                 match resolve_llama_server_embed_bin() {
                     Ok(p) => {
@@ -1463,6 +1476,17 @@ async fn run_async_command(
                 .exists();
 
             let ws_canon = root_arg.canonicalize().unwrap_or_else(|_| root_arg.clone());
+            let active_binary = std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string());
+            let extra_bin_dirs = [home_dir.join(".cargo/bin"), home_dir.join(".local/bin")];
+            let installed_binaries =
+                detect_smgrep_binaries(std::env::var_os("PATH").as_deref(), &extra_bin_dirs);
+            let duplicate_binaries: Vec<String> = if installed_binaries.len() > 1 {
+                installed_binaries
+            } else {
+                Vec::new()
+            };
             let lsp_servers = detected_native_lsp_servers(&ws_canon);
             let custom_lsp_servers = detected_custom_lsp_servers(&ws_canon);
             let stacks = detect_stacks(&ws_canon);
@@ -1486,6 +1510,9 @@ async fn run_async_command(
                     .collect();
                 let payload = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
+                    "binaryPath": active_binary,
+                    "duplicateBinaries": duplicate_binaries,
+                    "daemonVersionMismatch": daemon_version_mismatch,
                     "os": std::env::consts::OS,
                     "arch": std::env::consts::ARCH,
                     "defaultModel": DEFAULT_MODEL_ID,
@@ -1527,6 +1554,9 @@ async fn run_async_command(
             }
 
             println!("smgrep doctor v{}", env!("CARGO_PKG_VERSION"));
+            if let Some(ref exe) = active_binary {
+                println!("  {:<15} {exe}", "binary:");
+            }
             println!(
                 "  {:<15} {}/{}",
                 "os/arch:",
@@ -1638,6 +1668,20 @@ async fn run_async_command(
                     legacy_ignores.join(", ")
                 );
             }
+            if !duplicate_binaries.is_empty() {
+                println!(
+                    "  {:<15} multiple distinct `smgrep` binaries found ({}); remove older copies, run `smgrep daemon stop`, and restart your MCP client",
+                    "warning:",
+                    duplicate_binaries.join(", ")
+                );
+            }
+            if let Some(ref daemon_ver) = daemon_version_mismatch {
+                println!(
+                    "  {:<15} running daemon v{daemon_ver} differs from CLI v{}; run `smgrep daemon stop` and restart your MCP client",
+                    "warning:",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
             if !cfg!(feature = "cuda") {
                 println!("  CPU-only tip: pass `--model mxbai-xsmall` when indexing without GPU");
             }
@@ -1692,6 +1736,41 @@ async fn run_async_command(
         | Commands::Trust { .. } => unreachable!(),
     }
     Ok(())
+}
+
+fn detect_smgrep_binaries(
+    path_env: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
+    let bin_name = if cfg!(windows) {
+        "smgrep.exe"
+    } else {
+        "smgrep"
+    };
+    let mut dirs: Vec<PathBuf> = path_env
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    for extra in extra_dirs {
+        if !dirs.iter().any(|d| d == extra) {
+            dirs.push(extra.clone());
+        }
+    }
+
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut distinct: Vec<String> = Vec::new();
+    for dir in dirs {
+        let cand = dir.join(bin_name);
+        if !cand.is_file() {
+            continue;
+        }
+        let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
+        if seen_canon.iter().any(|p| p == &canon) {
+            continue;
+        }
+        seen_canon.push(canon);
+        distinct.push(cand.display().to_string());
+    }
+    distinct
 }
 
 #[cfg(test)]
@@ -1823,5 +1902,44 @@ mod tests {
         };
         let json_str = serde_json::to_string(&report).unwrap();
         assert!(json_str.contains("\"warnings\":[\"visual warning\"]"));
+    }
+
+    #[test]
+    fn detect_smgrep_binaries_ignores_symlinks_and_flags_distinct_copies() {
+        let base = std::env::temp_dir().join(format!("smgrep-cli-bin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin_a_dir = base.join("cargo_bin");
+        let bin_b_dir = base.join("local_bin");
+        let bin_c_dir = base.join("old_bin");
+        std::fs::create_dir_all(&bin_a_dir).unwrap();
+        std::fs::create_dir_all(&bin_b_dir).unwrap();
+        std::fs::create_dir_all(&bin_c_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "smgrep.exe"
+        } else {
+            "smgrep"
+        };
+        let bin_a = bin_a_dir.join(bin_name);
+        std::fs::write(&bin_a, b"v2").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&bin_a, bin_b_dir.join(bin_name)).unwrap();
+            let path_joined = std::env::join_paths([&bin_a_dir, &bin_b_dir]).unwrap();
+            let single = detect_smgrep_binaries(Some(path_joined.as_os_str()), &[]);
+            assert_eq!(single.len(), 1, "symlink should deduplicate: {single:?}");
+        }
+
+        let bin_c = bin_c_dir.join(bin_name);
+        std::fs::write(&bin_c, b"v1").unwrap();
+        let path_joined = std::env::join_paths([&bin_a_dir, &bin_c_dir]).unwrap();
+        let dup = detect_smgrep_binaries(Some(path_joined.as_os_str()), &[]);
+        assert_eq!(
+            dup.len(),
+            2,
+            "distinct copies must both be reported: {dup:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

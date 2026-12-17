@@ -199,6 +199,8 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 
 ### Sample `smgrep doctor`, `index`, and `status` Output
 
+> **Upgrading tip:** `smgrep doctor` warns if multiple distinct `smgrep` binaries exist across `PATH`, `~/.cargo/bin`, and `~/.local/bin`, or if a background daemon is running an older version. Remove stale duplicate binaries, run `smgrep daemon stop`, and restart your MCP client.
+
 ```bash
 $ smgrep doctor
 smgrep doctor v1.2.1

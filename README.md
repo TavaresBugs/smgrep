@@ -139,6 +139,8 @@ smgrep doctor
 smgrep index --switch-model
 ```
 
+> **Upgrading:** if you previously installed a release binary (e.g. `~/.local/bin/smgrep`) and later run `cargo install` (`~/.cargo/bin/smgrep`), or vice versa, run `smgrep doctor` (or `which -a smgrep`) to remove duplicate older binaries, then run `smgrep daemon stop` and restart your MCP client.
+
 </details>
 
 ## Limits

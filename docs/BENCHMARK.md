@@ -120,6 +120,10 @@ To measure real-world coding-agent behavior beyond standalone retrieval, we eval
 
 Both private repositories were held out completely from repo fixtures; identifiers, file names, and domain names are intentionally omitted below.
 
+> **Not reproducible by third parties.** The two repositories are private and the per-run telemetry was extracted from agent conversation transcripts, so only the aggregated numbers are published. The task prompts also named the relevant identifiers, which favors exact `grep` over semantic `search` (only `16` of `296` Hybrid calls were `search`). Treat these results as evidence about context cost and latency of the hybrid tool surface, not as a measure of semantic retrieval quality (see the reproducible `openai/whisper` benchmark above for that).
+
+![Agentic benchmark: SMGrep Hybrid vs. Raw Native on two held-out repositories](../assets/benchmark-agentic.svg)
+
 ### Corpus & Harness Setup
 
 | Held-out repository | Stack & size (`smg.status`) | Index & model | Code Mode LSP coverage |

@@ -10,15 +10,15 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 | Method | Category | Engine / Owner | Notes & Hard Caps |
 | :--- | :--- | :--- | :--- |
-| `smg.repoMap` | Exposta | SMGrep (`repo_map.rs`) | Multi-language AST + import centrality map (incl. Kotlin/JVM) capped to `maxTokens` (default `1500`) |
-| `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (`string \| string[]` batch up to 25 files, 13 code langs incl. Kotlin + TS arrow functions + Markdown) |
-| `smg.read` | Exposta | SMGrep (`read.rs`, `outline.rs`) | Smart reader (`150`-line cap): `read(p)` (`1..150`), `read(p, start, end?)`, or `read(p, symbolName)` AST symbol body read; traversal & binary/media guards |
-| `smg.status` | Exposta | SMGrep (`store.rs`) | Index readiness, model, dims, chunk/byte counts & `staleFiles` |
-| `smg.refs` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`, `default limit=25`) with cold-start readiness |
-| `smg.def` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline + default `hover: true` (`textDocument/hover`) type/doc summary |
-| `smg.diag` | Exposta | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`, up to 25 files, `default limit=25`) |
-| `smg.rename` | Exposta | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` (disabled in `--read-only` MCP mode) |
-| `smg.edit` | Exposta | SMGrep (`patch.rs`) | Unified AST symbol edit (`edit(p, sym, body)`) + literal patch (`edit(p, { oldText, newText, replaceAll? })` or `{ literal: true }`) with BOM/EOL/anti-TOCTOU, `syntax_errors_delta`, immediate reindex & protected path guards (disabled in `--read-only`) |
+| `smg.repoMap` | Exposed | SMGrep (`repo_map.rs`) | Multi-language AST + import centrality map (incl. Kotlin/JVM) capped to `maxTokens` (default `1500`) |
+| `smg.outline` | Exposed | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (`string \| string[]` batch up to 25 files, 13 code langs incl. Kotlin + TS arrow functions + Markdown) |
+| `smg.read` | Exposed | SMGrep (`read.rs`, `outline.rs`) | Smart reader (`150`-line cap): `read(p)` (`1..150`), `read(p, start, end?)`, or `read(p, symbolName)` AST symbol body read; traversal & binary/media guards |
+| `smg.status` | Exposed | SMGrep (`store.rs`) | Index readiness, model, dims, chunk/byte counts & `staleFiles` |
+| `smg.refs` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/references`, `default limit=25`) with cold-start readiness |
+| `smg.def` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/definition`) enriched by Tree-sitter outline + default `hover: true` (`textDocument/hover`) type/doc summary |
+| `smg.diag` | Exposed | SMGrep (`lsp.rs`) | Direct native LSP (`textDocument/diagnostic` + `publishDiagnostics`, up to 25 files, `default limit=25`) |
+| `smg.rename` | Exposed | SMGrep (`lsp.rs`, `patch.rs`) | Direct native LSP (`textDocument/rename`) with atomic `WorkspaceEdit` (disabled in `--read-only` MCP mode) |
+| `smg.edit` | Exposed | SMGrep (`patch.rs`) | Unified AST symbol edit (`edit(p, sym, body)`) + literal patch (`edit(p, { oldText, newText, replaceAll? })` or `{ literal: true }`) with BOM/EOL/anti-TOCTOU, `syntax_errors_delta`, immediate reindex & protected path guards (disabled in `--read-only`) |
 
 *(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files` -> `grep`; `readSymbol` -> `smg.read(p, sym)`; `hover` -> `smg.def(..., { hover })`; `patch` -> `smg.edit(p, { oldText, newText })`. Legacy QuickJS helpers + `diff`/`recent`/`verify` remain available via CLI or runtime compatibility without bloating `tools/list`.)*
 

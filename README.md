@@ -98,8 +98,8 @@ If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
 
 ```markdown
 ## Code search
-Use smgrep `search` before grep when you do not know exact symbol names (`search(query: "where do we retry failed requests")`, or `mode: "lex"` for fast BM25).
-Use `grep` for exact identifiers, context lines (`context`), or filtered file listing (omit `pattern`).
+Use smgrep `search` first when the task describes behavior without exact names, or the repo is unfamiliar or large (`search(query: "where do we retry failed requests")`, or `mode: "lex"` for fast BM25).
+Use `grep` directly when you already know identifiers, literals or error codes (`context`, or omit `pattern` to list filtered files).
 Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `smg.edit`) to inspect symbols and make safe AST/LSP edits.
 ```
 
@@ -124,7 +124,9 @@ Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `sm
 
 ### Held-Out Agentic Workflow (Hybrid `smgrep` vs. Raw Native)
 
-12 isolated subagent runs across 6 multi-file engineering tasks on two private repositories (1,238-file TypeScript/Next.js monorepo with TS LSP; 930-file Kotlin/Java/JNI C++/Rust app without Kotlin LSP, `embeddinggemma-2-q8-768`). Both arms achieved 100% primary-target coverage.
+12 isolated subagent runs across 6 multi-file engineering tasks on two private repositories (1,238-file TypeScript/Next.js monorepo with TS LSP; 930-file Kotlin/Java/JNI C++/Rust app without Kotlin LSP, `embeddinggemma-2-q8-768`). Both arms achieved 100% primary-target coverage. These repositories are private, so this run is **not reproducible** by others and its prompts named identifiers (it measures context cost and latency, not semantic retrieval quality).
+
+![Agentic benchmark: SMGrep Hybrid vs. Raw Native](assets/benchmark-agentic.svg)
 
 | Slice | Fresh input tokens | Cache-read tokens | Task payload (KB) | Total wall time | Note |
 | :--- | ---: | ---: | ---: | ---: | :--- |

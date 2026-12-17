@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Sweet-spot MCP surface (3 tools + 9 boosted `smg.*`)**: `search` and `grep` are declarative tools (no JS wrapper), and `execute` keeps Code Mode with `repoMap`, `outline`, `read`, `status`, `refs`, `def` (+hover), `diag`, `rename` and `edit`. Server instructions and an `anthropic/alwaysLoad` hint help clients surface the tools; legacy helpers stay available through the CLI.
+- **Workspace trust and restricted modes**: `smgrep trust` gates `.smgrep.toml` `[verify]` commands, custom `[lsp.*]` servers and repo-local LSP binaries; writes to `.smgrep.toml`, `.smgrepignore`, `node_modules/`, `.venv/` and `venv/` are blocked; `smgrep mcp --read-only` blocks `edit`/`rename` and `--no-verify` blocks verification.
+- **Stale daemon replacement**: clients compare a `binary_fingerprint` and cleanly replace a daemon started by an older binary; `smgrep daemon status` and `doctor` read daemon state without removing it.
+- **Cold-start LSP reliability**: `smg.def` / `smg.refs` / `smg.rename` retry transient `-32801` / `-32802` errors, and `def` no longer reports a false "not found" after an empty cold reply.
+- **Agent guidance**: rewritten workflow skill (`skills/smgrep/`) with concrete search-vs-grep triggers, no-LSP batching advice and troubleshooting reference, plus a test that keeps the single-file mirror identical.
+- **Docs and benchmark**: documentation aligned to the 3-tool surface; added an agentic benchmark (6 tasks, 12 paired runs on two private repositories; not reproducible by third parties).
+
 ## v1.2.1
 
 Changes after `v1.2.0` (`972830a`):

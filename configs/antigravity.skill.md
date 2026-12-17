@@ -26,7 +26,14 @@ SMGrep exposes **3 MCP tools** whose results auto-render as compact Markdown (`2
 | Replace a symbol AST body or patch literal text | `smg.edit(path, sym, body)` / `smg.edit(path, { oldText, newText })` |
 | Index readiness, active model or stale-file count | `smg.status()` |
 
-Start with `search` whenever the request describes what code does. If you are about to guess identifier names for a grep, search by meaning instead.
+## When to start with `search` vs. `grep`
+
+Start with `search` when:
+- the request describes behavior, intent or a symptom ("where / how is X handled") and gives **no identifier**;
+- the repository is unfamiliar, nested, or has more than ~30 source files;
+- you are about to guess identifier names for a grep.
+
+Go straight to `grep` / `read` when the request already names the identifiers, literals, error codes or file paths: `search` adds nothing there. A good rhythm for open-ended tasks is one or two `search` calls to orient (in parallel, different angles), then `grep` / `smg.refs` to confirm the exhaustive list.
 
 **Search is not exhaustive.** It returns the best few places. For "every place that...", renames, audits, or before saying something does not exist, confirm with `grep` or `smg.refs`.
 
@@ -54,6 +61,9 @@ Say what the code does, as you would ask a teammate. One idea per query, roughly
 - **`% match` is relative to one query**, not a confidence score: a query with no real answer still has a top hit. Read the code before concluding.
 - **Field names & return shapes:** `search` hits expose `h.symbol` (optional); `outline` items expose `s.name`. `smg.read(p)` (`1..150`), `smg.read(p, start, end?)`, and `smg.repoMap` return formatted Markdown strings; `smg.read(p, "sym")` returns `{ content }` (lines already numbered); `smg.outline`/`smg.diag` accept `string | string[]`.
 - **Defaults & caps:** `smg.read` caps at 150 lines (`smg.read(p)` reads `1..150`, `smg.read(p, 50)` reads `50..199`); `search` defaults to `8` hits (`4` when `lookup: true`); `grep` defaults to `20` matches (or `60` files when `pattern` omitted).
+- **Languages without a built-in LSP (e.g. Kotlin, Swift):** `smg.refs` falls back to text search. Do not fire one `grep` per name: combine names in a single regex (`grep({ pattern: "NameA|NameB|NameC", glob: "*.kt", context: 1 })`), then bound each hit with a batch `smg.outline([...])` and read only those symbols.
+- **Native `read_file` is fine** for ranges beyond `smg.read`'s 150-line cap, once `smg.outline` has given you exact line bounds.
+- **Git-aware context (CLI, not `smg.*`):** `smgrep diff` and `smgrep recent` show what changed; `smgrep verify` runs the configured checks.
 - **Large multi-file audits:** locate candidates with `search` / `grep`, run batch `smg.outline(["a.rs", "b.kt"])` to get exact symbol line bounds, and then read only those targeted slices with `smg.read(p, sym)` (or parallel host `read_file(startLine, endLine)` for >150-line ranges). Avoid dumping entire 800-line files blindly unless small.
 - **Unified `smg.edit`:** use `smg.edit(path, symbol, newBody, { startLine? })` for AST symbols; use `smg.edit(path, { oldText, newText, replaceAll? })` for TOML/JSON/Markdown or small literal edits (both validate `syntaxErrorsDelta` and reindex immediately).
 

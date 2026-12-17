@@ -40,8 +40,8 @@ use smgrep_core::{
 };
 use std::path::{Path, PathBuf};
 use store::{
-    clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
-    INDEX_DIR_NAME,
+    clean_workspace_index, index_status, index_workspace, resolve_index_model_id, IndexManifest,
+    IndexOptions, IndexReport, INDEX_DIR_NAME,
 };
 
 /// Local per-workspace search and indexing engine.
@@ -107,6 +107,16 @@ impl LocalEngine {
 
     pub fn clean_sync(&self) -> Result<CleanReport> {
         clean_workspace_index(&self.root)
+    }
+
+    /// Indexes the workspace, preserving an existing manifest model when `explicit_model` is `None`.
+    pub fn index_auto_sync(
+        &self,
+        explicit_model: Option<&str>,
+        opts: &IndexOptions,
+    ) -> Result<IndexReport> {
+        let model_id = resolve_index_model_id(&self.root, explicit_model, opts.switch_model)?;
+        self.index_sync(&model_id, opts)
     }
 
     /// Indexes the workspace using the specified embedding model preset.

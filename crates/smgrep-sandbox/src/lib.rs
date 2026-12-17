@@ -242,6 +242,10 @@ struct FlatSym {
     sig: Option<String>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FlatStatus {
@@ -251,6 +255,8 @@ struct FlatStatus {
     files: usize,
     chunks: usize,
     size_mb: f64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    stale_files: usize,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1072,6 +1078,7 @@ async fn dispatch_smg_call(
                 files: st.indexed_files,
                 chunks: st.indexed_chunks,
                 size_mb,
+                stale_files: st.stale_files,
             };
             Ok(serde_json::to_value(flat)?)
         }
@@ -1736,6 +1743,7 @@ mod tests {
                 indexed_files: 37,
                 indexed_chunks: 468,
                 index_size_bytes: 2_306_867,
+                stale_files: 0,
             })
         }
 
@@ -2161,6 +2169,7 @@ mod tests {
                     indexed_files: 0,
                     indexed_chunks: 0,
                     index_size_bytes: 0,
+                    stale_files: 0,
                 })
             }
             async fn lsp_refs(

@@ -316,7 +316,16 @@ fn format_status(map: &Map<String, Value>) -> String {
     let files = map.get("files").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let chunks = map.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let size_mb = map.get("sizeMb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    smgrep_core::format_status_line(ready, model, dims, files, chunks, size_mb)
+    let stale_files = map.get("staleFiles").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    smgrep_core::format_status_line_with_stale(
+        ready,
+        model,
+        dims,
+        files,
+        chunks,
+        size_mb,
+        stale_files,
+    )
 }
 
 fn is_known_structured_obj(map: &Map<String, Value>) -> bool {
@@ -838,6 +847,13 @@ mod tests {
         assert_eq!(
             render_compact_output(&status, &[], 8192),
             "ready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
+        );
+        let stale_status = json!({
+            "ready": true, "model": "nemotron", "dims": 1024, "files": 10, "chunks": 40, "sizeMb": 1.0, "staleFiles": 3
+        });
+        assert_eq!(
+            render_compact_output(&stale_status, &[], 8192),
+            "ready | model=nemotron (1024d) | files=10 | chunks=40 | index=1.0MB | stale=3 (reindex needed: smgrep index)"
         );
     }
 

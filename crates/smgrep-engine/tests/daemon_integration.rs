@@ -386,3 +386,80 @@ async fn non_loopback_bind_requires_explicit_env_override() {
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_model() {
+    let runtime1 = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/alpha.rs"),
+        "pub fn alpha_handler() -> usize { 1 }\n",
+    )
+    .unwrap();
+
+    // 1. Index explicitly with custom model `nemotron-3.5-embed-q6-1024`, then shut daemon down.
+    let d1 = start_daemon(test_daemon_config(runtime1.path()), mock_model_pool())
+        .await
+        .unwrap();
+    let c1 = DaemonClient::from_info(&d1.info);
+    let r1 = c1
+        .index(&IndexRequest {
+            root: ws.path().to_path_buf(),
+            model: Some("nemotron-3.5-embed-q6-1024".into()),
+            force: false,
+            switch_model: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.model, "nemotron-3.5-embed-q6-1024");
+    c1.shutdown().await.unwrap();
+    d1.join_handle.await.unwrap().unwrap();
+
+    // 2. Edit/add files while no daemon/watcher is running.
+    fs::write(
+        ws.path().join("src/offline_added.rs"),
+        "/// Added while daemon was stopped\npub fn offline_catchup_sentinel() -> bool { true }\n",
+    )
+    .unwrap();
+
+    // 3. Re-open workspace on a new daemon: status/open detects stale file, triggers catch-up
+    // in background preserving nemotron-3.5-embed-q6-1024, and bare `model: None` index also reuses it.
+    let runtime2 = TempDir::new().unwrap();
+    let d2 = start_daemon(test_daemon_config(runtime2.path()), mock_model_pool())
+        .await
+        .unwrap();
+    let c2 = DaemonClient::from_info(&d2.info);
+    let initial_st = c2.status(ws.path()).await.unwrap();
+    assert_eq!(initial_st.model, "nemotron-3.5-embed-q6-1024");
+    assert!(
+        initial_st.stale_files >= 1,
+        "expected stale_files >= 1 after offline edit, got {:?}",
+        initial_st
+    );
+
+    let mut healed = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let st = c2.status(ws.path()).await.unwrap();
+        if st.stale_files == 0 && st.indexed_files == 2 {
+            healed = true;
+            break;
+        }
+    }
+    assert!(healed, "background catch-up did not heal stale index");
+
+    let bare_reindex = c2
+        .index(&IndexRequest {
+            root: ws.path().to_path_buf(),
+            model: None,
+            force: false,
+            switch_model: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bare_reindex.model, "nemotron-3.5-embed-q6-1024");
+
+    c2.shutdown().await.unwrap();
+    d2.join_handle.await.unwrap().unwrap();
+}

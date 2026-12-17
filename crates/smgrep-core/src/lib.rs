@@ -565,22 +565,41 @@ pub fn format_status_line(
     chunks: usize,
     size_mb: f64,
 ) -> String {
+    format_status_line_with_stale(ready, model, dims, files, chunks, size_mb, 0)
+}
+
+/// Formats a compact 1-line status summary with optional stale-file count warning.
+pub fn format_status_line_with_stale(
+    ready: bool,
+    model: &str,
+    dims: usize,
+    files: usize,
+    chunks: usize,
+    size_mb: f64,
+    stale_files: usize,
+) -> String {
     let ready_label = if ready { "ready" } else { "not-ready" };
-    format!(
+    let base = format!(
         "{ready_label} | model={model} ({dims}d) | files={files} | chunks={chunks} | index={size_mb:.1}MB"
-    )
+    );
+    if stale_files > 0 {
+        format!("{base} | stale={stale_files} (reindex needed: smgrep index)")
+    } else {
+        base
+    }
 }
 
 /// Formats an `IndexStatus` using the shared compact status line.
 pub fn format_index_status(status: &IndexStatus) -> String {
     let size_mb = ((status.index_size_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
-    format_status_line(
+    format_status_line_with_stale(
         status.ready,
         &status.model,
         status.dimensions,
         status.indexed_files,
         status.indexed_chunks,
         size_mb,
+        status.stale_files,
     )
 }
 
@@ -661,6 +680,8 @@ pub struct IndexStatus {
     pub indexed_files: usize,
     pub indexed_chunks: usize,
     pub index_size_bytes: u64,
+    #[serde(default)]
+    pub stale_files: usize,
 }
 
 /// Primary workspace engine interface (in-process or via the multi-repo HTTP daemon).

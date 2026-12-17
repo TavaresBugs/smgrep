@@ -94,6 +94,13 @@ pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
     "tsbuildinfo",
     "map",
     "tiktoken",
+    "tsv",
+    "m3u",
+    "m3u8",
+    "pls",
+    "aar",
+    "jar",
+    "apk",
 ];
 
 /// Returns true if a directory or file entry is non-code noise (framework caches,
@@ -372,6 +379,9 @@ mod tests {
         fs::write(root.join("public/logo.png"), b"PNG").unwrap();
         fs::write(root.join("src/vendor.min.js"), "function a(){}").unwrap();
         fs::write(root.join("public/gpt2.tiktoken"), "IQ== 0\n").unwrap();
+        fs::write(root.join("public/episodes.tsv"), "a\tb\n").unwrap();
+        fs::write(root.join("public/channels.m3u"), "#EXTM3U\n").unwrap();
+        fs::write(root.join("public/decoder.aar"), "PK\x03\x04").unwrap();
 
         let files: Vec<String> = build_walker(root, root)
             .build()

@@ -10,6 +10,7 @@ use crate::audio::{
 use crate::chunker::{chunk_file_content, ChunkerConfig, CodeChunk, DEFAULT_MAX_CHUNK_CHARS};
 use crate::embedder::{AudioEmbedRequest, Embedder, VisualEmbedRequest};
 use crate::ignore_rules::build_walker;
+use crate::models::{resolve_model_spec, DEFAULT_MODEL_ID};
 use crate::repo_config::RepoConfig;
 use crate::visual::{
     discover_visual_files, find_blocked_visual_extensions_in_smgrepignore, prepare_visual_file,
@@ -1211,11 +1212,13 @@ pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
             indexed_files: 0,
             indexed_chunks: 0,
             index_size_bytes: 0,
+            stale_files: 0,
         });
     };
 
     let size_bytes = dir_size_bytes(&index_dir);
     let total_chunks = manifest.total_chunks();
+    let stale_files = count_stale_files(&canon_root, &manifest).unwrap_or(0);
 
     Ok(IndexStatus {
         ready: total_chunks > 0,
@@ -1224,7 +1227,140 @@ pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
         indexed_files: manifest.files.len(),
         indexed_chunks: total_chunks,
         index_size_bytes: size_bytes,
+        stale_files,
     })
+}
+
+/// Resolves which embedding model ID should be used for `index`:
+/// preserves an existing workspace manifest model when no explicit model is requested.
+pub fn resolve_index_model_id(
+    workspace_root: &Path,
+    explicit_model: Option<&str>,
+    switch_model: bool,
+) -> Result<String> {
+    if let Some(raw) = explicit_model {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(resolve_model_spec(trimmed)
+                .map(|s| s.id.to_string())
+                .unwrap_or_else(|_| trimmed.to_string()));
+        }
+    }
+    if !switch_model {
+        let canon_root = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        if let Some(manifest) = IndexManifest::load(&canon_root.join(INDEX_DIR_NAME))? {
+            return Ok(manifest.model_id);
+        }
+    }
+    Ok(DEFAULT_MODEL_ID.to_string())
+}
+
+fn is_file_modified_since_record(abs_path: &Path, rec: &FileRecord) -> bool {
+    let Ok(meta) = fs::metadata(abs_path) else {
+        return true;
+    };
+    if !meta.is_file() || meta.len() != rec.size_bytes {
+        return true;
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if mtime_secs == rec.mtime_secs {
+        return false;
+    }
+    let Ok(bytes) = fs::read(abs_path) else {
+        return true;
+    };
+    sha256_hex(&bytes) != rec.sha256
+}
+
+/// Counts added, modified, or removed indexable files relative to `manifest`.
+pub fn count_stale_files(workspace_root: &Path, manifest: &IndexManifest) -> Result<usize> {
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    let repo_cfg = RepoConfig::load(&canon_root);
+    let visual_rel_set: HashSet<String> = if repo_cfg.visual.enabled {
+        discover_visual_files(&canon_root, &repo_cfg.visual)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let audio_rel_set: HashSet<String> = if repo_cfg.audio.enabled {
+        discover_audio_files(&canon_root, &repo_cfg.audio)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut stale = 0usize;
+    let mut seen: HashSet<String> = HashSet::with_capacity(manifest.files.len());
+    let walker = build_walker(&canon_root, &canon_root).build();
+
+    for dent in walker.flatten() {
+        let Some(ft) = dent.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let abs_path = dent.path();
+        let Ok(rel) = normalize_rel_path(&canon_root, abs_path) else {
+            continue;
+        };
+        if rel.is_empty() || visual_rel_set.contains(&rel) || audio_rel_set.contains(&rel) {
+            continue;
+        }
+
+        if let Some(rec) = manifest.files.get(&rel) {
+            seen.insert(rel);
+            if is_file_modified_since_record(abs_path, rec) {
+                stale += 1;
+            }
+            continue;
+        }
+
+        let Ok(meta) = fs::metadata(abs_path) else {
+            continue;
+        };
+        let len = meta.len();
+        if len == 0 || len > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(abs_path) else {
+            continue;
+        };
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue;
+        }
+        if String::from_utf8(bytes).is_ok() {
+            stale += 1;
+        }
+    }
+
+    for (rel, rec) in &manifest.files {
+        if seen.contains(rel) {
+            continue;
+        }
+        if visual_rel_set.contains(rel) || audio_rel_set.contains(rel) {
+            if is_file_modified_since_record(&canon_root.join(rel), rec) {
+                stale += 1;
+            }
+        } else {
+            stale += 1;
+        }
+    }
+
+    Ok(stale)
 }
 
 /// Closes any cached LMDB handle for `index_dir/vectors.mdb` before deleting `index_dir`,
@@ -1517,5 +1653,49 @@ mod tests {
         let msg = err_msg.expect("expected 1 MiB LMDB map to overflow within 5000 chunks");
         assert!(msg.contains("MDB_MAP_FULL"), "got: {msg}");
         assert!(msg.contains("SMGREP_LMDB_MAP_MB="), "got: {msg}");
+    }
+
+    #[test]
+    fn resolve_index_model_id_preserves_existing_model_and_detects_stale_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+
+        assert_eq!(
+            resolve_index_model_id(root, None, false).unwrap(),
+            DEFAULT_MODEL_ID
+        );
+
+        let mut emb = crate::embedder::MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
+        index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+        assert_eq!(
+            resolve_index_model_id(root, None, false).unwrap(),
+            "nemotron-3.5-embed-q6-1024"
+        );
+        assert_eq!(
+            resolve_index_model_id(root, Some("mxbai-xsmall"), false).unwrap(),
+            "mxbai-xsmall"
+        );
+        assert_eq!(
+            resolve_index_model_id(root, None, true).unwrap(),
+            DEFAULT_MODEL_ID
+        );
+
+        let st_clean = index_status(root).unwrap();
+        assert_eq!(st_clean.stale_files, 0);
+
+        fs::write(root.join("src/b.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+        let st_added = index_status(root).unwrap();
+        assert_eq!(st_added.stale_files, 1);
+
+        fs::write(root.join("src/a.rs"), "pub fn alpha() -> i32 { 100 }\n").unwrap();
+        let st_both = index_status(root).unwrap();
+        assert_eq!(st_both.stale_files, 2);
+
+        fs::remove_file(root.join("src/b.rs")).unwrap();
+        index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        assert_eq!(index_status(root).unwrap().stale_files, 0);
     }
 }

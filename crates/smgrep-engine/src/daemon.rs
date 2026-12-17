@@ -14,14 +14,14 @@ use crate::repo_map::{build_repo_map, RepoMapOptions, RepoMapResult};
 use crate::reranker::{NeuralReranker, Reranker};
 use crate::search::hybrid_search;
 use crate::store::{
-    clean_workspace_index, index_status, index_workspace, IndexManifest, IndexOptions, IndexReport,
-    INDEX_DIR_NAME,
+    clean_workspace_index, count_stale_files, index_status, index_workspace,
+    resolve_index_model_id, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
 };
 use crate::verify::{run_verify, VerifyOptions, VerifyResult};
 use crate::watch::FileWatcher;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -34,7 +34,7 @@ use smgrep_core::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -618,6 +618,8 @@ struct WorkspaceEntry {
     index_lock: Arc<RwLock<()>>,
     last_activity: StdMutex<Instant>,
     watcher_stop: StdMutex<Option<oneshot::Sender<()>>>,
+    catching_up: Arc<AtomicBool>,
+    last_stale_check: Arc<StdMutex<Option<Instant>>>,
 }
 
 impl WorkspaceEntry {
@@ -646,6 +648,25 @@ impl WorkspaceEntry {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
+        }
+    }
+
+    fn should_check_stale(&self, min_interval: Duration) -> bool {
+        let Ok(mut guard) = self.last_stale_check.lock() else {
+            return false;
+        };
+        if let Some(prev) = *guard {
+            if prev.elapsed() < min_interval {
+                return false;
+            }
+        }
+        *guard = Some(Instant::now());
+        true
+    }
+
+    fn reset_stale_check_timer(&self) {
+        if let Ok(mut guard) = self.last_stale_check.lock() {
+            *guard = Some(Instant::now());
         }
     }
 }
@@ -733,6 +754,8 @@ impl DaemonState {
                             index_lock: Arc::new(RwLock::new(())),
                             last_activity: StdMutex::new(Instant::now()),
                             watcher_stop: StdMutex::new(None),
+                            catching_up: Arc::new(AtomicBool::new(false)),
+                            last_stale_check: Arc::new(StdMutex::new(None)),
                         })
                     })
                     .clone();
@@ -745,10 +768,67 @@ impl DaemonState {
             let index_dir = entry.root.join(INDEX_DIR_NAME);
             if IndexManifest::load(&index_dir)?.is_some() {
                 self.spawn_workspace_watcher(&entry)?;
+                self.maybe_spawn_background_catchup(&entry);
             }
         }
 
         Ok(entry)
+    }
+
+    fn maybe_spawn_background_catchup(self: &Arc<Self>, entry: &Arc<WorkspaceEntry>) {
+        if entry
+            .catching_up
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let root = entry.root.clone();
+        let index_lock = Arc::clone(&entry.index_lock);
+        let models = Arc::clone(&self.models);
+        let catching_up = Arc::clone(&entry.catching_up);
+        let last_check = Arc::clone(&entry.last_stale_check);
+
+        tokio::spawn(async move {
+            struct CatchupReset(Arc<AtomicBool>);
+            impl Drop for CatchupReset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = CatchupReset(catching_up);
+            let index_dir = root.join(INDEX_DIR_NAME);
+            let manifest = match IndexManifest::load(&index_dir) {
+                Ok(Some(m)) => m,
+                _ => return,
+            };
+            let stale = count_stale_files(&root, &manifest).unwrap_or(0);
+            if stale == 0 {
+                if let Ok(mut g) = last_check.lock() {
+                    *g = Some(Instant::now());
+                }
+                return;
+            }
+            tracing::info!(
+                "Detected {} stale file(s) in {}; starting background incremental catch-up",
+                stale,
+                root.display()
+            );
+            let Ok(emb_arc) = models.get_or_load_embedder(&manifest.model_id).await else {
+                return;
+            };
+            let _write_guard = index_lock.write().await;
+            let mut emb_guard = emb_arc.lock().await;
+            if let Err(err) = index_workspace(&root, emb_guard.as_mut(), &IndexOptions::default()) {
+                tracing::warn!(
+                    "Background catch-up reindex failed in {}: {err}",
+                    root.display()
+                );
+            } else if let Ok(mut g) = last_check.lock() {
+                *g = Some(Instant::now());
+            }
+        });
     }
 
     fn spawn_workspace_watcher(self: &Arc<Self>, entry: &Arc<WorkspaceEntry>) -> Result<()> {
@@ -906,10 +986,8 @@ async fn handle_index(
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    let requested = req.model.as_deref().unwrap_or(DEFAULT_MODEL_ID);
-    let model_id = resolve_model_spec(requested)
-        .map(|s| s.id.to_string())
-        .unwrap_or_else(|_| requested.to_string());
+    let model_id = resolve_index_model_id(&ws.root, req.model.as_deref(), req.switch_model)
+        .map_err(ApiError::internal)?;
 
     if !req.force && !req.switch_model {
         let index_dir = ws.root.join(INDEX_DIR_NAME);
@@ -943,6 +1021,7 @@ async fn handle_index(
     state
         .spawn_workspace_watcher(&ws)
         .map_err(ApiError::internal)?;
+    ws.reset_stale_check_timer();
     ws.touch();
     Ok(Json(report))
 }
@@ -958,6 +1037,10 @@ async fn handle_status(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let _read_guard = ws.index_lock.read().await;
     let st = index_status(&ws.root).map_err(ApiError::internal)?;
+    drop(_read_guard);
+    if st.stale_files > 0 {
+        state.maybe_spawn_background_catchup(&ws);
+    }
     Ok(Json(st))
 }
 
@@ -1088,7 +1171,7 @@ impl Reranker for PoolRerankerAdapter {
 async fn handle_search(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<SearchRequest>,
-) -> std::result::Result<Json<Vec<SearchHit>>, ApiError> {
+) -> std::result::Result<(HeaderMap, Json<Vec<SearchHit>>), ApiError> {
     state.touch_global();
     let ws = state
         .get_or_register_workspace(&req.root, true)
@@ -1098,6 +1181,18 @@ async fn handle_search(
     let _read_guard = ws.index_lock.read().await;
     let index_dir = ws.root.join(INDEX_DIR_NAME);
     let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
+    let mut headers = HeaderMap::new();
+    if let Some(ref m) = manifest {
+        if ws.should_check_stale(Duration::from_secs(30)) {
+            let stale = count_stale_files(&ws.root, m).unwrap_or(0);
+            if stale > 0 {
+                if let Ok(val) = HeaderValue::from_str(&stale.to_string()) {
+                    headers.insert("x-smgrep-stale-files", val);
+                }
+                state.maybe_spawn_background_catchup(&ws);
+            }
+        }
+    }
     let (model_id, dimensions) = manifest
         .as_ref()
         .map(|m| (m.model_id.clone(), m.dimensions))
@@ -1127,7 +1222,7 @@ async fn handle_search(
             .map_err(ApiError::internal)?
     };
 
-    Ok(Json(hits))
+    Ok((headers, Json(hits)))
 }
 
 async fn handle_lsp_refs(
@@ -1198,6 +1293,7 @@ async fn handle_edit_symbol(
         }
     }
 
+    ws.reset_stale_check_timer();
     ws.touch();
     Ok(Json(res))
 }
@@ -1326,6 +1422,7 @@ async fn handle_patch(
         }
     }
 
+    ws.reset_stale_check_timer();
     ws.touch();
     Ok(Json(res))
 }

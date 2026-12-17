@@ -222,9 +222,9 @@ enum Commands {
     },
     /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Embedding preset (default: embeddinggemma-2-q8-768 on CUDA, mxbai-xsmall on CPU)
-        #[arg(long, default_value = DEFAULT_MODEL_ID)]
-        model: String,
+        /// Embedding preset (reuses existing index model by default, or embeddinggemma-2-q8-768 on CUDA / mxbai-xsmall on CPU)
+        #[arg(long)]
+        model: Option<String>,
         /// Force full reindex ignoring incremental cache
         #[arg(long)]
         force: bool,
@@ -923,8 +923,8 @@ fn main() -> Result<()> {
             json,
         } if cli.no_daemon => {
             maybe_reexec_with_cuda_env();
-            let report = LocalEngine::new(&cli.root)?.index_sync(
-                &model,
+            let report = LocalEngine::new(&cli.root)?.index_auto_sync(
+                model.as_deref(),
                 &IndexOptions {
                     force,
                     switch_model,
@@ -1248,7 +1248,7 @@ async fn run_async_command(
                 .await?
                 .index(&IndexRequest {
                     root,
-                    model: Some(model),
+                    model,
                     force,
                     switch_model,
                 })
@@ -1873,7 +1873,7 @@ mod tests {
 
         let idx = Cli::try_parse_from(["smgrep", "--no-daemon", "--root", ".", "index"]).unwrap();
         match idx.command {
-            Some(Commands::Index { ref model, .. }) => assert_eq!(model, DEFAULT_MODEL_ID),
+            Some(Commands::Index { ref model, .. }) => assert!(model.is_none()),
             _ => panic!("expected Commands::Index"),
         }
         assert!(idx.query.is_none());

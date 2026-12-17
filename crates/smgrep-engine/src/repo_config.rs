@@ -126,6 +126,8 @@ pub struct RepoConfig {
     pub search_limit: usize,
     pub verify_commands: Vec<String>,
     pub lsp_servers: BTreeMap<String, CustomLspConfig>,
+    #[serde(default)]
+    pub lsp_prewarm: bool,
     pub visual: VisualConfig,
     pub audio: AudioConfig,
 }
@@ -138,6 +140,7 @@ impl Default for RepoConfig {
             search_limit: 8,
             verify_commands: Vec::new(),
             lsp_servers: BTreeMap::new(),
+            lsp_prewarm: false,
             visual: VisualConfig::default(),
             audio: AudioConfig::default(),
         }
@@ -448,6 +451,8 @@ fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
          [verify]\n\
          {cmds_block}\n\n\
          # Optional custom --stdio LSP overrides or extra languages:\n\
+         # [lsp]\n\
+         # prewarm = true\n\
          # [lsp.kotlin]\n\
          # extensions = [\"kt\", \"kts\"]\n\
          # command = \"kotlin-language-server\"\n\
@@ -552,6 +557,12 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
             } else {
                 in_array = true;
                 array_key = key.to_string();
+            }
+            continue;
+        }
+        if section == "lsp" && key == "prewarm" {
+            if let Ok(b) = val.parse::<bool>() {
+                cfg.lsp_prewarm = b;
             }
             continue;
         }
@@ -881,5 +892,32 @@ sample_rate = 16000
         assert!(cfg.audio.matches_path(Path::new("calls/demo.WAV")));
         assert!(cfg.audio.matches_path(Path::new("calls/meeting.mp3")));
         assert!(!cfg.audio.matches_path(Path::new("calls/voice.ogg")));
+    }
+
+    #[test]
+    fn parses_lsp_prewarm_without_breaking_custom_servers() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        assert!(!RepoConfig::default().lsp_prewarm);
+
+        fs::write(
+            root.join(".smgrep.toml"),
+            r#"
+[lsp]
+prewarm = true
+
+[lsp.kotlin]
+extensions = ["kt", "kts"]
+command = "kotlin-language-server"
+args = []
+language_id = "kotlin"
+"#,
+        )
+        .unwrap();
+
+        let cfg = RepoConfig::load(root);
+        assert!(cfg.lsp_prewarm);
+        assert_eq!(cfg.lsp_servers.len(), 1);
+        assert_eq!(cfg.lsp_servers["kotlin"].command, "kotlin-language-server");
     }
 }

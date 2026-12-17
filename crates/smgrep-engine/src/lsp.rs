@@ -477,6 +477,7 @@ struct NativeLspSession {
     spawned_at: Instant,
     last_used: Instant,
     workspace_ready: bool,
+    supports_pull_diagnostics: Option<bool>,
     opened_docs: HashMap<PathBuf, (i64, [u8; 32])>,
     diagnostics_by_uri: HashMap<String, Vec<Value>>,
 }
@@ -557,6 +558,7 @@ impl NativeLspSession {
             spawned_at: Instant::now(),
             last_used: Instant::now(),
             workspace_ready: false,
+            supports_pull_diagnostics: None,
             opened_docs: HashMap::new(),
             diagnostics_by_uri: HashMap::new(),
         };
@@ -662,6 +664,10 @@ impl NativeLspSession {
                             .unwrap_or(0);
                         Value::Array(vec![Value::Null; count])
                     }
+                    "workspace/diagnostic/refresh" => {
+                        self.workspace_ready = true;
+                        Value::Null
+                    }
                     _ => Value::Null,
                 };
                 self.send_frame(&json!({
@@ -674,18 +680,35 @@ impl NativeLspSession {
             return Ok(());
         }
 
-        if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics") {
-            self.workspace_ready = true;
-            if let Some(params) = msg.get("params") {
-                if let Some(uri) = params.get("uri").and_then(|u| u.as_str()) {
-                    let diags = params
-                        .get("diagnostics")
-                        .and_then(|d| d.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    self.diagnostics_by_uri.insert(uri.to_string(), diags);
+        match msg.get("method").and_then(|m| m.as_str()) {
+            Some("textDocument/publishDiagnostics") => {
+                self.workspace_ready = true;
+                if let Some(params) = msg.get("params") {
+                    if let Some(uri) = params.get("uri").and_then(|u| u.as_str()) {
+                        let diags = params
+                            .get("diagnostics")
+                            .and_then(|d| d.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        self.diagnostics_by_uri.insert(uri.to_string(), diags);
+                    }
                 }
             }
+            Some("$/progress") => {
+                if let Some(params) = msg.get("params") {
+                    let token = params.get("token").and_then(|t| t.as_str()).unwrap_or("");
+                    let kind = params
+                        .get("value")
+                        .and_then(|v| v.get("kind"))
+                        .and_then(|k| k.as_str());
+                    if kind == Some("end")
+                        && (token.contains("cachePriming") || token.contains("flycheck"))
+                    {
+                        self.workspace_ready = true;
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -796,6 +819,28 @@ impl NativeLspSession {
         while Instant::now() < deadline {
             if self.diagnostics_by_uri.contains_key(target_uri)
                 || (stop_on_workspace_ready && self.workspace_ready)
+            {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.read_frame()).await {
+                Ok(Ok(msg)) => {
+                    let _ = self.handle_server_message(&msg).await;
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    async fn pump_notifications_until_all(&mut self, target_uris: &[String], max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while Instant::now() < deadline {
+            if target_uris
+                .iter()
+                .all(|uri| self.diagnostics_by_uri.contains_key(uri))
             {
                 break;
             }
@@ -1105,7 +1150,7 @@ impl LspManager {
         }
     }
 
-    fn is_native_mode(&self) -> bool {
+    pub fn is_native_mode(&self) -> bool {
         self.config.command == NATIVE_LSP_COMMAND
     }
 
@@ -1545,58 +1590,121 @@ impl LspManager {
         let mut all_diags = Vec::new();
 
         if self.is_native_mode() {
-            for (canon_target, rel) in &targets {
-                let spec = LspServerSpec::resolve(&canon_root, canon_target, rel)?;
+            // Group targets by resolved server spec so push-only servers open the whole batch
+            // and share a single notification pump instead of waiting serially per clean file.
+            let mut spec_groups: Vec<(LspServerSpec, Vec<(PathBuf, String)>)> = Vec::new();
+            for (canon_target, rel) in targets {
+                let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
+                if let Some((_, list)) = spec_groups.iter_mut().find(|(s, _)| s == &spec) {
+                    list.push((canon_target, rel));
+                } else {
+                    spec_groups.push((spec, vec![(canon_target, rel)]));
+                }
+            }
+
+            for (spec, group_targets) in spec_groups {
                 let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
                 let mut sess = sess_arc.lock().await;
-                let uri = sess.ensure_open(canon_target).await?;
 
-                // Prefer pull diagnostics (LSP 3.17), fall back to push publishDiagnostics.
-                let mut file_diags: Vec<DiagnosticItem> = Vec::new();
-                if let Ok(pull_res) = sess
-                    .lsp_call(
-                        "textDocument/diagnostic",
-                        json!({ "textDocument": { "uri": uri } }),
-                        timeout.min(Duration::from_secs(10)),
-                    )
-                    .await
-                {
-                    if let Some(items) = pull_res.get("items").and_then(|v| v.as_array()) {
-                        for item in items {
-                            if let Some(obj) = item.as_object() {
-                                if let Some(d) = parse_diag_object(&canon_root, rel, obj) {
-                                    file_diags.push(d);
+                let mut opened: Vec<(String, String)> = Vec::with_capacity(group_targets.len());
+                for (canon_target, rel) in &group_targets {
+                    let uri = sess.ensure_open(canon_target).await?;
+                    opened.push((rel.clone(), uri));
+                }
+
+                // Prefer pull diagnostics (LSP 3.17); remember capability per session so push-only
+                // servers (e.g. typescript-language-server) skip redundant MethodNotFound calls.
+                let mut resolved_per_file: Vec<(String, String, bool, Vec<DiagnosticItem>)> =
+                    Vec::with_capacity(opened.len());
+                for (rel, uri) in opened {
+                    let mut file_diags: Vec<DiagnosticItem> = Vec::new();
+                    let mut got_authoritative = false;
+
+                    if sess.supports_pull_diagnostics != Some(false) {
+                        match sess
+                            .lsp_call(
+                                "textDocument/diagnostic",
+                                json!({ "textDocument": { "uri": uri } }),
+                                timeout.min(Duration::from_secs(10)),
+                            )
+                            .await
+                        {
+                            Ok(pull_res) => {
+                                if let Some(items) =
+                                    pull_res.get("items").and_then(|v| v.as_array())
+                                {
+                                    sess.supports_pull_diagnostics = Some(true);
+                                    sess.workspace_ready = true;
+                                    got_authoritative = true;
+                                    for item in items {
+                                        if let Some(obj) = item.as_object() {
+                                            if let Some(d) =
+                                                parse_diag_object(&canon_root, &rel, obj)
+                                            {
+                                                file_diags.push(d);
+                                            }
+                                        }
+                                    }
+                                } else if pull_res.get("kind").and_then(|v| v.as_str())
+                                    == Some("unchanged")
+                                {
+                                    sess.supports_pull_diagnostics = Some(true);
+                                    if sess.diagnostics_by_uri.contains_key(&uri) {
+                                        got_authoritative = true;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                if msg.contains("LSP (-32601)")
+                                    || msg.contains("LSP (-32600)")
+                                    || msg.to_ascii_lowercase().contains("method not found")
+                                    || msg.to_ascii_lowercase().contains("not supported")
+                                {
+                                    sess.supports_pull_diagnostics = Some(false);
                                 }
                             }
                         }
                     }
+
+                    resolved_per_file.push((rel, uri, got_authoritative, file_diags));
                 }
 
-                if file_diags.is_empty() {
-                    if !sess.diagnostics_by_uri.contains_key(&uri) {
-                        sess.pump_notifications_until(&uri, false, Duration::from_secs(6))
-                            .await;
-                    }
-                    if let Some(raw_arr) = sess.diagnostics_by_uri.get(&uri) {
-                        for item in raw_arr {
-                            if let Some(obj) = item.as_object() {
-                                if let Some(d) = parse_diag_object(&canon_root, rel, obj) {
-                                    file_diags.push(d);
+                let pending_uris: Vec<String> = resolved_per_file
+                    .iter()
+                    .filter(|(_, uri, got_auth, _)| {
+                        !*got_auth && !sess.diagnostics_by_uri.contains_key(uri)
+                    })
+                    .map(|(_, uri, _, _)| uri.clone())
+                    .collect();
+                if !pending_uris.is_empty() {
+                    sess.pump_notifications_until_all(&pending_uris, Duration::from_millis(2500))
+                        .await;
+                }
+
+                for (rel, uri, got_authoritative, mut file_diags) in resolved_per_file {
+                    if !got_authoritative {
+                        if let Some(raw_arr) = sess.diagnostics_by_uri.get(&uri) {
+                            for item in raw_arr {
+                                if let Some(obj) = item.as_object() {
+                                    if let Some(d) = parse_diag_object(&canon_root, &rel, obj) {
+                                        file_diags.push(d);
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                for item in file_diags {
-                    if let Some(ref want) = sev_filter {
-                        if &item.severity != want {
-                            continue;
+                    for item in file_diags {
+                        if let Some(ref want) = sev_filter {
+                            if &item.severity != want {
+                                continue;
+                            }
                         }
-                    }
-                    all_diags.push(item);
-                    if all_diags.len() >= limit {
-                        return Ok(all_diags);
+                        all_diags.push(item);
+                        if all_diags.len() >= limit {
+                            return Ok(all_diags);
+                        }
                     }
                 }
             }
@@ -1629,6 +1737,105 @@ impl LspManager {
         }
 
         Ok(all_diags)
+    }
+
+    /// Spawns applicable native language servers in the background and opens one entry file
+    /// per server so initial workspace analysis overlaps with the agent's read steps.
+    pub async fn prewarm_workspace(&self, workspace_root: &Path) -> usize {
+        if !self.is_native_mode() {
+            return 0;
+        }
+        let Ok(canon_root) = workspace_root.canonicalize() else {
+            return 0;
+        };
+
+        let mut candidates: Vec<(LspServerSpec, Option<PathBuf>)> = Vec::new();
+        let push_native = |list: &mut Vec<(LspServerSpec, Option<PathBuf>)>,
+                           kind: NativeServerKind,
+                           rels: &[&str]| {
+            let spec = LspServerSpec::Native(kind);
+            if list.iter().any(|(s, _)| s == &spec) {
+                return;
+            }
+            let entry = rels
+                .iter()
+                .map(|r| canon_root.join(r))
+                .find(|p| p.is_file());
+            list.push((spec, entry));
+        };
+
+        if canon_root.join("Cargo.toml").is_file() {
+            push_native(
+                &mut candidates,
+                NativeServerKind::Rust,
+                &["src/lib.rs", "src/main.rs"],
+            );
+        }
+        if canon_root.join("tsconfig.json").is_file()
+            || canon_root.join("tsconfig.base.json").is_file()
+            || canon_root.join("package.json").is_file()
+        {
+            push_native(
+                &mut candidates,
+                NativeServerKind::TypeScript,
+                &[
+                    "src/index.ts",
+                    "src/main.ts",
+                    "apps/web/src/app/page.tsx",
+                    "index.ts",
+                ],
+            );
+        }
+        if canon_root.join("pyproject.toml").is_file()
+            || canon_root.join("requirements.txt").is_file()
+        {
+            push_native(
+                &mut candidates,
+                NativeServerKind::Python,
+                &["src/__init__.py", "main.py", "app.py"],
+            );
+        }
+        if canon_root.join("go.mod").is_file() {
+            push_native(&mut candidates, NativeServerKind::Go, &["main.go"]);
+        }
+
+        let cfg = RepoConfig::load(&canon_root);
+        for custom in cfg.lsp_servers.into_values() {
+            if custom.command.trim().is_empty() || custom.extensions.is_empty() {
+                continue;
+            }
+            let spec = LspServerSpec::Custom {
+                name: custom.name,
+                command: custom.command,
+                args: custom.args,
+                language_id: custom.language_id,
+            };
+            if !candidates.iter().any(|(s, _)| s == &spec) {
+                candidates.push((spec, None));
+            }
+        }
+
+        let mut started = 0usize;
+        for (spec, entry_opt) in candidates {
+            let key = (canon_root.clone(), spec.clone());
+            {
+                let map = self.native_sessions.read().await;
+                if map.contains_key(&key) {
+                    continue;
+                }
+            }
+            if spec.resolve_binary(&canon_root).is_err() {
+                continue;
+            }
+            if let Ok(sess_arc) = self.get_or_spawn_native(&canon_root, spec).await {
+                if let Some(entry_path) = entry_opt {
+                    let mut sess = sess_arc.lock().await;
+                    let _ = sess.ensure_open(&entry_path).await;
+                }
+                started += 1;
+            }
+        }
+        started
     }
 
     /// `smg.rename(path, symbol, newName, opts?)` -> workspace-wide safe rename.
@@ -1667,17 +1874,29 @@ impl LspManager {
                     .iter()
                     .map(|(p, (_, hash))| (p.clone(), *hash))
                     .collect();
-                let edit = sess
-                    .lsp_call(
-                        "textDocument/rename",
-                        json!({
-                            "textDocument": { "uri": uri },
-                            "position": { "line": line0, "character": char0 },
-                            "newName": new_name
-                        }),
-                        timeout,
-                    )
-                    .await?;
+                let max_attempts = sess.cold_retry_attempts();
+                let mut edit = Value::Null;
+                for attempt in 0..max_attempts {
+                    edit = sess
+                        .lsp_call(
+                            "textDocument/rename",
+                            json!({
+                                "textDocument": { "uri": uri },
+                                "position": { "line": line0, "character": char0 },
+                                "newName": new_name
+                            }),
+                            timeout,
+                        )
+                        .await?;
+                    if !edit.is_null() {
+                        sess.workspace_ready = true;
+                        break;
+                    }
+                    if attempt + 1 < max_attempts {
+                        sess.pump_idle_notifications(Duration::from_millis(500))
+                            .await;
+                    }
+                }
                 (edit, hashes)
             };
             return apply_workspace_edit_with_hooks(
@@ -3751,5 +3970,268 @@ while True:
         assert!(hovered.contains("Validates token."), "hovered={hovered}");
 
         mgr.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_lsp_diag_skips_push_wait_on_authoritative_empty_pull_reply() {
+        let python = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "python3"
+        } else {
+            return;
+        };
+
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(dir.path().join("src").join(name), "pub fn clean() {}\n").unwrap();
+        }
+
+        // Mock server returns authoritative pull diagnostics (`items: []`) and NEVER emits
+        // `publishDiagnostics`. `diag` must return immediately without sleeping 3 * 6s.
+        let mock_lsp = dir.path().join("mock_pull_lsp.py");
+        std::fs::write(
+            &mock_lsp,
+            r#"import json, sys
+
+def read_msg():
+    content_len = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("utf-8").strip()
+        if stripped == "":
+            break
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            if k.strip().lower() == "content-length":
+                content_len = int(v.strip())
+    body = sys.stdin.buffer.read(content_len)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("utf-8") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {}}})
+    elif method == "textDocument/diagnostic":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"kind": "full", "items": []}})
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+        break
+"#,
+        )
+        .unwrap();
+
+        let canon_root = dir.path().canonicalize().unwrap();
+        let spec = LspServerSpec::Native(NativeServerKind::Rust);
+        let sess = NativeLspSession::spawn_with_resolved(
+            &canon_root,
+            spec.clone(),
+            PathBuf::from(python),
+            vec![mock_lsp.to_string_lossy().to_string()],
+            5,
+        )
+        .await
+        .unwrap();
+
+        let mgr = LspManager::new(LspBridgeConfig::default());
+        {
+            let mut map = mgr.native_sessions.write().await;
+            map.insert(
+                (canon_root.clone(), spec.clone()),
+                Arc::new(Mutex::new(sess)),
+            );
+        }
+
+        let t0 = Instant::now();
+        let diags = mgr
+            .diag(
+                &canon_root,
+                &["src/a.rs".into(), "src/b.rs".into(), "src/c.rs".into()],
+                &DiagOptions::default(),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(diags.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "authoritative empty pull reply should not sleep waiting for push diagnostics (took {elapsed:?})"
+        );
+
+        let cap = {
+            let map = mgr.native_sessions.read().await;
+            let guard = map.get(&(canon_root.clone(), spec)).unwrap().lock().await;
+            guard.supports_pull_diagnostics
+        };
+        assert_eq!(cap, Some(true));
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_lsp_diag_caches_unsupported_pull_and_batches_push_diagnostics() {
+        let python = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            "python3"
+        } else {
+            return;
+        };
+
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for name in ["a.ts", "b.ts", "c.ts"] {
+            std::fs::write(dir.path().join("src").join(name), "export const x = 1;\n").unwrap();
+        }
+
+        let pull_log = dir.path().join("pull_calls.txt");
+        let mock_lsp = dir.path().join("mock_push_lsp.py");
+        std::fs::write(
+            &mock_lsp,
+            format!(
+                r#"import json, sys
+
+pull_log = r"{}"
+pull_calls = 0
+
+def read_msg():
+    content_len = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("utf-8").strip()
+        if stripped == "":
+            break
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            if k.strip().lower() == "content-length":
+                content_len = int(v.strip())
+    body = sys.stdin.buffer.read(content_len)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("utf-8") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"capabilities": {{}}}}}})
+    elif method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        diags = []
+        if uri.endswith("/b.ts"):
+            diags = [{{"range": {{"start": {{"line": 0, "character": 0}}}}, "severity": 1, "message": "ts error b"}}]
+        send_msg({{
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {{"uri": uri, "diagnostics": diags}},
+        }})
+    elif method == "textDocument/diagnostic":
+        pull_calls += 1
+        with open(pull_log, "w") as f:
+            f.write(str(pull_calls))
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": "Method not found"}}}})
+    elif method == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+        break
+"#,
+                pull_log.display()
+            ),
+        )
+        .unwrap();
+
+        let canon_root = dir.path().canonicalize().unwrap();
+        let spec = LspServerSpec::Native(NativeServerKind::TypeScript);
+        let sess = NativeLspSession::spawn_with_resolved(
+            &canon_root,
+            spec.clone(),
+            PathBuf::from(python),
+            vec![mock_lsp.to_string_lossy().to_string()],
+            5,
+        )
+        .await
+        .unwrap();
+
+        let mgr = LspManager::new(LspBridgeConfig::default());
+        {
+            let mut map = mgr.native_sessions.write().await;
+            map.insert(
+                (canon_root.clone(), spec.clone()),
+                Arc::new(Mutex::new(sess)),
+            );
+        }
+
+        let diags = mgr
+            .diag(
+                &canon_root,
+                &["src/a.ts".into(), "src/b.ts".into(), "src/c.ts".into()],
+                &DiagOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].path, "src/b.ts");
+        assert_eq!(diags[0].message, "ts error b");
+
+        let count_str = std::fs::read_to_string(&pull_log).unwrap();
+        assert_eq!(
+            count_str, "1",
+            "pull diagnostics must be tried once per push-only session, got {count_str}"
+        );
+        let cap = {
+            let map = mgr.native_sessions.read().await;
+            let guard = map.get(&(canon_root.clone(), spec)).unwrap().lock().await;
+            guard.supports_pull_diagnostics
+        };
+        assert_eq!(cap, Some(false));
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prewarm_workspace_ignores_untrusted_custom_lsp() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".smgrep.toml"),
+            r#"
+[lsp]
+prewarm = true
+
+[lsp.kotlin]
+extensions = ["kt"]
+command = "python3"
+args = ["-c", "import time; time.sleep(5)"]
+language_id = "kotlin"
+"#,
+        )
+        .unwrap();
+
+        let mgr = LspManager::new(LspBridgeConfig::default());
+        let started = mgr.prewarm_workspace(dir.path()).await;
+        assert_eq!(started, 0);
+        assert!(mgr.active_pids().await.is_empty());
     }
 }

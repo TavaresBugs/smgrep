@@ -195,7 +195,7 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 - `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
 - `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*` and `.git`/`.smgrep` always remain blocked)
 - `SMGREP_ALLOWED_ROOTS` / `SMGREP_MAX_OUTPUT_BYTES` / `SMGREP_SANDBOX_TIMEOUT_MS`: MCP workspace allowlist and QuickJS sandbox budget overrides
-- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS`: override the 7 built-in native direct LSPs (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) and `.smgrep.toml` `[lsp.*]` with an optional external bridge (e.g. `SMGREP_LSP_COMMAND=serena`)
+- `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS` / `SMGREP_LSP_PREWARM`: override the 7 built-in native direct LSPs (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) and `.smgrep.toml` `[lsp.*]` with an optional external bridge (e.g. `SMGREP_LSP_COMMAND=serena`), adjust idle shutdown, or set `SMGREP_LSP_PREWARM=1` (or `[lsp] prewarm = true` in `.smgrep.toml`) to warm native servers in the background when a workspace opens
 
 ### Sample `smgrep doctor`, `index`, and `status` Output
 

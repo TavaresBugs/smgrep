@@ -10,6 +10,7 @@ use crate::outline::extract_outline;
 use crate::patch::{edit_symbol_native, patch_file};
 use crate::read::{read_lines, read_symbol};
 use crate::regex_search::regex_search;
+use crate::repo_config::{RepoConfig, CONFIG_FILENAME};
 use crate::repo_map::{build_repo_map, RepoMapOptions, RepoMapResult};
 use crate::reranker::{NeuralReranker, Reranker};
 use crate::search::hybrid_search;
@@ -676,6 +677,7 @@ struct WorkspaceEntry {
     last_activity: StdMutex<Instant>,
     watcher_stop: StdMutex<Option<oneshot::Sender<()>>>,
     catching_up: Arc<AtomicBool>,
+    lsp_prewarm_started: Arc<AtomicBool>,
     last_stale_check: Arc<StdMutex<Option<Instant>>>,
 }
 
@@ -739,6 +741,7 @@ pub struct DaemonState {
     actual_port: u16,
     auth_token: String,
     started_instant: Instant,
+    boot_binary_fingerprint: Option<String>,
     last_activity: StdMutex<Instant>,
     models: Arc<ModelPool>,
     lsp: Arc<LspManager>,
@@ -812,6 +815,7 @@ impl DaemonState {
                             last_activity: StdMutex::new(Instant::now()),
                             watcher_stop: StdMutex::new(None),
                             catching_up: Arc::new(AtomicBool::new(false)),
+                            lsp_prewarm_started: Arc::new(AtomicBool::new(false)),
                             last_stale_check: Arc::new(StdMutex::new(None)),
                         })
                     })
@@ -829,7 +833,35 @@ impl DaemonState {
             }
         }
 
+        self.maybe_spawn_lsp_prewarm(&entry);
+
         Ok(entry)
+    }
+
+    fn maybe_spawn_lsp_prewarm(self: &Arc<Self>, entry: &Arc<WorkspaceEntry>) {
+        if entry.lsp_prewarm_started.load(Ordering::Relaxed) || !self.lsp.is_native_mode() {
+            return;
+        }
+        let env_enabled = std::env::var("SMGREP_LSP_PREWARM").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+        let config_enabled =
+            entry.root.join(CONFIG_FILENAME).is_file() && RepoConfig::load(&entry.root).lsp_prewarm;
+        if !env_enabled && !config_enabled {
+            return;
+        }
+        if entry
+            .lsp_prewarm_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let lsp = Arc::clone(&self.lsp);
+        let root = entry.root.clone();
+        tokio::spawn(async move {
+            let _ = lsp.prewarm_workspace(&root).await;
+        });
     }
 
     fn maybe_spawn_background_catchup(self: &Arc<Self>, entry: &Arc<WorkspaceEntry>) {
@@ -997,7 +1029,7 @@ impl DaemonState {
             workspace_idle_secs: self.config.workspace_idle_secs,
             lsp_idle_secs: self.lsp.idle_secs(),
             active_lsp_sessions: self.lsp.try_active_session_roots(),
-            binary_fingerprint: current_binary_fingerprint(),
+            binary_fingerprint: self.boot_binary_fingerprint.clone(),
         }
     }
 }
@@ -1654,6 +1686,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         actual_port,
         auth_token,
         started_instant: Instant::now(),
+        boot_binary_fingerprint: info.binary_fingerprint.clone(),
         last_activity: StdMutex::new(Instant::now()),
         models,
         lsp: Arc::new(LspManager::new(config.lsp.clone())),

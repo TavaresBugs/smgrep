@@ -114,7 +114,7 @@ Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entri
 
 ## 5. MCP Code Mode Setup
 
-Add `smgrep` to your MCP client (`mcp_config.json` / `.claude.json` / `.codex/config.toml`):
+Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`):
 
 ```json
 {
@@ -125,6 +125,17 @@ Add `smgrep` to your MCP client (`mcp_config.json` / `.claude.json` / `.codex/co
     }
   }
 }
+```
+
+Example composite `execute` call combining index status, semantic search, and bounded file read in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](../CAPABILITIES.md)):
+
+```javascript
+const [st, hits, snippet] = await Promise.all([
+  smg.status(),
+  smg.search("validate workspace path traversal", { limit: 1 }),
+  smg.read("crates/smgrep-engine/src/models.rs", 37, 45)
+]);
+return { st, hits, snippet };
 ```
 
 ## 6. Opt-In Multimodal Search (`[visual]` Images/PDFs & `[audio]` Recordings)
@@ -209,3 +220,13 @@ indexed 54 files (490 chunks added, 54 total files, 490 total chunks, 768d embed
 $ smgrep status
 ready | model=embeddinggemma-2-q8-768 (768d) | files=54 | chunks=490 | index=5.9MB
 ```
+
+## 8. Models & Licenses
+
+| Component | Model / Crate | Footprint | Official Source | License |
+| :--- | :--- | :--- | :--- | :--- |
+| **Default CPU Embedder** | `mxbai-embed-xsmall-v1` (384d) | ONNX INT8 (~23 MB), CPU RAM | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1) | **Apache-2.0** |
+| **Default GPU Embedder** | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0** |
+| **Opt-In Multimodal Projector** | `EmbeddingGemma 2 mmproj` (`BF16`) | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) | **Apache-2.0** |
+| **Legacy GPU / Reranker** | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B` / `jina-reranker-v2` | Optional `--model` / `--rerank` | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) · [Jina v2](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **OpenMDW-1.1** / **Apache-2.0** / **CC-BY-NC-4.0** |
+| **SMGrep Code** | All Rust workspace crates | Source & binaries | [LICENSE](../LICENSE) | **Apache-2.0** |

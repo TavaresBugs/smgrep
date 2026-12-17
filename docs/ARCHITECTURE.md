@@ -33,3 +33,46 @@ The Rust workspace is organized into five crates:
 - Relative paths resolving outside the canonical workspace root fail with `WORKSPACE_ESCAPE_ERR`.
 - Code navigation & refactoring (`smg.refs`, `smg.def`, `smg.hover`, `smg.diag`, `smg.rename`) connect directly via LSP JSON-RPC 2.0 to native language servers (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) or custom `--stdio` servers configured under `.smgrep.toml` `[lsp.<name>]`, with precedence `SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native servers, cold-start readiness tracking, and automatic idle shutdown (`SMGREP_LSP_IDLE_SECS`).
 - Runtime capabilities vs. internal engine modules are specified in [CAPABILITIES.md](../CAPABILITIES.md) and verified against `tools/list` in `mcp_stdio_e2e`.
+
+## 4. Pipeline & MCP Sandbox Diagrams
+
+### Indexing & Retrieval Pipeline
+
+```mermaid
+flowchart LR
+  subgraph IDX["① Index (incremental · .smgrep/)"]
+    direction TB
+    SRC["Source files<br/>.gitignore · .smgrepignore"] --> AST["Tree-sitter AST<br/>symbol-aware chunks"]
+    AST --> BM25[("Tantivy BM25<br/>camel / snake split")]
+    AST --> EMB["Embedder<br/>EmbeddingGemma 2 Q8_0 (GPU, 768d)<br/>or mxbai-xsmall (CPU, 384d)"]
+    MM["Opt-in Media (.smgrep.toml)<br/>[visual] pdftoppm · [audio] ffmpeg"] -.->|"on-demand mmproj-BF16<br/>(unloaded after index)"| EMB
+    EMB --> VEC[("Arroy vectors<br/>shared space")]
+  end
+
+  subgraph QRY["② 1-Shot Query (CLI or MCP)"]
+    direction TB
+    IN["smgrep query<br/>or smg.search(...)"] --> RET["Hybrid Retrieve<br/>Vectors + BM25"]
+    RET --> RRF["RRF k=60 + Hygiene<br/>1-shot · zero reranker"]
+    RRF --> OUT["Ranked Hits<br/>path:lines · visual · audio"]
+    OUT --> NEXT["--snippet N · readSymbol · LSP"]
+  end
+
+  IDX -.-> QRY
+```
+
+### Single-Tool MCP Sandbox Flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as AI Agent / MCP Client
+  participant M as smgrep mcp (stdio)
+  participant J as QuickJS Sandbox
+  participant D as Local Daemon · LSP · Git
+  C->>M: execute(js)
+  M->>J: eval (32 MB RAM · 15s CPU)
+  J->>D: smg.search / outline / readSymbol / refs / edit / verify
+  D-->>J: structured matches, ≤150-line slices, JSON-RPC 2.0 & diffs
+  J-->>M: auto-rendered Markdown text
+  M-->>C: response (≤ 8 KB)
+```

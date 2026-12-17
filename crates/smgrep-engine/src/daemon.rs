@@ -455,6 +455,8 @@ pub struct LspRenameRequest {
     pub path: String,
     pub symbol: String,
     pub new_name: String,
+    #[serde(default)]
+    pub line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1318,20 +1320,26 @@ async fn handle_lsp_def(
     Ok(Json(hits))
 }
 
-async fn reindex_workspace_if_indexed(state: &DaemonState, ws: &WorkspaceEntry) {
+async fn reindex_workspace_if_indexed(state: &DaemonState, ws: &Arc<WorkspaceEntry>) {
     let index_dir = ws.root.join(INDEX_DIR_NAME);
     if let Ok(Some(manifest)) = IndexManifest::load(&index_dir) {
         if let Ok(emb_arc) = state.models.get_or_load_embedder(&manifest.model_id).await {
-            let _write_guard = ws.index_lock.write().await;
-            let mut emb_guard = emb_arc.lock().await;
-            let _ = index_workspace(
-                &ws.root,
-                emb_guard.as_mut(),
-                &IndexOptions {
-                    force: false,
-                    switch_model: false,
-                },
-            );
+            let write_guard = Arc::clone(&ws.index_lock).write_owned().await;
+            let emb_guard = emb_arc.lock_owned().await;
+            let root = ws.root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _write_guard = write_guard;
+                let mut emb_guard = emb_guard;
+                index_workspace(
+                    &root,
+                    emb_guard.as_mut(),
+                    &IndexOptions {
+                        force: false,
+                        switch_model: false,
+                    },
+                )
+            })
+            .await;
         }
     }
     ws.reset_stale_check_timer();
@@ -1438,7 +1446,7 @@ async fn handle_lsp_rename(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let res = state
         .lsp
-        .rename(&ws.root, &req.path, &req.symbol, &req.new_name)
+        .rename(&ws.root, &req.path, &req.symbol, &req.new_name, req.line)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     reindex_workspace_if_indexed(&state, &ws).await;
@@ -2317,6 +2325,7 @@ impl DaemonClient {
         path: &str,
         symbol: &str,
         new_name: &str,
+        line: Option<usize>,
     ) -> Result<LspRenameResult> {
         self.post_json(
             "/v1/lsp/rename",
@@ -2325,6 +2334,7 @@ impl DaemonClient {
                 path: path.to_string(),
                 symbol: symbol.to_string(),
                 new_name: new_name.to_string(),
+                line,
             },
         )
         .await

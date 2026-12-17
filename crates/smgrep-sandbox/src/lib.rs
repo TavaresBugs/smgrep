@@ -182,6 +182,7 @@ pub trait SandboxBackend: Send + Sync {
         path: &str,
         symbol: &str,
         new_name: &str,
+        line: Option<usize>,
     ) -> Result<LspRenameResult>;
     async fn lsp_hover(&self, root: &Path, path: &str, symbol: &str) -> Result<Option<String>>;
     async fn repo_map(&self, root: &Path, opts: RepoMapOptions) -> Result<RepoMapResult>;
@@ -307,6 +308,14 @@ struct JsFilesOpts {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct JsRootOpts {
+    root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JsRenameOpts {
+    line: Option<usize>,
+    start_line: Option<usize>,
     root: Option<String>,
 }
 
@@ -1411,14 +1420,22 @@ async fn dispatch_smg_call(
             let path = req_str(&payload, SIG, "path")?;
             let symbol = req_str(&payload, SIG, "symbol")?;
             let new_name = req_str(&payload, SIG, "newName")?;
-            let opts: JsRootOpts = payload
+            let opts: JsRenameOpts = payload
                 .get("opts")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
+            let line = opts.line.or(opts.start_line);
+            if line == Some(0) {
+                anyhow::bail!(
+                    "line must be >= 1 in smg.rename(path, symbol, newName, {{ line }})."
+                );
+            }
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let res = backend.lsp_rename(&root, path, symbol, new_name).await?;
+            let res = backend
+                .lsp_rename(&root, path, symbol, new_name, line)
+                .await?;
             Ok(serde_json::to_value(res)?)
         }
         "hover" => {
@@ -2117,6 +2134,7 @@ mod tests {
             path: &str,
             symbol: &str,
             new_name: &str,
+            _line: Option<usize>,
         ) -> Result<LspRenameResult> {
             Ok(LspRenameResult {
                 ok: true,
@@ -2532,6 +2550,7 @@ mod tests {
                 _p: &str,
                 _s: &str,
                 _n: &str,
+                _line: Option<usize>,
             ) -> Result<LspRenameResult> {
                 anyhow::bail!("unused")
             }
@@ -2793,6 +2812,7 @@ mod tests {
                 _p: &str,
                 _s: &str,
                 _n: &str,
+                _line: Option<usize>,
             ) -> Result<LspRenameResult> {
                 anyhow::bail!("unused")
             }
@@ -2948,6 +2968,7 @@ mod tests {
                 _p: &str,
                 _s: &str,
                 _n: &str,
+                _line: Option<usize>,
             ) -> Result<LspRenameResult> {
                 anyhow::bail!("unused")
             }

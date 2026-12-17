@@ -840,7 +840,7 @@ async fn serena_diag_rename_zero_onboarding_leak_and_idle_shutdown() {
 
     // 3. smg.rename
     let ren = client
-        .lsp_rename(ws.path(), "src/clean.rs", "clean_fn", "tidy_fn")
+        .lsp_rename(ws.path(), "src/clean.rs", "clean_fn", "tidy_fn", None)
         .await
         .unwrap();
     assert!(ren.ok);

@@ -22,7 +22,7 @@ SMGrep exposes **3 MCP tools** whose results auto-render as compact Markdown (`2
 | Small file (`1..150`), line slice, or AST symbol body | `smg.read(path, start \| "symbolName", end?)` |
 | Callers (`refs`) or definition + type/doc hover (`def`) | `smg.refs` / `smg.def(path, symbol)` |
 | Compiler or type diagnostics (LSP, up to 25 files) | `smg.diag(paths)` |
-| Rename a symbol safely across workspace (LSP) | `smg.rename(path, symbol, newName)` |
+| Rename a symbol safely across workspace (LSP) | `smg.rename(path, symbol, newName, { line? })` |
 | Replace a symbol AST body or patch literal text | `smg.edit(path, sym, body)` / `smg.edit(path, { oldText, newText })` |
 | Index readiness, active model or stale-file count | `smg.status()` |
 
@@ -66,7 +66,7 @@ Say what the code does, as you would ask a teammate. One idea per query, roughly
 - **Git-aware context (CLI, not `smg.*`):** `smgrep diff` and `smgrep recent` show what changed; `smgrep verify` runs the configured checks.
 - **Large multi-file audits:** locate candidates with `search` / `grep`, run batch `smg.outline(["a.rs", "b.kt"])` to get exact symbol line bounds, and then read only those targeted slices with `smg.read(p, sym)` (or parallel host `read_file(startLine, endLine)` for >150-line ranges). Avoid dumping entire 800-line files blindly unless small.
 - **Unified `smg.edit`:** use `smg.edit(path, symbol, newBody, { startLine? })` for AST symbols; use `smg.edit(path, { oldText, newText, replaceAll? })` for TOML/JSON/Markdown or small literal edits (both validate `syntaxErrorsDelta` and reindex immediately).
-- **Workspace `smg.rename`:** validates all targets before committing with rollback on failure, then run `smg.diag(editedPaths)` to typecheck. Language servers skip comments, strings, docs, config keys, and cross-language bindings (JNI/FFI/RPC)—check those with `grep`.
+- **Workspace `smg.rename`:** validates pre-LSP hashes and all targets before committing with rollback on failure (`{ line }` also works for local variables/parameters or homonyms), then run `smg.diag(editedPaths)` to typecheck. Language servers skip comments, strings, docs, config keys, and cross-language bindings (JNI/FFI/RPC)—check those with `grep`.
 
 ## Recipes
 

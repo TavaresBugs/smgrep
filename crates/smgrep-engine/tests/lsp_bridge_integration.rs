@@ -368,12 +368,21 @@ async fn real_rust_analyzer_multi_file_rename_and_diag_clears_all_references() {
 
     let client = DaemonClient::from_info(&daemon.info);
     let ren = client
-        .lsp_rename(ws.path(), "src/lib.rs", "compute_total", "sum_double")
+        .lsp_rename(ws.path(), "src/lib.rs", "compute_total", "sum_double", None)
         .await
         .unwrap();
     assert!(ren.ok);
     assert_eq!(ren.files_changed, 3);
     assert_eq!(ren.edits.iter().map(|e| e.count).sum::<usize>(), 5);
+
+    // Verify local variable rename inside a function body using explicit `{ line }`.
+    let local_ren = client
+        .lsp_rename(ws.path(), "src/b.rs", "label", "tag_text", Some(3))
+        .await
+        .unwrap();
+    assert!(local_ren.ok);
+    assert_eq!(local_ren.files_changed, 1);
+    assert_eq!(local_ren.edits[0].path, "src/b.rs");
 
     let lib_src = fs::read_to_string(ws.path().join("src/lib.rs")).unwrap();
     let a_src = fs::read_to_string(ws.path().join("src/a.rs")).unwrap();
@@ -395,6 +404,11 @@ async fn real_rust_analyzer_multi_file_rename_and_diag_clears_all_references() {
     );
     assert!(b_src.contains("\"compute_total\""), "string preserved");
     assert!(b_src.contains("crate::sum_double(3)"), "b_src={b_src}");
+    assert!(
+        b_src.contains("let tag_text = \"compute_total\";"),
+        "b_src={b_src}"
+    );
+    assert!(b_src.contains("tag_text.len()"), "b_src={b_src}");
 
     let diags = client
         .lsp_diag(

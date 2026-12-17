@@ -856,6 +856,39 @@ impl NativeLspSession {
         Ok(uri)
     }
 
+    /// Ensures any files previously opened on disk still match their last `didOpen`/`didChange`
+    /// hash, emitting `didChange` for modified files so LSP coordinates stay synchronized.
+    async fn refresh_opened_docs(&mut self) -> Result<()> {
+        let tracked: Vec<(PathBuf, i64, [u8; 32])> = self
+            .opened_docs
+            .iter()
+            .map(|(p, (ver, hash))| (p.clone(), *ver, *hash))
+            .collect();
+        for (path, ver, prev_hash) in tracked {
+            let Ok(raw_bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let hash = sha256_bytes(&raw_bytes);
+            if hash == prev_hash {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+            let uri = path_to_file_uri(&path);
+            let next_ver = ver + 1;
+            self.diagnostics_by_uri.remove(&uri);
+            self.lsp_notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": next_ver },
+                    "contentChanges": [{ "text": text }]
+                }),
+            )
+            .await?;
+            self.opened_docs.insert(path, (next_ver, hash));
+        }
+        Ok(())
+    }
+
     async fn shutdown(&mut self) {
         let _ = self.stdin.shutdown().await;
         let _ = self.child.kill().await;
@@ -1598,13 +1631,14 @@ impl LspManager {
         Ok(all_diags)
     }
 
-    /// `smg.rename(path, symbol, newName)` -> workspace-wide safe rename.
+    /// `smg.rename(path, symbol, newName, opts?)` -> workspace-wide safe rename.
     pub async fn rename(
         &self,
         workspace_root: &Path,
         path: &str,
         symbol: &str,
         new_name: &str,
+        line: Option<usize>,
     ) -> Result<LspRenameResult> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
@@ -1616,33 +1650,51 @@ impl LspManager {
         let canon_target = resolve_workspace_path_with_suggestions(&canon_root, path)?;
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
 
-        if check_symbol_in_local_outline(&canon_root, &rel, symbol) == Some(false) {
-            bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
-        }
-
         if self.is_native_mode() {
             let spec = LspServerSpec::resolve(&canon_root, &canon_target, &rel)?;
             let (line0, char0) =
-                locate_symbol_cursor_utf16(&canon_root, &canon_target, &rel, symbol)?;
+                locate_rename_cursor_utf16(&canon_root, &canon_target, &rel, symbol, line)?;
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
-            let workspace_edit = {
+            let (workspace_edit, expected_hashes) = {
                 let mut sess = sess_arc.lock().await;
+                sess.refresh_opened_docs().await?;
                 let uri = sess
                     .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
                     .await?;
-                sess.lsp_call(
-                    "textDocument/rename",
-                    json!({
-                        "textDocument": { "uri": uri },
-                        "position": { "line": line0, "character": char0 },
-                        "newName": new_name
-                    }),
-                    timeout,
-                )
-                .await?
+                let hashes: HashMap<PathBuf, [u8; 32]> = sess
+                    .opened_docs
+                    .iter()
+                    .map(|(p, (_, hash))| (p.clone(), *hash))
+                    .collect();
+                let edit = sess
+                    .lsp_call(
+                        "textDocument/rename",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": { "line": line0, "character": char0 },
+                            "newName": new_name
+                        }),
+                        timeout,
+                    )
+                    .await?;
+                (edit, hashes)
             };
-            return apply_workspace_edit(&canon_root, symbol, new_name, &workspace_edit);
+            return apply_workspace_edit_with_hooks(
+                &canon_root,
+                symbol,
+                new_name,
+                &workspace_edit,
+                &expected_hashes,
+                |_, _, _| {},
+            );
+        }
+
+        if line.is_some() {
+            bail!("smg.rename(..., {{ line }}) is only supported with native LSP servers.");
+        }
+        if check_symbol_in_local_outline(&canon_root, &rel, symbol) == Some(false) {
+            bail!("{}", suggest_symbol_not_found(&canon_root, &rel, symbol));
         }
 
         let sess_arc = self.get_or_spawn_bridge(&canon_root).await?;
@@ -1723,6 +1775,94 @@ fn locate_symbol_cursor_utf16(
     let (_, line0, char0) =
         locate_symbol_outline_and_cursor_utf16(canon_root, canon_target, rel, symbol)?;
     Ok((line0, char0))
+}
+
+/// Resolves cursor coordinates for `smg.rename`, supporting structural outline
+/// declarations as well as local variables and parameters (via optional `{ line }`
+/// or automatic resolution when unique in the file).
+fn locate_rename_cursor_utf16(
+    canon_root: &Path,
+    canon_target: &Path,
+    rel: &str,
+    symbol: &str,
+    line_opt: Option<usize>,
+) -> Result<(usize, usize)> {
+    let trimmed_sym = symbol.trim();
+    if trimmed_sym.is_empty() {
+        bail!("symbol cannot be empty in smg.rename().");
+    }
+    let leaf = trimmed_sym
+        .rsplit(&['/', '.'][..])
+        .next()
+        .unwrap_or(trimmed_sym);
+
+    let raw = std::fs::read(canon_target)
+        .with_context(|| format!("Failed to read '{rel}' for symbol location"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().collect();
+
+    if let Some(line1) = line_opt {
+        if line1 == 0 {
+            bail!("line must be >= 1 in smg.rename(path, symbol, newName, {{ line }}).");
+        }
+        let line_idx = line1 - 1;
+        let line_str = lines.get(line_idx).copied().ok_or_else(|| {
+            anyhow!(
+                "Line {line1} out of range for '{rel}' ({} lines).",
+                lines.len()
+            )
+        })?;
+        let byte_col = find_identifier_byte_offset(line_str, leaf)
+            .ok_or_else(|| anyhow!("Identifier '{leaf}' not found on line {line1} of '{rel}'."))?;
+        let utf16_col = line_str[..byte_col].encode_utf16().count();
+        return Ok((line_idx, utf16_col));
+    }
+
+    let lang = Language::from_path(canon_target);
+    if let Ok(syms) = extract_outline_from_str(lang, &text) {
+        if syms.iter().any(|s| s.name == trimmed_sym || s.name == leaf) {
+            let chosen = resolve_symbol_outline(canon_root, rel, &syms, trimmed_sym, None)?;
+            let start_idx = chosen.start_line.saturating_sub(1);
+            let end_idx = chosen.end_line.min(lines.len());
+            for (idx, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
+                if let Some(byte_col) = find_identifier_byte_offset(line, leaf) {
+                    let utf16_col = line[..byte_col].encode_utf16().count();
+                    return Ok((idx, utf16_col));
+                }
+            }
+            return Ok((start_idx, 0));
+        }
+    }
+
+    let mut candidate_hits: Vec<(usize, usize)> = Vec::new();
+    for (idx, line_str) in lines.iter().enumerate() {
+        if let Some(byte_col) = find_identifier_byte_offset(line_str, leaf) {
+            let utf16_col = line_str[..byte_col].encode_utf16().count();
+            candidate_hits.push((idx, utf16_col));
+        }
+    }
+
+    match candidate_hits.len() {
+        0 => bail!("{}", suggest_symbol_not_found(canon_root, rel, trimmed_sym)),
+        1 => Ok(candidate_hits[0]),
+        _ => {
+            let preview: Vec<String> = candidate_hits
+                .iter()
+                .take(8)
+                .map(|(l0, _)| (l0 + 1).to_string())
+                .collect();
+            let suffix = if candidate_hits.len() > 8 {
+                ", ..."
+            } else {
+                ""
+            };
+            bail!(
+                "Identifier '{leaf}' is not a top-level outline symbol in '{rel}' and appears on {} lines ({}{suffix}). Pass {{ line }} in smg.rename(path, symbol, newName, {{ line }}).",
+                candidate_hits.len(),
+                preview.join(", ")
+            );
+        }
+    }
 }
 
 fn find_identifier_byte_offset(line: &str, ident: &str) -> Option<usize> {
@@ -2085,24 +2225,30 @@ fn collect_text_edits(val: &Value, out: &mut Vec<TextEditSpan>) {
     }
 }
 
-fn lsp_pos_to_byte_offset(text_lf: &str, line0: usize, utf16_char0: usize) -> usize {
-    let mut cur_line = 0usize;
-    let mut line_start = 0usize;
+fn build_line_starts(text_lf: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
     for (idx, b) in text_lf.bytes().enumerate() {
-        if cur_line == line0 {
-            break;
-        }
         if b == b'\n' {
-            cur_line += 1;
-            line_start = idx + 1;
+            starts.push(idx + 1);
         }
     }
-    if cur_line < line0 {
+    starts
+}
+
+fn line_col_to_byte_offset(
+    text_lf: &str,
+    line_starts: &[usize],
+    line0: usize,
+    utf16_char0: usize,
+) -> usize {
+    let Some(&line_start) = line_starts.get(line0) else {
         return text_lf.len();
-    }
-    let slice = &text_lf[line_start..];
-    let line_end = slice.find('\n').unwrap_or(slice.len());
-    let line_str = &slice[..line_end];
+    };
+    let line_end = match line_starts.get(line0 + 1) {
+        Some(&next_start) => next_start.saturating_sub(1),
+        None => text_lf.len(),
+    };
+    let line_str = &text_lf[line_start..line_end];
 
     let mut units = 0usize;
     for (byte_idx, ch) in line_str.char_indices() {
@@ -2111,7 +2257,13 @@ fn lsp_pos_to_byte_offset(text_lf: &str, line0: usize, utf16_char0: usize) -> us
         }
         units += ch.len_utf16();
     }
-    line_start + line_str.len()
+    line_end
+}
+
+#[derive(Clone, Copy)]
+enum RenamePersistPhase {
+    Commit,
+    Rollback,
 }
 
 struct StagedRenameFile {
@@ -2181,27 +2333,36 @@ fn collect_workspace_edit_targets(
     Ok(targets)
 }
 
+#[cfg(test)]
 fn apply_workspace_edit(
     workspace_root: &Path,
     symbol: &str,
     new_name: &str,
     workspace_edit: &Value,
 ) -> Result<LspRenameResult> {
-    apply_workspace_edit_with_hook(workspace_root, symbol, new_name, workspace_edit, |_, _| {})
+    apply_workspace_edit_with_hooks(
+        workspace_root,
+        symbol,
+        new_name,
+        workspace_edit,
+        &HashMap::new(),
+        |_, _, _| {},
+    )
 }
 
-/// Validates and stages all multi-file `WorkspaceEdit` mutations in memory before
-/// committing each file atomically; rolls back previously modified files in reverse
-/// order if any file fails during Phase 2.
-fn apply_workspace_edit_with_hook<F>(
+/// Validates pre-LSP file hashes, workspace boundaries, and non-overlapping O(n)
+/// byte ranges across every `WorkspaceEdit` target in memory before committing each
+/// file atomically; rolls back already-written files in reverse on any failure.
+fn apply_workspace_edit_with_hooks<F>(
     workspace_root: &Path,
     symbol: &str,
     new_name: &str,
     workspace_edit: &Value,
+    expected_hashes: &HashMap<PathBuf, [u8; 32]>,
     mut before_persist_hook: F,
 ) -> Result<LspRenameResult>
 where
-    F: FnMut(usize, &Path),
+    F: FnMut(RenamePersistPhase, usize, &Path),
 {
     let canon_root = workspace_root
         .canonicalize()
@@ -2228,12 +2389,20 @@ where
         bail!("LSP rename returned zero edits for '{symbol}'.");
     }
 
-    // Phase 1b: Load every target file, verify spans do not invert or overlap, and encode all writes in memory.
+    // Phase 1b: Load every target file, check pre-LSP hash consistency, map O(n) offsets,
+    // verify spans do not invert or overlap, and encode all writes in memory.
     let mut staged: Vec<StagedRenameFile> = Vec::with_capacity(per_canon_file.len());
     for (canon_target, mut spans) in per_canon_file {
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
         let loaded = load_file_preserving_format(&canon_target, &rel)?;
-        let mut content = loaded.text_lf.clone();
+
+        if let Some(expected_sha256) = expected_hashes.get(&canon_target) {
+            if loaded.raw_sha256 != *expected_sha256 {
+                bail!(
+                    "Concurrency conflict: '{rel}' changed while LSP was computing rename. Retry the operation."
+                );
+            }
+        }
 
         for sp in &spans {
             if sp.end_line < sp.start_line
@@ -2243,7 +2412,7 @@ where
             }
         }
 
-        // Sort reverse by start position so earlier byte offsets remain valid as spans are replaced.
+        // Sort reverse by start position so byte replacements apply cleanly back-to-front.
         spans.sort_by(|a, b| {
             b.start_line
                 .cmp(&a.start_line)
@@ -2252,21 +2421,33 @@ where
                 .then_with(|| b.end_char.cmp(&a.end_char))
         });
 
-        let mut prev_applied_start: Option<usize> = None;
+        let line_starts = build_line_starts(&loaded.text_lf);
+        let mut resolved_ranges: Vec<(usize, usize, String)> = Vec::with_capacity(spans.len());
+        let mut prev_start_b: Option<usize> = None;
         for sp in &spans {
-            let start_b = lsp_pos_to_byte_offset(&content, sp.start_line, sp.start_char);
-            let end_b = lsp_pos_to_byte_offset(&content, sp.end_line, sp.end_char);
+            let start_b = line_col_to_byte_offset(
+                &loaded.text_lf,
+                &line_starts,
+                sp.start_line,
+                sp.start_char,
+            );
+            let end_b =
+                line_col_to_byte_offset(&loaded.text_lf, &line_starts, sp.end_line, sp.end_char);
             if end_b < start_b {
                 bail!("Invalid LSP edit byte range in '{rel}' for '{symbol}'.");
             }
-            if let Some(prev_start) = prev_applied_start {
+            if let Some(prev_start) = prev_start_b {
                 if end_b > prev_start {
                     bail!("Overlapping LSP edit ranges in '{rel}' for '{symbol}'.");
                 }
             }
-            let new_lf = sp.new_text.replace("\r\n", "\n");
+            resolved_ranges.push((start_b, end_b, sp.new_text.replace("\r\n", "\n")));
+            prev_start_b = Some(start_b);
+        }
+
+        let mut content = loaded.text_lf;
+        for (start_b, end_b, new_lf) in resolved_ranges {
             content.replace_range(start_b..end_b, &new_lf);
-            prev_applied_start = Some(start_b);
         }
 
         let final_bytes = encode_preserving_format(&content, loaded.has_bom, loaded.uses_crlf);
@@ -2291,7 +2472,7 @@ where
             &file.rel,
             &file.orig_sha256,
             &file.final_bytes,
-            |p| before_persist_hook(idx, p),
+            |p| before_persist_hook(RenamePersistPhase::Commit, idx, p),
         );
         match res {
             Ok(()) => {
@@ -2311,7 +2492,7 @@ where
                         &prev.rel,
                         &prev.final_sha256,
                         &prev.orig_bytes,
-                        |_| {},
+                        |p| before_persist_hook(RenamePersistPhase::Rollback, prev_idx, p),
                     ) {
                         Ok(()) => rolled_back += 1,
                         Err(rb_err) => rollback_errs.push(format!("{}: {rb_err}", prev.rel)),
@@ -3061,12 +3242,19 @@ mod tests {
             ]
         });
 
-        let err = apply_workspace_edit_with_hook(dir.path(), "foo", "bar", &edit, |idx, path| {
-            if idx == 1 {
-                // Simulate external write on the 2nd file immediately before persist.
-                std::fs::write(path, b"pub fn external_change() {}\n").unwrap();
-            }
-        })
+        let err = apply_workspace_edit_with_hooks(
+            dir.path(),
+            "foo",
+            "bar",
+            &edit,
+            &HashMap::new(),
+            |phase, idx, path| {
+                if matches!(phase, RenamePersistPhase::Commit) && idx == 1 {
+                    // Simulate external write on the 2nd file immediately before persist.
+                    std::fs::write(path, b"pub fn external_change() {}\n").unwrap();
+                }
+            },
+        )
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("Concurrency conflict"), "msg={msg}");
@@ -3079,6 +3267,148 @@ mod tests {
             std::fs::read_to_string(&file_b).unwrap(),
             "pub fn external_change() {}\n"
         );
+    }
+
+    #[test]
+    fn workspace_edit_reports_rollback_error_when_restore_fails() {
+        let dir = TempDir::new().unwrap();
+        let file_a = dir.path().join("a.rs");
+        let file_b = dir.path().join("b.rs");
+        std::fs::write(&file_a, "pub fn foo() {}\n").unwrap();
+        std::fs::write(&file_b, "pub fn use_foo() { foo(); }\n").unwrap();
+
+        let edit = json!({
+            "changes": {
+                path_to_file_uri(&file_a): [{
+                    "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                    "newText": "bar"
+                }],
+                path_to_file_uri(&file_b): [{
+                    "range": { "start": { "line": 0, "character": 19 }, "end": { "line": 0, "character": 22 } },
+                    "newText": "bar"
+                }]
+            }
+        });
+
+        let err = apply_workspace_edit_with_hooks(
+            dir.path(),
+            "foo",
+            "bar",
+            &edit,
+            &HashMap::new(),
+            |phase, idx, path| match (phase, idx) {
+                (RenamePersistPhase::Commit, 1) => {
+                    std::fs::write(path, b"pub fn conflict_b() {}\n").unwrap();
+                }
+                (RenamePersistPhase::Rollback, 0) => {
+                    std::fs::write(path, b"pub fn conflict_during_rollback_a() {}\n").unwrap();
+                }
+                _ => {}
+            },
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Concurrency conflict"), "msg={msg}");
+        assert!(
+            msg.contains("rollback failed after restoring 0 file(s)"),
+            "msg={msg}"
+        );
+        assert!(msg.contains("a.rs"), "msg={msg}");
+    }
+
+    #[test]
+    fn workspace_edit_aborts_on_pre_lsp_hash_mismatch_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let file_a = dir.path().join("a.rs");
+        let file_b = dir.path().join("b.rs");
+        std::fs::write(&file_a, "pub fn foo() {}\n").unwrap();
+        std::fs::write(&file_b, "pub fn use_foo() { foo(); }\n").unwrap();
+
+        let canon_a = file_a.canonicalize().unwrap();
+        let mut expected_hashes = HashMap::new();
+        expected_hashes.insert(canon_a, sha256_bytes(b"pub fn outdated() {}\n"));
+
+        let edit = json!({
+            "changes": {
+                path_to_file_uri(&file_a): [{
+                    "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                    "newText": "bar"
+                }],
+                path_to_file_uri(&file_b): [{
+                    "range": { "start": { "line": 0, "character": 19 }, "end": { "line": 0, "character": 22 } },
+                    "newText": "bar"
+                }]
+            }
+        });
+
+        let err = apply_workspace_edit_with_hooks(
+            dir.path(),
+            "foo",
+            "bar",
+            &edit,
+            &expected_hashes,
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("changed while LSP was computing rename"),
+            "msg={msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            "pub fn foo() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_b).unwrap(),
+            "pub fn use_foo() { foo(); }\n"
+        );
+    }
+
+    #[test]
+    fn locate_rename_cursor_resolves_local_var_unique_and_requires_line_when_ambiguous() {
+        let dir = TempDir::new().unwrap();
+        let canon_root = dir.path().canonicalize().unwrap();
+        let file = dir.path().join("sample.rs");
+        std::fs::write(
+            &file,
+            "pub fn calc(param: i32) -> i32 {\n    let only_once = 7;\n    let café = param + 1;\n    // café\n    café\n}\n",
+        )
+        .unwrap();
+        let canon_file = file.canonicalize().unwrap();
+
+        // Unique local variable works without { line }.
+        let (l0, c0) =
+            locate_rename_cursor_utf16(&canon_root, &canon_file, "sample.rs", "only_once", None)
+                .unwrap();
+        assert_eq!(l0, 1);
+        assert_eq!(c0, "    let ".len());
+
+        // Multi-line local identifier without { line } lists candidate lines cleanly.
+        let err = locate_rename_cursor_utf16(&canon_root, &canon_file, "sample.rs", "param", None);
+        // `param` appears on lines 1 and 3 -> must ask for { line }.
+        let msg = err.unwrap_err().to_string();
+        assert!(msg.contains("1, 3"), "msg={msg}");
+        assert!(msg.contains("{ line }"), "msg={msg}");
+
+        // Explicit { line } picks line 1 directly and preserves UTF-16 columns.
+        let (p_l0, p_c0) =
+            locate_rename_cursor_utf16(&canon_root, &canon_file, "sample.rs", "param", Some(1))
+                .unwrap();
+        assert_eq!(p_l0, 0);
+        assert_eq!(p_c0, "pub fn calc(".len());
+
+        let (utf_l0, utf_c0) =
+            locate_rename_cursor_utf16(&canon_root, &canon_file, "sample.rs", "param", Some(3))
+                .unwrap();
+        assert_eq!(utf_l0, 2);
+        assert_eq!(utf_c0, "    let café = ".encode_utf16().count());
+
+        let zero_err =
+            locate_rename_cursor_utf16(&canon_root, &canon_file, "sample.rs", "param", Some(0))
+                .unwrap_err()
+                .to_string();
+        assert!(zero_err.contains(">= 1"), "err={zero_err}");
     }
 
     #[test]

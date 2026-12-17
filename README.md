@@ -2,23 +2,19 @@
 
 <img src="assets/hero.svg" alt="SMGrep — Local semantic code search for you and your coding agent" width="680" />
 
-### Search your code by meaning, fully offline.
-
 [![CI](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml/badge.svg)](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?logo=apache&logoColor=white)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
+[![MCP: Code Mode (smg.*)](https://img.shields.io/badge/MCP-Code%20Mode%20%28smg.*%29-6E56CF.svg?logo=modelcontextprotocol&logoColor=white)](#use-it-from-your-agent)
+[![Models: EmbeddingGemma 2](https://img.shields.io/badge/Models-EmbeddingGemma%202-4285F4.svg?logo=google&logoColor=white)](#gpu-preset-optional)
 
 </div>
 
 A Portuguese question over English Python code with zero shared keywords (GPU preset, on [openai/whisper](https://github.com/openai/whisper)):
 
-```console
-$ smgrep -m 3 "juntar pontuacao separada antes ou depois da palavra"
-./whisper/timing.py:252-307 (95.7% match)
-./whisper/tokenizer.py:277-330 (95.3% match)
-./whisper/utils.py:61-122 (94.5% match)
-```
-
 <div align="center">
+<img src="assets/demo-whisper.svg" alt="SMGrep CLI demo showing a Portuguese semantic query hitting English Python code in openai/whisper" width="100%" />
+<br /><br />
 <img src="assets/demo-terminal.svg" alt="SMGrep CLI demo showing cross-language semantic snippet search and regex search" width="100%" />
 </div>
 

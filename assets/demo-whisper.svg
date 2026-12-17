@@ -1,0 +1,27 @@
+<svg width="968" height="162" viewBox="0 0 968 162" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Verbatim SMGrep CLI output showing Portuguese semantic query hitting English Python code in openai/whisper">
+  <rect x="1" y="1" width="966" height="160" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
+
+  <!-- Window controls -->
+  <circle cx="28" cy="24" r="5.5" fill="#FF5F56"/>
+  <circle cx="46" cy="24" r="5.5" fill="#FFBD2E"/>
+  <circle cx="64" cy="24" r="5.5" fill="#27C93F"/>
+  <text x="940" y="28" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#71717A">GPU preset · openai/whisper · local offline</text>
+
+  <!-- Verbatim cross-language semantic search output on openai/whisper -->
+  <text x="28" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
+    <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep -m 3 "juntar pontuacao separada antes ou depois da palavra"</tspan>
+  </text>
+
+  <text x="28" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#60A5FA">./whisper/timing.py:252-307</tspan>
+    <tspan fill="#71717A"> (95.7% match)</tspan>
+  </text>
+  <text x="28" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#60A5FA">./whisper/tokenizer.py:277-330</tspan>
+    <tspan fill="#71717A"> (95.3% match)</tspan>
+  </text>
+  <text x="28" y="134" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
+    <tspan fill="#60A5FA">./whisper/utils.py:61-122</tspan>
+    <tspan fill="#71717A"> (94.5% match)</tspan>
+  </text>
+</svg>

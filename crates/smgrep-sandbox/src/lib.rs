@@ -18,8 +18,8 @@ use serde_json::Value as JsonValue;
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions,
-    SymbolOutline, DEFAULT_MAX_OUTPUT_BYTES,
+    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchMode,
+    SearchOptions, SymbolOutline, DEFAULT_MAX_OUTPUT_BYTES,
 };
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
@@ -432,6 +432,34 @@ globalThis.smg = Object.freeze({
 });
 "#;
 
+/// Direct options for declarative MCP `search` (skips QuickJS VM overhead).
+#[derive(Debug, Clone, Default)]
+pub struct DirectSearchOpts {
+    pub query: String,
+    pub root: Option<String>,
+    pub path: Option<PathFilter>,
+    pub mode: SearchMode,
+    pub limit: Option<usize>,
+    pub content: bool,
+    pub snippet_lines: Option<usize>,
+    pub strict: bool,
+    pub lookup: bool,
+}
+
+/// Direct options for declarative MCP `grep` (skips QuickJS VM overhead).
+#[derive(Debug, Clone, Default)]
+pub struct DirectGrepOpts {
+    pub pattern: String,
+    pub root: Option<String>,
+    pub path: Option<String>,
+    pub glob: Option<String>,
+    pub fixed: bool,
+    pub case_insensitive: bool,
+    pub word: bool,
+    pub files_only: bool,
+    pub limit: Option<usize>,
+}
+
 /// Executor de scripts JavaScript isolados no QuickJS com namespace `smg.*`.
 pub struct SandboxRunner {
     backend: Arc<dyn SandboxBackend>,
@@ -450,6 +478,127 @@ impl SandboxRunner {
             default_root,
             config,
         }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.config.read_only
+    }
+
+    /// Executes declarative semantic/hybrid/lexical search directly via backend without spawning QuickJS.
+    pub async fn search_direct(&self, opts: DirectSearchOpts) -> Result<String> {
+        let trimmed = opts.query.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("search: `query` cannot be empty");
+        }
+        let root = resolve_target_root(
+            &self.default_root,
+            &self.config.allowed_roots,
+            opts.root.as_deref(),
+        )?;
+
+        if opts.lookup {
+            let flat = execute_lookup(
+                self.backend.as_ref(),
+                &root,
+                trimmed,
+                JsLookupOpts {
+                    limit: opts.limit,
+                    path: opts.path,
+                    root: None,
+                },
+            )
+            .await?;
+            let val = serde_json::to_value(flat)?;
+            return Ok(render::render_compact_output(
+                &val,
+                &[],
+                self.config.max_output_bytes,
+            ));
+        }
+
+        let search_opts = SearchOptions {
+            path: opts.path.clone(),
+            mode: opts.mode,
+            content: opts.content,
+            snippet_lines: match opts.snippet_lines {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => (!opts.content).then_some(5),
+            },
+            strict: opts.strict,
+            limit: opts.limit.unwrap_or(8).clamp(1, 50),
+            ..SearchOptions::default()
+        };
+
+        let val = match self.backend.search(&root, trimmed, search_opts).await {
+            Ok(hits) => serde_json::to_value(hits_to_flat(hits))?,
+            Err(err)
+                if opts.mode == SearchMode::Hybrid && !opts.strict && is_unindexed_error(&err) =>
+            {
+                let flat = execute_lookup(
+                    self.backend.as_ref(),
+                    &root,
+                    trimmed,
+                    JsLookupOpts {
+                        limit: opts.limit,
+                        path: opts.path,
+                        root: None,
+                    },
+                )
+                .await?;
+                serde_json::to_value(flat)?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(render::render_compact_output(
+            &val,
+            &[],
+            self.config.max_output_bytes,
+        ))
+    }
+
+    /// Executes filtered `grep-searcher` regex/literal search directly via backend without spawning QuickJS.
+    pub async fn grep_direct(&self, opts: DirectGrepOpts) -> Result<String> {
+        let trimmed = opts.pattern.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("grep: `pattern` cannot be empty");
+        }
+        let root = resolve_target_root(
+            &self.default_root,
+            &self.config.allowed_roots,
+            opts.root.as_deref(),
+        )?;
+        let rx_opts = RegexOptions {
+            path: opts.path,
+            glob: opts.glob,
+            case_insensitive: opts.case_insensitive,
+            word_regexp: opts.word,
+            fixed_strings: opts.fixed,
+            files_with_matches: opts.files_only,
+            limit: opts.limit.unwrap_or(20).clamp(1, 200),
+            ..RegexOptions::default()
+        };
+        let matches = self.backend.regex(&root, &opts.pattern, rx_opts).await?;
+        let val = if opts.files_only {
+            let paths: Vec<String> = matches.into_iter().map(|m| m.path).collect();
+            serde_json::to_value(paths)?
+        } else {
+            let flat: Vec<FlatMatch> = matches
+                .into_iter()
+                .map(|m| FlatMatch {
+                    path: m.path,
+                    line: m.line,
+                    col: m.column,
+                    text: m.text,
+                })
+                .collect();
+            serde_json::to_value(flat)?
+        };
+        Ok(render::render_compact_output(
+            &val,
+            &[],
+            self.config.max_output_bytes,
+        ))
     }
 
     /// Executa `code` em um contexto QuickJS isolado (em thread dedicada `Send`-safe para
@@ -1509,6 +1658,11 @@ async fn resolve_match_to_hit(
     })
 }
 
+fn is_unindexed_error(err: &anyhow::Error) -> bool {
+    let low = err.to_string().to_lowercase();
+    low.contains("not yet indexed") || low.contains("no semantic index")
+}
+
 /// Resolves exact symbol declarations and semantic behavior in a single call, returning
 /// line-numbered code blocks with automatic declaration/regex fallback when unindexed.
 async fn execute_lookup(
@@ -1568,13 +1722,7 @@ async fn execute_lookup(
     let (search_res, decl_res) = tokio::join!(search_fut, decl_fut);
     let mut decl_matches = decl_res.unwrap_or_default();
 
-    let is_unindexed = match &search_res {
-        Err(e) => {
-            let low = e.to_string().to_lowercase();
-            low.contains("not yet indexed") || low.contains("no semantic index")
-        }
-        Ok(_) => false,
-    };
+    let is_unindexed = matches!(&search_res, Err(e) if is_unindexed_error(e));
 
     if is_unindexed && decl_matches.is_empty() && !keywords.is_empty() {
         let fallback_pat = keywords
@@ -2673,5 +2821,45 @@ mod tests {
             out.contains("12 | pub fn check_path_guard() -> bool"),
             "out={out}"
         );
+
+        let direct_lookup = runner
+            .search_direct(DirectSearchOpts {
+                query: "check_path_guard".into(),
+                ..DirectSearchOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(direct_lookup.contains("12 | pub fn check_path_guard() -> bool"));
+
+        let direct_grep = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: "check_path_guard".into(),
+                fixed: true,
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(direct_grep.contains("src/patch.rs (1 match)"));
+        assert!(direct_grep.contains("12 | pub fn check_path_guard()"));
+
+        let direct_grep_files = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: "check_path_guard".into(),
+                files_only: true,
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(direct_grep_files, "```text\nsrc/patch.rs\n```");
+
+        let escape_err = runner
+            .search_direct(DirectSearchOpts {
+                query: "check_path_guard".into(),
+                root: Some("/etc".into()),
+                ..DirectSearchOpts::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(escape_err.to_string().contains(UNAUTHORIZED_ROOT_ERR));
     }
 }

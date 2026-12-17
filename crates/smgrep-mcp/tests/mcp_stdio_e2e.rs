@@ -1,10 +1,11 @@
 //! Real E2E test for the stdio MCP server (JSON-RPC):
 //! 1. initialize -> notifications/initialized
-//! 2. tools/list (exactly 1 tool `execute`, compact schema <= 2600 bytes / <= 650 tokens)
+//! 2. tools/list (exactly 3 tools: `search`, `grep`, `execute`, compact schema <= 6000 bytes)
 //! 3. resources/list (contains `skill://smgrep/SKILL.md` with mimeType, size, and sha256)
 //! 4. resources/read (returns exact embedded skill contents + valid SHA-256 digest)
 //! 5. tools/call chaining `smg.regex` + `smg.search` + `smg.outline`
-//! 6. tools/call chaining `smg.diff()` + `smg.recent()` + `smg.outline()` in one script.
+//! 6. tools/call chaining `smg.diff()` + `smg.recent()` + `smg.outline()` in one script
+//! 7. tools/call exercising `smg.lookup` + declarative `search` (`hybrid`/`lex`), `grep`, and root guardrails.
 
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
@@ -17,7 +18,7 @@ use smgrep_engine::reranker::{MockReranker, Reranker};
 use smgrep_mcp::{
     skill_sha256_hex, DaemonSandboxBackend, SmgrepMcpService, EMBEDDED_SKILL_MD, SKILL_RESOURCE_URI,
 };
-use smgrep_sandbox::SandboxConfig;
+use smgrep_sandbox::{SandboxConfig, UNAUTHORIZED_ROOT_ERR};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -171,7 +172,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     )
     .await;
 
-    // 4. tools/list -> exatamente 1 tool `execute` e overhead enxuto (<= 650 tokens / <= 2600 bytes)
+    // 4. tools/list -> 3 tools (`search`, `grep`, `execute`) within lean schema budget
     send_rpc(
         &mut writer,
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
@@ -179,18 +180,34 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     .await;
     let list_resp = recv_rpc(&mut reader).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1, "MCP deve expor exatamente 1 tool");
-    assert_eq!(tools[0]["name"], "execute");
     assert_eq!(
-        tools[0]["_meta"]["anthropic/alwaysLoad"],
-        json!(true),
-        "execute tool must include anthropic/alwaysLoad meta"
+        tools.len(),
+        3,
+        "MCP deve expor exatamente 3 tools (`search`, `grep`, `execute`)"
     );
+    let mut tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    tool_names.sort();
+    assert_eq!(tool_names, vec!["execute", "grep", "search"]);
+
+    for t in tools {
+        assert_eq!(
+            t["_meta"]["anthropic/alwaysLoad"],
+            json!(true),
+            "tool {} must include anthropic/alwaysLoad meta",
+            t["name"]
+        );
+    }
+    let search_tool = tools.iter().find(|t| t["name"] == "search").unwrap();
+    assert_eq!(search_tool["annotations"]["readOnlyHint"], json!(true));
+    let grep_tool = tools.iter().find(|t| t["name"] == "grep").unwrap();
+    assert_eq!(grep_tool["annotations"]["readOnlyHint"], json!(true));
+    let exec_tool = tools.iter().find(|t| t["name"] == "execute").unwrap();
+    assert_eq!(exec_tool["annotations"]["readOnlyHint"], json!(false));
     assert_eq!(
-        tools[0]["description"],
+        exec_tool["description"],
         smgrep_mcp::EXECUTE_TOOL_DESCRIPTION
     );
-    let desc_text = tools[0]["description"].as_str().unwrap();
+    let desc_text = exec_tool["description"].as_str().unwrap();
     assert!(desc_text.contains("type O={root?:string};"));
     assert!(desc_text.contains("lookup(q:string"));
     assert!(desc_text.contains("outline(p:string,o?:O)"));
@@ -198,8 +215,8 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert!(desc_text.contains("verify(o?:O&{filter?:string}):Promise<string>;"));
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_schema_bytes <= 3150,
-        "tools/list schema too large: {tools_schema_bytes} bytes"
+        tools_schema_bytes <= 6000,
+        "tools/list schema too large: {tools_schema_bytes} bytes ({list_resp})"
     );
 
     // 4b. resources/list -> contains skill://smgrep/SKILL.md with sha256 and size
@@ -336,6 +353,118 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
             && lookup_text.contains("2 | pub fn validate_session_token"),
         "Unexpected smg.lookup output: {lookup_text}"
     );
+
+    // 8. Declarative `search` tool (JSON args, zero QuickJS overhead)
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": {
+                    "query": "validate_session_token",
+                    "content": true,
+                    "limit": 2
+                }
+            }
+        }),
+    )
+    .await;
+    let decl_search = recv_rpc(&mut reader).await;
+    assert_eq!(decl_search["id"], 8);
+    assert_ne!(decl_search["result"]["isError"], json!(true));
+    let decl_search_txt = decl_search["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        decl_search_txt.contains("src/auth.rs:")
+            && decl_search_txt.contains("2 | pub fn validate_session_token"),
+        "Unexpected declarative search output: {decl_search_txt}"
+    );
+
+    // 9. Declarative `grep` tool (fixed literal string search honoring repo filters)
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "grep",
+                "arguments": {
+                    "pattern": "validate_session_token",
+                    "fixed": true
+                }
+            }
+        }),
+    )
+    .await;
+    let decl_grep = recv_rpc(&mut reader).await;
+    assert_eq!(decl_grep["id"], 9);
+    assert_ne!(decl_grep["result"]["isError"], json!(true));
+    let decl_grep_txt = decl_grep["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        decl_grep_txt.contains("src/auth.rs (1 match)")
+            && decl_grep_txt.contains("2 | pub fn validate_session_token"),
+        "Unexpected declarative grep output: {decl_grep_txt}"
+    );
+
+    // 10. Declarative `search` with `mode: "lex"` (FTS5 BM25 lexical search)
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": {
+                    "query": "validate_session_token",
+                    "mode": "lex",
+                    "limit": 2
+                }
+            }
+        }),
+    )
+    .await;
+    let lex_search = recv_rpc(&mut reader).await;
+    assert_eq!(lex_search["id"], 10);
+    assert_ne!(lex_search["result"]["isError"], json!(true));
+    let lex_txt = lex_search["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        lex_txt.contains("src/auth.rs:") && lex_txt.contains("validate_session_token"),
+        "Unexpected declarative lex search output: {lex_txt}"
+    );
+
+    // 11. Declarative `search` and `grep` enforce workspace root allowlist
+    for (id, name, args) in [
+        (11, "search", json!({ "query": "passwd", "root": "/etc" })),
+        (12, "grep", json!({ "pattern": "root:", "root": "/etc" })),
+    ] {
+        send_rpc(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        let err_resp = recv_rpc(&mut reader).await;
+        assert_eq!(err_resp["id"], id);
+        assert_eq!(err_resp["result"]["isError"], json!(true));
+        let err_txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_txt.contains(UNAUTHORIZED_ROOT_ERR),
+            "{name} should reject unauthorized root /etc, got: {err_txt}"
+        );
+    }
 
     // Cleanly shut down transport and daemon
     drop(writer);

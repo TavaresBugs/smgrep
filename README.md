@@ -81,7 +81,7 @@ smgrep init                                 # optional: per-project ignore rules
 }
 ```
 
-Your agent gets a single `execute` tool that can search, read symbols, follow references, edit and verify in one call.
+Your agent gets 3 tools: declarative read-only `search` and `grep` (zero JS boilerplate, parallel JSON calls honoring `.smgrepignore`), plus Code Mode `execute` (`smg.*`) to outline, read symbols, follow LSP references, edit safely and verify in one call.
 
 ### Teach your agent when to use it
 
@@ -98,9 +98,9 @@ If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
 
 ```markdown
 ## Code search
-Use smgrep (`execute`) before grep. When you do not know the name, ask what the code does:
-`smg.search("where do we retry failed requests")`. Use `smg.regex` for exact identifiers.
-Search is not exhaustive: confirm "every place" with `smg.regex` or `smg.refs`.
+Use smgrep `search` before grep when you do not know exact symbol names (`search(query: "where do we retry failed requests")`, or `mode: "lex"` for fast BM25).
+Use `grep` for exact identifiers, strings, or exhaustive checks.
+Use `execute` (`smg.outline`, `smg.readSymbol`, `smg.refs`, `smg.edit`, `smg.verify`) to inspect symbols and make safe AST/LSP edits.
 ```
 
 ## Why SMGrep

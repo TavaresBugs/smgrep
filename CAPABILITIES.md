@@ -3,7 +3,10 @@
 Single source of truth crossing **runtime MCP `tools/list` + CLI** with `crates/` implementation.
 Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
-## 1. Exposed MCP Surface (`execute` -> `smg.*`)
+## 1. Exposed MCP Surface (`search`, `grep`, + `execute` -> `smg.*`)
+
+- **Declarative read-only tools:** `search` (hybrid semantic + BM25 + optional `lookup: true` / `mode: "lex"` / `content: true`, automatic unindexed fallback) and `grep` (parallel filtered `grep-searcher` honoring `.gitignore`, `.smgrepignore`, and noise guards with `fixed`, `caseInsensitive`, `word`, `filesOnly`, `glob`, `path`).
+- **Code Mode tool (`execute` -> `smg.*`):** QuickJS sandbox for multi-step compositions, AST, LSP, Git, edits, and verification:
 
 | Method | Category | Engine / Owner | Notes & Hard Caps |
 | :--- | :--- | :--- | :--- |

@@ -12,7 +12,7 @@ The Rust workspace is organized into five crates:
    - Vector index (`arroy` `f16` backed by `heed`/LMDB) + lexical BM25 (`tantivy` with `camelCase`/`snake_case` identifier splitting).
    - Multi-workspace local HTTP daemon (`127.0.0.1`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
 3. **`smgrep-sandbox`**: isolated `rquickjs` JavaScript runtime (32 MB memory cap, 15 s JS CPU limit, 24 KB default rendered output cap, zero `fs`/`net`/`process` access) exposing `smg.*` and compact text rendering (`render.rs`).
-4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing a single `execute` tool and the `skill://smgrep/SKILL.md` resource.
+4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing 3 tools — declarative read-only `search` and `grep` (bypassing QuickJS) plus Code Mode `execute` (`smg.*`) — and the `skill://smgrep/SKILL.md` resource.
 5. **`smgrep-cli`**: `smgrep` binary providing direct semantic/hybrid/lexical search (`smgrep "<query>"`, `--hybrid` / `--sem` / `--lex`, `--jsonl`), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B`), workspace scaffolding (`init`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`, `read-symbol`, `repo-map`, `verify`), `doctor`, `daemon`, `diff`, `recent`, and `mcp`.
 
 ## 2. Retrieval Pipeline
@@ -60,7 +60,7 @@ flowchart LR
   IDX -.-> QRY
 ```
 
-### Single-Tool MCP Sandbox Flow
+### 3-Tool Hybrid MCP Flow
 
 ```mermaid
 sequenceDiagram
@@ -69,10 +69,16 @@ sequenceDiagram
   participant M as smgrep mcp (stdio)
   participant J as QuickJS Sandbox
   participant D as Local Daemon · LSP · Git
-  C->>M: execute(js)
-  M->>J: eval (32 MB RAM · 15s CPU)
-  J->>D: smg.search / outline / readSymbol / refs / edit / verify
-  D-->>J: structured matches, ≤150-line slices, JSON-RPC 2.0 & diffs
-  J-->>M: auto-rendered Markdown text
-  M-->>C: response (≤ 24 KB)
+  alt Simple semantic or exact search
+    C->>M: search(...) or grep(...)
+    M->>D: Direct HTTP search / grep-searcher (zero QuickJS)
+    D-->>M: Ranked hits or grouped matches
+  else Multi-step AST, LSP, Edit, Git, Verify
+    C->>M: execute(js)
+    M->>J: eval (32 MB RAM · 15s CPU)
+    J->>D: smg.outline / readSymbol / refs / edit / verify
+    D-->>J: structured AST slices, JSON-RPC 2.0 & diffs
+    J-->>M: auto-rendered Markdown text
+  end
+  M-->>C: response (<= 24 KB default, or SMGREP_MAX_OUTPUT_BYTES)
 ```

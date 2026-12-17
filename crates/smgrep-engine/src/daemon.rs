@@ -820,7 +820,10 @@ impl DaemonState {
             };
             let _write_guard = index_lock.write().await;
             let mut emb_guard = emb_arc.lock().await;
-            if let Err(err) = index_workspace(&root, emb_guard.as_mut(), &IndexOptions::default()) {
+            let index_res = tokio::task::block_in_place(|| {
+                index_workspace(&root, emb_guard.as_mut(), &IndexOptions::default())
+            });
+            if let Err(err) = index_res {
                 tracing::warn!(
                     "Background catch-up reindex failed in {}: {err}",
                     root.display()

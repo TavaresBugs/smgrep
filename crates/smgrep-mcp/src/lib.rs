@@ -1,8 +1,8 @@
-//! Code Mode MCP server (`rmcp`, `stdio` transport) for `smgrep`.
+//! Hybrid MCP server (`rmcp`, `stdio` transport) for `smgrep`.
 //!
-//! Exposes **1 tool (`execute`)** with a compact `.d.ts` schema,
-//! running JavaScript inside `rquickjs` (`smg.*`) connected to the
-//! multi-repository HTTP daemon (with transparent auto-start).
+//! Exposes **3 tools**: declarative read-only `search` and `grep` (zero JS VM overhead)
+//! plus `execute` (Code Mode in `rquickjs`, `smg.*`) connected to the multi-repository
+//! HTTP daemon (with transparent auto-start).
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,7 +11,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, ListResourcesResult, MetaObject,
     PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ServerCapabilities, ServerConfig,
+    Resource, ResourceContents, ServerCapabilities, ServerConfig, ToolAnnotations,
 };
 use rmcp::schemars::JsonSchema;
 use rmcp::service::{RequestContext, RoleServer};
@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 use smgrep_core::{
     DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
     GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
-    PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions,
-    SymbolOutline,
+    PatchResult, PathFilter, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchMode,
+    SearchOptions, SymbolOutline,
 };
 use smgrep_engine::daemon::{
     DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
@@ -30,7 +30,9 @@ use smgrep_engine::daemon::{
 };
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
-use smgrep_sandbox::{SandboxBackend, SandboxConfig, SandboxRunner};
+use smgrep_sandbox::{
+    DirectGrepOpts, DirectSearchOpts, SandboxBackend, SandboxConfig, SandboxRunner,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -45,14 +47,14 @@ pub fn skill_sha256_hex() -> String {
 }
 
 /// Sent in the `initialize` response. Clients that defer tool definitions show the agent
-/// only the tool name and this text at session start, so it says when to reach for smgrep.
-pub const SERVER_INSTRUCTIONS: &str = "smgrep searches this repository's code by meaning, and reads and edits it, through the `execute` tool (plain JS calling `smg.*`, no TS syntax). \
-Use it before grep or before opening whole files whenever you need to find where something is done, how a feature or flow works, or where a bug could come from. \
-Ask with a short sentence describing behavior: return await smg.search(\"where do we retry failed requests\") or smg.lookup(\"...\") for line-numbered code in one step. With the default CPU model, write queries in English. \
-For an exact identifier or string use smg.regex. Search returns the best few places, not all of them: use smg.regex or smg.refs when you need every occurrence. \
-`% match` ranks hits within one query and is not a confidence score. Full workflow: resource skill://smgrep/SKILL.md.";
+/// tool names and this text at session start, so it explains when to reach for each tool.
+pub const SERVER_INSTRUCTIONS: &str = "smgrep exposes three MCP tools for fast local code intelligence: \
+`search` (declarative semantic + BM25 code search; use first for behavior/concepts, pass `content: true` or `lookup: true` for line-numbered code), \
+`grep` (declarative filtered literal/regex search respecting `.gitignore`/`.smgrepignore`/noise filters; use for exact identifiers, strings, or exhaustive matches), and \
+`execute` (QuickJS Code Mode calling `smg.*`, plain JS, no TS syntax — use for AST `outline`/`readSymbol`, LSP `refs`/`def`/`diag`, safe `edit`/`patch`/`rename`, `repoMap`, Git `diff`/`recent`, and `verify`). \
+For deep multi-file audits, locate with `search`/`grep` -> `smg.outline` first, then read only the discovered function ranges instead of whole files. Full guide: resource skill://smgrep/SKILL.md.";
 
-pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Search this codebase by meaning, then read or edit it. Use smg.search("how does X work") before grep; smg.lookup("...") for full line-numbered code; smg.regex for exact names. Plain JS (await/return, no TS syntax), 24KB max.
+pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Code Mode (QuickJS `smg.*`) for AST outline/readSymbol, LSP refs/def/diag, safe edit/patch/rename, repoMap, Git, and verify. Use `search`/`grep` tools for simple searches. Plain JS (await/return, no TS syntax), 24KB default max.
 type O={root?:string};
 // Media kind "visual:pdf_page"|"visual:image"|"audio:clip" -> open file; no read/outline.
 type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};
@@ -281,6 +283,69 @@ impl SandboxBackend for DaemonSandboxBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSearchMode {
+    #[default]
+    Hybrid,
+    Sem,
+    Lex,
+}
+
+impl From<McpSearchMode> for SearchMode {
+    fn from(mode: McpSearchMode) -> Self {
+        match mode {
+            McpSearchMode::Hybrid => SearchMode::Hybrid,
+            McpSearchMode::Sem => SearchMode::Sem,
+            McpSearchMode::Lex => SearchMode::Lex,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchToolRequest {
+    /// Behavior query or symbol name (prefer English for CPU).
+    pub query: String,
+    /// Workspace root override.
+    pub root: Option<String>,
+    /// Prefix/exclusion filter (e.g. "src/,!tests/").
+    pub path: Option<String>,
+    /// "hybrid" (default), "sem", or "lex" (fast BM25).
+    pub mode: Option<McpSearchMode>,
+    /// Max hits (default 8; 4 if lookup).
+    pub limit: Option<usize>,
+    /// Return full numbered chunks (default false).
+    pub content: Option<bool>,
+    /// Semantic + AST declaration lookup (works unindexed).
+    pub lookup: Option<bool>,
+    /// Top calibrated hits only (>= 48%).
+    pub strict: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GrepToolRequest {
+    /// Regex or literal (`fixed: true`).
+    pub pattern: String,
+    /// Workspace root override.
+    pub root: Option<String>,
+    /// Relative dir or file scope.
+    pub path: Option<String>,
+    /// File glob (e.g. "*.rs").
+    pub glob: Option<String>,
+    /// Literal match (`-F`).
+    pub fixed: Option<bool>,
+    /// Ignore case (`-i`).
+    pub case_insensitive: Option<bool>,
+    /// Whole words (`-w`).
+    pub word: Option<bool>,
+    /// Paths only (`-l`).
+    pub files_only: Option<bool>,
+    /// Max matches (default 20).
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExecuteRequest {
     /// JavaScript code using `smg.*` (top-level await, Promise.all, and return).
@@ -299,6 +364,25 @@ impl std::fmt::Debug for SmgrepMcpService {
     }
 }
 
+fn parse_path_filter(raw: Option<String>) -> Option<PathFilter> {
+    let text = raw?;
+    let parts: Vec<String> = text
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    PathFilter::from_vec(parts)
+}
+
+fn render_tool_result(res: Result<String>) -> Result<CallToolResult, McpError> {
+    match res {
+        Ok(rendered) => Ok(CallToolResult::success(vec![ContentBlock::text(rendered)])),
+        Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            "{err}"
+        ))])),
+    }
+}
+
 #[tool_router]
 impl SmgrepMcpService {
     pub fn new(
@@ -307,10 +391,20 @@ impl SmgrepMcpService {
         config: SandboxConfig,
     ) -> Self {
         let mut tool_router = Self::tool_router();
-        if let Some(route) = tool_router.map.get_mut("execute") {
-            let mut meta_map = serde_json::Map::new();
-            meta_map.insert("anthropic/alwaysLoad".into(), serde_json::json!(true));
-            route.attr.meta = Some(MetaObject(meta_map));
+        let read_only_mcp = config.read_only;
+        for name in ["search", "grep", "execute"] {
+            if let Some(route) = tool_router.map.get_mut(name) {
+                let mut meta_map = serde_json::Map::new();
+                meta_map.insert("anthropic/alwaysLoad".into(), serde_json::json!(true));
+                route.attr.meta = Some(MetaObject(meta_map));
+                let is_ro = if name == "execute" {
+                    read_only_mcp
+                } else {
+                    true
+                };
+                route.attr.annotations =
+                    Some(ToolAnnotations::new().read_only(is_ro).destructive(!is_ro));
+            }
         }
         Self {
             tool_router,
@@ -319,19 +413,64 @@ impl SmgrepMcpService {
     }
 
     #[tool(
+        name = "search",
+        description = "Fast semantic + BM25 code search (`hybrid` default, `lex` fast BM25). Use first when you do not know exact names; set `content: true` or `lookup: true` for line-numbered code."
+    )]
+    async fn search(
+        &self,
+        Parameters(req): Parameters<SearchToolRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let res = self
+            .runner
+            .search_direct(DirectSearchOpts {
+                query: req.query,
+                root: req.root,
+                path: parse_path_filter(req.path),
+                mode: req.mode.unwrap_or_default().into(),
+                limit: req.limit,
+                content: req.content.unwrap_or(false),
+                snippet_lines: None,
+                strict: req.strict.unwrap_or(false),
+                lookup: req.lookup.unwrap_or(false),
+            })
+            .await;
+        render_tool_result(res)
+    }
+
+    #[tool(
+        name = "grep",
+        description = "Fast filtered literal/regex search (`grep-searcher`) honoring `.gitignore`, `.smgrepignore`, and noise filters. Use for exact identifiers, strings, or exhaustive matches."
+    )]
+    async fn grep(
+        &self,
+        Parameters(req): Parameters<GrepToolRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let res = self
+            .runner
+            .grep_direct(DirectGrepOpts {
+                pattern: req.pattern,
+                root: req.root,
+                path: req.path,
+                glob: req.glob,
+                fixed: req.fixed.unwrap_or(false),
+                case_insensitive: req.case_insensitive.unwrap_or(false),
+                word: req.word.unwrap_or(false),
+                files_only: req.files_only.unwrap_or(false),
+                limit: req.limit,
+            })
+            .await;
+        render_tool_result(res)
+    }
+
+    #[tool(
         name = "execute",
-        description = "Search this codebase by meaning, then read or edit it. Use smg.search(\"how does X work\") before grep; smg.lookup(\"...\") for full line-numbered code; smg.regex for exact names. Plain JS (await/return, no TS syntax), 24KB max.\ntype O={root?:string};\n// Media kind \"visual:pdf_page\"|\"visual:image\"|\"audio:clip\" -> open file; no read/outline.\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:O&{strict?:boolean/*top only*/;snippetLines?:number;snippetTerms?:string[]/*anchors*/;content?:boolean/*full text*/;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  lookup(q:string,o?:O&{limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number,o?:O):Promise<string>;\n  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number;staleFiles?:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O):Promise<Hit[]>;\n  hover(p:string,sym:string,o?:O):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;\n  verify(o?:O&{filter?:string}):Promise<string>;\n};"
+        description = "Code Mode (QuickJS `smg.*`) for AST outline/readSymbol, LSP refs/def/diag, safe edit/patch/rename, repoMap, Git, and verify. Use `search`/`grep` tools for simple searches. Plain JS (await/return, no TS syntax), 24KB default max.\ntype O={root?:string};\n// Media kind \"visual:pdf_page\"|\"visual:image\"|\"audio:clip\" -> open file; no read/outline.\ntype Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string;content?:string};\ntype Match={path:string;line:number;col:number;text:string};\ntype DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};\ndeclare const smg:{\n  search(q:string,o?:O&{strict?:boolean/*top only*/;snippetLines?:number;snippetTerms?:string[]/*anchors*/;content?:boolean/*full text*/;perFile?:number;limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  lookup(q:string,o?:O&{limit?:number;path?:string|string[]}):Promise<Hit[]>;\n  regex(pat:string,o?:O&{glob?:string;limit?:number;path?:string;caseInsensitive?:boolean}):Promise<Match[]>;\n  files(glob?:string,o?:O&{limit?:number;path?:string}):Promise<string[]>;\n  outline(p:string,o?:O):Promise<{kind:string;name:string;start:number;end:number;sig?:string}[]>;\n  read(p:string,start:number,end:number,o?:O):Promise<string>;\n  readSymbol(p:string,sym:string,o?:O&{startLine?:number;maxLines?:number}):Promise<{path:string;symbol:string;kind:string;start:number;end:number;truncated:boolean;content:string}>;\n  status(o?:O):Promise<{ready:boolean;model:string;dims:number;files:number;chunks:number;sizeMb:number;staleFiles?:number}>;\n  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;\n  def(p:string,sym:string,o?:O):Promise<Hit[]>;\n  hover(p:string,sym:string,o?:O):Promise<string>;\n  edit(p:string,sym:string,body:string,o?:O&{startLine?:number}):Promise<DiffRes&{symbol:string}>;\n  rename(p:string,sym:string,newName:string,o?:O):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;\n  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;\n  patch(p:string,oldText:string,newText:string,o?:O&{replaceAll?:boolean}):Promise<DiffRes&{replacements:number}>;\n  diff(o?:O&{base?:string;staged?:boolean;path?:string;patch?:boolean;limit?:number}):Promise<{branch:string;clean:boolean;files:{path:string;status:string;added:number;deleted:number}[];patch?:string}>;\n  recent(o?:O&{limit?:number;path?:string;files?:boolean}):Promise<{hash:string;date:string;author:string;subject:string;files?:string[]}[]>;\n  repoMap(o?:O&{scope?:string;maxTokens?:number;maxSigs?:number}):Promise<string>;\n  verify(o?:O&{filter?:string}):Promise<string>;\n};"
     )]
     async fn execute(
         &self,
         Parameters(req): Parameters<ExecuteRequest>,
     ) -> Result<CallToolResult, McpError> {
-        match self.runner.execute(&req.code).await {
-            Ok(rendered) => Ok(CallToolResult::success(vec![ContentBlock::text(rendered)])),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "{err}"
-            ))])),
-        }
+        render_tool_result(self.runner.execute(&req.code).await)
     }
 }
 

@@ -115,9 +115,9 @@ language_id = "zig"
 
 Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entries resolved from `.smgrep.toml`. External bridges (`SMGREP_LSP_COMMAND=serena`) remain available as a global override, alongside Tree-sitter `outline` / `read-symbol` / `repo-map`.
 
-## 5. MCP Code Mode Setup
+## 5. MCP Server Setup (`search`, `grep`, and Code Mode `execute`)
 
-Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`):
+Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). The server exposes three tools (`search` and `grep` for declarative read-only single lookups, plus `execute` for composite Code Mode workflows, AST reading, LSP, and edits):
 
 ```json
 {

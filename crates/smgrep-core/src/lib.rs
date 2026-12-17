@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-/// Default byte cap on serialized Code Mode responses (~2,000 tokens).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 8192;
+/// Default byte cap on serialized Code Mode responses (~6,000 tokens).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 24_576;
 
 /// Metadata written to the multi-repo daemon auto-discovery file (`daemon.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]

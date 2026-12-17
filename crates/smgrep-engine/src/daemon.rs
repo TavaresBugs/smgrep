@@ -522,12 +522,27 @@ impl ModelPool {
         ids
     }
 
+    /// Non-blocking snapshot so `/v1/health` never stalls behind cold model loads.
+    pub fn try_loaded_embedder_ids(&self) -> Vec<String> {
+        let Ok(guard) = self.embedders.try_read() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = guard.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     pub fn embedder_loads_total(&self) -> u64 {
         self.embedder_loads_total.load(Ordering::SeqCst)
     }
 
     pub async fn is_reranker_loaded(&self) -> bool {
         self.reranker.lock().await.is_some()
+    }
+
+    /// Non-blocking snapshot so `/v1/health` never stalls during reranker initialization or scoring.
+    pub fn try_is_reranker_loaded(&self) -> bool {
+        self.reranker.try_lock().is_ok_and(|guard| guard.is_some())
     }
 
     /// Runs rerank, lazily loading `NeuralReranker` on demand and updating `last_used`.
@@ -819,10 +834,11 @@ impl DaemonState {
     }
 
     async fn health_snapshot(&self) -> DaemonHealthResponse {
-        let mut active_workspaces: Vec<String> = {
-            let map = self.workspaces.read().await;
-            map.keys().map(|p| p.display().to_string()).collect()
-        };
+        let mut active_workspaces: Vec<String> = self
+            .workspaces
+            .try_read()
+            .map(|map| map.keys().map(|p| p.display().to_string()).collect())
+            .unwrap_or_default();
         active_workspaces.sort();
 
         DaemonHealthResponse {
@@ -833,14 +849,14 @@ impl DaemonState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: self.started_instant.elapsed().as_secs(),
             active_workspaces,
-            loaded_embedders: self.models.loaded_embedder_ids().await,
-            reranker_loaded: self.models.is_reranker_loaded().await,
+            loaded_embedders: self.models.try_loaded_embedder_ids(),
+            reranker_loaded: self.models.try_is_reranker_loaded(),
             embedder_loads_total: self.models.embedder_loads_total(),
             daemon_idle_secs: self.config.daemon_idle_secs,
             reranker_idle_secs: self.config.reranker_idle_secs,
             workspace_idle_secs: self.config.workspace_idle_secs,
             lsp_idle_secs: self.lsp.idle_secs(),
-            active_lsp_sessions: self.lsp.active_session_roots().await,
+            active_lsp_sessions: self.lsp.try_active_session_roots(),
         }
     }
 }
@@ -1482,8 +1498,6 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         token: auth_token.clone(),
     };
 
-    write_discovery_atomic(&config.runtime_dir, &info)?;
-
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let state = Arc::new(DaemonState {
         config: config.clone(),
@@ -1600,6 +1614,11 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         server_res.map_err(|e| anyhow!("Daemon HTTP server error: {e}"))
     });
 
+    if let Err(err) = write_discovery_atomic(&config.runtime_dir, &info) {
+        state.trigger_shutdown();
+        return Err(err);
+    }
+
     Ok(RunningDaemon {
         info,
         state,
@@ -1648,6 +1667,63 @@ pub struct DaemonClient {
     http: reqwest::Client,
 }
 
+struct DaemonStartLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for DaemonStartLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn daemon_start_lock_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("daemon.start.lock")
+}
+
+fn is_stale_daemon_start_lock(lock_path: &Path) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(lock_path) {
+        if let Some((pid_str, _)) = raw.trim().split_once(':') {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if !is_pid_alive(pid) {
+                    return true;
+                }
+            }
+        }
+    }
+    std::fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+        .is_ok_and(|age| age > Duration::from_secs(15))
+}
+
+fn try_acquire_daemon_start_lock(runtime_dir: &Path) -> Result<Option<DaemonStartLockGuard>> {
+    use std::io::Write;
+    std::fs::create_dir_all(runtime_dir)?;
+    let lock_path = daemon_start_lock_path(runtime_dir);
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}:{}", std::process::id(), unix_now_secs());
+                return Ok(Some(DaemonStartLockGuard { path: lock_path }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt == 0 && is_stale_daemon_start_lock(&lock_path) {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
+}
+
 impl DaemonClient {
     pub fn from_info(info: &DaemonDiscoveryInfo) -> Self {
         Self::with_token(info.base_url(), info.token.clone())
@@ -1678,16 +1754,29 @@ impl DaemonClient {
             return None;
         }
         let client = Self::from_info(&info);
-        match tokio::time::timeout(Duration::from_millis(800), client.health()).await {
+        match tokio::time::timeout(Duration::from_millis(1500), client.health()).await {
             Ok(Ok(h)) if h.ok => Some((info, client)),
-            _ => {
+            Ok(Err(err))
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect) =>
+            {
+                // Target PID exists (or was reused) but nothing is listening on its advertised port.
                 remove_discovery_if_pid(runtime_dir, info.pid);
+                None
+            }
+            _ => {
+                // Never delete daemon.json on transient health timeouts while the daemon PID is alive.
+                if !is_pid_alive(info.pid) {
+                    remove_discovery_if_pid(runtime_dir, info.pid);
+                }
                 None
             }
         }
     }
 
     /// Ensures a running daemon (reuses existing healthy instance or auto-starts in background).
+    /// Serializes cold-start spawning across concurrent processes via `daemon.start.lock`.
     pub async fn ensure_running(
         runtime_dir: &Path,
         port: u16,
@@ -1695,56 +1784,70 @@ impl DaemonClient {
         reranker_idle_secs: u64,
         workspace_idle_secs: u64,
     ) -> Result<(DaemonDiscoveryInfo, Self)> {
-        if let Some(found) = Self::discover_healthy(runtime_dir).await {
-            return Ok(found);
-        }
+        let overall_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < overall_deadline {
+            if let Some(found) = Self::discover_healthy(runtime_dir).await {
+                return Ok(found);
+            }
 
-        let exe_raw = std::env::current_exe()
-            .context("Could not locate current smgrep binary for auto-start")?;
-        let exe = if !exe_raw.exists() {
-            let s = exe_raw.to_string_lossy();
-            if let Some(clean) = s.strip_suffix(" (deleted)") {
-                let candidate = PathBuf::from(clean);
-                if candidate.is_file() {
-                    candidate
+            let Some(_lock_guard) = try_acquire_daemon_start_lock(runtime_dir)? else {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                continue;
+            };
+
+            if let Some(found) = Self::discover_healthy(runtime_dir).await {
+                return Ok(found);
+            }
+
+            let exe_raw = std::env::current_exe()
+                .context("Could not locate current smgrep binary for auto-start")?;
+            let exe = if !exe_raw.exists() {
+                let s = exe_raw.to_string_lossy();
+                if let Some(clean) = s.strip_suffix(" (deleted)") {
+                    let candidate = PathBuf::from(clean);
+                    if candidate.is_file() {
+                        candidate
+                    } else {
+                        exe_raw
+                    }
                 } else {
                     exe_raw
                 }
             } else {
                 exe_raw
-            }
-        } else {
-            exe_raw
-        };
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args([
-            "--runtime-dir",
-            &runtime_dir.to_string_lossy(),
-            "daemon",
-            "start",
-            "--foreground",
-            "--port",
-            &port.to_string(),
-            "--idle-secs",
-            &daemon_idle_secs.to_string(),
-            "--reranker-idle-secs",
-            &reranker_idle_secs.to_string(),
-            "--workspace-idle-secs",
-            &workspace_idle_secs.to_string(),
-        ]);
-        apply_runtime_env_to_command(&mut cmd, exe.parent());
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd.spawn()
-            .context("Failed to spawn background smgrep daemon process")?;
+            };
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--runtime-dir",
+                &runtime_dir.to_string_lossy(),
+                "daemon",
+                "start",
+                "--foreground",
+                "--port",
+                &port.to_string(),
+                "--idle-secs",
+                &daemon_idle_secs.to_string(),
+                "--reranker-idle-secs",
+                &reranker_idle_secs.to_string(),
+                "--workspace-idle-secs",
+                &workspace_idle_secs.to_string(),
+            ]);
+            apply_runtime_env_to_command(&mut cmd, exe.parent());
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd.spawn()
+                .context("Failed to spawn background smgrep daemon process")?;
 
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            if let Some(found) = Self::discover_healthy(runtime_dir).await {
-                return Ok(found);
+            let spawn_deadline = (Instant::now() + Duration::from_secs(8)).min(overall_deadline);
+            while Instant::now() < spawn_deadline {
+                if let Some(found) = Self::discover_healthy(runtime_dir).await {
+                    return Ok(found);
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            anyhow::bail!("Timed out waiting for smgrep daemon to respond on /v1/health");
         }
 
         anyhow::bail!("Timed out waiting for smgrep daemon to respond on /v1/health")
@@ -2170,5 +2273,31 @@ mod tests {
             );
         }
         assert!(validate_daemon_bind_host("   ", true).is_err());
+    }
+
+    #[test]
+    fn start_lock_prevents_double_acquire_and_recovers_dead_pid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let g1 = super::try_acquire_daemon_start_lock(dir.path())
+            .unwrap()
+            .expect("first lock acquisition should succeed");
+        assert!(
+            super::try_acquire_daemon_start_lock(dir.path())
+                .unwrap()
+                .is_none(),
+            "second concurrent lock must wait while live PID holds lock"
+        );
+        drop(g1);
+        assert!(
+            !super::daemon_start_lock_path(dir.path()).exists(),
+            "RAII guard must clean lockfile on drop"
+        );
+
+        let stale_path = super::daemon_start_lock_path(dir.path());
+        std::fs::write(&stale_path, "99999999:1\n").unwrap();
+        let g2 = super::try_acquire_daemon_start_lock(dir.path())
+            .unwrap()
+            .expect("dead PID lockfile must be recovered");
+        drop(g2);
     }
 }

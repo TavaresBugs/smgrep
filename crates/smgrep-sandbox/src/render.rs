@@ -1,4 +1,4 @@
-//! Compact text auto-renderer (`mgrep` style) and output byte-budget guardrail (`8 KB`).
+//! Compact text auto-renderer (`mgrep` style) and output byte-budget guardrail (`24 KB` default).
 //!
 //! Converts QuickJS (`smg.*`) script return values directly into readable compact text
 //! for AI agent context windows and user output, without JSON envelopes or repeated keys.
@@ -576,9 +576,11 @@ fn format_hit(m: &Map<String, Value>) -> String {
         s
     };
 
-    if let Some(snip) = snippet {
-        out.push('\n');
-        out.push_str(&fence_block(lang, snip.trim_end()));
+    if content.is_none() {
+        if let Some(snip) = snippet {
+            out.push('\n');
+            out.push_str(&fence_block(lang, snip.trim_end()));
+        }
     }
     if let Some(code) = content {
         out.push('\n');

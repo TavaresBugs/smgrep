@@ -7,7 +7,8 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 | Method | Category | Engine / Owner | Notes & Hard Caps |
 | :--- | :--- | :--- | :--- |
-| `smg.search` | Exposta | SMGrep (`search.rs`) | Hybrid BM25 + vectors + RRF (`visual_rrf_mult = 1.95` for opt-in visual/audio hits); default `limit=8`, `snippetLines=5`, 1-shot (`rerank` optional legacy only) |
+| `smg.search` | Exposta | SMGrep (`search.rs`) | Hybrid BM25 + vectors + RRF (`visual_rrf_mult = 1.95` for opt-in visual/audio hits); default `limit=8`, `snippetLines=5`, `content: true` outputs numbered lines |
+| `smg.lookup` | Exposta | SMGrep (`sandbox`, `search.rs`, `regex_search.rs`, `read.rs`) | One-call locate + line-numbered definition/chunk reader (combines semantic `content: true` + declaration `regex` + `readSymbol`, with automatic unindexed fallback) |
 | `smg.regex` | Exposta | SMGrep (`regex_search.rs`) | Deterministic ripgrep/grep-searcher literal & regex search |
 | `smg.files` | Exposta | SMGrep (`files.rs`, `ignore_rules.rs`) | Workspace file listing (`default limit=60`, `.gitignore`, `.smgrepignore`, noise guard) |
 | `smg.outline` | Exposta | SMGrep (`outline.rs`) | Native Tree-sitter AST symbol hierarchy (12 langs + TS arrow functions + Markdown) |

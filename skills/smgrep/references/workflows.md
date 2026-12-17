@@ -36,7 +36,7 @@ Detailed recipes and edge cases for `execute` (`smg.*`). Keep `SKILL.md` for rou
 - Hits with `kind: "visual:pdf_page"`, `"visual:image"`, or `"audio:clip"` represent rendered images, PDF pages, or audio windows.
 - `smg.read` and `smg.outline` block binary/media files; open or play the reported file path directly at the page (`start`) or `MM:SS-MM:SS` window.
 
-## 5. Multi-Repo & Output Budget (`8 KB`)
+## 5. Multi-Repo & Output Budget (`24 KB`)
 
 - Secondary repositories require explicit `--allow-root` (or `SMGREP_ALLOWED_ROOTS`) at MCP startup; pass `{ root: "/abs/path" }` on every `smg.*` call targeting that repo.
-- Truncation cuts from the **end** of the rendered output. When combining multiple calls in one `return { ... }`, place compact candidate lists and counts first, and detailed code snippets last.
+- Truncation cuts from the **end** of the rendered output (`24 KB` default, overridable via `SMGREP_MAX_OUTPUT_BYTES`). When combining multiple calls in one `return { ... }`, place compact candidate lists and counts first, and detailed code snippets last. For full-file reads >150 lines across multiple files on hosts with native `read_file`, locate paths with `smg.lookup` / `smg.search` and read those slices with `read_file` in parallel.

@@ -13,7 +13,7 @@ SMGrep runs a local HTTP daemon (`127.0.0.1`), an embedded QuickJS sandbox, and 
 - **Out-of-Repo Workspace Trust (`smgrep trust`)**:
   - Repository command execution (`smg.verify`, `.smgrep.toml` `[verify].commands` and `[lsp.*]`, and repo-local `node_modules/.bin/typescript-language-server`) is denied until explicitly approved via `smgrep trust`.
   - Approvals are stored outside the repo (`~/.cache/smgrep/trusted.json`, `0600` on Unix) keyed by canonical workspace path and `.smgrep.toml` SHA-256; any change to `.smgrep.toml` invalidates trust.
-- **QuickJS Sandbox Isolation & Restricted MCP Modes**: MCP `execute` scripts run inside `rquickjs` with a 32 MB memory cap, 15 s CPU execution budget, 8 KB rendered output cap, and zero Node/browser/filesystem/network/process globals. Pass `--read-only` (`SMGREP_MCP_READ_ONLY`) to disable `edit`/`patch`/`rename`, and `--no-verify` (`SMGREP_MCP_NO_VERIFY`) to disable `verify`.
+- **QuickJS Sandbox Isolation & Restricted MCP Modes**: MCP `execute` scripts run inside `rquickjs` with a 32 MB memory cap, 15 s CPU execution budget, 24 KB default rendered output cap (`SMGREP_MAX_OUTPUT_BYTES`), and zero Node/browser/filesystem/network/process globals. Pass `--read-only` (`SMGREP_MCP_READ_ONLY`) to disable `edit`/`patch`/`rename`, and `--no-verify` (`SMGREP_MCP_NO_VERIFY`) to disable `verify`.
 
 ## Reporting a Vulnerability
 

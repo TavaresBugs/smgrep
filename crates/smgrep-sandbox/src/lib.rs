@@ -2,12 +2,13 @@
 //!
 //! Exposes solely the flat `smg.*` namespace scoped to the workspace with strict
 //! memory (`32 MB`) and CPU timeout (`15 s`) limits, zero `fs`/`net`/`process` access,
-//! and compact auto-rendered text output capped at `8 KB`.
+//! and compact auto-rendered text output capped at `24 KB`.
 
 pub mod render;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::prelude::Async;
 use rquickjs::{
     async_with, AsyncContext, AsyncRuntime, CaughtError, Ctx, Function, Promise, Value,
@@ -23,7 +24,7 @@ use smgrep_core::{
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -269,6 +270,14 @@ struct JsSearchOpts {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+struct JsLookupOpts {
+    limit: Option<usize>,
+    path: Option<PathFilter>,
+    root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct JsRegexOpts {
     glob: Option<String>,
     limit: Option<usize>,
@@ -388,6 +397,7 @@ async function __smg_invoke(method, payload) {
 
 globalThis.smg = Object.freeze({
   search: (query, opts = {}) => __smg_invoke("search", { query, opts }),
+  lookup: (query, opts = {}) => __smg_invoke("lookup", { query, opts }),
   regex: (pattern, opts = {}) => __smg_invoke("regex", { pattern, opts }),
   files: (glob = null, opts = {}) => __smg_invoke("files", { glob, opts }),
   outline: (path, opts = {}) => __smg_invoke("outline", { path, opts }),
@@ -463,6 +473,115 @@ impl SandboxRunner {
     }
 }
 
+/// Hard heap limiter for QuickJS with a tiny emergency grace budget after OOM.
+///
+/// In QuickJS-ng (`rquickjs 0.9`), hitting `JS_SetMemoryLimit` inside an `async`
+/// closure can trigger recursive `JS_ThrowOutOfMemory` inside `build_backtrace`,
+/// freeing `rt->current_exception` while `build_backtrace` still holds it (UAF).
+/// Allowing small (`<= 16 KB`) allocations up to `limit + 256 KB` once `oom_flag`
+/// trips lets QuickJS build the exception/backtrace safely while the interrupt
+/// handler and post-eval check immediately abort execution.
+struct SandboxAllocator {
+    used: usize,
+    limit: usize,
+    grace_ceiling: usize,
+    oom_flag: Arc<AtomicBool>,
+}
+
+impl SandboxAllocator {
+    const OOM_GRACE_BYTES: usize = 256 * 1024;
+    const OOM_SINGLE_ALLOC_CAP: usize = 16 * 1024;
+
+    fn new(limit: usize, oom_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            used: 0,
+            limit,
+            grace_ceiling: limit.saturating_add(Self::OOM_GRACE_BYTES),
+            oom_flag,
+        }
+    }
+
+    fn budget_allows(&self, delta: usize) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        if !self.oom_flag.load(Ordering::Acquire) {
+            if self.used.saturating_add(delta) > self.limit {
+                self.oom_flag.store(true, Ordering::Release);
+                return false;
+            }
+            return true;
+        }
+        delta <= Self::OOM_SINGLE_ALLOC_CAP && self.used.saturating_add(delta) <= self.grace_ceiling
+    }
+}
+
+unsafe impl Allocator for SandboxAllocator {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        if !self.budget_allows(size) {
+            return std::ptr::null_mut();
+        }
+        let ptr = RustAllocator.alloc(size);
+        if !ptr.is_null() {
+            let actual = unsafe { RustAllocator::usable_size(ptr) };
+            self.used = self.used.saturating_add(actual);
+        }
+        ptr
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        let Some(total) = count.checked_mul(size) else {
+            return std::ptr::null_mut();
+        };
+        if total == 0 || !self.budget_allows(total) {
+            return std::ptr::null_mut();
+        }
+        let ptr = RustAllocator.calloc(count, size);
+        if !ptr.is_null() {
+            let actual = unsafe { RustAllocator::usable_size(ptr) };
+            self.used = self.used.saturating_add(actual);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        let size = RustAllocator::usable_size(ptr);
+        self.used = self.used.saturating_sub(size);
+        RustAllocator.dealloc(ptr);
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        if new_size == 0 {
+            self.dealloc(ptr);
+            return std::ptr::null_mut();
+        }
+        let old_size = RustAllocator::usable_size(ptr);
+        let needed = new_size.saturating_sub(old_size);
+        if !self.budget_allows(needed) {
+            return std::ptr::null_mut();
+        }
+        let new_ptr = RustAllocator.realloc(ptr, new_size);
+        if !new_ptr.is_null() {
+            let actual_new = RustAllocator::usable_size(new_ptr);
+            self.used = self
+                .used
+                .saturating_sub(old_size)
+                .saturating_add(actual_new);
+        }
+        new_ptr
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        RustAllocator::usable_size(ptr)
+    }
+}
+
 async fn execute_in_quickjs(
     backend: Arc<dyn SandboxBackend>,
     default_root: PathBuf,
@@ -473,6 +592,8 @@ async fn execute_in_quickjs(
     let cpu_limit = Duration::from_millis(config.timeout_ms);
     let cpu_budget = Arc::new(JsCpuBudget::new());
     let cpu_for_interrupt = Arc::clone(&cpu_budget);
+    let oom_flag = Arc::new(AtomicBool::new(false));
+    let oom_for_interrupt = Arc::clone(&oom_flag);
 
     // Dynamic wall-clock (ms relative to start_instant):
     // starts at default_wall_timeout_ms (or >= timeout_ms) and auto-expands to lsp_wall_timeout_ms (60 s)
@@ -482,11 +603,14 @@ async fn execute_in_quickjs(
     let wall_for_calls = Arc::clone(&wall_deadline_ms);
     let lsp_window_ms = config.lsp_wall_timeout_ms;
 
-    let rt = AsyncRuntime::new().map_err(|e| anyhow!("Failed to create QuickJS runtime: {e}"))?;
-    rt.set_memory_limit(config.memory_limit_bytes).await;
+    let rt = AsyncRuntime::new_with_alloc(SandboxAllocator::new(
+        config.memory_limit_bytes,
+        Arc::clone(&oom_flag),
+    ))
+    .map_err(|e| anyhow!("Failed to create QuickJS runtime: {e}"))?;
     rt.set_max_stack_size(1024 * 1024).await;
     rt.set_interrupt_handler(Some(Box::new(move || {
-        cpu_for_interrupt.js_elapsed() >= cpu_limit
+        oom_for_interrupt.load(Ordering::Acquire) || cpu_for_interrupt.js_elapsed() >= cpu_limit
     })))
     .await;
 
@@ -604,8 +728,22 @@ async fn execute_in_quickjs(
 
     let result_value = tokio::select! {
         res = eval_future => match res {
-            Ok(val) => val,
+            Ok(val) => {
+                if oom_flag.load(Ordering::Acquire) {
+                    anyhow::bail!(
+                        "QuickJS sandbox memory limit ({} MB) exceeded.",
+                        config.memory_limit_bytes.div_ceil(1024 * 1024)
+                    );
+                }
+                val
+            }
             Err(err) => {
+                if oom_flag.load(Ordering::Acquire) {
+                    anyhow::bail!(
+                        "QuickJS sandbox memory limit ({} MB) exceeded.",
+                        config.memory_limit_bytes.div_ceil(1024 * 1024)
+                    );
+                }
                 if cpu_budget.js_elapsed() >= cpu_limit {
                     anyhow::bail!(
                         "JS CPU timeout ({} ms) exceeded in QuickJS sandbox.",
@@ -740,12 +878,13 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            let content_requested = opts.content.unwrap_or(false);
             let mut search_opts = SearchOptions {
                 rerank: opts.rerank.unwrap_or(false),
                 snippet_lines: match opts.snippet_lines {
                     Some(0) => None,
                     Some(n) => Some(n),
-                    None => Some(5),
+                    None => (!content_requested).then_some(5),
                 },
                 path: opts.path,
                 ..SearchOptions::default()
@@ -770,21 +909,18 @@ async fn dispatch_smg_call(
             }
 
             let hits = backend.search(&root, query, search_opts).await?;
-            let flat: Vec<FlatHit> = hits
-                .into_iter()
-                .map(|h| FlatHit {
-                    path: h.path,
-                    start: h.start_line,
-                    end: h.end_line,
-                    symbol: h.symbol,
-                    kind: h.kind,
-                    sig: h.signature,
-                    score: h.score,
-                    match_pct: h.match_pct,
-                    snippet: h.snippet,
-                    content: h.content,
-                })
-                .collect();
+            Ok(serde_json::to_value(hits_to_flat(hits))?)
+        }
+        "lookup" => {
+            let query = req_str(&payload, "smg.lookup(query, opts?)", "query")?;
+            let opts: JsLookupOpts = payload
+                .get("opts")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            let flat = execute_lookup(backend, &root, query, opts).await?;
             Ok(serde_json::to_value(flat)?)
         }
         "regex" => {
@@ -1174,6 +1310,318 @@ async fn dispatch_smg_call(
             Ok(serde_json::to_value(res)?)
         }
         other => anyhow::bail!("Unknown method on smg.*: {other}"),
+    }
+}
+
+fn hits_to_flat(hits: Vec<SearchHit>) -> Vec<FlatHit> {
+    hits.into_iter()
+        .map(|h| {
+            let start = h.start_line;
+            FlatHit {
+                path: h.path,
+                start,
+                end: h.end_line,
+                symbol: h.symbol,
+                kind: h.kind,
+                sig: h.signature,
+                score: h.score,
+                match_pct: h.match_pct,
+                snippet: h.snippet,
+                content: h.content.map(|c| format_numbered_lines(&c, start)),
+            }
+        })
+        .collect()
+}
+
+fn escape_regex_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_lookup_stopword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "how"
+            | "what"
+            | "where"
+            | "when"
+            | "which"
+            | "does"
+            | "from"
+            | "with"
+            | "into"
+            | "that"
+            | "this"
+            | "find"
+            | "check"
+            | "show"
+            | "list"
+            | "read"
+            | "edit"
+            | "file"
+            | "files"
+            | "line"
+            | "lines"
+            | "code"
+            | "func"
+            | "function"
+            | "method"
+            | "class"
+            | "struct"
+            | "symbol"
+            | "como"
+            | "onde"
+            | "para"
+            | "funcao"
+            | "arquivo"
+            | "arquivos"
+            | "codigo"
+    )
+}
+
+fn extract_lookup_candidates(query: &str) -> (Vec<String>, Vec<String>) {
+    let mut idents: Vec<String> = Vec::new();
+    let mut keywords: Vec<String> = Vec::new();
+
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '.') {
+        let leaf = raw
+            .rsplit("::")
+            .next()
+            .unwrap_or(raw)
+            .rsplit('.')
+            .next()
+            .unwrap_or(raw)
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if leaf.len() < 3 {
+            continue;
+        }
+        let lower = leaf.to_ascii_lowercase();
+        if is_lookup_stopword(&lower) {
+            continue;
+        }
+        let looks_ident = leaf.contains('_')
+            || (leaf.chars().any(|c| c.is_ascii_uppercase())
+                && leaf.chars().any(|c| c.is_ascii_lowercase()))
+            || !query.trim().contains(' ');
+        if looks_ident && !idents.contains(&leaf.to_string()) {
+            idents.push(leaf.to_string());
+        }
+        if !keywords.contains(&leaf.to_string()) {
+            keywords.push(leaf.to_string());
+        }
+    }
+
+    idents.sort_by_key(|s| std::cmp::Reverse((usize::from(s.contains('_')), s.len())));
+    idents.truncate(2);
+    keywords.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    keywords.truncate(3);
+    (idents, keywords)
+}
+
+fn single_positive_path(filter: Option<&PathFilter>) -> Option<String> {
+    let patterns = filter?.to_patterns();
+    if patterns.len() != 1 {
+        return None;
+    }
+    let pat = patterns[0].trim();
+    if pat.is_empty() || pat.starts_with('!') {
+        return None;
+    }
+    Some(pat.to_string())
+}
+
+fn hits_overlap(a: &FlatHit, b: &FlatHit) -> bool {
+    if a.path != b.path {
+        return false;
+    }
+    let ov_start = a.start.max(b.start);
+    let ov_end = a.end.min(b.end);
+    ov_end >= ov_start && (ov_end - ov_start + 1) * 2 >= (b.end.saturating_sub(b.start) + 1)
+}
+
+async fn resolve_match_to_hit(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    m: &RegexMatch,
+) -> Option<FlatHit> {
+    if let Ok(syms) = backend.outline(root, &m.path).await {
+        let best_sym = syms
+            .iter()
+            .filter(|s| s.start_line <= m.line && m.line <= s.end_line)
+            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+            .or_else(|| {
+                syms.iter()
+                    .filter(|s| s.start_line.abs_diff(m.line) <= 2)
+                    .min_by_key(|s| s.start_line.abs_diff(m.line))
+            });
+        if let Some(sym) = best_sym {
+            if let Ok(res) = backend
+                .read_symbol(root, &m.path, &sym.name, Some(sym.start_line), Some(120))
+                .await
+            {
+                return Some(FlatHit {
+                    path: res.path,
+                    start: res.start,
+                    end: res.end,
+                    symbol: Some(res.symbol),
+                    kind: Some(res.kind),
+                    sig: sym.signature.clone(),
+                    score: 1.0,
+                    match_pct: None,
+                    snippet: None,
+                    content: Some(format_numbered_lines(&res.content, res.start)),
+                });
+            }
+        }
+    }
+
+    let start = m.line.saturating_sub(2).max(1);
+    let end = m.line.saturating_add(25);
+    let text = backend.read(root, &m.path, start, end).await.ok()?;
+    let line_count = text.lines().count().max(1);
+    Some(FlatHit {
+        path: m.path.clone(),
+        start,
+        end: start + line_count - 1,
+        symbol: None,
+        kind: None,
+        sig: None,
+        score: 0.9,
+        match_pct: None,
+        snippet: None,
+        content: Some(format_numbered_lines(&text, start)),
+    })
+}
+
+/// Resolves exact symbol declarations and semantic behavior in a single call, returning
+/// line-numbered code blocks with automatic declaration/regex fallback when unindexed.
+async fn execute_lookup(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    query: &str,
+    opts: JsLookupOpts,
+) -> Result<Vec<FlatHit>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("smg.lookup(query, opts?): `query` cannot be empty");
+    }
+    let limit = opts.limit.unwrap_or(4).clamp(1, 10);
+    let regex_path = single_positive_path(opts.path.as_ref());
+    let (idents, keywords) = extract_lookup_candidates(trimmed);
+
+    let search_opts = SearchOptions {
+        content: true,
+        snippet_lines: None,
+        per_file: 2,
+        limit,
+        path: opts.path,
+        ..SearchOptions::default()
+    };
+
+    let decl_pat = (!idents.is_empty()).then(|| {
+        let joined = idents
+            .iter()
+            .map(|id| escape_regex_literal(id))
+            .collect::<Vec<_>>()
+            .join("|");
+        format!(
+            r"(?m)^[\t ]*(?:pub(?:\([^)]*\))?\s+)?(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl\b[^\n{{]*\b|type|const|static|mod|function|class|interface|def|func)\s+[A-Za-z0-9_]*(?:{joined})"
+        )
+    });
+
+    let search_fut = backend.search(root, trimmed, search_opts);
+    let decl_fut = async {
+        match decl_pat {
+            Some(ref pat) => {
+                backend
+                    .regex(
+                        root,
+                        pat,
+                        RegexOptions {
+                            path: regex_path.clone(),
+                            limit: limit.max(6),
+                            ..RegexOptions::default()
+                        },
+                    )
+                    .await
+            }
+            None => Ok(Vec::new()),
+        }
+    };
+
+    let (search_res, decl_res) = tokio::join!(search_fut, decl_fut);
+    let mut decl_matches = decl_res.unwrap_or_default();
+
+    let is_unindexed = match &search_res {
+        Err(e) => {
+            let low = e.to_string().to_lowercase();
+            low.contains("not yet indexed") || low.contains("no semantic index")
+        }
+        Ok(_) => false,
+    };
+
+    if is_unindexed && decl_matches.is_empty() && !keywords.is_empty() {
+        let fallback_pat = keywords
+            .iter()
+            .map(|k| escape_regex_literal(k))
+            .collect::<Vec<_>>()
+            .join("|");
+        decl_matches = backend
+            .regex(
+                root,
+                &fallback_pat,
+                RegexOptions {
+                    path: regex_path,
+                    case_insensitive: true,
+                    limit: limit.saturating_mul(2),
+                    ..RegexOptions::default()
+                },
+            )
+            .await
+            .unwrap_or_default();
+    }
+
+    let mut out: Vec<FlatHit> = Vec::new();
+    let mut seen_locs: Vec<(String, usize)> = Vec::new();
+    for m in decl_matches {
+        if out.len() >= limit.min(3) {
+            break;
+        }
+        if seen_locs
+            .iter()
+            .any(|(p, ln)| p == &m.path && ln.abs_diff(m.line) <= 5)
+        {
+            continue;
+        }
+        if let Some(hit) = resolve_match_to_hit(backend, root, &m).await {
+            seen_locs.push((hit.path.clone(), hit.start));
+            out.push(hit);
+        }
+    }
+
+    match search_res {
+        Ok(hits) => {
+            for hit in hits_to_flat(hits) {
+                if out.len() >= limit {
+                    break;
+                }
+                if !out.iter().any(|existing| hits_overlap(existing, &hit)) {
+                    out.push(hit);
+                }
+            }
+            Ok(out)
+        }
+        Err(_err) if !out.is_empty() && is_unindexed => Ok(out),
+        Err(err) => Err(err),
     }
 }
 
@@ -1919,5 +2367,302 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("must be an integer"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn search_content_true_disables_default_snippet_and_numbers_lines() {
+        let dir = tempfile::TempDir::new().unwrap();
+        struct NumberedBackend;
+        #[async_trait]
+        impl SandboxBackend for NumberedBackend {
+            async fn search(
+                &self,
+                _r: &Path,
+                _q: &str,
+                opts: SearchOptions,
+            ) -> Result<Vec<SearchHit>> {
+                assert!(opts.content);
+                assert_eq!(opts.snippet_lines, None);
+                Ok(vec![SearchHit {
+                    path: "src/guard.rs".into(),
+                    start_line: 40,
+                    end_line: 41,
+                    symbol: Some("verify_guard".into()),
+                    kind: Some("function".into()),
+                    signature: None,
+                    score: 0.9,
+                    match_pct: Some(95.0),
+                    snippet: Some("SHOULD_NOT_APPEAR".into()),
+                    content: Some("pub fn verify_guard() {\n    true\n}".into()),
+                }])
+            }
+            async fn regex(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _o: RegexOptions,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
+                Ok(Vec::new())
+            }
+            async fn read(&self, _r: &Path, _p: &str, _s: usize, _e: usize) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn read_symbol(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _sl: Option<usize>,
+                _ml: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                anyhow::bail!("unused")
+            }
+            async fn status(&self, _r: &Path) -> Result<IndexStatus> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_refs(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _l: usize,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_def(&self, _r: &Path, _p: &str, _s: &str) -> Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            async fn edit_symbol(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _b: &str,
+                _sl: Option<usize>,
+            ) -> Result<LspEditResult> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_diag(
+                &self,
+                _r: &Path,
+                _p: Vec<String>,
+                _o: DiagOptions,
+            ) -> Result<Vec<DiagnosticItem>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_rename(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _n: &str,
+            ) -> Result<LspRenameResult> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_hover(&self, _r: &Path, _p: &str, _s: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            async fn repo_map(&self, _r: &Path, _o: RepoMapOptions) -> Result<RepoMapResult> {
+                anyhow::bail!("unused")
+            }
+            async fn verify(&self, _r: &Path, _o: VerifyOptions) -> Result<VerifyResult> {
+                anyhow::bail!("unused")
+            }
+            async fn patch(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _o: &str,
+                _n: &str,
+                _po: PatchOptions,
+            ) -> Result<PatchResult> {
+                anyhow::bail!("unused")
+            }
+            async fn git_diff(&self, _r: &Path, _o: GitDiffOptions) -> Result<GitDiffResult> {
+                anyhow::bail!("unused")
+            }
+            async fn git_recent(
+                &self,
+                _r: &Path,
+                _o: GitRecentOptions,
+            ) -> Result<Vec<GitCommitEntry>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let runner = SandboxRunner::new(
+            Arc::new(NumberedBackend),
+            dir.path().to_path_buf(),
+            SandboxConfig::default(),
+        );
+        let out = runner
+            .execute(r#"return await smg.search("verify guard", { content: true });"#)
+            .await
+            .unwrap();
+        assert!(out.contains("40 | pub fn verify_guard()"), "out={out}");
+        assert!(out.contains("41 |     true"), "out={out}");
+        assert!(!out.contains("SHOULD_NOT_APPEAR"), "out={out}");
+    }
+
+    #[tokio::test]
+    async fn lookup_falls_back_to_declaration_symbol_when_unindexed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        struct UnindexedLookupBackend;
+        #[async_trait]
+        impl SandboxBackend for UnindexedLookupBackend {
+            async fn search(
+                &self,
+                _r: &Path,
+                _q: &str,
+                _o: SearchOptions,
+            ) -> Result<Vec<SearchHit>> {
+                anyhow::bail!("Workspace not yet indexed (missing .smgrep/manifest.json).")
+            }
+            async fn regex(
+                &self,
+                _r: &Path,
+                pattern: &str,
+                _o: RegexOptions,
+            ) -> Result<Vec<RegexMatch>> {
+                assert!(pattern.contains("check_path_guard"), "pattern={pattern}");
+                Ok(vec![RegexMatch {
+                    path: "src/patch.rs".into(),
+                    line: 12,
+                    column: 1,
+                    text: "pub fn check_path_guard() -> bool {".into(),
+                    before: Vec::new(),
+                    after: Vec::new(),
+                }])
+            }
+            async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
+                Ok(vec![SymbolOutline {
+                    name: "check_path_guard".into(),
+                    kind: "function".into(),
+                    start_line: 12,
+                    end_line: 14,
+                    signature: Some("pub fn check_path_guard() -> bool".into()),
+                }])
+            }
+            async fn read(&self, _r: &Path, _p: &str, _s: usize, _e: usize) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn read_symbol(
+                &self,
+                _r: &Path,
+                path: &str,
+                sym: &str,
+                _sl: Option<usize>,
+                _ml: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                Ok(ReadSymbolResult {
+                    path: path.into(),
+                    symbol: sym.into(),
+                    kind: "function".into(),
+                    start: 12,
+                    end: 14,
+                    total_lines: 3,
+                    truncated: false,
+                    content: "pub fn check_path_guard() -> bool {\n    true\n}".into(),
+                })
+            }
+            async fn status(&self, _r: &Path) -> Result<IndexStatus> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_refs(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _l: usize,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_def(&self, _r: &Path, _p: &str, _s: &str) -> Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            async fn edit_symbol(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _b: &str,
+                _sl: Option<usize>,
+            ) -> Result<LspEditResult> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_diag(
+                &self,
+                _r: &Path,
+                _p: Vec<String>,
+                _o: DiagOptions,
+            ) -> Result<Vec<DiagnosticItem>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_rename(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _n: &str,
+            ) -> Result<LspRenameResult> {
+                anyhow::bail!("unused")
+            }
+            async fn lsp_hover(&self, _r: &Path, _p: &str, _s: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            async fn repo_map(&self, _r: &Path, _o: RepoMapOptions) -> Result<RepoMapResult> {
+                anyhow::bail!("unused")
+            }
+            async fn verify(&self, _r: &Path, _o: VerifyOptions) -> Result<VerifyResult> {
+                anyhow::bail!("unused")
+            }
+            async fn patch(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _o: &str,
+                _n: &str,
+                _po: PatchOptions,
+            ) -> Result<PatchResult> {
+                anyhow::bail!("unused")
+            }
+            async fn git_diff(&self, _r: &Path, _o: GitDiffOptions) -> Result<GitDiffResult> {
+                anyhow::bail!("unused")
+            }
+            async fn git_recent(
+                &self,
+                _r: &Path,
+                _o: GitRecentOptions,
+            ) -> Result<Vec<GitCommitEntry>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let runner = SandboxRunner::new(
+            Arc::new(UnindexedLookupBackend),
+            dir.path().to_path_buf(),
+            SandboxConfig::default(),
+        );
+        let out = runner
+            .execute(r#"return await smg.lookup("check_path_guard");"#)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("src/patch.rs:12-14 [function check_path_guard]"),
+            "out={out}"
+        );
+        assert!(
+            out.contains("12 | pub fn check_path_guard() -> bool"),
+            "out={out}"
+        );
     }
 }

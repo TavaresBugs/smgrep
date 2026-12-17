@@ -192,12 +192,13 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     );
     let desc_text = tools[0]["description"].as_str().unwrap();
     assert!(desc_text.contains("type O={root?:string};"));
+    assert!(desc_text.contains("lookup(q:string"));
     assert!(desc_text.contains("outline(p:string,o?:O)"));
     assert!(desc_text.contains("read(p:string,start:number,end:number,o?:O)"));
     assert!(desc_text.contains("verify(o?:O&{filter?:string}):Promise<string>;"));
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_schema_bytes <= 3000,
+        tools_schema_bytes <= 3150,
         "tools/list schema too large: {tools_schema_bytes} bytes"
     );
 
@@ -306,6 +307,35 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert!(git_text.contains(
         "## outline (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"
     ));
+
+    // 7. tools/call exercising smg.lookup (semantic + declaration enrichment + numbered content)
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "execute",
+                "arguments": {
+                    "code": "return await smg.lookup('validate_session_token', { limit: 2 });"
+                }
+            }
+        }),
+    )
+    .await;
+    let lookup_resp = recv_rpc(&mut reader).await;
+    assert_eq!(lookup_resp["id"], 7);
+    assert_ne!(lookup_resp["result"]["isError"], json!(true));
+    let lookup_text = lookup_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        lookup_text.contains("src/auth.rs:")
+            && lookup_text.contains("validate_session_token")
+            && lookup_text.contains("2 | pub fn validate_session_token"),
+        "Unexpected smg.lookup output: {lookup_text}"
+    );
 
     // Cleanly shut down transport and daemon
     drop(writer);

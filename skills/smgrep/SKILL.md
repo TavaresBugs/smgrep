@@ -4,13 +4,14 @@ description: Find and understand code by meaning in this repository with smgrep 
 ---
 # SMGrep: search by meaning first, confirm with exact tools
 
-Everything goes through one MCP tool, `execute`: you write plain JavaScript (no TypeScript syntax) calling `smg.*`. Return values auto-render as compact Markdown capped at 8 KB.
+Everything goes through one MCP tool, `execute`: you write plain JavaScript (no TypeScript syntax) calling `smg.*`. Return values auto-render as compact Markdown capped at 24 KB.
 
 ## Pick the tool by what you need
 
 | You have / need | Use |
 | --- | --- |
 | A behavior, symptom or idea, but no name | `smg.search(question)` |
+| Locate a symbol/concept + read numbered code in 1 call (works unindexed) | `smg.lookup(queryOrSymbol)` |
 | An exact identifier, literal, error code or config key | `smg.regex(pattern)` |
 | A file name or path pattern | `smg.files(glob)` |
 | An unfamiliar repository or folder | `smg.repoMap({ scope })` |
@@ -27,7 +28,7 @@ Start with `smg.search` whenever the request describes what code does. If you ar
 
 **Search is not exhaustive.** It returns the best few places. For "every place that...", renames, audits, or before saying something does not exist, confirm with `smg.regex` or `smg.refs`.
 
-**Only `smg.search` requires an index.** `smg.regex`, `smg.files`, `smg.repoMap`, `smg.outline`, `smg.read`, `smg.readSymbol`, `smg.lsp.*`, `smg.diff`, `smg.recent`, and `smg.verify` all work without indexing.
+**Only `smg.search` requires an index.** `smg.lookup` (declaration/keyword fallback), `smg.regex`, `smg.files`, `smg.repoMap`, `smg.outline`, `smg.read`, `smg.readSymbol`, `smg.lsp.*`, `smg.diff`, `smg.recent`, and `smg.verify` all work without indexing.
 
 ## How to write a query
 
@@ -43,7 +44,7 @@ Say what the code does, as you would ask a teammate. One idea per query, roughly
 - Prefer words the code is likely to use. With the default CPU model, write queries in English; the GPU preset also handles Portuguese well.
 - Unsure of the wording? Send 2 or 3 angles in `Promise.all`: what it does, what the user sees, what triggers it.
 - Narrow with `path: "src/auth/"`, or exclude with `path: "!docs/"`.
-- Optional `smg.search` flags: `strict: true` drops low-rank tail hits (keeping at least 1); `snippetTerms: ["term"]` centers snippets around extra keywords; `content: true` returns full chunk text.
+- Optional `smg.search` flags: `strict: true` drops low-rank tail hits (keeping at least 1); `snippetTerms: ["term"]` centers snippets around extra keywords; `content: true` returns full line-numbered chunk text (no duplicate snippet).
 - Tests, Markdown and data files rank lower. Put `"test"` in the query to find tests; pass `path: "docs/"` to find docs.
 
 ## Read and edit correctly
@@ -51,12 +52,19 @@ Say what the code does, as you would ask a teammate. One idea per query, roughly
 - **`% match` is relative to one query**, not a confidence score: a query with no real answer still has a top hit. Read the code before concluding.
 - **Field names differ:** `smg.search` hits expose `h.symbol` (optional—missing on plain text chunks); `smg.outline` items expose `s.name`.
 - **Return shapes differ:** `read`, `hover`, `repoMap`, and `verify` return formatted strings; `readSymbol` returns `{ content }` (lines already numbered); `search`/`regex`/`outline`/`diag` return arrays.
-- **Defaults & caps:** `read` / `readSymbol` cap at 150 lines; `regex` defaults to 20 matches (escape `(`, `.`, `[`); `files` defaults to 60; `search` returns 1 hit per file (`2` if `limit > 8`, override via `perFile`).
+- **Defaults & caps:** `read` / `readSymbol` cap at 150 lines; `lookup` defaults to `4` hits (120 lines/symbol); `regex` defaults to 20 matches (escape `(`, `.`, `[`); `files` defaults to 60; `search` returns 1 hit per file (`2` if `limit > 8`, override via `perFile`).
+- **Large multi-file audits:** use `smg.lookup` / `smg.search` (`content: true`) to locate files and exact line ranges; if your host has native parallel `read_file` and you need >150 lines across several large files, read those discovered ranges with `read_file` instead of slicing sequentially through `smg.read`.
 - **`edit` vs `patch`:** use `smg.edit(path, symbol, newBody)` for functions/types (pass `{ startLine }` when homonyms exist); use `smg.patch(path, oldText, newText)` for TOML/JSON/Markdown or small literal edits.
 
 ## Recipes
 
-Output is capped at 8 KB and truncated from the end, so return the short list first.
+Output is capped at 24 KB and truncated from the end, so return the short list first.
+
+Locate and read full line-numbered code in one clean call:
+
+```js
+return await smg.lookup("where do we reject paths outside the workspace", { limit: 4 });
+```
 
 Find, then read the best text hit in one call:
 
@@ -90,7 +98,7 @@ return { edit, diag: await smg.diag(path) };
 
 ## When it fails
 
-- **"not yet indexed":** no `smg.*` call builds the semantic index. Run `smgrep index` in a shell (or ask the user) and use `smg.regex`, `smg.repoMap`, `smg.outline`, `smg.read`, `smg.readSymbol`, and `smg.lsp.*` meanwhile.
+- **"not yet indexed":** no `smg.*` call builds the semantic index. Run `smgrep index` in a shell (or ask the user) and use `smg.lookup`, `smg.regex`, `smg.repoMap`, `smg.outline`, `smg.read`, `smg.readSymbol`, and `smg.lsp.*` meanwhile.
 - **"Model mismatch":** the existing index used a different embedder (`smg.status()` shows it); run `smgrep index --switch-model`.
 - **Stale results:** the workspace file watcher unloads after 10 minutes idle; after a pull, branch switch, or break, run `smgrep index`.
 - **`refs`, `def` or `diag` fail:** the language server is missing (`smgrep doctor`) or blocked by workspace trust (`smgrep trust`). Fall back to `smg.regex`.

@@ -1039,6 +1039,23 @@ impl LspManager {
         out
     }
 
+    /// Non-blocking snapshot used by `/v1/health` so concurrent LSP calls never stall health checks.
+    pub fn try_active_session_roots(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Ok(map) = self.native_sessions.try_read() {
+            for (root, spec) in map.keys() {
+                out.push(format!("{}:{}", root.display(), spec.label()));
+            }
+        }
+        if let Ok(map) = self.bridge_sessions.try_read() {
+            for root in map.keys() {
+                out.push(root.display().to_string());
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub async fn active_pids(&self) -> Vec<u32> {
         let mut pids = Vec::new();
         let native_list: Vec<Arc<Mutex<NativeLspSession>>> = {

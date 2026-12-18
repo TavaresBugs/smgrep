@@ -7,9 +7,9 @@ use super::{
 use anyhow::Result;
 use smgrep_core::{
     FilesOptions, PathFilter, ReadSymbolResult, RegexContextLine, RegexMatch, RegexOptions,
-    SearchHit, SearchMode, SearchOptions,
+    SearchHit, SearchMode, SearchOptions, SymbolOutline,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const DEFAULT_SMART_INLINE_MAX_LINES: usize = 150;
@@ -29,6 +29,18 @@ fn merged_grep_paths(path: Option<&str>, paths: &[String]) -> Vec<String> {
             if !out.iter().any(|existing| existing == trimmed) {
                 out.push(trimmed.to_string());
             }
+        }
+    }
+    out
+}
+
+fn dedup_rel_paths(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let clean = p.strip_prefix("./").unwrap_or(&p).to_string();
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
         }
     }
     out
@@ -68,34 +80,50 @@ impl SandboxRunner {
                 },
             )
             .await?;
-            let val = serde_json::to_value(flat)?;
+            let val = if opts.files_only {
+                serde_json::to_value(dedup_rel_paths(flat.into_iter().map(|h| h.path)))?
+            } else {
+                serde_json::to_value(flat)?
+            };
             return Ok(render::render_compact_output(&val, &[], max_output_bytes));
         }
 
         let search_opts = SearchOptions {
             path: opts.path.clone(),
             mode: opts.mode,
-            content: opts.content,
-            snippet_lines: match opts.snippet_lines {
-                Some(0) => None,
-                Some(n) => Some(n),
-                None => (!opts.content).then_some(5),
+            content: opts.content && !opts.files_only,
+            snippet_lines: if opts.files_only || opts.content {
+                None
+            } else {
+                opts.snippet_lines.filter(|&n| n > 0)
             },
             strict: opts.strict,
             limit: opts.limit.unwrap_or(8).clamp(1, 50),
             ..SearchOptions::default()
         };
 
-        let inline_max = opts
-            .inline_max_lines
-            .unwrap_or(DEFAULT_SMART_INLINE_MAX_LINES);
+        let inline_max = if opts.files_only {
+            0
+        } else {
+            opts.inline_max_lines
+                .unwrap_or(DEFAULT_SMART_INLINE_MAX_LINES)
+        };
         let val = match self.backend.search(&root, trimmed, search_opts).await {
             Ok(mut hits) => {
-                if !opts.content && inline_max > 0 {
-                    self.promote_short_search_hits(&root, &mut hits, inline_max, max_output_bytes)
+                if opts.files_only {
+                    serde_json::to_value(dedup_rel_paths(hits.into_iter().map(|h| h.path)))?
+                } else {
+                    if !opts.content && inline_max > 0 {
+                        self.promote_short_search_hits(
+                            &root,
+                            &mut hits,
+                            inline_max,
+                            max_output_bytes,
+                        )
                         .await;
+                    }
+                    serde_json::to_value(hits_to_flat(hits))?
                 }
-                serde_json::to_value(hits_to_flat(hits))?
             }
             Err(err)
                 if opts.mode == SearchMode::Hybrid && !opts.strict && is_unindexed_error(&err) =>
@@ -111,7 +139,11 @@ impl SandboxRunner {
                     },
                 )
                 .await?;
-                serde_json::to_value(flat)?
+                if opts.files_only {
+                    serde_json::to_value(dedup_rel_paths(flat.into_iter().map(|h| h.path)))?
+                } else {
+                    serde_json::to_value(flat)?
+                }
             }
             Err(err) => return Err(err),
         };
@@ -336,9 +368,52 @@ fn build_semantic_fallback_query(pattern: &str) -> Option<String> {
     }
 }
 
+fn is_container_symbol_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class" | "impl" | "mod" | "module" | "trait" | "namespace"
+    )
+}
+
+/// Expands cut non-container AST symbols crossing chunk edges up to `max_lines` without reordering hits.
+fn compute_expanded_symbol_bounds(
+    orig_start: usize,
+    orig_end: usize,
+    symbols: &[SymbolOutline],
+    max_lines: usize,
+) -> (usize, usize) {
+    if orig_start == 0 || orig_end < orig_start || max_lines == 0 {
+        return (orig_start, orig_end);
+    }
+    let (mut ns, mut ne) = (orig_start, orig_end);
+    for sym in symbols {
+        if is_container_symbol_kind(&sym.kind) {
+            continue;
+        }
+        let ss = sym.start_line;
+        let se = sym.end_line;
+        if ss == 0 || se < ss || se - ss >= max_lines {
+            continue;
+        }
+        if ss <= ne && se >= ns {
+            let cuts_end = ss >= orig_start && ss <= orig_end && se > ne;
+            let cuts_start = se >= orig_start && se <= orig_end && ss < ns;
+            if cuts_end || cuts_start {
+                let cand_s = ns.min(ss);
+                let cand_e = ne.max(se);
+                if cand_e - cand_s < max_lines {
+                    ns = cand_s;
+                    ne = cand_e;
+                }
+            }
+        }
+    }
+    (ns, ne)
+}
+
 impl SandboxRunner {
-    /// Cascade-fills top ranked search hits (`<= max_lines`) into leftover `max_output_bytes`
-    /// slack after reserving space for all candidate paths/snippets so later results never truncate.
+    /// Expands chunk borders to avoid cutting non-container AST symbols (`<= max_lines`)
+    /// and cascade-fills top ranked search hits into leftover `max_output_bytes` slack.
     async fn promote_short_search_hits(
         &self,
         root: &Path,
@@ -346,6 +421,57 @@ impl SandboxRunner {
         max_lines: usize,
         max_output_bytes: usize,
     ) {
+        let mut unique_paths: Vec<String> = Vec::new();
+        for hit in hits.iter().take(SMART_INLINE_MAX_CANDIDATES) {
+            if hit.content.is_some()
+                || hit.start_line == 0
+                || hit.end_line < hit.start_line
+                || hit
+                    .kind
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("visual:") || k.starts_with("audio:"))
+            {
+                continue;
+            }
+            if !unique_paths.iter().any(|p| p == &hit.path) {
+                unique_paths.push(hit.path.clone());
+            }
+        }
+        let mut outline_cache: HashMap<String, Vec<SymbolOutline>> =
+            HashMap::with_capacity(unique_paths.len());
+        let mut join_set = tokio::task::JoinSet::new();
+        for path in unique_paths {
+            let backend = self.backend.clone();
+            let root_buf = root.to_path_buf();
+            join_set.spawn(async move {
+                let syms = backend.outline(&root_buf, &path).await.unwrap_or_default();
+                (path, syms)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((path, syms)) = res {
+                outline_cache.insert(path, syms);
+            }
+        }
+        for hit in hits.iter_mut().take(SMART_INLINE_MAX_CANDIDATES) {
+            if hit.content.is_some()
+                || hit.start_line == 0
+                || hit.end_line < hit.start_line
+                || hit
+                    .kind
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("visual:") || k.starts_with("audio:"))
+            {
+                continue;
+            }
+            if let Some(syms) = outline_cache.get(&hit.path) {
+                let (ns, ne) =
+                    compute_expanded_symbol_bounds(hit.start_line, hit.end_line, syms, max_lines);
+                hit.start_line = ns;
+                hit.end_line = ne;
+            }
+        }
+
         let Ok(base_val) = serde_json::to_value(hits_to_flat(hits.to_vec())) else {
             return;
         };
@@ -520,7 +646,7 @@ impl SandboxRunner {
             path: path_filter,
             per_file: 1,
             strict: false,
-            snippet_lines: Some(2),
+            snippet_lines: None,
             snippet_terms: Vec::new(),
         };
 
@@ -910,5 +1036,53 @@ pub(super) async fn execute_lookup(
         }
         Err(_err) if !out.is_empty() && is_unindexed => Ok(out),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod expand_cut_tests {
+    use super::compute_expanded_symbol_bounds;
+    use smgrep_core::SymbolOutline;
+
+    fn sym(name: &str, kind: &str, start_line: usize, end_line: usize) -> SymbolOutline {
+        SymbolOutline {
+            name: name.into(),
+            kind: kind.into(),
+            start_line,
+            end_line,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn expands_cut_functions_skips_containers_and_respects_max_lines() {
+        let syms = vec![
+            sym("BigClass", "class", 1, 320),
+            sym("top_fn", "function", 163, 210),
+            sym("bottom_fn", "function", 245, 276),
+            sym("giant_fn", "function", 250, 420),
+        ];
+        assert_eq!(
+            compute_expanded_symbol_bounds(196, 261, &syms, 150),
+            (163, 276)
+        );
+
+        let over_budget = vec![
+            sym("top_wide", "function", 100, 200),
+            sym("bot_wide", "function", 250, 280),
+        ];
+        assert_eq!(
+            compute_expanded_symbol_bounds(196, 261, &over_budget, 150),
+            (196, 280)
+        );
+
+        let only_container_and_giant = vec![
+            sym("HugeModule", "module", 1, 400),
+            sym("giant", "function", 10, 210),
+        ];
+        assert_eq!(
+            compute_expanded_symbol_bounds(40, 100, &only_container_and_giant, 150),
+            (40, 100)
+        );
     }
 }

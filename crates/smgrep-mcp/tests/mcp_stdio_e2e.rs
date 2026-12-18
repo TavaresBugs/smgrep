@@ -690,12 +690,15 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
             "search token && search passwd --root /etc",
             UNAUTHORIZED_ROOT_ERR,
         ),
-        (10, "read src/auth.rs 1 10", "native file reader"),
+        (10, "read src/auth.rs 1 10", "host `read_file`"),
         (
             11,
             "read-symbol src/weights.ts EDGE_WEIGHTS",
-            "native file reader",
+            "Use `symbol path:sym1,sym2`",
         ),
+        (12, "repo-map", "not exposed in `cli`"),
+        (13, "diff", "not exposed in `cli`"),
+        (14, "recent", "not exposed in `cli`"),
     ] {
         let err_resp = mcp
             .call_tool(id, "cli", json!({ "command": bad_cmd }))
@@ -791,4 +794,45 @@ async fn mcp_cli_matches_shell_cli_direct_byte_for_byte_e2e() {
         len = shell_out.len()
     );
     mcp_tight.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_cli_only_toolset_exposes_one_tool_with_symbol_and_files_only_e2e() {
+    let mut mcp =
+        TestMcpHarness::start_with_max_bytes(McpToolset::CliOnly, true, true, Some(9500)).await;
+
+    let init_resp = mcp.initialize().await;
+    assert!(init_resp["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("one warm-daemon tool (`cli`)"));
+
+    let list_resp = mcp.request(2, "tools/list", json!({})).await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["cli"]);
+
+    let resp = mcp
+        .call_tool(
+            3,
+            "cli",
+            json!({
+                "command": "search -o \"session token\" && symbol src/auth.rs:validate_session_token src/weights.ts:EDGE_WEIGHTS,score"
+            }),
+        )
+        .await;
+    assert_ne!(resp["result"]["isError"], json!(true));
+    let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt.contains("=== [1/2]") && txt.contains("src/auth.rs"));
+    assert!(txt.contains("=== [2/2]"));
+    assert!(txt.contains("tok.len() >= 8"));
+    assert!(txt.contains("profitFactor: 25"));
+    assert!(txt.contains("v * EDGE_WEIGHTS.winRate"));
+
+    let err_resp = mcp
+        .call_tool(4, "cli", json!({ "command": "repo-map" }))
+        .await;
+    assert_eq!(err_resp["result"]["isError"], json!(true));
+
+    mcp.shutdown().await;
 }

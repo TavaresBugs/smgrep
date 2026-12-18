@@ -50,11 +50,14 @@ struct SearchArgs {
     /// Apply adaptive score cutoff (>= 48% match), preserving at least 1 hit
     #[arg(long)]
     strict: bool,
+    /// Print only unique matching file paths
+    #[arg(short = 'o', long = "files-only")]
+    files_only: bool,
     /// Render a centered N-line anchor snippet around the matching region
     #[arg(long)]
     snippet: Option<usize>,
     /// Include full chunk contents (default: false / skim-first)
-    #[arg(long)]
+    #[arg(short = 'c', long)]
     content: bool,
     /// Maximum hits per file (default: 1 when limit <= 8, otherwise 2)
     #[arg(long)]
@@ -149,6 +152,7 @@ enum McpToolsetArg {
     Hybrid,
     #[value(name = "cli-hybrid")]
     CliHybrid,
+    Cli,
 }
 
 #[derive(Subcommand)]
@@ -179,6 +183,9 @@ enum Commands {
         paths: Vec<String>,
         #[command(flatten)]
         flags: RegexFlags,
+        /// Print only matching file paths (alias for -l)
+        #[arg(short = 'o', long = "files-only")]
+        files_only: bool,
         /// Maximum matches returned (default: 20)
         #[arg(short = 'm', long, default_value_t = 20)]
         limit: usize,
@@ -213,13 +220,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Read one or more complete symbols via AST outline (hard cap: 150 lines per symbol)
+    /// Read one or more complete symbols via AST outline (`<path>:<sym1,sym2>` or `<path> <sym1>...`; max 150 lines each)
+    #[command(visible_alias = "symbol")]
     ReadSymbol {
-        /// Relative workspace file path
-        file: String,
-        /// One or more symbol names to read from the AST outline
+        /// Target `<path>:<sym1,sym2...>` pairs or `<path> <sym1> [<sym2>...]`
         #[arg(required = true)]
-        symbols: Vec<String>,
+        targets: Vec<String>,
         /// Start line hint when multiple overloaded symbols match
         #[arg(long)]
         start_line: Option<usize>,
@@ -366,7 +372,7 @@ enum Commands {
             default_value_t = false
         )]
         no_verify: bool,
-        /// Select MCP tool surface (`hybrid`: 3 tools; `cli-hybrid`: batched `cli` + `execute`)
+        /// Select MCP tool surface (`hybrid`: 3 tools; `cli`: 1 batched locator tool; `cli-hybrid`: `cli` + LSP `execute`)
         #[arg(
             long = "toolset",
             env = "SMGREP_MCP_TOOLSET",
@@ -374,6 +380,13 @@ enum Commands {
             default_value_t = McpToolsetArg::Hybrid
         )]
         toolset: McpToolsetArg,
+        /// Include LSP/atomic-edit `execute` tool alongside `--toolset cli`
+        #[arg(
+            long = "with-lsp",
+            env = "SMGREP_MCP_WITH_LSP",
+            default_value_t = false
+        )]
+        with_lsp: bool,
     },
     /// Authorize (or inspect/revoke) execution of repository commands (.smgrep.toml, verify, local LSP)
     Trust {
@@ -929,20 +942,22 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
             render_read_output(&file, start_line, end_line, capped_end, &snippet, json)?;
         }
         Commands::ReadSymbol {
-            file,
-            symbols,
+            targets,
             start_line,
             max_lines,
             json,
         } => {
-            let hint = if symbols.len() == 1 { start_line } else { None };
-            let mut results = Vec::with_capacity(symbols.len());
-            for symbol in symbols {
-                results.push(
-                    backend
-                        .read_symbol(&file, &symbol, hint, Some(max_lines))
-                        .await?,
-                );
+            let grouped = smgrep_core::parse_symbol_targets(&targets)?;
+            let mut results = Vec::new();
+            for (file, symbols) in grouped {
+                let hint = if symbols.len() == 1 { start_line } else { None };
+                for symbol in symbols {
+                    results.push(
+                        backend
+                            .read_symbol(&file, &symbol, hint, Some(max_lines))
+                            .await?,
+                    );
+                }
             }
             render_read_symbol_outputs(&results, json)?;
         }
@@ -970,7 +985,7 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
         Commands::Search { query, args } => {
             let opts = build_search_options(&args);
             let hits = backend.search(&query, &opts).await?;
-            render_search_hits(&hits, args.json, args.jsonl)?;
+            render_search_hits(&hits, args.files_only, args.json, args.jsonl)?;
         }
         Commands::RepoMap {
             scope,
@@ -1056,12 +1071,13 @@ fn main() -> Result<()> {
         Some(cmd) => cmd,
         None => match cli.query {
             Some(query) if cli.regex_mode => {
-                let opts = build_regex_options(
+                let mut opts = build_regex_options(
                     cli.search.path,
                     Vec::new(),
                     cli.rx,
                     cli.search.limit.unwrap_or(20),
                 );
+                opts.files_with_matches |= cli.search.files_only;
                 return run_regex_sync(&cli.root, query, opts, cli.search.json, cli.search.jsonl);
             }
             Some(query) => Commands::Search {
@@ -1082,11 +1098,13 @@ fn main() -> Result<()> {
             path,
             paths,
             flags,
+            files_only,
             limit,
             json,
             jsonl,
         } => {
-            let opts = build_regex_options(path, paths, flags, limit);
+            let mut opts = build_regex_options(path, paths, flags, limit);
+            opts.files_with_matches |= files_only;
             run_regex_sync(&cli.root, pattern, opts, json, jsonl)
         }
         Commands::Init { force, json } => {
@@ -1121,6 +1139,7 @@ fn main() -> Result<()> {
             read_only,
             no_verify,
             toolset,
+            with_lsp,
         } => {
             if transport != "stdio" {
                 anyhow::bail!("Unsupported MCP transport: '{transport}'. Use 'stdio'.");
@@ -1135,9 +1154,12 @@ fn main() -> Result<()> {
                 .into_iter()
                 .filter_map(|p| p.canonicalize().ok())
                 .collect();
-            let mcp_toolset = match toolset {
-                McpToolsetArg::Hybrid => smgrep_mcp::McpToolset::Hybrid,
-                McpToolsetArg::CliHybrid => smgrep_mcp::McpToolset::CliHybrid,
+            let mcp_toolset = match (toolset, with_lsp) {
+                (McpToolsetArg::Hybrid, _) => smgrep_mcp::McpToolset::Hybrid,
+                (McpToolsetArg::CliHybrid, _) | (McpToolsetArg::Cli, true) => {
+                    smgrep_mcp::McpToolset::CliHybrid
+                }
+                (McpToolsetArg::Cli, false) => smgrep_mcp::McpToolset::CliOnly,
             };
             block_on_server(smgrep_mcp::run_mcp_stdio_with_options(
                 workspace_root,
@@ -1276,6 +1298,29 @@ mod tests {
         let doc = Cli::try_parse_from(["smgrep", "doctor"]).unwrap();
         assert!(matches!(doc.command, Some(Commands::Doctor { .. })));
 
+        Cli::command().debug_assert();
+
+        let mcp_cli_only = Cli::try_parse_from(["smgrep", "mcp", "--toolset", "cli"]).unwrap();
+        assert!(matches!(
+            mcp_cli_only.command,
+            Some(Commands::Mcp {
+                toolset: McpToolsetArg::Cli,
+                with_lsp: false,
+                ..
+            })
+        ));
+
+        let mcp_cli_lsp =
+            Cli::try_parse_from(["smgrep", "mcp", "--toolset", "cli", "--with-lsp"]).unwrap();
+        assert!(matches!(
+            mcp_cli_lsp.command,
+            Some(Commands::Mcp {
+                toolset: McpToolsetArg::Cli,
+                with_lsp: true,
+                ..
+            })
+        ));
+
         let mcp_cli_hyb =
             Cli::try_parse_from(["smgrep", "mcp", "--toolset", "cli-hybrid"]).unwrap();
         assert!(matches!(
@@ -1289,12 +1334,40 @@ mod tests {
         let rs_batch =
             Cli::try_parse_from(["smgrep", "read-symbol", "src/a.ts", "fnA", "CONST_B"]).unwrap();
         match rs_batch.command {
-            Some(Commands::ReadSymbol { file, symbols, .. }) => {
-                assert_eq!(file, "src/a.ts");
-                assert_eq!(symbols, vec!["fnA", "CONST_B"]);
+            Some(Commands::ReadSymbol { targets, .. }) => {
+                assert_eq!(
+                    smgrep_core::parse_symbol_targets(&targets).unwrap(),
+                    vec![(
+                        "src/a.ts".to_string(),
+                        vec!["fnA".to_string(), "CONST_B".to_string()]
+                    )]
+                );
             }
             _ => panic!("expected Commands::ReadSymbol"),
         }
+
+        let sym_multi =
+            Cli::try_parse_from(["smgrep", "symbol", "src/a.ts:fnA,CONST_B", "src/b.ts:fnC"])
+                .unwrap();
+        match sym_multi.command {
+            Some(Commands::ReadSymbol { targets, .. }) => {
+                assert_eq!(
+                    smgrep_core::parse_symbol_targets(&targets).unwrap(),
+                    vec![
+                        (
+                            "src/a.ts".to_string(),
+                            vec!["fnA".to_string(), "CONST_B".to_string()]
+                        ),
+                        ("src/b.ts".to_string(), vec!["fnC".to_string()]),
+                    ]
+                );
+            }
+            _ => panic!("expected Commands::ReadSymbol via `symbol` alias"),
+        }
+
+        let s_files = Cli::try_parse_from(["smgrep", "-o", "how auth works"]).unwrap();
+        assert!(s_files.search.files_only);
+        assert!(!s_files.regex_mode);
 
         let r_capped = Cli::try_parse_from(["smgrep", "read", "src/a.ts", "1", "500"]).unwrap();
         assert!(matches!(

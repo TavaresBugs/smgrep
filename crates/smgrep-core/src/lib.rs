@@ -995,6 +995,72 @@ pub fn apply_output_guard(value: Value, max_bytes: usize) -> String {
     .to_string()
 }
 
+fn split_symbol_pair(tok: &str) -> Option<(&str, Vec<String>)> {
+    let (path, rest) = tok.rsplit_once(':')?;
+    // Avoid splitting a bare Windows drive prefix like `C:\foo.ts` without `:sym`.
+    if path.len() == 1 && rest.starts_with(['\\', '/']) {
+        return None;
+    }
+    let syms: Vec<String> = rest
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if path.is_empty() || syms.is_empty() {
+        return None;
+    }
+    Some((path, syms))
+}
+
+/// Parses either multi-file `path:sym1,sym2` pairs or single-file `<path> <sym1> <sym2>...` args
+/// into grouped `(path, symbols)` targets.
+pub fn parse_symbol_targets(tokens: &[String]) -> Result<Vec<(String, Vec<String>)>> {
+    if tokens.is_empty() {
+        anyhow::bail!("symbol: expected `<path>:<sym>[,<sym2>...]` or `<path> <sym1> [<sym2>...]`");
+    }
+
+    let any_colon = tokens.iter().any(|t| split_symbol_pair(t).is_some());
+    if any_colon {
+        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+        for tok in tokens {
+            let (path, syms) = split_symbol_pair(tok).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "symbol: invalid target `{tok}`; expected `<path>:<sym>[,<sym2>...]` when using multi-file syntax"
+                )
+            })?;
+            if let Some((_, existing)) = grouped.iter_mut().find(|(p, _)| p == path) {
+                for s in syms {
+                    if !existing.contains(&s) {
+                        existing.push(s);
+                    }
+                }
+            } else {
+                grouped.push((path.to_string(), syms));
+            }
+        }
+        return Ok(grouped);
+    }
+
+    if tokens.len() < 2 {
+        anyhow::bail!(
+            "symbol: expected `<path>:<sym>` or `<path> <sym1> [<sym2>...]`, got `{}`",
+            tokens[0]
+        );
+    }
+    let mut syms = Vec::new();
+    for s in &tokens[1..] {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !syms.iter().any(|x| x == trimmed) {
+            syms.push(trimmed.to_string());
+        }
+    }
+    if syms.is_empty() {
+        anyhow::bail!("symbol: expected at least one non-empty symbol name");
+    }
+    Ok(vec![(tokens[0].clone(), syms)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1162,5 +1228,35 @@ mod tests {
             resolve_workspace_path_checked(ws.path(), "ext_dir_link/nonexistent.txt")
                 .expect_err("symlinked external ancestor dir must fail with Escape");
         assert_eq!(dir_escape_err, WorkspacePathError::Escape);
+    }
+
+    #[test]
+    fn parse_symbol_targets_handles_multi_file_pairs_and_single_file_list() {
+        let multi = parse_symbol_targets(&[
+            "src/a.ts:fnA,fnB".into(),
+            "src/b.ts:fnC".into(),
+            "src/a.ts:fnB,fnD".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            multi,
+            vec![
+                (
+                    "src/a.ts".into(),
+                    vec!["fnA".into(), "fnB".into(), "fnD".into()]
+                ),
+                ("src/b.ts".into(), vec!["fnC".into()]),
+            ]
+        );
+
+        let single =
+            parse_symbol_targets(&["src/a.ts".into(), "fnA".into(), "fnB".into()]).unwrap();
+        assert_eq!(
+            single,
+            vec![("src/a.ts".into(), vec!["fnA".into(), "fnB".into()])]
+        );
+
+        assert!(parse_symbol_targets(&["src/a.ts:fnA".into(), "bareSym".into()]).is_err());
+        assert!(parse_symbol_targets(&["src/a.ts".into()]).is_err());
     }
 }

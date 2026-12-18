@@ -368,6 +368,7 @@ pub struct DirectSearchOpts {
     pub limit: Option<usize>,
     pub content: bool,
     pub snippet_lines: Option<usize>,
+    pub files_only: bool,
     pub strict: bool,
     pub lookup: bool,
     pub inline_max_lines: Option<usize>,

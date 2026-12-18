@@ -538,13 +538,12 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let content_requested = opts.content.unwrap_or(false);
             let mut search_opts = SearchOptions {
                 rerank: opts.rerank.unwrap_or(false),
-                snippet_lines: match opts.snippet_lines {
-                    Some(0) => None,
-                    Some(n) => Some(n),
-                    None => (!content_requested).then_some(5),
+                snippet_lines: if opts.content.unwrap_or(false) {
+                    None
+                } else {
+                    opts.snippet_lines.filter(|&n| n > 0)
                 },
                 path: opts.path,
                 ..SearchOptions::default()

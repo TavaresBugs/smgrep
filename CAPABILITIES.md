@@ -22,14 +22,14 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 _(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files` -> `grep`; `readSymbol` -> `smg.read(p, sym)`; `hover` -> `smg.def(..., { hover })`; `patch` -> `smg.edit(p, { oldText, newText })`. Legacy QuickJS helpers + `diff`/`recent`/`verify` remain available via CLI or runtime compatibility without bloating `tools/list`.)_
 
-### Alternative 2-Tool Surface (`--toolset cli-hybrid`: `cli` + lean `execute`)
+### Alternative 1-Tool / 2-Tool Surfaces (`--toolset cli`, `--with-lsp` / `--toolset cli-hybrid`)
 
-- **`cli` (`cli.rs`, read-only batch locator):** chains up to 8 commands via `&&` (`search`, `regex`/`-r`, `files`, `outline`, `repo-map`, `status`, `diff`, `recent`) on the warm daemon with partial-batch fault tolerance and `<=150L` Cascade Auto-Inline (`read`/`read-symbol` are disabled in `cli-hybrid` so remaining reads use the host's native `read_file`).
-- **Lean `execute` (`CLI_HYBRID_EXECUTE_DTS`):** restricts `smg.*` to LSP/edit operations (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`), omitting `smg.read`, `smg.outline`, `smg.repoMap`, and `smg.status`.
+- **`--toolset cli` (1 tool: `cli`, no QuickJS/LSP):** chains up to 8 read-only commands via `&&` (`search` w/ `-o`/`-c`/`--no-inline`, `regex`/`-r` w/ `-o`, `files`, `outline`, `symbol <path:sym1,sym2...>`, `status`) on the warm daemon with partial-batch fault tolerance, `<=150L` Cascade Auto-Inline, and `<=150L`/symbol AST reads (raw line-range `read` stays disabled; `repo-map`/`diff`/`recent` are omitted from agent `cli`).
+- **`--with-lsp` / `--toolset cli-hybrid` (adds lean `execute` via `CLI_HYBRID_EXECUTE_DTS`):** exposes `cli` plus LSP/edit operations (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`), omitting `smg.read`, `smg.outline`, `smg.repoMap`, and `smg.status`.
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 
-- `init` (generates `.smgrepignore` + `.smgrep.toml`), `trust` (`--status | --revoke | --list`), `index`, `clean`, `doctor [--json]`, `daemon`, `cli "<batch>"` (read-only cascade-enabled batch runner matching MCP `cli`), `mcp [--toolset hybrid|cli-hybrid] [--read-only] [--no-verify]`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
+- `init` (generates `.smgrepignore` + `.smgrep.toml`), `trust` (`--status | --revoke | --list`), `index`, `clean`, `doctor [--json]`, `daemon`, `cli "<batch>"` (cascade-enabled batch runner matching MCP `cli`), `mcp [--toolset hybrid|cli|cli-hybrid] [--with-lsp] [--read-only] [--no-verify]`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`/`symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
 
 ## 3. Internal Engine Modules (Not Exposed as Tools)
 

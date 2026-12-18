@@ -848,7 +848,7 @@ fn sync_code_files(
         files_to_process.push((rel, sha, mtime_secs, size_bytes, content));
     }
 
-    let chunker_cfg = ChunkerConfig::default();
+    let chunker_cfg = ChunkerConfig::from_env();
     for (rel, sha, mtime_secs, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
         let mut chunk_ids = Vec::with_capacity(chunks.len());

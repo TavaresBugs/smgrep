@@ -51,8 +51,10 @@ pub enum McpToolset {
     /// Default 3-tool hybrid surface (`search`, `grep`, `execute`).
     #[default]
     Hybrid,
-    /// Experimental 2-tool surface (`cli` warm batch reader + `execute` for LSP/edit).
+    /// 2-tool surface (`cli` warm batch locator/symbol reader + `execute` for LSP/edit).
     CliHybrid,
+    /// 1-tool pure search/symbol surface (`cli` only, zero QuickJS/LSP overhead).
+    CliOnly,
 }
 
 pub fn skill_sha256_hex() -> String {
@@ -70,11 +72,15 @@ pub const SERVER_INSTRUCTIONS: &str = "smgrep exposes three MCP tools for hybrid
 Use native read/edit directly when exact paths are known (or for `.smgrepignore`-excluded files), `search` for behavior without names, `grep` for exact symbols, and `execute` when batching AST/LSP calls or refactoring. Full guide: resource skill://smgrep/SKILL.md.";
 
 pub const SERVER_INSTRUCTIONS_CLI_HYBRID: &str = "smgrep exposes two warm-daemon MCP tools alongside native file tools (`read_file`/`edit_file`/`run_command`): \
-`cli` to locate code (`search \"behavior\" --snippet 3 -m 4`, `regex \"symA|symB\" -m 25`, `outline a.ts b.ts`), auto-inlining short symbols (`<=150L`) right inside search/regex responses to save read calls, and \
+`cli` to locate code (`search \"behavior\" -m 4`, `regex \"symA|symB\" -m 25`, `outline a.ts b.ts`, `symbol a.ts:fnA,fnB`): each search hit returns either the complete symbol body (`<=150L` when it fits in budget) or a pointer line (`path:start-end [symbol]`) with zero partial snippet noise unless `--snippet N` is explicitly passed; \
 `execute` ONLY for LSP (`refs`/`def`/`diag`/`rename`) and AST/literal `edit`. \
 Use host `read_file` directly whenever you need to read files or spans not returned inline. Guide: skill://smgrep/cli-hybrid.md.";
 
-pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/outliner (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [--snippet 3 -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `repo-map`, `status`, `diff`, `recent`. Cascade auto-inline pulls short symbols (`<=150L`) into leftover budget during search/focused regex so you skip extra read calls; read other spans/files directly via host `read_file`. Use `execute` for LSP/edits only.";
+pub const SERVER_INSTRUCTIONS_CLI_ONLY: &str = "smgrep exposes one warm-daemon tool (`cli`) alongside host `read_file`/`edit_file`/`run_command`: \
+chain up to 8 read-only commands via `&&`: `search \"<query>\" [-o | -c | --no-inline | --lex]`, \
+`regex \"<patA|patB>\" [paths...] [-o]`, `outline <paths...>`, `symbol <path:sym1,sym2...>`. Each search hit returns either the complete symbol (`<=150L` if it fits) or a clean pointer line (`path:start-end [symbol]`). Guide: skill://smgrep/cli-hybrid.md.";
+
+pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [-o | -c | -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline | --snippet N]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Each search hit returns either the full symbol (`<=150L` if budget allows) or just file and lines (`path:start-end [symbol]`) with no loose snippet lines by default (`--no-inline` forces pointers only; `--snippet N` is opt-in). Use `symbol` for targeted complete AST symbols (`<=150L`) or host `read_file` for large spans.";
 
 pub const CLI_HYBRID_EXECUTE_DTS: &str = r#"type O={root?:string};
 type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string};
@@ -584,7 +590,7 @@ pub struct GrepToolRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CliToolRequest {
-    /// One or more read-only `smgrep` commands separated by newlines or `&&` (e.g. `search "auth" --snippet 3 && regex "verify|check" -m 20`). Leading `smgrep ` is optional.
+    /// One or more read-only `smgrep` commands separated by newlines or `&&` (e.g. `search "auth" -m 4 && regex "verify|check" -m 20`). Leading `smgrep ` is optional.
     pub command: String,
     /// Optional workspace root override.
     pub root: Option<String>,
@@ -619,28 +625,32 @@ fn build_cli_hybrid_execute_description(max_output_bytes: usize) -> String {
     )
 }
 
-fn build_cli_description(max_output_bytes: usize) -> String {
+fn build_cli_description(toolset: McpToolset, max_output_bytes: usize) -> String {
     let cap = format_budget_label(max_output_bytes);
-    CLI_TOOL_DESCRIPTION.replacen(
+    let mut desc = CLI_TOOL_DESCRIPTION.replacen(
         "(output capped, no OS shell)",
         &format!("(max {cap} total, no OS shell)"),
         1,
-    )
+    );
+    if toolset == McpToolset::CliHybrid {
+        desc.push_str(" Use `execute` for LSP/edits only.");
+    }
+    desc
 }
 
 fn build_runtime_instructions(toolset: McpToolset, max_output_bytes: usize) -> String {
-    match toolset {
-        McpToolset::Hybrid => SERVER_INSTRUCTIONS.to_string(),
-        McpToolset::CliHybrid => {
-            if max_output_bytes == smgrep_core::DEFAULT_MAX_OUTPUT_BYTES {
-                SERVER_INSTRUCTIONS_CLI_HYBRID.to_string()
-            } else {
-                format!(
-                    "{SERVER_INSTRUCTIONS_CLI_HYBRID} Active MCP output cap: {} per call.",
-                    format_budget_label(max_output_bytes)
-                )
-            }
-        }
+    let base = match toolset {
+        McpToolset::Hybrid => return SERVER_INSTRUCTIONS.to_string(),
+        McpToolset::CliHybrid => SERVER_INSTRUCTIONS_CLI_HYBRID,
+        McpToolset::CliOnly => SERVER_INSTRUCTIONS_CLI_ONLY,
+    };
+    if max_output_bytes == smgrep_core::DEFAULT_MAX_OUTPUT_BYTES {
+        base.to_string()
+    } else {
+        format!(
+            "{base} Active MCP output cap: {} per call.",
+            format_budget_label(max_output_bytes)
+        )
     }
 }
 
@@ -706,6 +716,7 @@ impl SmgrepMcpService {
                 tool_router.map.remove("grep");
                 if let Some(route) = tool_router.map.get_mut("cli") {
                     route.attr.description = Some(std::borrow::Cow::Owned(build_cli_description(
+                        toolset,
                         config.max_output_bytes,
                     )));
                 }
@@ -713,6 +724,17 @@ impl SmgrepMcpService {
                     route.attr.description = Some(std::borrow::Cow::Owned(
                         build_cli_hybrid_execute_description(config.max_output_bytes),
                     ));
+                }
+            }
+            McpToolset::CliOnly => {
+                tool_router.map.remove("search");
+                tool_router.map.remove("grep");
+                tool_router.map.remove("execute");
+                if let Some(route) = tool_router.map.get_mut("cli") {
+                    route.attr.description = Some(std::borrow::Cow::Owned(build_cli_description(
+                        toolset,
+                        config.max_output_bytes,
+                    )));
                 }
             }
         }
@@ -742,7 +764,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "cli",
-        description = "Closed read-only batch `smgrep` locator/outliner (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [--snippet 3 -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `repo-map`, `status`, `diff`, `recent`. Cascade auto-inline pulls short symbols (`<=150L`) into leftover budget during search/focused regex so you skip extra read calls; read other spans/files directly via host `read_file`. Use `execute` for LSP/edits only."
+        description = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [-o | -c | -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline | --snippet N]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Each search hit returns either the full symbol (`<=150L` if budget allows) or just file and lines (`path:start-end [symbol]`) with no loose snippet lines by default. Use `execute` for LSP/edits only."
     )]
     async fn cli(
         &self,
@@ -776,6 +798,7 @@ impl SmgrepMcpService {
                 limit: req.limit,
                 content: req.content.unwrap_or(false),
                 snippet_lines: None,
+                files_only: false,
                 strict: req.strict.unwrap_or(false),
                 lookup: req.lookup.unwrap_or(false),
                 inline_max_lines: None,
@@ -858,7 +881,7 @@ impl ServerHandler for SmgrepMcpService {
             .with_mime_type("text/markdown")
             .with_size(byte_len as u64);
         let mut items = Vec::new();
-        if self.toolset == McpToolset::CliHybrid {
+        if matches!(self.toolset, McpToolset::CliHybrid | McpToolset::CliOnly) {
             let cli_res = Resource::new(CLI_HYBRID_RESOURCE_URI, "smgrep-cli-hybrid")
                 .with_title("smgrep cli-hybrid Workflow Skill")
                 .with_description(
@@ -1315,11 +1338,14 @@ mod tests {
         let instr = build_runtime_instructions(McpToolset::CliHybrid, 9500);
         assert!(instr.contains("9.3 KB (~182 lines)"));
         assert!(!instr.contains("read-symbol"));
-        let cli_desc = build_cli_description(9500);
+        let cli_desc = build_cli_description(McpToolset::CliHybrid, 9500);
         assert!(cli_desc.contains("max 9.3 KB (~182 lines) total"));
         assert!(cli_desc.contains("read_file"));
-        assert!(!cli_desc.contains("read-symbol"));
+        assert!(cli_desc.contains("symbol"));
+        assert!(!cli_desc.contains("repo-map"));
         assert!(!cli_desc.contains("`read <path>"));
+        let only_desc = build_cli_description(McpToolset::CliOnly, 9500);
+        assert!(!only_desc.contains("Use `execute`"));
         let exec_desc = build_cli_hybrid_execute_description(9500);
         assert!(exec_desc.contains("max 9.3 KB (~182 lines)"));
         assert!(!exec_desc.contains("read("));

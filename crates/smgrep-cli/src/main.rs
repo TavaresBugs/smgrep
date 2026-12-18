@@ -390,6 +390,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Execute a read-only `&&`-chained cascade batch (shares MCP `cli` behavior: <=150L inline + 0-hit fallback)
+    Cli {
+        /// Single quoted batch string (or unquoted subcommand tokens)
+        #[arg(num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -839,6 +845,30 @@ async fn run_daemon_lifecycle(runtime_dir: &Path, action: DaemonAction) -> Resul
     Ok(())
 }
 
+/// Rebuilds a `cli` batch command string from either a single quoted argument or unquoted tokens.
+fn join_cli_batch_args(args: &[String]) -> String {
+    if args.len() == 1 {
+        return args[0].clone();
+    }
+    args.iter()
+        .map(|tok| {
+            if tok == "&&" || tok == ";" {
+                tok.clone()
+            } else if tok.is_empty()
+                || tok
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+            {
+                let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                tok.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn run_async_command(
     root_arg: PathBuf,
     no_daemon: bool,
@@ -848,6 +878,13 @@ async fn run_async_command(
     match command {
         Commands::Daemon { action } => run_daemon_lifecycle(&runtime_dir, action).await,
         Commands::Doctor { json } => doctor::run_doctor(&root_arg, &runtime_dir, json).await,
+        Commands::Cli { args } => {
+            let cmd = join_cli_batch_args(&args);
+            let out =
+                smgrep_mcp::run_cli_direct_command(root_arg, runtime_dir, no_daemon, cmd).await?;
+            println!("{out}");
+            Ok(())
+        }
         Commands::Clean { json } => {
             let backend = CliBackend::connect_for_clean(&root_arg, &runtime_dir, no_daemon).await?;
             let report = backend.clean().await?;
@@ -1000,6 +1037,7 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
             render_recent_output(&res, json)?;
         }
         Commands::Clean { .. }
+        | Commands::Cli { .. }
         | Commands::Daemon { .. }
         | Commands::Doctor { .. }
         | Commands::Init { .. }
@@ -1334,6 +1372,31 @@ mod tests {
         assert_eq!(s_opts.per_file, 2);
         assert_eq!(s_opts.snippet_lines, Some(4));
         assert_eq!(s_opts.limit, 6);
+
+        let quoted = Cli::try_parse_from([
+            "smgrep",
+            "cli",
+            "search \"foo bar\" && regex A|B src/ -m 10",
+        ])
+        .unwrap();
+        assert!(matches!(quoted.command, Some(Commands::Cli { .. })));
+        if let Some(Commands::Cli { args }) = quoted.command {
+            assert_eq!(
+                join_cli_batch_args(&args),
+                "search \"foo bar\" && regex A|B src/ -m 10"
+            );
+        }
+
+        let unquoted = Cli::try_parse_from([
+            "smgrep", "cli", "search", "foo bar", "&&", "regex", "A|B", "src/", "-m", "10",
+        ])
+        .unwrap();
+        if let Some(Commands::Cli { args }) = unquoted.command {
+            assert_eq!(
+                join_cli_batch_args(&args),
+                "search \"foo bar\" && regex A|B src/ -m 10"
+            );
+        }
     }
 
     #[test]

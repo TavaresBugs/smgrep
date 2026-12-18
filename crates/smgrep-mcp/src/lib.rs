@@ -28,8 +28,10 @@ use smgrep_engine::daemon::{
     current_binary_fingerprint, DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT,
     DEFAULT_RERANKER_IDLE_SECS, DEFAULT_WORKSPACE_IDLE_SECS,
 };
+use smgrep_engine::git::{git_diff, git_recent};
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
+use smgrep_engine::LocalEngine;
 use smgrep_sandbox::{
     DirectCliOpts, DirectGrepOpts, DirectSearchOpts, SandboxBackend, SandboxConfig, SandboxRunner,
 };
@@ -309,6 +311,209 @@ impl SandboxBackend for DaemonSandboxBackend {
 
     async fn git_recent(&self, root: &Path, opts: GitRecentOptions) -> Result<Vec<GitCommitEntry>> {
         self.client().await?.git_recent(root, opts).await
+    }
+}
+
+/// CLI-oriented sandbox backend: avoids booting a daemon for zero-embedding ops (`regex`,
+/// `files`, `outline`, `repo-map`, `status`, git) when no daemon is active, while reusing a
+/// running daemon if healthy and lazily auto-starting one only for indexed `search` queries.
+struct CliHybridBackend {
+    runtime_dir: PathBuf,
+    no_daemon: bool,
+    daemon: DaemonSandboxBackend,
+}
+
+impl CliHybridBackend {
+    fn new(runtime_dir: PathBuf, no_daemon: bool) -> Self {
+        Self {
+            daemon: DaemonSandboxBackend::with_auto_start(runtime_dir.clone()),
+            runtime_dir,
+            no_daemon,
+        }
+    }
+
+    async fn healthy_daemon(&self) -> Option<DaemonClient> {
+        if self.no_daemon {
+            return None;
+        }
+        DaemonClient::discover_healthy(&self.runtime_dir)
+            .await
+            .map(|(_, client)| client)
+    }
+}
+
+#[async_trait]
+impl SandboxBackend for CliHybridBackend {
+    async fn search(
+        &self,
+        root: &Path,
+        query: &str,
+        opts: SearchOptions,
+    ) -> Result<Vec<SearchHit>> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.search(root, query, opts).await;
+        }
+        let status = LocalEngine::new(root)?.status_sync()?;
+        if !status.ready {
+            anyhow::bail!("Workspace not yet indexed");
+        }
+        if self.no_daemon {
+            return LocalEngine::new(root)?.search_sync(query, &opts);
+        }
+        self.daemon.search(root, query, opts).await
+    }
+
+    async fn regex(
+        &self,
+        root: &Path,
+        pattern: &str,
+        opts: RegexOptions,
+    ) -> Result<Vec<RegexMatch>> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.regex(root, pattern, opts).await;
+        }
+        LocalEngine::new(root)?.regex_sync(pattern, &opts)
+    }
+
+    async fn files(&self, root: &Path, opts: FilesOptions) -> Result<Vec<FileEntry>> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.files(root, opts).await;
+        }
+        LocalEngine::new(root)?.files_sync(&opts)
+    }
+
+    async fn outline(&self, root: &Path, path: &str) -> Result<Vec<SymbolOutline>> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.outline(root, path).await;
+        }
+        LocalEngine::new(root)?.outline_sync(path)
+    }
+
+    async fn read(
+        &self,
+        root: &Path,
+        path: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<String> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.read(root, path, start_line, end_line).await;
+        }
+        LocalEngine::new(root)?.read_sync(path, start_line, end_line)
+    }
+
+    async fn read_symbol(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        start_line: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> Result<ReadSymbolResult> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client
+                .read_symbol(root, path, symbol, start_line, max_lines)
+                .await;
+        }
+        LocalEngine::new(root)?.read_symbol_sync(path, symbol, start_line, max_lines)
+    }
+
+    async fn status(&self, root: &Path) -> Result<IndexStatus> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.status(root).await;
+        }
+        LocalEngine::new(root)?.status_sync()
+    }
+
+    async fn lsp_refs(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<Vec<RegexMatch>> {
+        self.daemon.lsp_refs(root, path, symbol, limit).await
+    }
+
+    async fn lsp_def(&self, root: &Path, path: &str, symbol: &str) -> Result<Vec<SearchHit>> {
+        self.daemon.lsp_def(root, path, symbol).await
+    }
+
+    async fn edit_symbol(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        new_body: &str,
+        start_line: Option<usize>,
+    ) -> Result<LspEditResult> {
+        self.daemon
+            .edit_symbol(root, path, symbol, new_body, start_line)
+            .await
+    }
+
+    async fn lsp_diag(
+        &self,
+        root: &Path,
+        paths: Vec<String>,
+        opts: DiagOptions,
+    ) -> Result<Vec<DiagnosticItem>> {
+        self.daemon.lsp_diag(root, paths, opts).await
+    }
+
+    async fn lsp_rename(
+        &self,
+        root: &Path,
+        path: &str,
+        symbol: &str,
+        new_name: &str,
+        line: Option<usize>,
+    ) -> Result<LspRenameResult> {
+        self.daemon
+            .lsp_rename(root, path, symbol, new_name, line)
+            .await
+    }
+
+    async fn lsp_hover(&self, root: &Path, path: &str, symbol: &str) -> Result<Option<String>> {
+        self.daemon.lsp_hover(root, path, symbol).await
+    }
+
+    async fn repo_map(&self, root: &Path, opts: RepoMapOptions) -> Result<RepoMapResult> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.repo_map(root, &opts).await;
+        }
+        LocalEngine::new(root)?.repo_map_sync(&opts)
+    }
+
+    async fn verify(&self, root: &Path, opts: VerifyOptions) -> Result<VerifyResult> {
+        self.daemon.verify(root, opts).await
+    }
+
+    async fn patch(
+        &self,
+        root: &Path,
+        path: &str,
+        old_text: &str,
+        new_text: &str,
+        opts: PatchOptions,
+    ) -> Result<PatchResult> {
+        self.daemon
+            .patch(root, path, old_text, new_text, opts)
+            .await
+    }
+
+    async fn git_diff(&self, root: &Path, opts: GitDiffOptions) -> Result<GitDiffResult> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.git_diff(root, opts).await;
+        }
+        git_diff(root, &opts).await
+    }
+
+    async fn git_recent(&self, root: &Path, opts: GitRecentOptions) -> Result<Vec<GitCommitEntry>> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.git_recent(root, opts).await;
+        }
+        git_recent(root, &opts).await
     }
 }
 
@@ -734,17 +939,15 @@ pub async fn run_mcp_stdio(
     .await
 }
 
-/// Starts the MCP server over `stdio` transport with explicit sandbox policy options.
-pub async fn run_mcp_stdio_with_options(
-    default_root: PathBuf,
-    runtime_dir: PathBuf,
-    opts: McpServerOptions,
-) -> Result<()> {
-    let backend = Arc::new(DaemonSandboxBackend::with_auto_start(runtime_dir));
+fn sandbox_config_from_env(
+    allowed_roots: Vec<PathBuf>,
+    read_only: bool,
+    allow_verify: bool,
+) -> SandboxConfig {
     let mut cfg = SandboxConfig {
-        allowed_roots: opts.allowed_roots,
-        read_only: opts.read_only,
-        allow_verify: opts.allow_verify,
+        allowed_roots,
+        read_only,
+        allow_verify,
         ..SandboxConfig::default()
     };
     if let Ok(max_bytes) = std::env::var("SMGREP_MAX_OUTPUT_BYTES") {
@@ -757,6 +960,46 @@ pub async fn run_mcp_stdio_with_options(
             cfg.timeout_ms = parsed.max(1000);
         }
     }
+    cfg
+}
+
+/// Executes a read-only cascade-enabled `cli` batch from the shell CLI with an explicit `SandboxConfig`.
+pub async fn run_cli_direct_command_with_config(
+    default_root: PathBuf,
+    runtime_dir: PathBuf,
+    no_daemon: bool,
+    cfg: SandboxConfig,
+    command: String,
+) -> Result<String> {
+    let canon_root = default_root.canonicalize()?;
+    let backend = Arc::new(CliHybridBackend::new(runtime_dir, no_daemon));
+    SandboxRunner::new(backend, canon_root, cfg)
+        .cli_direct(DirectCliOpts {
+            command,
+            root: None,
+        })
+        .await
+}
+
+/// Executes a read-only cascade-enabled `cli` batch from the shell CLI using env-configured limits.
+pub async fn run_cli_direct_command(
+    default_root: PathBuf,
+    runtime_dir: PathBuf,
+    no_daemon: bool,
+    command: String,
+) -> Result<String> {
+    let cfg = sandbox_config_from_env(Vec::new(), true, false);
+    run_cli_direct_command_with_config(default_root, runtime_dir, no_daemon, cfg, command).await
+}
+
+/// Starts the MCP server over `stdio` transport with explicit sandbox policy options.
+pub async fn run_mcp_stdio_with_options(
+    default_root: PathBuf,
+    runtime_dir: PathBuf,
+    opts: McpServerOptions,
+) -> Result<()> {
+    let backend = Arc::new(DaemonSandboxBackend::with_auto_start(runtime_dir));
+    let cfg = sandbox_config_from_env(opts.allowed_roots, opts.read_only, opts.allow_verify);
     let service = SmgrepMcpService::new_with_toolset(backend, default_root, cfg, opts.toolset);
     let transport = sanitizing_stdio_transport();
     let server = service.serve(transport).await?;
@@ -1082,5 +1325,52 @@ mod tests {
         assert!(!exec_desc.contains("read("));
         assert!(!exec_desc.contains("ReadSym"));
         assert!(exec_desc.contains("declare const smg:{"));
+    }
+
+    #[tokio::test]
+    async fn run_cli_direct_command_inlines_regex_and_handles_zero_hits_without_daemon() {
+        let dir = std::env::temp_dir().join(format!("smgrep-cli-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn probe_cascade(x: i32) -> i32 {\n    x + 41\n}\n",
+        )
+        .unwrap();
+
+        let hit_out = run_cli_direct_command(
+            dir.clone(),
+            rt_dir.clone(),
+            false,
+            "regex \"probe_cascade\" src/lib.rs -m 10".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            hit_out.contains("x + 41"),
+            "expected cascade inline: {hit_out}"
+        );
+
+        let zero_out = run_cli_direct_command(
+            dir.clone(),
+            rt_dir.clone(),
+            false,
+            "regex \"missing_zz_token\" src/lib.rs".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            zero_out.trim(),
+            "(empty)",
+            "expected clean empty 0-hit result when unindexed: {zero_out}"
+        );
+        assert!(
+            !rt_dir.join("daemon.json").exists(),
+            "should not boot daemon when unindexed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

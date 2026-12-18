@@ -7,7 +7,7 @@ Contributions are welcome!
 ```bash
 git clone https://github.com/TavaresBugs/smgrep.git
 cd smgrep
-cargo test --workspace
+make check   # runs cargo fmt, prettier, typos, cargo deny, clippy -D warnings, cargo test, SVG check, and repo hygiene check
 ```
 
 > **Note:** Building `smgrep-engine` for the first time invokes `ort-sys`, which downloads prebuilt ONNX Runtime binaries unless configured via environment overrides.

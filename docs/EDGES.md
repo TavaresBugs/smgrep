@@ -13,12 +13,12 @@
 
 ## 1. Command Map (What to Use & Why)
 
-| Need | Command | Why (EDGE) |
-| :--- | :--- | :--- |
-| **Semantic search** | `smgrep search` | Warm daemon (~21 ms), cascade-inlines top hits (`<=150L`) into free budget to skip extra reads |
-| **Exact search (0 AI)** | `smgrep -r` | 5–20 ms, 0 embeddings, replaces `rg`, AST `[kind sym] (NL)`, cascade-inlines short hits (`<=150L`), 0-hit fallback |
-| **Bound large files** | `smgrep outline` -> host `read_file` | Gets `[Lstart-end]` bounds before `read_file` on big unfamiliar files (no standalone MCP read round-trips) |
-| **Safe edits & LSP** | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST writes + rollback + typecheck (50–87% smaller payload) |
+| Need                    | Command                                           | Why (EDGE)                                                                                                         |
+| :---------------------- | :------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------- |
+| **Semantic search**     | `smgrep search`                                   | Warm daemon (~21 ms), cascade-inlines top hits (`<=150L`) into free budget to skip extra reads                     |
+| **Exact search (0 AI)** | `smgrep -r`                                       | 5–20 ms, 0 embeddings, replaces `rg`, AST `[kind sym] (NL)`, cascade-inlines short hits (`<=150L`), 0-hit fallback |
+| **Bound large files**   | `smgrep outline` -> host `read_file`              | Gets `[Lstart-end]` bounds before `read_file` on big unfamiliar files (no standalone MCP read round-trips)         |
+| **Safe edits & LSP**    | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST writes + rollback + typecheck (50–87% smaller payload)                                              |
 
 ```sh
 smgrep search "retry failed HTTP requests" --snippet 3 -m 4
@@ -26,7 +26,7 @@ smgrep -r "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25
 smgrep outline src/auth.ts src/errors.ts   # optional [Lstart-end] map before host read_file
 ```
 
-*(Pass `search`, `-r`, `outline` inside MCP `cli` via `&&` — leading `smgrep` optional. Read anything not cascade-inlined directly via host `read_file`.)*
+_(Pass `search`, `-r`, `outline` inside MCP `cli` via `&&` — leading `smgrep` optional. Read anything not cascade-inlined directly via host `read_file`.)_
 
 ---
 
@@ -34,14 +34,14 @@ smgrep outline src/auth.ts src/errors.ts   # optional [Lstart-end] map before ho
 
 You do **not** need external `rg`/`grep` tools for fast literal or regex searches:
 
-| Operation | Execution Path | Embedding Model Loaded? | Measured Latency |
-| :--- | :--- | :--- | :--- |
-| **`smgrep regex` / `-r`** (OS CLI) | `Commands::Regex` (`crates/smgrep-cli/src/main.rs`) calls `LocalEngine::regex_sync` in-process (`grep-searcher` + SIMD over OS page cache) without starting a daemon. | **No** (`0` GPU/RAM load) | **`5–21 ms`** |
-| **`cli`: `regex "A\|B"`** (MCP) | Dispatches filtered regex in `SandboxRunner` with AST symbol annotation, source-first ranking, `0`-hit semantic safety net, and `9.3–24 KB` cap. | **No** *(lazy only on `0`-hit fallback)* | **`5–21 ms`** |
-| **`search --lex`** (CLI or MCP) | `handle_search` (`crates/smgrep-engine/src/daemon.rs`) uses `LexOnlyEmbedder` over `.smgrep/fts` BM25. | **No** | **`~10 ms`** |
-| **`search`** (semantic/hybrid) | `handle_search` calls `ModelPool::get_or_load_embedder` **lazily on first semantic query**. | **Yes (once per daemon)** | **`21–28 ms`** warm · **`1.9–2.4 s`** cold boot |
-| **`outline` / `repo-map`** *(OS CLI also has `read`/`read-symbol`)* | Tree-sitter AST (`outline.rs`, `repo_map.rs`). | **No** | **`4–22 ms`** |
-| **`execute`: `smg.refs` / `def` / `diag` / `rename`** | Direct JSON-RPC to native language server (`typescript-language-server`, `rust-analyzer`, etc.). | **No** | **`0.3–7.0 s`** (LSP warm/cold dependent) |
+| Operation                                                           | Execution Path                                                                                                                                                        | Embedding Model Loaded?                  | Measured Latency                                |
+| :------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------- | :---------------------------------------------- |
+| **`smgrep regex` / `-r`** (OS CLI)                                  | `Commands::Regex` (`crates/smgrep-cli/src/main.rs`) calls `LocalEngine::regex_sync` in-process (`grep-searcher` + SIMD over OS page cache) without starting a daemon. | **No** (`0` GPU/RAM load)                | **`5–21 ms`**                                   |
+| **`cli`: `regex "A\|B"`** (MCP)                                     | Dispatches filtered regex in `SandboxRunner` with AST symbol annotation, source-first ranking, `0`-hit semantic safety net, and `9.3–24 KB` cap.                      | **No** _(lazy only on `0`-hit fallback)_ | **`5–21 ms`**                                   |
+| **`search --lex`** (CLI or MCP)                                     | `handle_search` (`crates/smgrep-engine/src/daemon.rs`) uses `LexOnlyEmbedder` over `.smgrep/fts` BM25.                                                                | **No**                                   | **`~10 ms`**                                    |
+| **`search`** (semantic/hybrid)                                      | `handle_search` calls `ModelPool::get_or_load_embedder` **lazily on first semantic query**.                                                                           | **Yes (once per daemon)**                | **`21–28 ms`** warm · **`1.9–2.4 s`** cold boot |
+| **`outline` / `repo-map`** _(OS CLI also has `read`/`read-symbol`)_ | Tree-sitter AST (`outline.rs`, `repo_map.rs`).                                                                                                                        | **No**                                   | **`4–22 ms`**                                   |
+| **`execute`: `smg.refs` / `def` / `diag` / `rename`**               | Direct JSON-RPC to native language server (`typescript-language-server`, `rust-analyzer`, etc.).                                                                      | **No**                                   | **`0.3–7.0 s`** (LSP warm/cold dependent)       |
 
 ---
 
@@ -70,12 +70,12 @@ We benchmarked moving read/search calls out of MCP into shell `run_command` vs. 
 
 ## 5. Surface Matrix: Native vs. Shell CLI vs. MCP (`--toolset cli-hybrid` vs. Default)
 
-| Dimension | Native Host (`read_file` / `edit_file`) | Shell CLI (`smgrep` in `run_command`) | MCP `cli` + `execute` (`--toolset cli-hybrid`, **Recommended**) | MCP 3-Tool (`search`, `grep`, `execute`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Semantic search** | None | Cold (`~2.4 s` per shell command) | **Warm (`~21 ms` shared daemon)** | **Warm (`~21 ms` shared daemon)** |
-| **Exact search (no AI)** | Requires external `rg` | **`smgrep -r` (`5–21 ms`, 0 embeddings)** | **`cli regex` (`5–21 ms`, 0 embeddings, batch `&&`, AST + fallback)** | **`grep` (1 pattern/call, AST + fallback)** |
-| **Read handling** | Agent reads files natively & freely (`read_file`) | Uncapped (`read 1 500` -> `19 KB+`) | **Cascade auto-inline (`<=150L`) during search/regex; native `read_file` for the rest** | **Hard `150L` cap via `smg.read`** |
-| **Initial schema cost** | `0 KB` | `0 KB` *(until `execute` needed)* | **Lean (`~1.0K cli` + `~1.3K execute`, no `smg.read`)** | `1.3K search` + `1.2K grep` + `2.4K execute` |
-| **Batching (`&&` / JS)** | Parallel `read_file` only | Manual shell chaining | **Up to 8 subcommands in 1 `cli` call** + `Promise.all` | `Promise.all` in `execute` only (`10–18` grep calls) |
-| **LSP refactor + rollback** | Single-file string edit only | None | **Yes (`smg.rename`, `smg.edit`, `smg.diag`)** | **Yes (`smg.rename`, `smg.edit`, `smg.diag`)** |
-| **Ideal use** | Direct reads/edits on known files | Human terminal, CI, `index`, `doctor`, `trust`, `verify`, tests | **Default coding-agent workflow** | Clients needing strict JSON args or lacking native `read_file` |
+| Dimension                   | Native Host (`read_file` / `edit_file`)           | Shell CLI (`smgrep` in `run_command`)                           | MCP `cli` + `execute` (`--toolset cli-hybrid`, **Recommended**)                         | MCP 3-Tool (`search`, `grep`, `execute`)                       |
+| :-------------------------- | :------------------------------------------------ | :-------------------------------------------------------------- | :-------------------------------------------------------------------------------------- | :------------------------------------------------------------- |
+| **Semantic search**         | None                                              | Cold (`~2.4 s` per shell command)                               | **Warm (`~21 ms` shared daemon)**                                                       | **Warm (`~21 ms` shared daemon)**                              |
+| **Exact search (no AI)**    | Requires external `rg`                            | **`smgrep -r` (`5–21 ms`, 0 embeddings)**                       | **`cli regex` (`5–21 ms`, 0 embeddings, batch `&&`, AST + fallback)**                   | **`grep` (1 pattern/call, AST + fallback)**                    |
+| **Read handling**           | Agent reads files natively & freely (`read_file`) | Uncapped (`read 1 500` -> `19 KB+`)                             | **Cascade auto-inline (`<=150L`) during search/regex; native `read_file` for the rest** | **Hard `150L` cap via `smg.read`**                             |
+| **Initial schema cost**     | `0 KB`                                            | `0 KB` _(until `execute` needed)_                               | **Lean (`~1.0K cli` + `~1.3K execute`, no `smg.read`)**                                 | `1.3K search` + `1.2K grep` + `2.4K execute`                   |
+| **Batching (`&&` / JS)**    | Parallel `read_file` only                         | Manual shell chaining                                           | **Up to 8 subcommands in 1 `cli` call** + `Promise.all`                                 | `Promise.all` in `execute` only (`10–18` grep calls)           |
+| **LSP refactor + rollback** | Single-file string edit only                      | None                                                            | **Yes (`smg.rename`, `smg.edit`, `smg.diag`)**                                          | **Yes (`smg.rename`, `smg.edit`, `smg.diag`)**                 |
+| **Ideal use**               | Direct reads/edits on known files                 | Human terminal, CI, `index`, `doctor`, `trust`, `verify`, tests | **Default coding-agent workflow**                                                       | Clients needing strict JSON args or lacking native `read_file` |

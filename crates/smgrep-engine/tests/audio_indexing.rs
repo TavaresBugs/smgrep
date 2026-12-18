@@ -1,7 +1,11 @@
-use anyhow::Result;
+//! Audio indexing guardrails, windowing, truncation, and cleanup tests.
+
+mod common;
+
+use common::StubMediaEmbedder;
 use smgrep_core::{format_visual_hit_header, SearchMode, SearchOptions};
 use smgrep_engine::audio::detect_ffmpeg_bin;
-use smgrep_engine::embedder::{AudioEmbedRequest, Embedder, MockEmbedder};
+use smgrep_engine::embedder::MockEmbedder;
 use smgrep_engine::search::hybrid_search;
 use smgrep_engine::store::{index_status, index_workspace, IndexOptions};
 use std::fs;
@@ -31,62 +35,6 @@ fn write_pcm_wav(path: &Path, sample_rate: u32, duration_secs: u32) {
     out.extend_from_slice(&data_bytes.to_le_bytes());
     out.resize(out.len() + data_bytes as usize, 0);
     fs::write(path, out).unwrap();
-}
-
-struct NonAudioEmbedder(MockEmbedder);
-
-impl Embedder for NonAudioEmbedder {
-    fn model_id(&self) -> &str {
-        self.0.model_id()
-    }
-
-    fn dimensions(&self) -> usize {
-        self.0.dimensions()
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.0.embed_documents(texts)
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        self.0.embed_query(query)
-    }
-
-    fn supports_visual(&self) -> bool {
-        true
-    }
-
-    fn supports_audio(&self) -> bool {
-        false
-    }
-}
-
-struct FailingAudioEmbedder(MockEmbedder);
-
-impl Embedder for FailingAudioEmbedder {
-    fn model_id(&self) -> &str {
-        self.0.model_id()
-    }
-
-    fn dimensions(&self) -> usize {
-        self.0.dimensions()
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.0.embed_documents(texts)
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        self.0.embed_query(query)
-    }
-
-    fn supports_audio(&self) -> bool {
-        true
-    }
-
-    fn embed_audio_items(&mut self, _items: &[AudioEmbedRequest]) -> Result<Vec<Vec<f32>>> {
-        anyhow::bail!("simulated audio mmproj offline failure")
-    }
 }
 
 #[test]
@@ -149,7 +97,8 @@ fn audio_indexing_guards_missing_ffmpeg_non_audio_model_and_mmproj_failure() {
     write_pcm_wav(&r2_root.join("calls/note.wav"), 16000, 5);
     fs::write(r2_root.join(".smgrep.toml"), "[audio]\nenabled = true\n").unwrap();
 
-    let mut non_audio = NonAudioEmbedder(MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024));
+    let mut non_audio =
+        StubMediaEmbedder::new("nemotron-3.5-embed-q6-1024", 1024).with_visual(true);
     let rep2 = index_workspace(r2_root, &mut non_audio, &IndexOptions::default()).unwrap();
     assert_eq!(rep2.files_indexed, 1);
     assert!(rep2
@@ -170,16 +119,15 @@ fn audio_indexing_guards_missing_ffmpeg_non_audio_model_and_mmproj_failure() {
     write_pcm_wav(&r3_root.join("calls/clip.wav"), 16000, 6);
     fs::write(r3_root.join(".smgrep.toml"), "[audio]\nenabled = true\n").unwrap();
 
-    let mut failing = FailingAudioEmbedder(MockEmbedder::new("embeddinggemma-2-q8-768", 768));
+    let mut failing = StubMediaEmbedder::new("embeddinggemma-2-q8-768", 768)
+        .fail_audio("simulated audio mmproj offline failure");
     let rep3 = index_workspace(r3_root, &mut failing, &IndexOptions::default()).unwrap();
+    assert_eq!(rep3.files_indexed, 1);
     if detect_ffmpeg_bin().is_some() {
-        assert_eq!(rep3.files_indexed, 1);
         assert!(rep3
             .warnings
             .iter()
             .any(|w| w.contains("simulated audio mmproj offline failure")));
-    } else {
-        assert_eq!(rep3.files_indexed, 1);
     }
 }
 

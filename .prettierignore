@@ -1,0 +1,6 @@
+target/
+dist/
+.smgrep/
+.closeout/
+benchmarks/results.json
+assets/*.svg

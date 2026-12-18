@@ -10,10 +10,11 @@ The Rust workspace is organized into five crates:
    - Workspace setup & CLI/engine primitives (`init`, `outline`/`read-symbol` across 13 code languages incl. Kotlin + Markdown, `repo-map`, `verify`), opt-in visual indexing (`visual.rs`, images + Poppler `pdftoppm` PDF pages), and opt-in audio indexing (`audio.rs`, `ffmpeg` `16 kHz` mono WAV windows) reading optional `.smgrep.toml` configuration.
    - Tree-sitter AST chunker grouping small adjacent declarations coherently (`min_lines = 30`, `target_lines = 65`, `max_lines = 100`, `overlap = 10`) and formatting chunks cleanly (`title: <rel_path> | text: ` for `EmbeddingGemma 2`, or `File: <rel_path>` for other presets).
    - Vector index (`arroy` `f16` backed by `heed`/LMDB) + lexical BM25 (`tantivy` with `camelCase`/`snake_case` identifier splitting).
-   - Multi-workspace local HTTP daemon (`127.0.0.1`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
-3. **`smgrep-sandbox`**: isolated `rquickjs` JavaScript runtime (32 MB memory cap, 15 s JS CPU limit, 24 KB default rendered output cap, zero `fs`/`net`/`process` access) exposing `smg.*` and compact text rendering (`render.rs`).
-4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing 3 tools — declarative read-only `search` and `grep` (bypassing QuickJS) plus Code Mode `execute` (`smg.*`) — and the `skill://smgrep/SKILL.md` resource.
-5. **`smgrep-cli`**: `smgrep` binary providing direct semantic/hybrid/lexical search (`smgrep "<query>"`, `--hybrid` / `--sem` / `--lex`, `--jsonl`), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B`), workspace scaffolding (`init`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`, `read-symbol`, `repo-map`, `verify`), `doctor`, `daemon`, `diff`, `recent`, and `mcp`.
+   - Multi-workspace local HTTP daemon (`daemon/`: `discovery.rs`, `protocol.rs`, `pool.rs`, `server.rs`, `client.rs`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
+   - Modular embedders (`embedder/`: `llama_server.rs`, `onnx.rs`, `mock.rs`) and direct native LSP subsystem (`lsp/`: `resolve.rs`, `native.rs`, `workspace_edit.rs`, `serena_bridge.rs`).
+3. **`smgrep-sandbox`**: isolated `rquickjs` JavaScript runtime (`js_runtime.rs`, 32 MB memory cap, 15 s JS CPU limit, 24 KB default rendered output cap, zero `fs`/`net`/`process` access), read-only `cli` batch locator (`cli.rs`) with decoupled Cascade Auto-Inline (`<=150L`, `cascade.rs`), compact text rendering (`render.rs`), and `smg.*` execution.
+4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing either the default 3-tool surface — declarative read-only `search` and `grep` (bypassing QuickJS) plus Code Mode `execute` (9 `smg.*` helpers) — or `--toolset cli-hybrid` (2-tool warm-daemon `cli` batch locator + lean `execute` strictly for LSP/edits), along with `skill://smgrep/SKILL.md` and `skill://smgrep/cli-hybrid.md` resources.
+5. **`smgrep-cli`**: `smgrep` binary (`main.rs` unified `CliBackend`, `render.rs`, `doctor.rs`) providing direct semantic/hybrid/lexical search (`smgrep "<query>"`, `--hybrid` / `--sem` / `--lex`, `--jsonl`), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B` and multi-path targets), workspace scaffolding (`init`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`, `read-symbol`, `repo-map`, `verify`), `doctor`, `daemon`, `diff`, `recent`, and `mcp [--toolset hybrid|cli-hybrid]`.
 
 ## 2. Retrieval Pipeline
 
@@ -60,7 +61,7 @@ flowchart LR
   IDX -.-> QRY
 ```
 
-### 3-Tool Hybrid MCP Flow
+### MCP Flows (`hybrid` 3-Tool Default & `--toolset cli-hybrid`)
 
 ```mermaid
 sequenceDiagram
@@ -69,14 +70,18 @@ sequenceDiagram
   participant M as smgrep mcp (stdio)
   participant J as QuickJS Sandbox
   participant D as Local Daemon · LSP · Git
-  alt Simple semantic or exact search
+  alt 3-tool default: simple semantic or exact search
     C->>M: search(...) or grep(...)
     M->>D: Direct HTTP search / grep-searcher (zero QuickJS)
-    D-->>M: Ranked hits or grouped matches
+    D-->>M: Ranked hits or grouped matches (cascade <=150L)
+  else --toolset cli-hybrid: batched discovery & cascade auto-inline
+    C->>M: cli("search ... && -r ... && outline ...")
+    M->>D: Up to 8 batched queries (partial fault tolerance)
+    D-->>M: Compact bounds + short <=150L symbols inline (host reads the rest)
   else Multi-step AST, LSP, Edit
     C->>M: execute(js, root?)
-    M->>J: eval (32 MB RAM · 15s CPU · 9 boosted smg.*)
-    J->>D: smg.repoMap / outline / read / refs / def / diag / edit
+    M->>J: eval (32 MB RAM · 15s CPU · smg.* surface)
+    J->>D: LSP refs / def / diag / rename / edit (plus AST reads in 3-tool mode)
     D-->>J: structured AST slices, JSON-RPC 2.0 & diffs
     J-->>M: auto-rendered Markdown text
   end

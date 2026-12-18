@@ -2,15 +2,16 @@
 name: smgrep
 description: Lean SMGrep MCP playbook (cli locator/cascade-inliner + execute LSP/edits) alongside native host read_file and edit_file.
 ---
+
 # SMGrep (`cli` + `execute`)
 
-| Need | Command | Why (EDGE) |
-| :--- | :--- | :--- |
-| Find by meaning | `smgrep search` | Warm daemon (~21 ms), cascade-inlines top hits (`<=150L`) to save read calls |
-| Find exact text | `smgrep -r` | 5–20 ms, 0 AI, AST `[kind sym] (NL)` bounds, cascade-inlines short hits (`<=150L`), 0-hit fallback |
-| Bound huge files | `smgrep outline` | Gets `[Lstart-end]` bounds before host `read_file` when exploring big files |
-| Safe rename / edit | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST + rollback + typecheck |
-| Index / tests / builds | Shell `run_command` | `smgrep index`, `doctor`, `trust`, `tsc`, `vitest`, `cargo test` |
+| Need                   | Command                                           | Why (EDGE)                                                                                         |
+| :--------------------- | :------------------------------------------------ | :------------------------------------------------------------------------------------------------- |
+| Find by meaning        | `smgrep search`                                   | Warm daemon (~21 ms), cascade-inlines top hits (`<=150L`) to save read calls                       |
+| Find exact text        | `smgrep -r`                                       | 5–20 ms, 0 AI, AST `[kind sym] (NL)` bounds, cascade-inlines short hits (`<=150L`), 0-hit fallback |
+| Bound huge files       | `smgrep outline`                                  | Gets `[Lstart-end]` bounds before host `read_file` when exploring big files                        |
+| Safe rename / edit     | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST + rollback + typecheck                                                              |
+| Index / tests / builds | Shell `run_command`                               | `smgrep index`, `doctor`, `trust`, `tsc`, `vitest`, `cargo test`                                   |
 
 ### Examples
 

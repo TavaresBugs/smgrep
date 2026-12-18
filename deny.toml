@@ -1,0 +1,48 @@
+# Dependency license, security advisory, duplicate-ban, and source policy for SMGrep.
+# Verified with: `cargo deny check`
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+ignore = [
+    # Feature-complete transitive dependency via heed-types -> heed -> arroy (unmaintained notice, no CVE).
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is complete and pulled transitively via heed-types/arroy" },
+]
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = [
+    # Transitive dependency of `directories`/`directories-next` (file-level weak copyleft).
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,22 +1,17 @@
-//! Real E2E test for the stdio MCP server (JSON-RPC):
-//! 1. initialize -> notifications/initialized
-//! 2. tools/list (exactly 3 tools: `search`, `grep`, `execute`, compact schema <= 6000 bytes)
-//! 3. resources/list (contains `skill://smgrep/SKILL.md` with mimeType, size, and sha256)
-//! 4. resources/read (returns exact embedded skill contents + valid SHA-256 digest)
-//! 5. tools/call chaining `smg.regex` + `smg.search` + `smg.outline`
-//! 6. tools/call chaining `smg.diff()` + `smg.recent()` + `smg.outline()` in one script
-//! 7. tools/call exercising `smg.lookup` + declarative `search` (`hybrid`/`lex`), `grep`, and root guardrails.
+//! End-to-end tests for the stdio MCP server (`hybrid` 3-tool surface & `--toolset cli-hybrid`).
 
+use rmcp::service::RunningService;
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use smgrep_engine::daemon::{
     start_daemon, DaemonClient, DaemonConfig, EmbedderFactory, IndexRequest, ModelPool,
-    RerankerFactory,
+    RerankerFactory, RunningDaemon,
 };
 use smgrep_engine::embedder::{Embedder, MockEmbedder};
 use smgrep_engine::reranker::{MockReranker, Reranker};
 use smgrep_mcp::{
-    skill_sha256_hex, DaemonSandboxBackend, SmgrepMcpService, EMBEDDED_SKILL_MD, SKILL_RESOURCE_URI,
+    skill_sha256_hex, DaemonSandboxBackend, McpToolset, SmgrepMcpService, EMBEDDED_SKILL_MD,
+    SKILL_RESOURCE_URI,
 };
 use smgrep_sandbox::{SandboxConfig, UNAUTHORIZED_ROOT_ERR};
 use std::fs;
@@ -24,7 +19,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::task::JoinHandle;
 
 fn mock_model_pool() -> Arc<ModelPool> {
     let emb_factory: EmbedderFactory = Arc::new(|model_id: &str| {
@@ -54,107 +50,187 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
-    let runtime = TempDir::new().unwrap();
-    let ws = TempDir::new().unwrap();
-    fs::create_dir_all(ws.path().join("src")).unwrap();
-    fs::write(
-        ws.path().join("src/auth.rs"),
-        "/// Validate session token and block path traversal\npub fn validate_session_token(tok: &str) -> bool { !tok.is_empty() }\n",
-    )
-    .unwrap();
+async fn send_rpc(writer: &mut DuplexStream, msg: &Value) {
+    let line = format!("{}\n", serde_json::to_string(msg).unwrap());
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+}
 
-    // Initialize real Git repo in test workspace + 1 commit + 1 local modification
-    run_git(ws.path(), &["init", "-b", "main"]);
-    run_git(ws.path(), &["add", "src/auth.rs"]);
-    run_git(
-        ws.path(),
-        &["commit", "-m", "feat: add session token validator"],
-    );
-    fs::write(
-        ws.path().join("src/auth.rs"),
-        "/// Validate session token and block path traversal\npub fn validate_session_token(tok: &str) -> bool { tok.len() >= 8 }\n",
-    )
-    .unwrap();
+async fn recv_rpc(reader: &mut BufReader<DuplexStream>) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).expect("valid JSON-RPC payload from MCP server")
+}
 
-    // 1. Start multi-repo daemon on an ephemeral port + index workspace
-    let daemon = start_daemon(
-        DaemonConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            auto_port_fallback: true,
-            runtime_dir: runtime.path().to_path_buf(),
-            debounce_ms: 80,
-            daemon_idle_secs: 0,
-            reranker_idle_secs: 0,
-            workspace_idle_secs: 0,
-            idle_check_interval_ms: 500,
-            lsp: Default::default(),
-        },
-        mock_model_pool(),
-    )
-    .await
-    .unwrap();
+struct TestMcpHarness {
+    _runtime: TempDir,
+    ws: TempDir,
+    daemon: RunningDaemon,
+    client: DaemonClient,
+    writer: DuplexStream,
+    reader: BufReader<DuplexStream>,
+    server_task: JoinHandle<()>,
+}
 
-    let client = DaemonClient::from_info(&daemon.info);
-    client
-        .index(&IndexRequest {
-            root: ws.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
-            force: false,
-            switch_model: false,
-        })
+impl TestMcpHarness {
+    async fn start(toolset: McpToolset, with_weights: bool, init_git: bool) -> Self {
+        let runtime = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        if with_weights {
+            fs::write(
+                ws.path().join("src/auth.rs"),
+                "/// Validate session token\npub fn validate_session_token(tok: &str) -> bool {\n    tok.len() >= 8\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.path().join("src/weights.ts"),
+                "export const EDGE_WEIGHTS = {\n  winRate: 15,\n  profitFactor: 25,\n};\n\nexport const score = (v: number): number => v * EDGE_WEIGHTS.winRate;\n",
+            )
+            .unwrap();
+            if init_git {
+                run_git(ws.path(), &["init", "-b", "main"]);
+                run_git(ws.path(), &["add", "."]);
+                run_git(ws.path(), &["commit", "-m", "init cli-hybrid fixture"]);
+            }
+        } else {
+            fs::write(
+                ws.path().join("src/auth.rs"),
+                "/// Validate session token and block path traversal\npub fn validate_session_token(tok: &str) -> bool { !tok.is_empty() }\n",
+            )
+            .unwrap();
+            if init_git {
+                run_git(ws.path(), &["init", "-b", "main"]);
+                run_git(ws.path(), &["add", "src/auth.rs"]);
+                run_git(
+                    ws.path(),
+                    &["commit", "-m", "feat: add session token validator"],
+                );
+                fs::write(
+                    ws.path().join("src/auth.rs"),
+                    "/// Validate session token and block path traversal\npub fn validate_session_token(tok: &str) -> bool { tok.len() >= 8 }\n",
+                )
+                .unwrap();
+            }
+        }
+
+        let daemon = start_daemon(
+            DaemonConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                auto_port_fallback: true,
+                runtime_dir: runtime.path().to_path_buf(),
+                debounce_ms: 80,
+                daemon_idle_secs: 0,
+                reranker_idle_secs: 0,
+                workspace_idle_secs: 0,
+                idle_check_interval_ms: 500,
+                lsp: Default::default(),
+            },
+            mock_model_pool(),
+        )
         .await
         .unwrap();
 
-    // 2. Subir servidor MCP rmcp sobre par duplex (simulando stdio JSON-RPC linha a linha)
-    let (client_to_server_tx, server_rx) = tokio::io::duplex(64 * 1024);
-    let (server_tx, server_to_client_rx) = tokio::io::duplex(64 * 1024);
+        let client = DaemonClient::from_info(&daemon.info);
+        client
+            .index(&IndexRequest {
+                root: ws.path().to_path_buf(),
+                model: Some("mxbai-xsmall".into()),
+                force: false,
+                switch_model: false,
+            })
+            .await
+            .unwrap();
 
-    let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
-    let service = SmgrepMcpService::new(
-        backend,
-        ws.path().canonicalize().unwrap(),
-        SandboxConfig::default(),
-    );
+        let (client_to_server_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let (server_tx, server_to_client_rx) = tokio::io::duplex(64 * 1024);
 
-    let server_task = tokio::spawn(async move {
-        let running = service.serve((server_rx, server_tx)).await.unwrap();
-        let _ = running.waiting().await;
-    });
+        let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
+        let service = SmgrepMcpService::new_with_toolset(
+            backend,
+            ws.path().canonicalize().unwrap(),
+            SandboxConfig::default(),
+            toolset,
+        );
 
-    let mut writer = client_to_server_tx;
-    let mut reader = BufReader::new(server_to_client_rx);
+        let server_task = tokio::spawn(async move {
+            let running: RunningService<_, _> =
+                service.serve((server_rx, server_tx)).await.unwrap();
+            let _ = running.waiting().await;
+        });
 
-    async fn send_rpc(writer: &mut tokio::io::DuplexStream, msg: &Value) {
-        let line = format!("{}\n", serde_json::to_string(msg).unwrap());
-        writer.write_all(line.as_bytes()).await.unwrap();
-        writer.flush().await.unwrap();
+        Self {
+            _runtime: runtime,
+            ws,
+            daemon,
+            client,
+            writer: client_to_server_tx,
+            reader: BufReader::new(server_to_client_rx),
+            server_task,
+        }
     }
 
-    async fn recv_rpc(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        serde_json::from_str(&line).expect("JSON-RPC válido do servidor MCP")
+    async fn initialize(&mut self) -> Value {
+        send_rpc(
+            &mut self.writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "0.1.0" }
+                }
+            }),
+        )
+        .await;
+        let resp = recv_rpc(&mut self.reader).await;
+        send_rpc(
+            &mut self.writer,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        resp
     }
 
-    // 3. Handshake initialize
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "test-client", "version": "0.1.0" }
-            }
-        }),
-    )
-    .await;
-    let init_resp = recv_rpc(&mut reader).await;
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        send_rpc(
+            &mut self.writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }),
+        )
+        .await;
+        recv_rpc(&mut self.reader).await
+    }
+
+    async fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        self.request(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+        .await
+    }
+
+    async fn shutdown(self) {
+        drop(self.writer);
+        let _ = self.server_task.await;
+        self.client.shutdown().await.unwrap();
+        self.daemon.join_handle.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_hybrid_initialize_schema_and_resources_e2e() {
+    let mut mcp = TestMcpHarness::start(McpToolset::Hybrid, false, false).await;
+
+    let init_resp = mcp.initialize().await;
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "smgrep");
     assert_eq!(
@@ -163,27 +239,15 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     );
     assert!(
         init_resp["result"]["capabilities"]["resources"].is_object(),
-        "Capacidade resources deve estar habilitada no MCP"
+        "MCP resources capability must be enabled"
     );
 
-    send_rpc(
-        &mut writer,
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    )
-    .await;
-
-    // 4. tools/list -> 3 tools (`search`, `grep`, `execute`) within lean schema budget
-    send_rpc(
-        &mut writer,
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
-    )
-    .await;
-    let list_resp = recv_rpc(&mut reader).await;
+    let list_resp = mcp.request(2, "tools/list", json!({})).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
         3,
-        "MCP deve expor exatamente 3 tools (`search`, `grep`, `execute`)"
+        "default hybrid mode must expose 3 tools (`search`, `grep`, `execute`)"
     );
     let mut tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     tool_names.sort();
@@ -219,13 +283,7 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         "tools/list schema too large: {tools_schema_bytes} bytes ({list_resp})"
     );
 
-    // 4b. resources/list -> contains skill://smgrep/SKILL.md with sha256 and size
-    send_rpc(
-        &mut writer,
-        &json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {} }),
-    )
-    .await;
-    let res_list = recv_rpc(&mut reader).await;
+    let res_list = mcp.request(3, "resources/list", json!({})).await;
     let resources = res_list["result"]["resources"].as_array().unwrap();
     assert_eq!(resources.len(), 1);
     assert_eq!(resources[0]["uri"], SKILL_RESOURCE_URI);
@@ -237,21 +295,12 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
             .as_str()
             .unwrap()
             .contains(&expected_sha),
-        "Resource description must include SHA-256 digest"
+        "resource description must include SHA-256 digest"
     );
 
-    // 4c. resources/read -> returns exact skill text + SHA-256 digest in _meta
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "resources/read",
-            "params": { "uri": SKILL_RESOURCE_URI }
-        }),
-    )
-    .await;
-    let res_read = recv_rpc(&mut reader).await;
+    let res_read = mcp
+        .request(4, "resources/read", json!({ "uri": SKILL_RESOURCE_URI }))
+        .await;
     let contents = res_read["result"]["contents"].as_array().unwrap();
     assert_eq!(contents.len(), 1);
     assert_eq!(contents[0]["uri"], SKILL_RESOURCE_URI);
@@ -259,24 +308,24 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert_eq!(contents[0]["text"], EMBEDDED_SKILL_MD);
     assert_eq!(contents[0]["_meta"]["digest"], expected_sha);
 
-    // 5. tools/call executing Promise.all([smg.regex, smg.search, smg.outline])
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "execute",
-                "arguments": {
-                    "code": "const [rx, hits, syms] = await Promise.all([smg.regex('validate_session_token'), smg.search('validate_session_token'), smg.outline('src/auth.rs')]); return { rx, hits, syms };"
-                }
-            }
-        }),
-    )
-    .await;
-    let call_resp = recv_rpc(&mut reader).await;
-    assert_eq!(call_resp["id"], 5);
+    mcp.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_hybrid_execute_and_declarative_search_grep_flows_e2e() {
+    let mut mcp = TestMcpHarness::start(McpToolset::Hybrid, false, true).await;
+    let _ = mcp.initialize().await;
+
+    // 1. Chain smg.regex + smg.search + smg.outline in one execute script
+    let call_resp = mcp
+        .call_tool(
+            5,
+            "execute",
+            json!({
+                "code": "const [rx, hits, syms] = await Promise.all([smg.regex('validate_session_token'), smg.search('validate_session_token'), smg.outline('src/auth.rs')]); return { rx, hits, syms };"
+            }),
+        )
+        .await;
     assert_ne!(call_resp["result"]["isError"], json!(true));
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("## rx (1)\nsrc/auth.rs (1 match)\n```rs\n2 |"));
@@ -290,90 +339,60 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     ));
     assert!(!text.contains("## logs"));
 
-    // 6. tools/call chaining smg.diff() + smg.recent() + smg.outline() in a single script
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "execute",
-                "arguments": {
-                    "code": "const [diff, recent, outline] = await Promise.all([smg.diff(), smg.recent({ limit: 5 }), smg.outline('src/auth.rs')]); return { diff, recent, outline };"
-                }
-            }
-        }),
-    )
-    .await;
-    let git_call_resp = recv_rpc(&mut reader).await;
-    assert_eq!(git_call_resp["id"], 6);
+    // 2. Chain smg.diff + smg.recent + smg.outline
+    let git_call_resp = mcp
+        .call_tool(
+            6,
+            "execute",
+            json!({
+                "code": "const [diff, recent, outline] = await Promise.all([smg.diff(), smg.recent({ limit: 5 }), smg.outline('src/auth.rs')]); return { diff, recent, outline };"
+            }),
+        )
+        .await;
     assert_ne!(git_call_resp["result"]["isError"], json!(true));
     let git_text = git_call_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
     assert!(
         git_text.contains("## diff\nbranch=main | 1 changed\n```text\nM  src/auth.rs (+1/-1)"),
-        "Unexpected smg.diff rendering: {git_text}"
+        "unexpected smg.diff rendering: {git_text}"
     );
     assert!(
         git_text.contains("## recent (1)")
             && git_text.contains("E2E Dev | feat: add session token validator"),
-        "Unexpected smg.recent rendering: {git_text}"
+        "unexpected smg.recent rendering: {git_text}"
     );
     assert!(git_text.contains(
         "## outline (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"
     ));
 
-    // 7. tools/call exercising smg.lookup (semantic + declaration enrichment + numbered content)
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "execute",
-                "arguments": {
-                    "code": "return await smg.lookup('validate_session_token', { limit: 2 });"
-                }
-            }
-        }),
-    )
-    .await;
-    let lookup_resp = recv_rpc(&mut reader).await;
-    assert_eq!(lookup_resp["id"], 7);
+    // 3. smg.lookup declaration enrichment
+    let lookup_resp = mcp
+        .call_tool(
+            7,
+            "execute",
+            json!({ "code": "return await smg.lookup('validate_session_token', { limit: 2 });" }),
+        )
+        .await;
     assert_ne!(lookup_resp["result"]["isError"], json!(true));
-    let lookup_text = lookup_resp["result"]["content"][0]["text"]
+    let lookup_txt = lookup_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
     assert!(
-        lookup_text.contains("src/auth.rs:")
-            && lookup_text.contains("validate_session_token")
-            && lookup_text.contains("2 | pub fn validate_session_token"),
-        "Unexpected smg.lookup output: {lookup_text}"
+        lookup_txt.contains("src/auth.rs:")
+            && lookup_txt.contains("validate_session_token")
+            && lookup_txt.contains("2 | pub fn validate_session_token"),
+        "unexpected smg.lookup output: {lookup_txt}"
     );
 
-    // 8. Declarative `search` tool (JSON args, zero QuickJS overhead)
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "search",
-                "arguments": {
-                    "query": "validate_session_token",
-                    "content": true,
-                    "limit": 2
-                }
-            }
-        }),
-    )
-    .await;
-    let decl_search = recv_rpc(&mut reader).await;
-    assert_eq!(decl_search["id"], 8);
+    // 4. Declarative search (hybrid content + lex) and declarative grep (fixed, glob listing, context)
+    let decl_search = mcp
+        .call_tool(
+            8,
+            "search",
+            json!({ "query": "validate_session_token", "content": true, "limit": 2 }),
+        )
+        .await;
     assert_ne!(decl_search["result"]["isError"], json!(true));
     let decl_search_txt = decl_search["result"]["content"][0]["text"]
         .as_str()
@@ -381,149 +400,39 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert!(
         decl_search_txt.contains("src/auth.rs:")
             && decl_search_txt.contains("2 | pub fn validate_session_token"),
-        "Unexpected declarative search output: {decl_search_txt}"
+        "unexpected declarative search output: {decl_search_txt}"
     );
 
-    // 9. Declarative `grep` tool (fixed literal string search honoring repo filters)
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {
-                "name": "grep",
-                "arguments": {
-                    "pattern": "validate_session_token",
-                    "fixed": true
-                }
-            }
-        }),
-    )
-    .await;
-    let decl_grep = recv_rpc(&mut reader).await;
-    assert_eq!(decl_grep["id"], 9);
+    let decl_grep = mcp
+        .call_tool(
+            9,
+            "grep",
+            json!({ "pattern": "validate_session_token", "fixed": true }),
+        )
+        .await;
     assert_ne!(decl_grep["result"]["isError"], json!(true));
     let decl_grep_txt = decl_grep["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         decl_grep_txt.contains("src/auth.rs (1 match)")
             && decl_grep_txt.contains("2 | pub fn validate_session_token"),
-        "Unexpected declarative grep output: {decl_grep_txt}"
+        "unexpected declarative grep output: {decl_grep_txt}"
     );
 
-    // 10. Declarative `search` with `mode: "lex"` (FTS5 BM25 lexical search)
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "search",
-                "arguments": {
-                    "query": "validate_session_token",
-                    "mode": "lex",
-                    "limit": 2
-                }
-            }
-        }),
-    )
-    .await;
-    let lex_search = recv_rpc(&mut reader).await;
-    assert_eq!(lex_search["id"], 10);
+    let lex_search = mcp
+        .call_tool(
+            10,
+            "search",
+            json!({ "query": "validate_session_token", "mode": "lex", "limit": 2 }),
+        )
+        .await;
     assert_ne!(lex_search["result"]["isError"], json!(true));
     let lex_txt = lex_search["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         lex_txt.contains("src/auth.rs:") && lex_txt.contains("validate_session_token"),
-        "Unexpected declarative lex search output: {lex_txt}"
+        "unexpected declarative lex search output: {lex_txt}"
     );
 
-    // 11. Declarative `search`, `grep`, and `execute` enforce workspace root allowlist
-    for (id, name, args) in [
-        (11, "search", json!({ "query": "passwd", "root": "/etc" })),
-        (12, "grep", json!({ "pattern": "root:", "root": "/etc" })),
-        (
-            13,
-            "execute",
-            json!({ "code": "return 1;", "root": "/etc" }),
-        ),
-    ] {
-        send_rpc(
-            &mut writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": {
-                    "name": name,
-                    "arguments": args
-                }
-            }),
-        )
-        .await;
-        let err_resp = recv_rpc(&mut reader).await;
-        assert_eq!(err_resp["id"], id);
-        assert_eq!(err_resp["result"]["isError"], json!(true));
-        let err_txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(
-            err_txt.contains(UNAUTHORIZED_ROOT_ERR),
-            "{name} should reject unauthorized root /etc, got: {err_txt}"
-        );
-    }
-
-    // 12. `execute` accepts top-level `root` override for allowed workspaces
-    let ws_root_str = ws
-        .path()
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": {
-                "name": "execute",
-                "arguments": {
-                    "code": "return await smg.outline('src/auth.rs');",
-                    "root": ws_root_str
-                }
-            }
-        }),
-    )
-    .await;
-    let exec_root_resp = recv_rpc(&mut reader).await;
-    assert_eq!(exec_root_resp["id"], 14);
-    assert_ne!(exec_root_resp["result"]["isError"], json!(true));
-    let exec_root_txt = exec_root_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    assert!(
-        exec_root_txt.contains("pub fn validate_session_token"),
-        "execute top-level root should outline src/auth.rs cleanly, got: {exec_root_txt}"
-    );
-
-    // 13. Boosted `grep` (file listing without `pattern` + `context` lines) and `execute` smart `read`/`outline`
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 15,
-            "method": "tools/call",
-            "params": {
-                "name": "grep",
-                "arguments": {
-                    "glob": "*.rs"
-                }
-            }
-        }),
-    )
-    .await;
-    let grep_files_resp = recv_rpc(&mut reader).await;
-    assert_eq!(grep_files_resp["id"], 15);
-    assert_ne!(grep_files_resp["result"]["isError"], json!(true));
+    let grep_files_resp = mcp.call_tool(11, "grep", json!({ "glob": "*.rs" })).await;
     let grep_files_txt = grep_files_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
@@ -532,25 +441,13 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         "grep without pattern should list filtered files: {grep_files_txt}"
     );
 
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 16,
-            "method": "tools/call",
-            "params": {
-                "name": "grep",
-                "arguments": {
-                    "pattern": "validate_session_token",
-                    "context": 1
-                }
-            }
-        }),
-    )
-    .await;
-    let grep_ctx_resp = recv_rpc(&mut reader).await;
-    assert_eq!(grep_ctx_resp["id"], 16);
-    assert_ne!(grep_ctx_resp["result"]["isError"], json!(true));
+    let grep_ctx_resp = mcp
+        .call_tool(
+            12,
+            "grep",
+            json!({ "pattern": "validate_session_token", "context": 1 }),
+        )
+        .await;
     let grep_ctx_txt = grep_ctx_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
@@ -560,23 +457,36 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
         "grep with context=1 should render context line cleanly: {grep_ctx_txt}"
     );
 
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 17,
-            "method": "tools/call",
-            "params": {
-                "name": "execute",
-                "arguments": {
-                    "code": "const [fileHead, bySym, batchOut] = await Promise.all([smg.read('src/auth.rs'), smg.read('src/auth.rs', 'validate_session_token'), smg.outline(['src/auth.rs'])]); return { fileHead, bySym, batchOut };"
-                }
-            }
-        }),
-    )
-    .await;
-    let boosted_exec = recv_rpc(&mut reader).await;
-    assert_eq!(boosted_exec["id"], 17);
+    // 5. execute smart read/outline batch + explicit allowed root override
+    let ws_root_str = mcp
+        .ws
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let exec_root_resp = mcp
+        .call_tool(
+            13,
+            "execute",
+            json!({ "code": "return await smg.outline('src/auth.rs');", "root": ws_root_str }),
+        )
+        .await;
+    assert_ne!(exec_root_resp["result"]["isError"], json!(true));
+    assert!(exec_root_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("pub fn validate_session_token"));
+
+    let boosted_exec = mcp
+        .call_tool(
+            14,
+            "execute",
+            json!({
+                "code": "const [fileHead, bySym, batchOut] = await Promise.all([smg.read('src/auth.rs'), smg.read('src/auth.rs', 'validate_session_token'), smg.outline(['src/auth.rs'])]); return { fileHead, bySym, batchOut };"
+            }),
+        )
+        .await;
     assert_ne!(boosted_exec["result"]["isError"], json!(true));
     let boosted_txt = boosted_exec["result"]["content"][0]["text"]
         .as_str()
@@ -585,11 +495,30 @@ async fn mcp_stdio_jsonrpc_e2e_initialize_list_resources_and_execute() {
     assert!(boosted_txt.contains("## bySym\nsrc/auth.rs:2-2 [function validate_session_token]"));
     assert!(boosted_txt.contains("## batchOut (1)\nsrc/auth.rs (1 symbol)"));
 
-    // Cleanly shut down transport and daemon
-    drop(writer);
-    let _ = server_task.await;
-    client.shutdown().await.unwrap();
-    daemon.join_handle.await.unwrap().unwrap();
+    mcp.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_hybrid_rejects_unauthorized_roots_e2e() {
+    let mut mcp = TestMcpHarness::start(McpToolset::Hybrid, false, false).await;
+    let _ = mcp.initialize().await;
+
+    for (id, name, args) in [
+        (2, "search", json!({ "query": "passwd", "root": "/etc" })),
+        (3, "grep", json!({ "pattern": "root:", "root": "/etc" })),
+        (4, "execute", json!({ "code": "return 1;", "root": "/etc" })),
+    ] {
+        let err_resp = mcp.call_tool(id, name, args).await;
+        assert_eq!(err_resp["id"], id);
+        assert_eq!(err_resp["result"]["isError"], json!(true));
+        let err_txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_txt.contains(UNAUTHORIZED_ROOT_ERR),
+            "{name} should reject unauthorized root /etc, got: {err_txt}"
+        );
+    }
+
+    mcp.shutdown().await;
 }
 
 #[test]
@@ -608,7 +537,6 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
     );
     let desc = smgrep_mcp::EXECUTE_TOOL_DESCRIPTION;
 
-    // Parse every declared method inside `declare const smg:{ ... };`
     let start = desc
         .find("declare const smg:{")
         .expect("smg declaration missing");
@@ -654,115 +582,15 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
-    let runtime = TempDir::new().unwrap();
-    let ws = TempDir::new().unwrap();
-    fs::create_dir_all(ws.path().join("src")).unwrap();
-    fs::write(
-        ws.path().join("src/auth.rs"),
-        "/// Validate session token\npub fn validate_session_token(tok: &str) -> bool {\n    tok.len() >= 8\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        ws.path().join("src/weights.ts"),
-        "export const EDGE_WEIGHTS = {\n  winRate: 15,\n  profitFactor: 25,\n};\n\nexport const score = (v: number): number => v * EDGE_WEIGHTS.winRate;\n",
-    )
-    .unwrap();
+    let mut mcp = TestMcpHarness::start(McpToolset::CliHybrid, true, true).await;
 
-    run_git(ws.path(), &["init", "-b", "main"]);
-    run_git(ws.path(), &["add", "."]);
-    run_git(ws.path(), &["commit", "-m", "init cli-hybrid fixture"]);
-
-    let daemon = start_daemon(
-        DaemonConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            auto_port_fallback: true,
-            runtime_dir: runtime.path().to_path_buf(),
-            debounce_ms: 80,
-            daemon_idle_secs: 0,
-            reranker_idle_secs: 0,
-            workspace_idle_secs: 0,
-            idle_check_interval_ms: 500,
-            lsp: Default::default(),
-        },
-        mock_model_pool(),
-    )
-    .await
-    .unwrap();
-
-    let client = DaemonClient::from_info(&daemon.info);
-    client
-        .index(&IndexRequest {
-            root: ws.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
-            force: false,
-            switch_model: false,
-        })
-        .await
-        .unwrap();
-
-    let (client_to_server_tx, server_rx) = tokio::io::duplex(64 * 1024);
-    let (server_tx, server_to_client_rx) = tokio::io::duplex(64 * 1024);
-
-    let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
-    let service = SmgrepMcpService::new_with_toolset(
-        backend,
-        ws.path().canonicalize().unwrap(),
-        SandboxConfig::default(),
-        smgrep_mcp::McpToolset::CliHybrid,
-    );
-
-    let server_task = tokio::spawn(async move {
-        let running = service.serve((server_rx, server_tx)).await.unwrap();
-        let _ = running.waiting().await;
-    });
-
-    let mut writer = client_to_server_tx;
-    let mut reader = BufReader::new(server_to_client_rx);
-
-    async fn send_rpc(writer: &mut tokio::io::DuplexStream, msg: &Value) {
-        let line = format!("{}\n", serde_json::to_string(msg).unwrap());
-        writer.write_all(line.as_bytes()).await.unwrap();
-        writer.flush().await.unwrap();
-    }
-
-    async fn recv_rpc(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        serde_json::from_str(&line).expect("JSON-RPC válido do servidor MCP")
-    }
-
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "test-cli-hyb", "version": "0.1.0" }
-            }
-        }),
-    )
-    .await;
-    let init_resp = recv_rpc(&mut reader).await;
+    let init_resp = mcp.initialize().await;
     assert_eq!(
         init_resp["result"]["instructions"],
         smgrep_mcp::SERVER_INSTRUCTIONS_CLI_HYBRID
     );
-    send_rpc(
-        &mut writer,
-        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    )
-    .await;
 
-    send_rpc(
-        &mut writer,
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
-    )
-    .await;
-    let list_resp = recv_rpc(&mut reader).await;
+    let list_resp = mcp.request(2, "tools/list", json!({})).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
@@ -781,23 +609,16 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
         "cli-hybrid tools/list schema unexpectedly large: {schema_bytes}"
     );
 
-    // Execute a 1-turn batched cli discovery: cascade auto-inline returns short definitions without extra read calls
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "cli",
-                "arguments": {
-                    "command": "search \"session token\" --snippet 2 -m 3 && regex \"validate_session_token|EDGE_WEIGHTS\" -m 10 && outline src/weights.ts"
-                }
-            }
-        }),
-    )
-    .await;
-    let batch_resp = recv_rpc(&mut reader).await;
+    // 1. Batched cli discovery with cascade auto-inline
+    let batch_resp = mcp
+        .call_tool(
+            3,
+            "cli",
+            json!({
+                "command": "search \"session token\" --snippet 2 -m 3 && regex \"validate_session_token|EDGE_WEIGHTS\" -m 10 && outline src/weights.ts"
+            }),
+        )
+        .await;
     assert_ne!(batch_resp["result"]["isError"], json!(true));
     let batch_txt = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(batch_txt.contains("=== [1/3]"));
@@ -810,23 +631,14 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
     assert!(batch_txt.contains("=== [3/3]"));
     assert!(batch_txt.contains("EDGE_WEIGHTS"));
 
-    // Preserve valid sections in `&&` batches when a sibling subcommand hits a missing path
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "cli",
-                "arguments": {
-                    "command": "files src && files missing_pkg"
-                }
-            }
-        }),
-    )
-    .await;
-    let partial_resp = recv_rpc(&mut reader).await;
+    // 2. Preserve valid sections in `&&` batches when a sibling misses a directory
+    let partial_resp = mcp
+        .call_tool(
+            4,
+            "cli",
+            json!({ "command": "files src && files missing_pkg" }),
+        )
+        .await;
     assert_ne!(partial_resp["result"]["isError"], json!(true));
     let partial_txt = partial_resp["result"]["content"][0]["text"]
         .as_str()
@@ -837,23 +649,14 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
             && partial_txt.contains("[error] File not found: missing_pkg.")
     );
 
-    // Verify 0-hit regex returns semantic/BM25 fallback hints from the warm daemon
-    send_rpc(
-        &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "cli",
-                "arguments": {
-                    "command": "regex \"validate_session_token_missing\" -m 5"
-                }
-            }
-        }),
-    )
-    .await;
-    let fallback_resp = recv_rpc(&mut reader).await;
+    // 3. 0-hit regex returns semantic/BM25 fallback hints from the warm daemon
+    let fallback_resp = mcp
+        .call_tool(
+            5,
+            "cli",
+            json!({ "command": "regex \"validate_session_token_missing\" -m 5" }),
+        )
+        .await;
     assert_ne!(fallback_resp["result"]["isError"], json!(true));
     let fallback_txt = fallback_resp["result"]["content"][0]["text"]
         .as_str()
@@ -864,41 +667,30 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
         "expected semantic/BM25 fallback hint on 0-hit regex, got: {fallback_txt}"
     );
 
-    // Reject shell pipe, write subcommand, and unauthorized root inside cli
+    // 4. Reject shell pipes, write commands, standalone read commands, and unauthorized roots
     for (id, bad_cmd, expected) in [
-        (4, "search token | head", "without shell pipes"),
-        (5, "rename src/auth.rs a b", "execute"),
-        (6, "search passwd --root /etc", UNAUTHORIZED_ROOT_ERR),
+        (6, "search token | head", "without shell pipes"),
+        (7, "rename src/auth.rs a b", "execute"),
+        (8, "search passwd --root /etc", UNAUTHORIZED_ROOT_ERR),
         (
-            11,
+            9,
             "search token && search passwd --root /etc",
             UNAUTHORIZED_ROOT_ERR,
         ),
-        (8, "read src/auth.rs 1 10", "native file reader"),
+        (10, "read src/auth.rs 1 10", "native file reader"),
         (
-            9,
+            11,
             "read-symbol src/weights.ts EDGE_WEIGHTS",
             "native file reader",
         ),
     ] {
-        send_rpc(
-            &mut writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": { "name": "cli", "arguments": { "command": bad_cmd } }
-            }),
-        )
-        .await;
-        let err_resp = recv_rpc(&mut reader).await;
+        let err_resp = mcp
+            .call_tool(id, "cli", json!({ "command": bad_cmd }))
+            .await;
         assert_eq!(err_resp["result"]["isError"], json!(true));
         let txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains(expected), "cmd={bad_cmd}, got={txt}");
     }
 
-    drop(writer);
-    let _ = server_task.await;
-    client.shutdown().await.unwrap();
-    daemon.join_handle.await.unwrap().unwrap();
+    mcp.shutdown().await;
 }

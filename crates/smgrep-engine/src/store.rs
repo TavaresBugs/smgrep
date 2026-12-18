@@ -547,20 +547,164 @@ impl HybridStore {
     }
 }
 
-/// Runs incremental indexing (or full rebuild with `--force` / `--switch-model`) under `<workspace>/.smgrep/`.
-pub fn index_workspace(
-    workspace_root: &Path,
-    embedder: &mut dyn Embedder,
-    opts: &IndexOptions,
-) -> Result<IndexReport> {
-    let start = Instant::now();
-    let canon_root = workspace_root
-        .canonicalize()
-        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
-    let index_dir = canon_root.join(INDEX_DIR_NAME);
+struct DiscoveredInputs {
+    current_files: HashMap<String, PathBuf>,
+    visual_files: Vec<(String, PathBuf)>,
+    audio_files: Vec<(String, PathBuf)>,
+    visual_rel_set: HashSet<String>,
+    audio_rel_set: HashSet<String>,
+}
 
+struct MediaQueues {
+    visual: Vec<(String, PathBuf)>,
+    audio: Vec<(String, PathBuf)>,
+}
+
+struct MediaFileInput {
+    sha: String,
+    mtime_secs: u64,
+    size_bytes: u64,
+}
+
+#[derive(Default)]
+struct StagedIndexBatch {
+    ids_to_delete: Vec<u32>,
+    staged_chunks: Vec<(u32, CodeChunk)>,
+    embeddings: Vec<Vec<f32>>,
+    new_records: Vec<(String, FileRecord)>,
+    files_indexed: usize,
+    files_skipped: usize,
+    files_removed: usize,
+    warnings: Vec<String>,
+}
+
+fn allocate_chunk_id(manifest: &mut IndexManifest) -> u32 {
+    let id = manifest.next_chunk_id;
+    manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
+    id
+}
+
+fn push_warn(warnings: &mut Vec<String>, msg: String) {
+    tracing::warn!("{msg}");
+    warnings.push(msg);
+}
+
+fn warn_blocked_extensions(section: &str, blocked_exts: &[String], warnings: &mut Vec<String>) {
+    if blocked_exts.is_empty() {
+        return;
+    }
+    let formatted = blocked_exts
+        .iter()
+        .map(|e| format!("*.{e}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    push_warn(
+        warnings,
+        format!(
+            ".smgrepignore blocks configured [{section}] extension(s) ({formatted}); remove those rules or add `!path/*.ext` if you want them indexed."
+        ),
+    );
+}
+
+fn warn_missing_tool_sample(
+    media_noun: &str,
+    tool_display: &str,
+    install_hint: &str,
+    skipped: &[String],
+    warnings: &mut Vec<String>,
+) {
+    if skipped.is_empty() {
+        return;
+    }
+    let sample = skipped
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    push_warn(
+        warnings,
+        format!(
+            "Skipped {} {media_noun} file(s) because {tool_display} is not installed; install {install_hint} (e.g. {sample}).",
+            skipped.len()
+        ),
+    );
+}
+
+fn inspect_media_file(
+    manifest: &IndexManifest,
+    rel: &str,
+    abs_path: &Path,
+    max_bytes: u64,
+    files_skipped: &mut usize,
+) -> Option<MediaFileInput> {
+    let meta = fs::metadata(abs_path).ok()?;
+    let size_bytes = meta.len();
+    if size_bytes == 0 || size_bytes > max_bytes {
+        return None;
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let raw_bytes = fs::read(abs_path).ok()?;
+    let sha = sha256_hex(&raw_bytes);
+    if let Some(prev) = manifest.files.get(rel) {
+        if prev.sha256 == sha {
+            *files_skipped += 1;
+            return None;
+        }
+    }
+    Some(MediaFileInput {
+        sha,
+        mtime_secs,
+        size_bytes,
+    })
+}
+
+fn merge_media_embeddings(
+    modality: &str,
+    records: Vec<(String, FileRecord)>,
+    chunks: Vec<(u32, CodeChunk)>,
+    ids_to_delete: Vec<u32>,
+    embed_res: Result<Vec<Vec<f32>>>,
+    batch: &mut StagedIndexBatch,
+) {
+    let expected_chunks = chunks.len();
+    let files_count = records.len();
+    match embed_res {
+        Ok(vecs) if vecs.len() == expected_chunks => {
+            batch.files_indexed += files_count;
+            batch.ids_to_delete.extend(ids_to_delete);
+            batch.new_records.extend(records);
+            batch.staged_chunks.extend(chunks);
+            batch.embeddings.extend(vecs);
+        }
+        Ok(vecs) => push_warn(
+            &mut batch.warnings,
+            format!(
+                "Skipped {files_count} {modality} file(s): {modality} embedding count ({}) mismatched {modality} chunk count ({expected_chunks})",
+                vecs.len()
+            ),
+        ),
+        Err(err) => push_warn(
+            &mut batch.warnings,
+            format!(
+                "Skipped {files_count} {modality} file(s): multimodal {modality} embedding failed ({err}); code index was preserved."
+            ),
+        ),
+    }
+}
+
+fn open_index_for_write(
+    canon_root: &Path,
+    embedder: &dyn Embedder,
+    needs_rebuild: bool,
+) -> Result<(PathBuf, HybridStore, IndexManifest)> {
+    let index_dir = canon_root.join(INDEX_DIR_NAME);
     let existing_manifest = IndexManifest::load(&index_dir)?;
-    let needs_rebuild = opts.force || opts.switch_model;
 
     if let Some(ref existing) = existing_manifest {
         if (existing.model_id != embedder.model_id()
@@ -582,7 +726,7 @@ pub fn index_workspace(
         remove_index_dir(&index_dir)?;
     }
 
-    let mut manifest = if needs_rebuild {
+    let manifest = if needs_rebuild {
         IndexManifest::new(embedder.model_id(), embedder.dimensions())
     } else {
         existing_manifest
@@ -590,24 +734,25 @@ pub fn index_workspace(
     };
 
     let store = HybridStore::open(&index_dir)?;
+    Ok((index_dir, store, manifest))
+}
 
-    // 1. Discover eligible files honoring .gitignore, .ckignore, .smgrepignore while ignoring .smgrep/
-    let repo_cfg = RepoConfig::load(&canon_root);
+fn discover_workspace_inputs(canon_root: &Path, repo_cfg: &RepoConfig) -> DiscoveredInputs {
     let visual_files = if repo_cfg.visual.enabled {
-        discover_visual_files(&canon_root, &repo_cfg.visual)
+        discover_visual_files(canon_root, &repo_cfg.visual)
     } else {
         Vec::new()
     };
     let visual_rel_set: HashSet<String> = visual_files.iter().map(|(r, _)| r.clone()).collect();
 
     let audio_files = if repo_cfg.audio.enabled {
-        discover_audio_files(&canon_root, &repo_cfg.audio)
+        discover_audio_files(canon_root, &repo_cfg.audio)
     } else {
         Vec::new()
     };
     let audio_rel_set: HashSet<String> = audio_files.iter().map(|(r, _)| r.clone()).collect();
 
-    let walker = build_walker(&canon_root, &canon_root).build();
+    let walker = build_walker(canon_root, canon_root).build();
     let mut current_files: HashMap<String, PathBuf> = HashMap::new();
     for dent in walker.flatten() {
         let Some(ft) = dent.file_type() else {
@@ -617,14 +762,36 @@ pub fn index_workspace(
             continue;
         }
         let path = dent.path();
-        if let Ok(rel) = normalize_rel_path(&canon_root, path) {
+        if let Ok(rel) = normalize_rel_path(canon_root, path) {
             if !rel.is_empty() && !visual_rel_set.contains(&rel) && !audio_rel_set.contains(&rel) {
                 current_files.insert(rel, path.to_path_buf());
             }
         }
     }
 
-    // 2. Identify removed files (including visual/audio files removed or toggled off)
+    DiscoveredInputs {
+        current_files,
+        visual_files,
+        audio_files,
+        visual_rel_set,
+        audio_rel_set,
+    }
+}
+
+fn sync_code_files(
+    inputs: DiscoveredInputs,
+    manifest: &mut IndexManifest,
+    embedder: &mut dyn Embedder,
+    batch: &mut StagedIndexBatch,
+) -> Result<MediaQueues> {
+    let DiscoveredInputs {
+        current_files,
+        visual_files,
+        audio_files,
+        visual_rel_set,
+        audio_rel_set,
+    } = inputs;
+
     let removed_paths: Vec<String> = manifest
         .files
         .keys()
@@ -636,28 +803,22 @@ pub fn index_workspace(
         .cloned()
         .collect();
 
-    let mut ids_to_delete: Vec<u32> = Vec::new();
-    let mut files_removed = 0usize;
     for rel in removed_paths {
         if let Some(rec) = manifest.files.remove(&rel) {
-            ids_to_delete.extend(rec.chunk_ids);
-            files_removed += 1;
+            batch.ids_to_delete.extend(rec.chunk_ids);
+            batch.files_removed += 1;
         }
     }
-
-    // 3. Classify new/modified vs unchanged files
-    let mut files_skipped = 0usize;
-    let mut files_to_process: Vec<(String, String, u64, u64, String)> = Vec::new();
 
     let mut sorted_paths: Vec<(String, PathBuf)> = current_files.into_iter().collect();
     sorted_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut files_to_process: Vec<(String, String, u64, u64, String)> = Vec::new();
     for (rel, abs_path) in sorted_paths {
         let Ok(meta) = fs::metadata(&abs_path) else {
             continue;
         };
         let size_bytes = meta.len();
-        // Skip empty or oversized files (> 2 MB)
         if size_bytes == 0 || size_bytes > 2 * 1024 * 1024 {
             continue;
         }
@@ -667,46 +828,36 @@ pub fn index_workspace(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-
         let Ok(bytes) = fs::read(&abs_path) else {
             continue;
         };
-        // Skip binary files (NUL byte in first 8 KB)
         if bytes.iter().take(8192).any(|&b| b == 0) {
             continue;
         }
         let Ok(content) = String::from_utf8(bytes) else {
             continue;
         };
-
         let sha = sha256_hex(content.as_bytes());
         if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha {
-                files_skipped += 1;
+                batch.files_skipped += 1;
                 continue;
             }
-            // Modified file: remove stale chunks before inserting updated ones
-            ids_to_delete.extend(prev.chunk_ids.iter().copied());
+            batch.ids_to_delete.extend(prev.chunk_ids.iter().copied());
         }
-
         files_to_process.push((rel, sha, mtime_secs, size_bytes, content));
     }
 
-    // 4. AST chunking + batched embeddings
     let chunker_cfg = ChunkerConfig::default();
-    let mut staged_chunks: Vec<(u32, CodeChunk)> = Vec::new();
-    let mut new_records: Vec<(String, FileRecord)> = Vec::new();
-
     for (rel, sha, mtime_secs, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
         let mut chunk_ids = Vec::with_capacity(chunks.len());
         for ch in chunks {
-            let id = manifest.next_chunk_id;
-            manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
+            let id = allocate_chunk_id(manifest);
             chunk_ids.push(id);
-            staged_chunks.push((id, ch));
+            batch.staged_chunks.push((id, ch));
         }
-        new_records.push((
+        batch.new_records.push((
             rel.clone(),
             FileRecord {
                 sha256: sha.clone(),
@@ -718,7 +869,8 @@ pub fn index_workspace(
     }
 
     let use_gemma2_title_doc = embedder.model_id().starts_with("embeddinggemma-2");
-    let texts_to_embed: Vec<String> = staged_chunks
+    let texts_to_embed: Vec<String> = batch
+        .staged_chunks
         .iter()
         .map(|(_, ch)| {
             if use_gemma2_title_doc {
@@ -728,404 +880,327 @@ pub fn index_workspace(
             }
         })
         .collect();
-    let mut embeddings = if texts_to_embed.is_empty() {
+    let embeddings = if texts_to_embed.is_empty() {
         Vec::new()
     } else {
         embedder.embed_documents(&texts_to_embed)?
     };
 
-    if embeddings.len() != staged_chunks.len() {
+    if embeddings.len() != batch.staged_chunks.len() {
         bail!(
             "Embedding count ({}) mismatched chunk count ({})",
             embeddings.len(),
-            staged_chunks.len()
+            batch.staged_chunks.len()
         );
     }
 
-    // 4b. Opt-in visual indexing (`[visual].enabled = true`): images and PDF pages on demand
-    let mut warnings: Vec<String> = Vec::new();
-    if repo_cfg.visual.enabled {
-        let blocked_exts =
-            find_blocked_visual_extensions_in_smgrepignore(&canon_root, &repo_cfg.visual);
-        if !blocked_exts.is_empty() {
-            let msg = format!(
-                ".smgrepignore blocks configured [visual] extension(s) ({}); remove those rules or add `!path/*.ext` if you want them indexed.",
-                blocked_exts
-                    .iter()
-                    .map(|e| format!("*.{e}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            tracing::warn!("{msg}");
-            warnings.push(msg);
-        }
-    }
+    batch.files_indexed += files_to_process.len();
+    batch.embeddings = embeddings;
+    Ok(MediaQueues {
+        visual: visual_files,
+        audio: audio_files,
+    })
+}
 
-    let mut visual_files_indexed = 0usize;
-    if !visual_files.is_empty() {
-        if !embedder.supports_visual() {
-            let msg = format!(
+fn sync_visual_index(
+    canon_root: &Path,
+    repo_cfg: &RepoConfig,
+    visual_files: &[(String, PathBuf)],
+    manifest: &mut IndexManifest,
+    embedder: &mut dyn Embedder,
+    batch: &mut StagedIndexBatch,
+) {
+    if repo_cfg.visual.enabled {
+        let blocked = find_blocked_visual_extensions_in_smgrepignore(canon_root, &repo_cfg.visual);
+        warn_blocked_extensions("visual", &blocked, &mut batch.warnings);
+    }
+    if visual_files.is_empty() {
+        return;
+    }
+    if !embedder.supports_visual() {
+        push_warn(
+            &mut batch.warnings,
+            format!(
                 "Skipped {} visual file(s): active model '{}' does not support multimodal visual indexing (switch to default GPU preset embeddinggemma-2-q8-768).",
                 visual_files.len(),
                 embedder.model_id()
-            );
-            tracing::warn!("{msg}");
-            warnings.push(msg);
-        } else {
-            const MAX_VISUAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
-            let mut staged_visual_chunks: Vec<(u32, CodeChunk)> = Vec::new();
-            let mut visual_requests: Vec<VisualEmbedRequest> = Vec::new();
-            let mut visual_records: Vec<(String, FileRecord)> = Vec::new();
-            let mut visual_ids_to_delete: Vec<u32> = Vec::new();
-            let mut skipped_missing_pdfs: Vec<String> = Vec::new();
+            ),
+        );
+        return;
+    }
 
-            for (rel, abs_path) in &visual_files {
-                let Ok(meta) = fs::metadata(abs_path) else {
-                    continue;
-                };
-                let size_bytes = meta.len();
-                if size_bytes == 0 || size_bytes > MAX_VISUAL_FILE_BYTES {
-                    continue;
+    const MAX_VISUAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let mut staged_visual_chunks: Vec<(u32, CodeChunk)> = Vec::new();
+    let mut visual_requests: Vec<VisualEmbedRequest> = Vec::new();
+    let mut visual_records: Vec<(String, FileRecord)> = Vec::new();
+    let mut visual_ids_to_delete: Vec<u32> = Vec::new();
+    let mut skipped_missing_pdfs: Vec<String> = Vec::new();
+
+    for (rel, abs_path) in visual_files {
+        let Some(input) = inspect_media_file(
+            manifest,
+            rel,
+            abs_path,
+            MAX_VISUAL_FILE_BYTES,
+            &mut batch.files_skipped,
+        ) else {
+            continue;
+        };
+
+        let is_pdf = crate::repo_config::VisualConfig::is_pdf(abs_path);
+        match prepare_visual_file(abs_path, &repo_cfg.visual) {
+            Ok(VisualPrepareOutcome::Ready {
+                pages,
+                truncated_total_pages,
+            }) => {
+                if let Some(total) = truncated_total_pages {
+                    let detail = if total > 0 {
+                        format!(
+                            "PDF '{rel}' truncated: indexed {} of {total} pages (capped by [visual].max_pdf_pages = {}).",
+                            pages.len(),
+                            repo_cfg.visual.max_pdf_pages
+                        )
+                    } else {
+                        format!(
+                            "PDF '{rel}' truncated to {} pages (capped by [visual].max_pdf_pages = {}).",
+                            pages.len(),
+                            repo_cfg.visual.max_pdf_pages
+                        )
+                    };
+                    push_warn(&mut batch.warnings, detail);
                 }
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let Ok(raw_bytes) = fs::read(abs_path) else {
-                    continue;
-                };
-                let sha = sha256_hex(&raw_bytes);
                 if let Some(prev) = manifest.files.get(rel) {
-                    if prev.sha256 == sha {
-                        files_skipped += 1;
-                        continue;
-                    }
+                    visual_ids_to_delete.extend(prev.chunk_ids.iter().copied());
                 }
-
-                let is_pdf = crate::repo_config::VisualConfig::is_pdf(abs_path);
-                match prepare_visual_file(abs_path, &repo_cfg.visual) {
-                    Ok(VisualPrepareOutcome::Ready {
-                        pages,
-                        truncated_total_pages,
-                    }) => {
-                        if let Some(total) = truncated_total_pages {
-                            let detail = if total > 0 {
-                                format!(
-                                    "PDF '{rel}' truncated: indexed {} of {total} pages (capped by [visual].max_pdf_pages = {}).",
-                                    pages.len(),
-                                    repo_cfg.visual.max_pdf_pages
-                                )
-                            } else {
-                                format!(
-                                    "PDF '{rel}' truncated to {} pages (capped by [visual].max_pdf_pages = {}).",
-                                    pages.len(),
-                                    repo_cfg.visual.max_pdf_pages
-                                )
-                            };
-                            tracing::warn!("{detail}");
-                            warnings.push(detail);
-                        }
-                        if let Some(prev) = manifest.files.get(rel) {
-                            visual_ids_to_delete.extend(prev.chunk_ids.iter().copied());
-                        }
-                        let mut chunk_ids = Vec::with_capacity(pages.len());
-                        for p in pages {
-                            let id = manifest.next_chunk_id;
-                            manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
-                            chunk_ids.push(id);
-                            let dims_label = format!("{}x{}", p.width, p.height);
-                            let (kind, symbol) = if is_pdf {
-                                (
-                                    VISUAL_KIND_PDF_PAGE,
-                                    format!("page {}/{}", p.page, p.total_pages),
-                                )
-                            } else {
-                                (VISUAL_KIND_IMAGE, dims_label.clone())
-                            };
-                            staged_visual_chunks.push((
-                                id,
-                                CodeChunk {
-                                    path: rel.clone(),
-                                    start_line: p.page,
-                                    end_line: p.total_pages,
-                                    symbol: Some(symbol),
-                                    kind: Some(kind.to_string()),
-                                    signature: Some(dims_label),
-                                    content: String::new(),
-                                },
-                            ));
-                            visual_requests.push(VisualEmbedRequest {
-                                descriptor: format!(
-                                    "{rel} page {} {} {}x{}",
-                                    p.page, p.total_pages, p.width, p.height
-                                ),
-                                data_url: p.data_url,
-                            });
-                        }
-                        visual_records.push((
-                            rel.clone(),
-                            FileRecord {
-                                sha256: sha,
-                                mtime_secs,
-                                size_bytes,
-                                chunk_ids,
-                            },
-                        ));
-                    }
-                    Ok(VisualPrepareOutcome::SkippedBelowMinDimensions { .. }) => {
-                        if let Some(prev) = manifest.files.remove(rel) {
-                            ids_to_delete.extend(prev.chunk_ids);
-                            files_removed += 1;
-                        }
-                    }
-                    Ok(VisualPrepareOutcome::SkippedMissingPdftoppm) => {
-                        skipped_missing_pdfs.push(rel.clone());
-                    }
-                    Ok(VisualPrepareOutcome::SkippedEmpty) => {}
-                    Err(err) => {
-                        let msg =
-                            format!("Skipped corrupted/unreadable visual file '{rel}': {err}");
-                        tracing::warn!("{msg}");
-                        warnings.push(msg);
-                    }
+                let mut chunk_ids = Vec::with_capacity(pages.len());
+                for p in pages {
+                    let id = allocate_chunk_id(manifest);
+                    chunk_ids.push(id);
+                    let dims_label = format!("{}x{}", p.width, p.height);
+                    let (kind, symbol) = if is_pdf {
+                        (
+                            VISUAL_KIND_PDF_PAGE,
+                            format!("page {}/{}", p.page, p.total_pages),
+                        )
+                    } else {
+                        (VISUAL_KIND_IMAGE, dims_label.clone())
+                    };
+                    staged_visual_chunks.push((
+                        id,
+                        CodeChunk {
+                            path: rel.clone(),
+                            start_line: p.page,
+                            end_line: p.total_pages,
+                            symbol: Some(symbol),
+                            kind: Some(kind.to_string()),
+                            signature: Some(dims_label),
+                            content: String::new(),
+                        },
+                    ));
+                    visual_requests.push(VisualEmbedRequest {
+                        descriptor: format!(
+                            "{rel} page {} {} {}x{}",
+                            p.page, p.total_pages, p.width, p.height
+                        ),
+                        data_url: p.data_url,
+                    });
+                }
+                visual_records.push((
+                    rel.clone(),
+                    FileRecord {
+                        sha256: input.sha,
+                        mtime_secs: input.mtime_secs,
+                        size_bytes: input.size_bytes,
+                        chunk_ids,
+                    },
+                ));
+            }
+            Ok(VisualPrepareOutcome::SkippedBelowMinDimensions { .. }) => {
+                if let Some(prev) = manifest.files.remove(rel) {
+                    batch.ids_to_delete.extend(prev.chunk_ids);
+                    batch.files_removed += 1;
                 }
             }
-
-            if !skipped_missing_pdfs.is_empty() {
-                let sample = skipped_missing_pdfs
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let msg = format!(
-                    "Skipped {} PDF file(s) because `pdftoppm` (Poppler) is not installed; install poppler-utils to index PDFs (e.g. {sample}).",
-                    skipped_missing_pdfs.len()
-                );
-                tracing::warn!("{msg}");
-                warnings.push(msg);
+            Ok(VisualPrepareOutcome::SkippedMissingPdftoppm) => {
+                skipped_missing_pdfs.push(rel.clone());
             }
-
-            if !visual_requests.is_empty() {
-                match embedder.embed_visual_items(&visual_requests) {
-                    Ok(visual_vecs) if visual_vecs.len() == staged_visual_chunks.len() => {
-                        visual_files_indexed = visual_records.len();
-                        ids_to_delete.extend(visual_ids_to_delete);
-                        new_records.extend(visual_records);
-                        staged_chunks.extend(staged_visual_chunks);
-                        embeddings.extend(visual_vecs);
-                    }
-                    Ok(visual_vecs) => {
-                        let msg = format!(
-                            "Skipped {} visual file(s): visual embedding count ({}) mismatched visual chunk count ({})",
-                            visual_records.len(),
-                            visual_vecs.len(),
-                            staged_visual_chunks.len()
-                        );
-                        tracing::warn!("{msg}");
-                        warnings.push(msg);
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "Skipped {} visual file(s): multimodal visual embedding failed ({err}); code index was preserved.",
-                            visual_records.len()
-                        );
-                        tracing::warn!("{msg}");
-                        warnings.push(msg);
-                    }
-                }
-            }
+            Ok(VisualPrepareOutcome::SkippedEmpty) => {}
+            Err(err) => push_warn(
+                &mut batch.warnings,
+                format!("Skipped corrupted/unreadable visual file '{rel}': {err}"),
+            ),
         }
     }
 
-    // 4c. Opt-in audio indexing (`[audio].enabled = true`): 16 kHz mono WAV windows via ffmpeg + mmproj
+    warn_missing_tool_sample(
+        "PDF",
+        "`pdftoppm` (Poppler)",
+        "poppler-utils to index PDFs",
+        &skipped_missing_pdfs,
+        &mut batch.warnings,
+    );
+
+    if !visual_requests.is_empty() {
+        let embed_res = embedder.embed_visual_items(&visual_requests);
+        merge_media_embeddings(
+            "visual",
+            visual_records,
+            staged_visual_chunks,
+            visual_ids_to_delete,
+            embed_res,
+            batch,
+        );
+    }
+}
+
+fn sync_audio_index(
+    canon_root: &Path,
+    repo_cfg: &RepoConfig,
+    audio_files: &[(String, PathBuf)],
+    manifest: &mut IndexManifest,
+    embedder: &mut dyn Embedder,
+    batch: &mut StagedIndexBatch,
+) {
     if repo_cfg.audio.enabled {
-        let blocked_exts =
-            find_blocked_audio_extensions_in_smgrepignore(&canon_root, &repo_cfg.audio);
-        if !blocked_exts.is_empty() {
-            let msg = format!(
-                ".smgrepignore blocks configured [audio] extension(s) ({}); remove those rules or add `!path/*.ext` if you want them indexed.",
-                blocked_exts
-                    .iter()
-                    .map(|e| format!("*.{e}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            tracing::warn!("{msg}");
-            warnings.push(msg);
-        }
+        let blocked = find_blocked_audio_extensions_in_smgrepignore(canon_root, &repo_cfg.audio);
+        warn_blocked_extensions("audio", &blocked, &mut batch.warnings);
     }
-
-    let mut audio_files_indexed = 0usize;
-    if !audio_files.is_empty() {
-        if !embedder.supports_audio() {
-            let msg = format!(
+    if audio_files.is_empty() {
+        return;
+    }
+    if !embedder.supports_audio() {
+        push_warn(
+            &mut batch.warnings,
+            format!(
                 "Skipped {} audio file(s): active model '{}' does not support multimodal audio indexing (switch to default GPU preset embeddinggemma-2-q8-768).",
                 audio_files.len(),
                 embedder.model_id()
-            );
-            tracing::warn!("{msg}");
-            warnings.push(msg);
-        } else {
-            const MAX_AUDIO_FILE_BYTES: u64 = 256 * 1024 * 1024;
-            let mut staged_audio_chunks: Vec<(u32, CodeChunk)> = Vec::new();
-            let mut audio_requests: Vec<AudioEmbedRequest> = Vec::new();
-            let mut audio_records: Vec<(String, FileRecord)> = Vec::new();
-            let mut audio_ids_to_delete: Vec<u32> = Vec::new();
-            let mut skipped_missing_ffmpeg: Vec<String> = Vec::new();
+            ),
+        );
+        return;
+    }
 
-            for (rel, abs_path) in &audio_files {
-                let Ok(meta) = fs::metadata(abs_path) else {
-                    continue;
-                };
-                let size_bytes = meta.len();
-                if size_bytes == 0 || size_bytes > MAX_AUDIO_FILE_BYTES {
-                    continue;
+    const MAX_AUDIO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+    let mut staged_audio_chunks: Vec<(u32, CodeChunk)> = Vec::new();
+    let mut audio_requests: Vec<AudioEmbedRequest> = Vec::new();
+    let mut audio_records: Vec<(String, FileRecord)> = Vec::new();
+    let mut audio_ids_to_delete: Vec<u32> = Vec::new();
+    let mut skipped_missing_ffmpeg: Vec<String> = Vec::new();
+
+    for (rel, abs_path) in audio_files {
+        let Some(input) = inspect_media_file(
+            manifest,
+            rel,
+            abs_path,
+            MAX_AUDIO_FILE_BYTES,
+            &mut batch.files_skipped,
+        ) else {
+            continue;
+        };
+
+        match prepare_audio_file(abs_path, &repo_cfg.audio) {
+            Ok(AudioPrepareOutcome::Ready {
+                windows,
+                truncated_total_seconds,
+            }) => {
+                if let Some(total) = truncated_total_seconds {
+                    let detail = if total > 0 {
+                        format!(
+                            "Audio '{rel}' truncated: indexed first {}s of {total}s (capped by [audio].max_audio_seconds = {}).",
+                            repo_cfg.audio.max_audio_seconds, repo_cfg.audio.max_audio_seconds
+                        )
+                    } else {
+                        format!(
+                            "Audio '{rel}' truncated at {}s (capped by [audio].max_audio_seconds).",
+                            repo_cfg.audio.max_audio_seconds
+                        )
+                    };
+                    push_warn(&mut batch.warnings, detail);
                 }
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let Ok(raw_bytes) = fs::read(abs_path) else {
-                    continue;
-                };
-                let sha = sha256_hex(&raw_bytes);
                 if let Some(prev) = manifest.files.get(rel) {
-                    if prev.sha256 == sha {
-                        files_skipped += 1;
-                        continue;
-                    }
+                    audio_ids_to_delete.extend(prev.chunk_ids.iter().copied());
                 }
-
-                match prepare_audio_file(abs_path, &repo_cfg.audio) {
-                    Ok(AudioPrepareOutcome::Ready {
-                        windows,
-                        truncated_total_seconds,
-                    }) => {
-                        if let Some(total) = truncated_total_seconds {
-                            let detail = if total > 0 {
-                                format!(
-                                    "Audio '{rel}' truncated: indexed first {}s of {total}s (capped by [audio].max_audio_seconds = {}).",
-                                    repo_cfg.audio.max_audio_seconds,
-                                    repo_cfg.audio.max_audio_seconds
-                                )
-                            } else {
-                                format!(
-                                    "Audio '{rel}' truncated at {}s (capped by [audio].max_audio_seconds).",
-                                    repo_cfg.audio.max_audio_seconds
-                                )
-                            };
-                            tracing::warn!("{detail}");
-                            warnings.push(detail);
-                        }
-                        if let Some(prev) = manifest.files.get(rel) {
-                            audio_ids_to_delete.extend(prev.chunk_ids.iter().copied());
-                        }
-                        let mut chunk_ids = Vec::with_capacity(windows.len());
-                        for w in windows {
-                            let id = manifest.next_chunk_id;
-                            manifest.next_chunk_id = manifest.next_chunk_id.wrapping_add(1).max(1);
-                            chunk_ids.push(id);
-                            let span_label = format!("{}-{}", w.start_sec, w.end_sec);
-                            staged_audio_chunks.push((
-                                id,
-                                CodeChunk {
-                                    path: rel.clone(),
-                                    start_line: w.start_sec as usize,
-                                    end_line: w.end_sec as usize,
-                                    symbol: Some(span_label),
-                                    kind: Some(AUDIO_KIND_CLIP.to_string()),
-                                    signature: Some(format!("{}Hz", repo_cfg.audio.sample_rate)),
-                                    content: String::new(),
-                                },
-                            ));
-                            audio_requests.push(AudioEmbedRequest {
-                                descriptor: format!("{rel} {}-{}s", w.start_sec, w.end_sec),
-                                wav_base64: w.base64_wav,
-                            });
-                        }
-                        audio_records.push((
-                            rel.clone(),
-                            FileRecord {
-                                sha256: sha,
-                                mtime_secs,
-                                size_bytes,
-                                chunk_ids,
-                            },
-                        ));
-                    }
-                    Ok(AudioPrepareOutcome::SkippedMissingFfmpeg) => {
-                        skipped_missing_ffmpeg.push(rel.clone());
-                    }
-                    Ok(AudioPrepareOutcome::SkippedEmpty) => {}
-                    Err(err) => {
-                        let msg = format!("Skipped corrupted/unreadable audio file '{rel}': {err}");
-                        tracing::warn!("{msg}");
-                        warnings.push(msg);
-                    }
+                let mut chunk_ids = Vec::with_capacity(windows.len());
+                for w in windows {
+                    let id = allocate_chunk_id(manifest);
+                    chunk_ids.push(id);
+                    let span_label = format!("{}-{}", w.start_sec, w.end_sec);
+                    staged_audio_chunks.push((
+                        id,
+                        CodeChunk {
+                            path: rel.clone(),
+                            start_line: w.start_sec as usize,
+                            end_line: w.end_sec as usize,
+                            symbol: Some(span_label),
+                            kind: Some(AUDIO_KIND_CLIP.to_string()),
+                            signature: Some(format!("{}Hz", repo_cfg.audio.sample_rate)),
+                            content: String::new(),
+                        },
+                    ));
+                    audio_requests.push(AudioEmbedRequest {
+                        descriptor: format!("{rel} {}-{}s", w.start_sec, w.end_sec),
+                        wav_base64: w.base64_wav,
+                    });
                 }
+                audio_records.push((
+                    rel.clone(),
+                    FileRecord {
+                        sha256: input.sha,
+                        mtime_secs: input.mtime_secs,
+                        size_bytes: input.size_bytes,
+                        chunk_ids,
+                    },
+                ));
             }
-
-            if !skipped_missing_ffmpeg.is_empty() {
-                let sample = skipped_missing_ffmpeg
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let msg = format!(
-                    "Skipped {} audio file(s) because `ffmpeg` is not installed; install ffmpeg to index audio files (e.g. {sample}).",
-                    skipped_missing_ffmpeg.len()
-                );
-                tracing::warn!("{msg}");
-                warnings.push(msg);
+            Ok(AudioPrepareOutcome::SkippedMissingFfmpeg) => {
+                skipped_missing_ffmpeg.push(rel.clone());
             }
-
-            if !audio_requests.is_empty() {
-                match embedder.embed_audio_items(&audio_requests) {
-                    Ok(audio_vecs) if audio_vecs.len() == staged_audio_chunks.len() => {
-                        audio_files_indexed = audio_records.len();
-                        ids_to_delete.extend(audio_ids_to_delete);
-                        new_records.extend(audio_records);
-                        staged_chunks.extend(staged_audio_chunks);
-                        embeddings.extend(audio_vecs);
-                    }
-                    Ok(audio_vecs) => {
-                        let msg = format!(
-                            "Skipped {} audio file(s): audio embedding count ({}) mismatched audio chunk count ({})",
-                            audio_records.len(),
-                            audio_vecs.len(),
-                            staged_audio_chunks.len()
-                        );
-                        tracing::warn!("{msg}");
-                        warnings.push(msg);
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "Skipped {} audio file(s): multimodal audio embedding failed ({err}); code index was preserved.",
-                            audio_records.len()
-                        );
-                        tracing::warn!("{msg}");
-                        warnings.push(msg);
-                    }
-                }
-            }
+            Ok(AudioPrepareOutcome::SkippedEmpty) => {}
+            Err(err) => push_warn(
+                &mut batch.warnings,
+                format!("Skipped corrupted/unreadable audio file '{rel}': {err}"),
+            ),
         }
     }
 
-    let mutated = !ids_to_delete.is_empty() || !staged_chunks.is_empty() || needs_rebuild;
+    warn_missing_tool_sample(
+        "audio",
+        "`ffmpeg`",
+        "ffmpeg to index audio files",
+        &skipped_missing_ffmpeg,
+        &mut batch.warnings,
+    );
+
+    if !audio_requests.is_empty() {
+        let embed_res = embedder.embed_audio_items(&audio_requests);
+        merge_media_embeddings(
+            "audio",
+            audio_records,
+            staged_audio_chunks,
+            audio_ids_to_delete,
+            embed_res,
+            batch,
+        );
+    }
+}
+
+fn commit_index_updates(
+    store: &HybridStore,
+    manifest: &mut IndexManifest,
+    dimensions: usize,
+    needs_rebuild: bool,
+    batch: StagedIndexBatch,
+) -> Result<(usize, usize, usize, usize, Vec<String>)> {
+    let mutated =
+        !batch.ids_to_delete.is_empty() || !batch.staged_chunks.is_empty() || needs_rebuild;
+    let chunks_added = batch.staged_chunks.len();
 
     if mutated {
-        // 5. Update Tantivy (BM25)
         let mut fts_writer = store.fts_index.writer(50_000_000)?;
-        for &old_id in &ids_to_delete {
+        for &old_id in &batch.ids_to_delete {
             fts_writer.delete_term(Term::from_field_u64(store.chunk_id_field, old_id as u64));
         }
-        for (id, ch) in &staged_chunks {
+        for (id, ch) in &batch.staged_chunks {
             let mut doc = TantivyDocument::default();
             doc.add_u64(store.chunk_id_field, *id as u64);
             doc.add_text(store.path_field, &ch.path);
@@ -1146,16 +1221,15 @@ pub fn index_workspace(
         }
         fts_writer.commit()?;
 
-        // 6. Update Arroy + Heed LMDB
         let mut wtxn = store.env.write_txn()?;
-        let writer = Writer::<Cosine>::new(store.vectors, 0, embedder.dimensions());
+        let writer = Writer::<Cosine>::new(store.vectors, 0, dimensions);
 
-        for &old_id in &ids_to_delete {
+        for &old_id in &batch.ids_to_delete {
             let _ = writer.del_item(&mut wtxn, old_id);
             let _ = store.chunks_db.delete(&mut wtxn, &old_id);
         }
 
-        for ((id, ch), vec) in staged_chunks.iter().zip(embeddings.iter()) {
+        for ((id, ch), vec) in batch.staged_chunks.iter().zip(batch.embeddings.iter()) {
             writer.add_item(&mut wtxn, *id, vec).map_err(|e| {
                 map_lmdb_write_error(e, store.map_size_bytes, "Arroy vector insert")
             })?;
@@ -1165,8 +1239,7 @@ pub fn index_workspace(
             })?;
         }
 
-        // Rebuild Arroy ANN trees when at least 1 chunk remains in the index
-        for (rel, rec) in new_records {
+        for (rel, rec) in batch.new_records {
             manifest.files.insert(rel, rec);
         }
 
@@ -1181,15 +1254,67 @@ pub fn index_workspace(
             .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "LMDB commit"))?;
     }
 
+    Ok((
+        batch.files_indexed,
+        batch.files_skipped,
+        batch.files_removed,
+        chunks_added,
+        batch.warnings,
+    ))
+}
+
+/// Runs incremental indexing (or full rebuild with `--force` / `--switch-model`) under `<workspace>/.smgrep/`.
+pub fn index_workspace(
+    workspace_root: &Path,
+    embedder: &mut dyn Embedder,
+    opts: &IndexOptions,
+) -> Result<IndexReport> {
+    let start = Instant::now();
+    let canon_root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
+    let needs_rebuild = opts.force || opts.switch_model;
+    let (index_dir, store, mut manifest) =
+        open_index_for_write(&canon_root, embedder, needs_rebuild)?;
+
+    let repo_cfg = RepoConfig::load(&canon_root);
+    let inputs = discover_workspace_inputs(&canon_root, &repo_cfg);
+    let mut batch = StagedIndexBatch::default();
+    let media = sync_code_files(inputs, &mut manifest, embedder, &mut batch)?;
+    sync_visual_index(
+        &canon_root,
+        &repo_cfg,
+        &media.visual,
+        &mut manifest,
+        embedder,
+        &mut batch,
+    );
+    sync_audio_index(
+        &canon_root,
+        &repo_cfg,
+        &media.audio,
+        &mut manifest,
+        embedder,
+        &mut batch,
+    );
+    let (files_indexed, files_skipped, files_removed, chunks_added, warnings) =
+        commit_index_updates(
+            &store,
+            &mut manifest,
+            embedder.dimensions(),
+            needs_rebuild,
+            batch,
+        )?;
+
     manifest.save(&index_dir)?;
 
     Ok(IndexReport {
         model: manifest.model_id.clone(),
         dimensions: manifest.dimensions,
-        files_indexed: files_to_process.len() + visual_files_indexed + audio_files_indexed,
+        files_indexed,
         files_skipped,
         files_removed,
-        chunks_added: staged_chunks.len(),
+        chunks_added,
         total_files: manifest.files.len(),
         total_chunks: manifest.total_chunks(),
         elapsed_ms: start.elapsed().as_millis() as u64,

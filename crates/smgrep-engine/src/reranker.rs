@@ -78,7 +78,7 @@ pub fn calibrate_match_pct(raw_logit: f32) -> f32 {
     (pct * 100.0).round() / 100.0
 }
 
-/// Converte `z_rrf` (modo 1-shot sem reranker) em `% match` realista (`0.0..=100.0`).
+/// Converts `z_rrf` (1-shot mode without reranker) into a realistic `% match` (`0.0..=100.0`).
 pub fn calibrate_stage1_rrf_pct(z_rrf: f32) -> f32 {
     let pct = 100.0 * sigmoid(1.25 * z_rrf - 0.45);
     (pct * 100.0).round() / 100.0

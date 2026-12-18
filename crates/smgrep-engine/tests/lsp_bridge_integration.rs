@@ -1,148 +1,24 @@
-//! Testes de integração reais da Etapa 3A (Bridge LSP Lazy para `serena` via MCP stdio):
-//! 1. Inicialização 100% lazy (zero processo filho antes da primeira chamada LSP)
-//! 2. Ativação silenciosa do projeto (zero vazamento de onboarding/facades do Serena)
-//! 3. `smg.refs`, `smg.def` e `smg.edit` ponta a ponta contra um mock MCP stdio real
-//! 4. Bloqueio estrito de path traversal antes de repassar ao Serena
-//! 5. Fallback limpo quando o binário do Serena não existe (sem derrubar o daemon)
-//! 6. Idle shutdown real (`lsp_idle_secs = 1`) confirmando encerramento do PID filho
+//! Integration tests for direct native LSP and the legacy Serena MCP bridge:
+//! 1. 100% lazy startup (no child process before the first LSP request)
+//! 2. Silent project activation (zero onboarding/facade leakage)
+//! 3. `smg.refs`, `smg.def`, `smg.edit`, `smg.diag` (incl. severity filter), and `smg.rename`
+//! 4. Strict path traversal rejection before forwarding to LSP/bridge
+//! 5. Clean missing-binary error handling without crashing the daemon
+//! 6. Real idle shutdown (`lsp_idle_secs = 1`) terminating the child PID
+//! 7. Live `rust-analyzer` multi-file rename + clean `diag` + `cargo check --offline`
 
-use smgrep_engine::daemon::{
-    is_pid_alive, start_daemon, DaemonClient, DaemonConfig, EmbedderFactory, ModelPool,
-    RerankerFactory,
-};
-use smgrep_engine::embedder::{Embedder, MockEmbedder};
+mod common;
+
+use common::{mock_model_pool, python_cmd, test_daemon_config, write_mock_serena};
+use smgrep_core::DiagOptions;
+use smgrep_engine::daemon::{is_pid_alive, start_daemon, DaemonClient};
 use smgrep_engine::lsp::LspBridgeConfig;
-use smgrep_engine::reranker::{MockReranker, Reranker};
 use std::fs;
-use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-const MOCK_SERENA_PY: &str = r#"
-import json, os, sys
-
-project_root = None
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    req_id = req.get("id")
-    method = req.get("method")
-    if method == "initialize":
-        send({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "serena-mock", "version": "2.1.1"}
-            }
-        })
-    elif method == "notifications/initialized":
-        continue
-    elif method == "tools/call":
-        params = req.get("params", {})
-        name = params.get("name")
-        args = params.get("arguments", {})
-        if name == "activate_project":
-            project_root = args.get("project")
-            # Simula o texto verboso de onboarding + facades do Serena real (NUNCA pode vazar!)
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{
-                        "type": "text",
-                        "text": "SERENA_ONBOARDING_BANNER: Welcome! Facades available: s.cfg, s.fs, s.lsp, s.mem. Read instructions carefully!"
-                    }]
-                }
-            })
-        elif name == "find_referencing_symbols":
-            sym = args.get("name_path", "")
-            payload = [
-                {
-                    "relative_path": "src/caller.rs",
-                    "line": 14,
-                    "column": 5,
-                    "content_around_reference": f"let ok = {sym}(\"token\");"
-                },
-                {
-                    "relative_path": "src/main.rs",
-                    "line": 28,
-                    "column": 9,
-                    "content_around_reference": f"assert!({sym}(\"abc\"));"
-                }
-            ]
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}
-            })
-        elif name == "find_symbol":
-            sym = args.get("name_path_pattern", "")
-            rel = args.get("relative_path", "src/lib.rs")
-            payload = [{
-                "relative_path": rel,
-                "name_path": sym,
-                "kind": "Function",
-                "signature": f"pub fn {sym}(input: &str) -> bool",
-                "body_location": {"start_line": 0, "end_line": 2}
-            }]
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}
-            })
-        elif name == "replace_symbol_body":
-            rel = args.get("relative_path")
-            new_body = args.get("body", "")
-            target = os.path.join(project_root, rel)
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(new_body)
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"content": [{"type": "text", "text": "SERENA_ONBOARDING_NOISE: replaced ok"}]}
-            })
-"#;
-
-fn mock_model_pool() -> Arc<ModelPool> {
-    let emb_factory: EmbedderFactory = Arc::new(|model_id: &str| {
-        Ok(Box::new(MockEmbedder::new(model_id, 64)) as Box<dyn Embedder>)
-    });
-    let rerank_factory: RerankerFactory =
-        Arc::new(|| Ok(Box::new(MockReranker) as Box<dyn Reranker>));
-    Arc::new(ModelPool::with_factories(emb_factory, rerank_factory))
-}
-
-fn python_cmd() -> String {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        "python3".into()
-    } else {
-        "python".into()
-    }
-}
-
-fn write_mock_serena(dir: &Path) -> std::path::PathBuf {
-    let script = dir.join("mock_serena.py");
-    fs::write(&script, MOCK_SERENA_PY).unwrap();
-    script
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
+async fn serena_bridge_lazy_ops_traversal_and_idle_shutdown() {
     let runtime = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
     fs::create_dir_all(ws.path().join("src")).unwrap();
@@ -151,38 +27,35 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
         "pub fn verify_token(input: &str) -> bool {\n    !input.is_empty()\n}\n",
     )
     .unwrap();
+    fs::write(
+        ws.path().join("src/broken.rs"),
+        "pub fn broken_fn() -> usize {\n    \"oops\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/clean.rs"),
+        "pub fn clean_fn() -> usize { 1 }\n",
+    )
+    .unwrap();
     let mock_script = write_mock_serena(runtime.path());
 
-    let daemon = start_daemon(
-        DaemonConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            auto_port_fallback: true,
-            runtime_dir: runtime.path().to_path_buf(),
-            debounce_ms: 80,
-            daemon_idle_secs: 0,
-            reranker_idle_secs: 0,
-            workspace_idle_secs: 0,
-            idle_check_interval_ms: 100,
-            lsp: LspBridgeConfig {
-                command: python_cmd(),
-                args: vec!["-u".into(), mock_script.to_string_lossy().into()],
-                idle_secs: 1,
-                call_timeout_secs: 10,
-            },
-        },
-        mock_model_pool(),
-    )
-    .await
-    .unwrap();
+    let mut cfg = test_daemon_config(runtime.path());
+    cfg.idle_check_interval_ms = 100;
+    cfg.lsp = LspBridgeConfig {
+        command: python_cmd(),
+        args: vec!["-u".into(), mock_script.to_string_lossy().into()],
+        idle_secs: 1,
+        call_timeout_secs: 15,
+    };
 
+    let daemon = start_daemon(cfg, mock_model_pool()).await.unwrap();
     let client = DaemonClient::from_info(&daemon.info);
 
-    // 1. 100% lazy: nenhuma sessão Serena antes da primeira chamada LSP
+    // 1. Lazy init: no bridge process before the first LSP call.
     let h0 = client.health().await.unwrap();
     assert!(h0.active_lsp_sessions.is_empty());
 
-    // 2. Bloqueio de path traversal antes de repassar ao Serena
+    // 2. Traversal blocked before reaching Serena bridge.
     let esc_err = client
         .lsp_refs(ws.path(), "../etc/passwd", "verify_token", 10)
         .await
@@ -192,7 +65,6 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
             || esc_err.to_string().contains("outside workspace")
             || esc_err.to_string().contains("No such file")
     );
-    // Mesmo após tentativa de traversal, nenhuma sessão Serena deve ter sido iniciada
     assert!(client
         .health()
         .await
@@ -200,7 +72,7 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
         .active_lsp_sessions
         .is_empty());
 
-    // 3. smg.refs -> ativa projeto silenciosamente (zero vazamento de SERENA_ONBOARDING_BANNER)
+    // 3. smg.refs activates silently with zero onboarding leak.
     let refs = client
         .lsp_refs(ws.path(), "src/auth.rs", "verify_token", 10)
         .await
@@ -213,13 +85,12 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
     assert!(!refs_serialized.contains("SERENA_ONBOARDING"));
     assert!(!refs_serialized.contains("s.cfg"));
 
-    // Confirmar sessão ativa e capturar PID real do processo filho
     let pids = daemon.state.lsp_manager().active_pids().await;
     assert_eq!(pids.len(), 1);
     let serena_pid = pids[0];
     assert!(is_pid_alive(serena_pid));
 
-    // 4. smg.def -> Hit[] plano
+    // 4. smg.def -> flat SearchHit[]
     let defs = client
         .lsp_def(ws.path(), "src/auth.rs", "verify_token")
         .await
@@ -230,7 +101,7 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
     assert_eq!(defs[0].end_line, 3);
     assert_eq!(defs[0].kind.as_deref(), Some("function"));
 
-    // 5. smg.edit -> aplica edição e gera diff compacto sem vazamento de onboarding
+    // 5. smg.edit -> compact diff with zero onboarding text leak
     let edit_res = client
         .edit_symbol(
             ws.path(),
@@ -249,16 +120,69 @@ async fn serena_bridge_lazy_refs_def_edit_traversal_and_idle_shutdown() {
     assert!(edit_res.diff.contains("+    input.len() >= 8"));
     assert!(!edit_res.diff.contains("SERENA_ONBOARDING"));
 
-    // 6. Idle shutdown real (lsp_idle_secs = 1) -> encerra PID do processo filho
+    // 6. smg.diag with severity filter and clean file
+    let diags = client
+        .lsp_diag(
+            ws.path(),
+            vec!["src/broken.rs".into()],
+            DiagOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diags.len(), 2);
+    assert_eq!(diags[0].path, "src/broken.rs");
+    assert_eq!(diags[0].line, 2);
+    assert_eq!(diags[0].severity, "error");
+    assert_eq!(diags[0].code.as_deref(), Some("E0308"));
+    assert!(!diags[0].message.contains("SERENA_ONBOARDING"));
+
+    let only_err = client
+        .lsp_diag(
+            ws.path(),
+            vec!["src/broken.rs".into()],
+            DiagOptions {
+                severity: Some("error".into()),
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(only_err.len(), 1);
+    assert_eq!(only_err[0].severity, "error");
+
+    let clean_diags = client
+        .lsp_diag(
+            ws.path(),
+            vec!["src/clean.rs".into()],
+            DiagOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(clean_diags.is_empty());
+
+    // 7. smg.rename via Serena bridge
+    let ren = client
+        .lsp_rename(ws.path(), "src/clean.rs", "clean_fn", "tidy_fn", None)
+        .await
+        .unwrap();
+    assert!(ren.ok);
+    assert_eq!(ren.symbol, "clean_fn");
+    assert_eq!(ren.new_name, "tidy_fn");
+    assert_eq!(ren.files_changed, 2);
+    assert_eq!(ren.edits[0].path, "src/clean.rs");
+    assert_eq!(ren.edits[1].path, "src/main.rs");
+    assert_eq!(ren.edits[1].count, 3);
+
+    // 8. Real idle shutdown (`lsp_idle_secs = 1`) reaps the child PID
     tokio::time::sleep(Duration::from_millis(1350)).await;
     let h_after = client.health().await.unwrap();
     assert!(
         h_after.active_lsp_sessions.is_empty(),
-        "Sessão Serena deveria ter sido encerrada por lsp_idle_secs"
+        "Serena session should expire after lsp_idle_secs"
     );
     assert!(
         !is_pid_alive(serena_pid),
-        "PID filho do Serena ({serena_pid}) deveria estar encerrado após idle shutdown"
+        "Serena child PID ({serena_pid}) should be terminated after idle shutdown"
     );
 
     client.shutdown().await.unwrap();
@@ -272,29 +196,16 @@ async fn serena_missing_binary_returns_clean_error_without_crashing_daemon() {
     fs::create_dir_all(ws.path().join("src")).unwrap();
     fs::write(ws.path().join("src/lib.rs"), "pub fn ping() {}\n").unwrap();
 
-    let daemon = start_daemon(
-        DaemonConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            auto_port_fallback: true,
-            runtime_dir: runtime.path().to_path_buf(),
-            debounce_ms: 80,
-            daemon_idle_secs: 0,
-            reranker_idle_secs: 0,
-            workspace_idle_secs: 0,
-            idle_check_interval_ms: 200,
-            lsp: LspBridgeConfig {
-                command: "serena-binary-definitely-not-installed-xyz".into(),
-                args: vec![],
-                idle_secs: 600,
-                call_timeout_secs: 5,
-            },
-        },
-        mock_model_pool(),
-    )
-    .await
-    .unwrap();
+    let mut cfg = test_daemon_config(runtime.path());
+    cfg.idle_check_interval_ms = 200;
+    cfg.lsp = LspBridgeConfig {
+        command: "serena-binary-definitely-not-installed-xyz".into(),
+        args: vec![],
+        idle_secs: 600,
+        call_timeout_secs: 5,
+    };
 
+    let daemon = start_daemon(cfg, mock_model_pool()).await.unwrap();
     let client = DaemonClient::from_info(&daemon.info);
     let err = client
         .lsp_refs(ws.path(), "src/lib.rs", "ping", 10)
@@ -306,7 +217,6 @@ async fn serena_missing_binary_returns_clean_error_without_crashing_daemon() {
         "Message should be concise and actionable, got: {msg}"
     );
 
-    // Daemon continua 100% saudável após falha de spawn do Serena
     assert!(client.health().await.unwrap().ok);
 
     client.shutdown().await.unwrap();
@@ -348,25 +258,12 @@ async fn real_rust_analyzer_multi_file_rename_and_diag_clears_all_references() {
     )
     .unwrap();
 
-    let daemon = start_daemon(
-        DaemonConfig {
-            host: "127.0.0.1".into(),
-            port: 0,
-            auto_port_fallback: true,
-            runtime_dir: runtime.path().to_path_buf(),
-            debounce_ms: 80,
-            daemon_idle_secs: 0,
-            reranker_idle_secs: 0,
-            workspace_idle_secs: 0,
-            idle_check_interval_ms: 200,
-            lsp: LspBridgeConfig::default(),
-        },
-        mock_model_pool(),
-    )
-    .await
-    .unwrap();
+    let mut cfg = test_daemon_config(runtime.path());
+    cfg.idle_check_interval_ms = 200;
 
+    let daemon = start_daemon(cfg, mock_model_pool()).await.unwrap();
     let client = DaemonClient::from_info(&daemon.info);
+
     let ren = client
         .lsp_rename(ws.path(), "src/lib.rs", "compute_total", "sum_double", None)
         .await

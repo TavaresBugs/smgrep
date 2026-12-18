@@ -791,7 +791,7 @@ pub(crate) fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    // Preferir quebrar em fim de linha para manter legibilidade
+    // Prefer breaking at a newline to keep truncated output readable.
     if let Some(nl) = text[..cut].rfind('\n') {
         if nl > cut / 2 {
             cut = nl;

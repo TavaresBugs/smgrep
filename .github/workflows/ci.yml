@@ -27,6 +27,15 @@ jobs:
         run: |
           python3 benchmarks/render_svgs.py
           git diff --exit-code assets/
+      - name: Run repository hygiene checks
+        run: python3 -B scripts/check_repo.py
+      - name: Check typos
+        uses: crate-ci/typos-action@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check Prettier formatting
+        run: npx --yes prettier@3 --check "**/*.{md,json,yml,yaml}"
 
   test:
     name: Test (${{ matrix.os }})
@@ -57,3 +66,5 @@ jobs:
           tool: cargo-audit
       - name: Run cargo audit
         run: cargo audit
+      - name: Run cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2

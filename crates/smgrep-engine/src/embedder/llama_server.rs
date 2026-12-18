@@ -1,510 +1,25 @@
-//! Local embedding providers:
-//! - `LlamaServerEmbedder` (`qwen3-emb-0.6b-gguf`, via managed `llama-server --embedding --pooling last`)
-//! - `MixedbreadOnnxEmbedder` (`mxbai-xsmall`, via `ort 2.0.0-rc.13` + `tokenizers` + `hf-hub`)
-//! - `FastEmbedProvider` (`bge-small`, `nomic-v1.5`, `jina-code`, `minilm`, `bge-small-q`)
-//! - `MockEmbedder` deterministic hasher for offline unit tests
+//! Managed `llama-server --embedding` backend and GGUF / mmproj model resolution.
 
+use super::{
+    file_sha256_hex, l2_normalize, smgrep_cache_root, AudioEmbedRequest, Embedder,
+    VisualEmbedRequest,
+};
 use crate::models::{
-    llama_gguf_config, resolve_model_spec, LlamaGgufConfig, ModelProvider, ModelSpec,
-    GEMMA2_CACHE_DIR, GEMMA2_GGUF_REPO, GEMMA2_GGUF_REVISION, GEMMA2_MMPROJ_FILENAME,
-    GEMMA2_MMPROJ_SHA256, GEMMA2_MMPROJ_URL, GEMMA2_STAGING_CACHE_DIR, NEMOTRON_CACHE_DIR,
-    NEMOTRON_GGUF_REPO, NEMOTRON_GGUF_REVISION, NEMOTRON_MMPROJ_FILENAME, NEMOTRON_MMPROJ_SHA256,
-    NEMOTRON_MMPROJ_URL,
+    llama_gguf_config, LlamaGgufConfig, ModelSpec, GEMMA2_CACHE_DIR, GEMMA2_GGUF_REPO,
+    GEMMA2_GGUF_REVISION, GEMMA2_MMPROJ_FILENAME, GEMMA2_MMPROJ_SHA256, GEMMA2_MMPROJ_URL,
+    GEMMA2_STAGING_CACHE_DIR, NEMOTRON_CACHE_DIR, NEMOTRON_GGUF_REPO, NEMOTRON_GGUF_REVISION,
+    NEMOTRON_MMPROJ_FILENAME, NEMOTRON_MMPROJ_SHA256, NEMOTRON_MMPROJ_URL,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Repo, RepoType};
-use ort::session::builder::GraphOptimizationLevel;
-use ort::session::Session;
-use ort::value::Value;
 use serde_json::{json, Value as JsonValue};
-use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
-
-const MXBAI_ONNX_FILE: &str = "onnx/model_quantized.onnx";
-const MXBAI_TOKENIZER_FILE: &str = "tokenizer.json";
-
-/// Input item for multimodal visual embedding (`image/png` data URL + deterministic offline descriptor).
-#[derive(Debug, Clone)]
-pub struct VisualEmbedRequest {
-    pub descriptor: String,
-    pub data_url: String,
-}
-
-/// Input item for multimodal audio embedding (`16 kHz` mono WAV base64 + deterministic offline descriptor).
-#[derive(Debug, Clone)]
-pub struct AudioEmbedRequest {
-    pub descriptor: String,
-    pub wav_base64: String,
-}
-
-/// Unified embedding interface (allows deterministic mock injection in tests).
-pub trait Embedder: Send + Sync {
-    fn model_id(&self) -> &str;
-    fn dimensions(&self) -> usize;
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>>;
-
-    /// Whether this embedder supports indexing visual items (`image` / `pdf` pages).
-    fn supports_visual(&self) -> bool {
-        false
-    }
-
-    /// Embeds visual items (`data:image/png;base64,...`) into the same vector space (`dimensions()`).
-    fn embed_visual_items(&mut self, _items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
-        bail!(
-            "Visual indexing is not supported by embedding model '{}'",
-            self.model_id()
-        )
-    }
-
-    /// Whether this embedder supports indexing audio clips (`audio:clip` 16 kHz mono WAV).
-    fn supports_audio(&self) -> bool {
-        false
-    }
-
-    /// Embeds base64-encoded 16 kHz mono WAV clips into the same vector space (`dimensions()`).
-    fn embed_audio_items(&mut self, _items: &[AudioEmbedRequest]) -> Result<Vec<Vec<f32>>> {
-        bail!(
-            "Audio indexing is not supported by embedding model '{}'",
-            self.model_id()
-        )
-    }
-}
-
-/// Zero-cost stub embedder used in `--lex` (BM25-only) search mode to avoid
-/// initializing `llama-server` or ONNX models on lexical-only queries.
-pub struct LexOnlyEmbedder {
-    model_id: String,
-    dimensions: usize,
-}
-
-impl LexOnlyEmbedder {
-    pub fn new(model_id: impl Into<String>, dimensions: usize) -> Self {
-        Self {
-            model_id: model_id.into(),
-            dimensions,
-        }
-    }
-}
-
-impl Embedder for LexOnlyEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn dimensions(&self) -> usize {
-        self.dimensions
-    }
-
-    fn embed_documents(&mut self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        bail!("LexOnlyEmbedder cannot embed documents")
-    }
-
-    fn embed_query(&mut self, _query: &str) -> Result<Vec<f32>> {
-        bail!("LexOnlyEmbedder cannot embed queries")
-    }
-}
-
-/// Builds the real embedder for the requested preset/model id.
-pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
-    let spec = resolve_model_spec(model_id)?;
-    match spec.provider {
-        ModelProvider::LlamaServerGguf => Ok(Box::new(LlamaServerEmbedder::new(spec)?)),
-        ModelProvider::MixedbreadOnnx => Ok(Box::new(MixedbreadOnnxEmbedder::new(spec)?)),
-        ModelProvider::FastEmbed => Ok(Box::new(FastEmbedProvider::new(spec)?)),
-    }
-}
-
-/// Direct ONNX provider for `mixedbread-ai/mxbai-embed-xsmall-v1` (384 dims, 4096 tokens).
-/// Uses `.map_err(|e| anyhow!("{e}"))` for clean compatibility with `ort 2.0.0-rc.13` (`!Sync`).
-pub struct MixedbreadOnnxEmbedder {
-    session: Session,
-    tokenizer: Tokenizer,
-    spec: &'static ModelSpec,
-    requires_token_type_ids: bool,
-}
-
-impl MixedbreadOnnxEmbedder {
-    pub fn new(spec: &'static ModelSpec) -> Result<Self> {
-        let api = ApiBuilder::new()
-            .with_progress(false)
-            .build()
-            .context("Failed to initialize hf-hub client")?;
-
-        let repo = api.repo(Repo::new(spec.hf_repo.to_string(), RepoType::Model));
-        let model_path = repo.get(MXBAI_ONNX_FILE).with_context(|| {
-            format!("Failed to download {MXBAI_ONNX_FILE} from {}", spec.hf_repo)
-        })?;
-        let tokenizer_path = repo.get(MXBAI_TOKENIZER_FILE).with_context(|| {
-            format!(
-                "Failed to download {MXBAI_TOKENIZER_FILE} from {}",
-                spec.hf_repo
-            )
-        })?;
-
-        let session = build_ort_session(&model_path)?;
-        let tokenizer = Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow!("Failed to load tokenizer for {}: {e}", spec.hf_repo))?;
-
-        let requires_token_type_ids = session
-            .inputs()
-            .iter()
-            .any(|input| input.name() == "token_type_ids");
-
-        Ok(Self {
-            session,
-            tokenizer,
-            spec,
-            requires_token_type_ids,
-        })
-    }
-
-    fn embed_batch_raw(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut encodings = Vec::with_capacity(texts.len());
-        for text in texts {
-            let enc = self
-                .tokenizer
-                .encode(text.as_str(), true)
-                .map_err(|e| anyhow!("Tokenizer failed: {e}"))?;
-            encodings.push(enc);
-        }
-
-        let seq_len = encodings
-            .iter()
-            .map(tokenizers::Encoding::len)
-            .max()
-            .unwrap_or(1)
-            .min(self.spec.max_tokens)
-            .max(1);
-
-        let batch = encodings.len();
-        let mut input_ids = vec![0i64; batch * seq_len];
-        let mut attention_mask = vec![0i64; batch * seq_len];
-        let mut token_types = if self.requires_token_type_ids {
-            Some(vec![0i64; batch * seq_len])
-        } else {
-            None
-        };
-
-        for (row, enc) in encodings.iter().enumerate() {
-            let ids = enc.get_ids();
-            let mask = enc.get_attention_mask();
-            let type_ids = enc.get_type_ids();
-            let len = ids.len().min(seq_len);
-            let offset = row * seq_len;
-
-            for i in 0..len {
-                input_ids[offset + i] = ids[i] as i64;
-                attention_mask[offset + i] = mask[i] as i64;
-            }
-            if let Some(ref mut tt) = token_types {
-                if !type_ids.is_empty() {
-                    for i in 0..len {
-                        tt[offset + i] = type_ids[i] as i64;
-                    }
-                }
-            }
-        }
-
-        let ids_val = Value::from_array(([batch, seq_len], input_ids))
-            .map_err(|e| anyhow!("Failed to build input_ids tensor: {e}"))?;
-        let mask_val = Value::from_array(([batch, seq_len], attention_mask))
-            .map_err(|e| anyhow!("Failed to build attention_mask tensor: {e}"))?;
-
-        let outputs = if let Some(tt) = token_types {
-            let tt_val = Value::from_array(([batch, seq_len], tt))
-                .map_err(|e| anyhow!("Failed to build token_type_ids tensor: {e}"))?;
-            self.session
-                .run(ort::inputs![ids_val, mask_val, tt_val])
-                .map_err(|e| anyhow!("ONNX inference error ({}): {e}", self.spec.id))?
-        } else {
-            self.session
-                .run(ort::inputs![ids_val, mask_val])
-                .map_err(|e| anyhow!("ONNX inference error ({}): {e}", self.spec.id))?
-        };
-
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Failed to extract output tensor: {e}"))?;
-
-        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-        let out_dim = self.spec.dimensions;
-
-        let mut results = Vec::with_capacity(batch);
-        match dims.as_slice() {
-            [b, d] => {
-                for row in 0..*b {
-                    let start = row * d;
-                    let slice = &data[start..start + (*d).min(out_dim)];
-                    results.push(l2_normalize(slice, out_dim));
-                }
-            }
-            [b, s, d] => {
-                // CLS pooling (token 0 of each sequence)
-                for row in 0..*b {
-                    let start = row * s * d;
-                    let slice = &data[start..start + (*d).min(out_dim)];
-                    results.push(l2_normalize(slice, out_dim));
-                }
-            }
-            other => anyhow::bail!("Unexpected embedding tensor shape: {other:?}"),
-        }
-
-        Ok(results)
-    }
-}
-
-impl Embedder for MixedbreadOnnxEmbedder {
-    fn model_id(&self) -> &str {
-        self.spec.id
-    }
-
-    fn dimensions(&self) -> usize {
-        self.spec.dimensions
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let mut all = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(16) {
-            let prepared: Vec<String> = if self.spec.doc_prefix.is_empty() {
-                chunk.to_vec()
-            } else {
-                chunk
-                    .iter()
-                    .map(|t| format!("{}{t}", self.spec.doc_prefix))
-                    .collect()
-            };
-            all.extend(self.embed_batch_raw(&prepared)?);
-        }
-        Ok(all)
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        let text = format!("{}{query}", self.spec.query_prefix);
-        let mut res = self.embed_batch_raw(&[text])?;
-        res.pop()
-            .ok_or_else(|| anyhow!("Embedder returned no vector for query"))
-    }
-}
-
-/// Builds an `ort::Session`, trying CUDA EP when built with `--features cuda`
-/// and safely falling back to CPU if no CUDA GPU/driver is available at runtime.
-pub(crate) fn build_ort_session_with_ep(model_path: &std::path::Path) -> Result<(Session, bool)> {
-    let threads = num_cpus::get().max(1);
-
-    #[cfg(feature = "cuda")]
-    {
-        use ort::ep::CUDA;
-        let cuda_attempt = Session::builder()
-            .map_err(|e| anyhow!("{e}"))
-            .and_then(|b| {
-                b.with_execution_providers([CUDA::default().build()])
-                    .map_err(|e| anyhow!("{e}"))
-            })
-            .and_then(|b| {
-                b.with_optimization_level(GraphOptimizationLevel::Level3)
-                    .map_err(|e| anyhow!("{e}"))
-            })
-            .and_then(|b| b.with_intra_threads(threads).map_err(|e| anyhow!("{e}")))
-            .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| anyhow!("{e}")));
-
-        match cuda_attempt {
-            Ok(session) => {
-                tracing::info!("ONNX Runtime initialized with CUDA Execution Provider");
-                return Ok((session, true));
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "CUDA Execution Provider unavailable at runtime ({err}); falling back to CPU"
-                );
-            }
-        }
-    }
-
-    tracing::debug!(
-        "Initializing ONNX Runtime on CPU ({threads} threads) for {}",
-        model_path.display()
-    );
-    let session = Session::builder()
-        .map_err(|e| anyhow!("{e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| anyhow!("{e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| anyhow!("{e}"))?
-        .commit_from_file(model_path)
-        .map_err(|e| anyhow!("{e}"))?;
-    Ok((session, false))
-}
-
-fn build_ort_session(model_path: &std::path::Path) -> Result<Session> {
-    Ok(build_ort_session_with_ep(model_path)?.0)
-}
-
-fn l2_normalize(slice: &[f32], target_dim: usize) -> Vec<f32> {
-    let take = slice.len().min(target_dim);
-    let mut vec = Vec::with_capacity(target_dim);
-    vec.extend_from_slice(&slice[..take]);
-    if vec.len() < target_dim {
-        vec.resize(target_dim, 0.0);
-    }
-    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for v in &mut vec {
-            *v /= norm;
-        }
-    }
-    vec
-}
-
-/// Provider via `fastembed::TextEmbedding` for `bge-small`, `nomic-v1.5`, `jina-code`, etc.
-pub struct FastEmbedProvider {
-    inner: TextEmbedding,
-    spec: &'static ModelSpec,
-}
-
-impl FastEmbedProvider {
-    pub fn new(spec: &'static ModelSpec) -> Result<Self> {
-        let model_enum = match spec.id {
-            "bge-small" => EmbeddingModel::BGESmallENV15,
-            "bge-small-q" => EmbeddingModel::BGESmallENV15Q,
-            "nomic-v1.5" => EmbeddingModel::NomicEmbedTextV15,
-            "jina-code" => EmbeddingModel::JinaEmbeddingsV2BaseCode,
-            "minilm" => EmbeddingModel::AllMiniLML6V2,
-            other => anyhow::bail!("Unmapped FastEmbed model: {other}"),
-        };
-
-        let opts = InitOptions::new(model_enum).with_show_download_progress(false);
-        let inner = TextEmbedding::try_new(opts)
-            .with_context(|| format!("Failed to initialize FastEmbed model '{}'", spec.id))?;
-
-        Ok(Self { inner, spec })
-    }
-}
-
-impl Embedder for FastEmbedProvider {
-    fn model_id(&self) -> &str {
-        self.spec.id
-    }
-
-    fn dimensions(&self) -> usize {
-        self.spec.dimensions
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let prepared: Vec<String> = if self.spec.doc_prefix.is_empty() {
-            texts.to_vec()
-        } else {
-            texts
-                .iter()
-                .map(|t| format!("{}{t}", self.spec.doc_prefix))
-                .collect()
-        };
-        let batch_size = if self.spec.dimensions >= 768 { 8 } else { 16 };
-        self.inner.embed(prepared, Some(batch_size))
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        let text = format!("{}{query}", self.spec.query_prefix);
-        let mut res = self.inner.embed(vec![text], None)?;
-        res.pop()
-            .ok_or_else(|| anyhow!("FastEmbed returned no vector for query"))
-    }
-}
-
-/// Lightweight deterministic embedder (bag-of-tokens hashing) for 100% offline tests.
-pub struct MockEmbedder {
-    model: String,
-    dims: usize,
-}
-
-impl MockEmbedder {
-    pub fn new(model: impl Into<String>, dims: usize) -> Self {
-        Self {
-            model: model.into(),
-            dims,
-        }
-    }
-
-    fn hash_embed(&self, text: &str) -> Vec<f32> {
-        let mut vec = vec![0.0f32; self.dims];
-        for token in text
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| t.len() >= 2)
-        {
-            let lower = token.to_ascii_lowercase();
-            let mut h: u64 = 14695981039346656037;
-            for b in lower.as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(1099511628211);
-            }
-            let bucket = (h as usize) % self.dims;
-            vec[bucket] += 1.0;
-        }
-        let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for v in &mut vec {
-                *v /= norm;
-            }
-        } else if !vec.is_empty() {
-            vec[0] = 1.0;
-        }
-        vec
-    }
-}
-
-impl Embedder for MockEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model
-    }
-
-    fn dimensions(&self) -> usize {
-        self.dims
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|t| self.hash_embed(t)).collect())
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        Ok(self.hash_embed(query))
-    }
-
-    fn supports_visual(&self) -> bool {
-        true
-    }
-
-    fn embed_visual_items(&mut self, items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
-        Ok(items
-            .iter()
-            .map(|item| self.hash_embed(&item.descriptor))
-            .collect())
-    }
-
-    fn supports_audio(&self) -> bool {
-        true
-    }
-
-    fn embed_audio_items(&mut self, items: &[AudioEmbedRequest]) -> Result<Vec<Vec<f32>>> {
-        Ok(items
-            .iter()
-            .map(|item| self.hash_embed(&item.descriptor))
-            .collect())
-    }
-}
 
 const QWEN3_GGUF_CACHE_DIR: &str = "qwen3_embedding_0.6b_gguf";
 const QWEN3_GGUF_FILENAME: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
@@ -807,7 +322,10 @@ impl LlamaServerEmbedder {
     }
 }
 
-fn multimodal_embedding_input(text: Option<&str>, image_data_url: Option<&str>) -> JsonValue {
+pub(super) fn multimodal_embedding_input(
+    text: Option<&str>,
+    image_data_url: Option<&str>,
+) -> JsonValue {
     match image_data_url {
         Some(url) => {
             let mut parts = vec![json!({"type": "image_url", "image_url": {"url": url}})];
@@ -820,7 +338,7 @@ fn multimodal_embedding_input(text: Option<&str>, image_data_url: Option<&str>) 
     }
 }
 
-fn multimodal_audio_input(wav_base64: &str) -> JsonValue {
+pub(super) fn multimodal_audio_input(wav_base64: &str) -> JsonValue {
     json!([{
         "content": [
             {"type": "input_audio", "input_audio": {"data": wav_base64, "format": "wav"}}
@@ -1163,7 +681,7 @@ pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
     llama_server_embed_args_for(gguf_path, port, &qwen_cfg, None)
 }
 
-fn pack_ubatch_indices(
+pub(super) fn pack_ubatch_indices(
     lengths: &[usize],
     max_batch: usize,
     max_tokens_sum: usize,
@@ -1191,7 +709,7 @@ fn pack_ubatch_indices(
     batches
 }
 
-fn parse_embeddings_json(
+pub(super) fn parse_embeddings_json(
     body: &JsonValue,
     target_dim: usize,
     expected_len: usize,
@@ -1264,24 +782,6 @@ fn read_stderr_tail(path: &Path, max_lines: usize) -> String {
         .collect();
     let keep = lines.len().saturating_sub(max_lines);
     lines[keep..].join(" | ")
-}
-
-/// Resolves the user home directory cross-platform (`HOME`, falling back to `USERPROFILE` on Windows).
-pub fn resolve_user_home_dir() -> Option<PathBuf> {
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(val) = std::env::var_os(var) {
-            let trimmed = val.to_string_lossy().trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-    }
-    None
-}
-
-/// Base cache directory for SMGrep (`<home>/.cache/smgrep`), using `HOME` or `USERPROFILE`.
-pub fn smgrep_cache_root() -> Option<PathBuf> {
-    resolve_user_home_dir().map(|home| home.join(".cache").join("smgrep"))
 }
 
 fn llama_server_bin_name() -> &'static str {
@@ -1759,21 +1259,6 @@ fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Re
     Ok(())
 }
 
-pub fn file_sha256_hex(path: &Path) -> Result<String> {
-    let mut f = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn http_request_json(
     port: u16,
     method: &str,
@@ -1869,161 +1354,4 @@ fn decode_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
         let _ = reader.read_line(&mut crlf)?;
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn llama_server_args_match_validated_flags() {
-        let args =
-            llama_server_embed_args(Path::new("models/Qwen3-Embedding-0.6B-Q8_0.gguf"), 8099);
-        assert!(args.windows(2).any(|w| w == ["--pooling", "last"]));
-        assert!(args.contains(&"--embedding".to_string()));
-        assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
-        assert!(args.windows(2).any(|w| w == ["-c", "2048"]));
-        assert!(args.windows(2).any(|w| w == ["-b", "2048"]));
-        assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
-        assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
-        assert!(args.windows(2).any(|w| w == ["--port", "8099"]));
-    }
-
-    #[test]
-    fn ubatch_packing_sorts_by_length_and_respects_budget() {
-        let lengths = vec![480, 120, 490, 60, 450, 90, 470];
-        let batches = pack_ubatch_indices(&lengths, 16, 1800);
-        let mut seen = Vec::new();
-        for b in &batches {
-            let sum: usize = b.iter().map(|&i| lengths[i]).sum();
-            assert!(sum <= 1800, "batch exceeded token budget: {sum}");
-            assert!(b.len() <= 16);
-            seen.extend(b.iter().copied());
-        }
-        seen.sort_unstable();
-        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5, 6]);
-        // First item in first batch must be the shortest (60 -> idx 3)
-        assert_eq!(batches[0][0], 3);
-    }
-
-    #[test]
-    fn parses_openai_embeddings_payload_and_normalizes_l2() {
-        let payload = json!({
-            "data": [
-                { "index": 1, "embedding": [3.0, 4.0, 0.0, 0.0] },
-                { "index": 0, "embedding": [0.0, 5.0, 0.0, 0.0] }
-            ]
-        });
-        let vecs = parse_embeddings_json(&payload, 4, 2).unwrap();
-        assert_eq!(vecs.len(), 2);
-        assert!((vecs[0][1] - 1.0).abs() < 1e-5);
-        assert!((vecs[1][0] - 0.6).abs() < 1e-5);
-        assert!((vecs[1][1] - 0.8).abs() < 1e-5);
-    }
-
-    #[test]
-    fn utf8_prefixed_clip_preserves_char_boundaries_for_accents_and_emojis() {
-        let base_ascii = "passage: ".len(); // 9 bytes
-        let pad_len = 2560 - base_ascii - 1; // 2560 = 512 * 5 max_scan_bytes
-        let s_accent = format!("passage: {}ação🚀🔥", "a".repeat(pad_len));
-        let end_accent = floor_char_boundary_utf8(&s_accent, 2560);
-        assert!(end_accent <= 2560);
-        assert!(s_accent.is_char_boundary(end_accent));
-        assert!(std::str::from_utf8(&s_accent.as_bytes()[..end_accent]).is_ok());
-
-        for offset in 0..=4 {
-            let s_emoji = format!("{}🚀🧪", "x".repeat(2560usize.saturating_sub(offset)));
-            let end_emoji = floor_char_boundary_utf8(&s_emoji, 2560);
-            assert!(end_emoji <= 2560);
-            assert!(s_emoji.is_char_boundary(end_emoji));
-            assert!(std::str::from_utf8(&s_emoji.as_bytes()[..end_emoji]).is_ok());
-        }
-    }
-
-    #[test]
-    fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability() {
-        static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let _guard = ENV_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap();
-
-        let prev_home = std::env::var_os("HOME");
-        let prev_profile = std::env::var_os("USERPROFILE");
-
-        std::env::set_var("HOME", "");
-        std::env::set_var("USERPROFILE", "C:\\Users\\demo");
-        assert_eq!(
-            resolve_user_home_dir(),
-            Some(PathBuf::from("C:\\Users\\demo"))
-        );
-        assert_eq!(
-            smgrep_cache_root(),
-            Some(
-                PathBuf::from("C:\\Users\\demo")
-                    .join(".cache")
-                    .join("smgrep")
-            )
-        );
-
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        match prev_profile {
-            Some(v) => std::env::set_var("USERPROFILE", v),
-            None => std::env::remove_var("USERPROFILE"),
-        }
-
-        let caps_full = parse_llama_server_capabilities(
-            "  --pooling mean|last\n  -fa, --flash-attn\n  -mm, --mmproj FNAME",
-        );
-        assert_eq!(
-            caps_full,
-            LlamaServerCapabilities {
-                pooling_mean: true,
-                flash_attn: true,
-                mmproj: true,
-            }
-        );
-
-        let caps_old = parse_llama_server_capabilities("  --pooling mean\n  -fa, --flash-attn\n");
-        assert!(caps_old.pooling_mean && caps_old.flash_attn);
-        assert!(!caps_old.mmproj);
-    }
-
-    #[test]
-    fn embeddinggemma2_presets_and_multimodal_payload_respect_no_text_prefix() {
-        let s768 = resolve_model_spec("embeddinggemma-2-q8-768").unwrap();
-        let s512 = resolve_model_spec("embeddinggemma-2-q8-512").unwrap();
-        let s256 = resolve_model_spec("embeddinggemma-2-q8-256").unwrap();
-        assert_eq!(
-            (s768.dimensions, s512.dimensions, s256.dimensions),
-            (768, 512, 256)
-        );
-        assert_eq!(s768.query_prefix, "task: code retrieval | query: ");
-        assert_eq!(s768.doc_prefix, "title: none | text: ");
-
-        let cfg = llama_gguf_config("embeddinggemma-2-q8-768").unwrap();
-        let args = llama_server_embed_args_for(Path::new("gemma2.gguf"), 8100, &cfg, None);
-        assert!(args.windows(2).any(|w| w == ["--pooling", "mean"]));
-        assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
-        assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
-        assert!(args.windows(2).any(|w| w == ["-ub", "2048"]));
-
-        let img_only = multimodal_embedding_input(None, Some("data:image/png;base64,AAA"));
-        let arr = img_only[0]["content"].as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["type"], "image_url");
-
-        let img_and_text =
-            multimodal_embedding_input(Some("passage: "), Some("data:image/png;base64,AAA"));
-        assert_eq!(img_and_text[0]["content"].as_array().unwrap().len(), 2);
-
-        let audio = multimodal_audio_input("AAAA");
-        let audio_arr = audio[0]["content"].as_array().unwrap();
-        assert_eq!(audio_arr.len(), 1);
-        assert_eq!(audio_arr[0]["type"], "input_audio");
-        assert_eq!(audio_arr[0]["input_audio"]["format"], "wav");
-    }
 }

@@ -79,15 +79,15 @@ language_id = "kotlin"
 
 SMGrep runs direct JSON-RPC 2.0 sessions against native `--stdio` language servers (zero external wrapper required). Precedence order is strictly **`SMGREP_LSP_COMMAND` env override > `.smgrep.toml` `[lsp.*]` > built-in native server**:
 
-| Language | Extensions | Built-in Server | Recommended Install |
-| :--- | :--- | :--- | :--- |
-| **TypeScript / JS** | `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs`, `cjs` | `typescript-language-server` | `npm install -g typescript-language-server typescript` |
-| **Rust** | `rs` | `rust-analyzer` | `rustup component add rust-analyzer` |
-| **Python** | `py`, `pyi` | `basedpyright-langserver` / `pyright-langserver` | `uv tool install basedpyright` *(or `npm install -g pyright`)* |
-| **Go** | `go` | `gopls` | `go install golang.org/x/tools/gopls@latest` |
-| **C / C++** | `c`, `h`, `cc`, `cpp`, `cxx`, `hpp` | `clangd` | `sudo apt install clangd` / `pacman -S clang` |
-| **Java** | `java` | `jdtls` | `brew install jdtls` / system package `jdtls` |
-| **C#** | `cs` | `csharp-ls` | `dotnet tool install --global csharp-ls` |
+| Language            | Extensions                                           | Built-in Server                                  | Recommended Install                                            |
+| :------------------ | :--------------------------------------------------- | :----------------------------------------------- | :------------------------------------------------------------- |
+| **TypeScript / JS** | `ts`, `tsx`, `mts`, `cts`, `js`, `jsx`, `mjs`, `cjs` | `typescript-language-server`                     | `npm install -g typescript-language-server typescript`         |
+| **Rust**            | `rs`                                                 | `rust-analyzer`                                  | `rustup component add rust-analyzer`                           |
+| **Python**          | `py`, `pyi`                                          | `basedpyright-langserver` / `pyright-langserver` | `uv tool install basedpyright` _(or `npm install -g pyright`)_ |
+| **Go**              | `go`                                                 | `gopls`                                          | `go install golang.org/x/tools/gopls@latest`                   |
+| **C / C++**         | `c`, `h`, `cc`, `cpp`, `cxx`, `hpp`                  | `clangd`                                         | `sudo apt install clangd` / `pacman -S clang`                  |
+| **Java**            | `java`                                               | `jdtls`                                          | `brew install jdtls` / system package `jdtls`                  |
+| **C#**              | `cs`                                                 | `csharp-ls`                                      | `dotnet tool install --global csharp-ls`                       |
 
 ### Extending Any Other Language via `.smgrep.toml` `[lsp.<name>]`
 
@@ -145,7 +145,7 @@ Example composite `execute` call combining index status, batch AST `outline`, an
 const [st, syms, body] = await Promise.all([
   smg.status(),
   smg.outline(["crates/smgrep-engine/src/models.rs", "crates/smgrep-mcp/src/lib.rs"]),
-  smg.read("crates/smgrep-mcp/src/lib.rs", "ExecuteRequest")
+  smg.read("crates/smgrep-mcp/src/lib.rs", "ExecuteRequest"),
 ]);
 return { st, syms, body };
 ```
@@ -237,10 +237,10 @@ ready | model=embeddinggemma-2-q8-768 (768d) | files=54 | chunks=490 | index=5.9
 
 ## 8. Models & Licenses
 
-| Component | Model / Crate | Footprint | Official Source | License |
-| :--- | :--- | :--- | :--- | :--- |
-| **Default CPU Embedder** | `mxbai-embed-xsmall-v1` (384d) | ONNX INT8 (~23 MB), CPU RAM | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1) | **Apache-2.0** |
-| **Default GPU Embedder** | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0** |
-| **Opt-In Multimodal Projector** | `EmbeddingGemma 2 mmproj` (`BF16`) | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) | **Apache-2.0** |
-| **Legacy GPU / Reranker** | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B` / `jina-reranker-v2` | Optional `--model` / `--rerank` | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) · [Jina v2](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **OpenMDW-1.1** / **Apache-2.0** / **CC-BY-NC-4.0** |
-| **SMGrep Code** | All Rust workspace crates | Source & binaries | [LICENSE](../LICENSE) | **Apache-2.0** |
+| Component                       | Model / Crate                                               | Footprint                           | Official Source                                                                                                                                                                                                            | License                                             |
+| :------------------------------ | :---------------------------------------------------------- | :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------- |
+| **Default CPU Embedder**        | `mxbai-embed-xsmall-v1` (384d)                              | ONNX INT8 (~23 MB), CPU RAM         | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1)                                                                                                                          | **Apache-2.0**                                      |
+| **Default GPU Embedder**        | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d)             | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2)                                                          | **Apache-2.0**                                      |
+| **Opt-In Multimodal Projector** | `EmbeddingGemma 2 mmproj` (`BF16`)                          | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF)                                                                                                                                      | **Apache-2.0**                                      |
+| **Legacy GPU / Reranker**       | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B` / `jina-reranker-v2` | Optional `--model` / `--rerank`     | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) · [Jina v2](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **OpenMDW-1.1** / **Apache-2.0** / **CC-BY-NC-4.0** |
+| **SMGrep Code**                 | All Rust workspace crates                                   | Source & binaries                   | [LICENSE](../LICENSE)                                                                                                                                                                                                      | **Apache-2.0**                                      |

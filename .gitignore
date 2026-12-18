@@ -1,5 +1,9 @@
 /target
+/dist
 /.smgrep
+/.closeout
+__pycache__/
+*.py[cod]
 **/*.rs.bk
 *.pdb
 .DS_Store

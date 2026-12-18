@@ -1,0 +1,15 @@
+doc-valid-idents = [
+    "SMGrep",
+    "EmbeddingGemma",
+    "TreeSitter",
+    "QuickJS",
+    "Tantivy",
+    "Arroy",
+    "BM25",
+    "MCP",
+    "LSP",
+    "ONNX",
+    "GGUF",
+    "LMDB",
+    "..",
+]

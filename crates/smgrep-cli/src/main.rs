@@ -1,40 +1,33 @@
+mod doctor;
+mod render;
+
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use smgrep_core::{
-    FilesOptions, GitDiffOptions, GitRecentOptions, PathFilter, RegexOptions, SearchMode,
-    SearchOptions,
+use render::{
+    cap_read_end, print_compact_json, print_index_report, render_clean_output, render_diff_output,
+    render_files_output, render_init_report, render_outline_outputs, render_read_output,
+    render_read_symbol_outputs, render_recent_output, render_regex_output, render_search_hits,
+    render_status_output, render_trust_list, render_trust_status,
 };
-use smgrep_engine::audio::detect_ffmpeg_bin;
+use smgrep_core::{
+    CleanReport, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions, GitDiffResult,
+    GitRecentOptions, IndexStatus, PathFilter, ReadSymbolResult, RegexOptions, SearchHit,
+    SearchMode, SearchOptions, SymbolOutline,
+};
 use smgrep_engine::daemon::{
-    current_binary_fingerprint, default_runtime_dir, is_daemon_binary_stale,
-    remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig, IndexRequest,
-    DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
+    default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
+    IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
-use smgrep_engine::embedder::{
-    check_llama_server_capabilities, file_sha256_hex, inspect_mmproj_status_for_model,
-    resolve_llama_server_embed_bin, resolve_user_home_dir, LlamaServerCapabilities,
-    MmprojCacheStatus,
-};
-use smgrep_engine::lsp::{
-    detected_custom_lsp_servers, detected_native_lsp_servers, DEFAULT_LSP_IDLE_SECS,
-};
-use smgrep_engine::models::{
-    DEFAULT_MODEL_ID, GEMMA2_CACHE_DIR, GEMMA2_Q8_0_FILENAME, GEMMA2_Q8_0_SHA256,
-    GEMMA2_STAGING_CACHE_DIR, GEMMA2_TOKENIZER_SHA256, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME,
-    NEMOTRON_Q6_K_SHA256, NEMOTRON_TOKENIZER_SHA256,
-};
-use smgrep_engine::read::DEFAULT_READ_MAX_LINES;
-use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
-use smgrep_engine::repo_map::RepoMapOptions;
-use smgrep_engine::store::IndexOptions;
+use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
+use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+use smgrep_engine::store::{IndexOptions, IndexReport};
 use smgrep_engine::trust::{
     list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
 };
-use smgrep_engine::verify::VerifyOptions;
-use smgrep_engine::visual::detect_pdftoppm_bin;
+use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_engine::LocalEngine;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(clap::Args, Debug, Clone)]
@@ -80,7 +73,7 @@ struct SearchArgs {
     jsonl: bool,
 }
 
-#[derive(clap::Args, Debug, Clone)]
+#[derive(clap::Args, Debug, Clone, Default)]
 struct RegexFlags {
     /// Case-insensitive regex search
     #[arg(short = 'i', long)]
@@ -428,18 +421,6 @@ enum DaemonAction {
     Status,
 }
 
-fn print_compact_json<T: serde::Serialize>(value: &T) -> Result<()> {
-    println!("{}", serde_json::to_string(value)?);
-    Ok(())
-}
-
-fn print_jsonl<T: serde::Serialize>(items: &[T]) -> Result<()> {
-    for item in items {
-        println!("{}", serde_json::to_string(item)?);
-    }
-    Ok(())
-}
-
 fn build_regex_options(
     raw_paths: Vec<String>,
     extra_paths: Vec<String>,
@@ -477,56 +458,26 @@ fn build_regex_options(
     }
 }
 
-fn render_regex_output(
-    matches: &[smgrep_core::RegexMatch],
-    files_only: bool,
-    json: bool,
-    jsonl: bool,
-) -> Result<()> {
-    if json {
-        print_compact_json(&matches)?;
-    } else if jsonl {
-        print_jsonl(matches)?;
-    } else if files_only {
-        for m in matches {
-            println!("./{}", m.path);
-        }
+fn build_search_options(args: &SearchArgs) -> SearchOptions {
+    let mode = if args.lex {
+        SearchMode::Lex
+    } else if args.sem {
+        SearchMode::Sem
     } else {
-        let has_context = matches
-            .iter()
-            .any(|m| !m.before.is_empty() || !m.after.is_empty());
-        let mut last_path: Option<&str> = None;
-        let mut last_tag: Option<String> = None;
-        for (idx, m) in matches.iter().enumerate() {
-            if has_context && idx > 0 {
-                println!("--");
-            }
-            if last_path != Some(m.path.as_str()) {
-                last_path = Some(&m.path);
-                last_tag = None;
-            }
-            for ctx in &m.before {
-                println!("./{}-{}- {}", m.path, ctx.line, ctx.text);
-            }
-            let tag = smgrep_core::format_match_symbol_tag(
-                m.symbol.as_deref(),
-                m.symbol_kind.as_deref(),
-                m.symbol_range,
-            );
-            let suffix = match tag {
-                Some(ref t) if last_tag.as_deref() != Some(t.as_str()) => {
-                    last_tag = Some(t.clone());
-                    format!("  {t}")
-                }
-                _ => String::new(),
-            };
-            println!("./{}:{}: {}{suffix}", m.path, m.line, m.text);
-            for ctx in &m.after {
-                println!("./{}-{}- {}", m.path, ctx.line, ctx.text);
-            }
-        }
+        SearchMode::Hybrid
+    };
+    SearchOptions {
+        path: PathFilter::from_vec(args.path.clone()),
+        mode,
+        rerank: args.rerank,
+        rerank_top: args.rerank_top,
+        content: args.content,
+        per_file: args.per_file.unwrap_or(0),
+        limit: args.limit.unwrap_or(8),
+        strict: args.strict,
+        snippet_lines: args.snippet,
+        snippet_terms: Vec::new(),
     }
-    Ok(())
 }
 
 fn init_tracing() {
@@ -609,7 +560,7 @@ fn maybe_reexec_with_cuda_env() {
 #[cfg(not(all(unix, feature = "cuda")))]
 fn maybe_reexec_with_cuda_env() {}
 
-async fn resolve_daemon_client(runtime_dir: &std::path::Path) -> Result<DaemonClient> {
+async fn resolve_daemon_client(runtime_dir: &Path) -> Result<DaemonClient> {
     let port = std::env::var("SMGREP_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
@@ -625,345 +576,466 @@ async fn resolve_daemon_client(runtime_dir: &std::path::Path) -> Result<DaemonCl
     Ok(client)
 }
 
-fn build_search_options(args: &SearchArgs) -> SearchOptions {
-    let mode = if args.lex {
-        SearchMode::Lex
-    } else if args.sem {
-        SearchMode::Sem
-    } else {
-        SearchMode::Hybrid
-    };
-    SearchOptions {
-        path: PathFilter::from_vec(args.path.clone()),
-        mode,
-        rerank: args.rerank,
-        rerank_top: args.rerank_top,
-        content: args.content,
-        per_file: args.per_file.unwrap_or(0),
-        limit: args.limit.unwrap_or(8),
-        strict: args.strict,
-        snippet_lines: args.snippet,
-        snippet_terms: Vec::new(),
-    }
+/// Unifies workspace CLI commands across `--no-daemon` local execution and the warm daemon client.
+enum CliBackend {
+    Local {
+        engine: LocalEngine,
+        canon_root: PathBuf,
+    },
+    Daemon {
+        client: DaemonClient,
+        canon_root: PathBuf,
+    },
 }
 
-fn print_index_report(report: &smgrep_engine::store::IndexReport, json: bool) -> Result<()> {
-    if json {
-        print_compact_json(report)?;
-    } else {
-        let secs = report.elapsed_ms as f64 / 1000.0;
-        println!(
-            "indexed {} files ({} chunks added, {} total files, {} total chunks, {}d {}) in {:.2}s",
-            report.files_indexed,
-            report.chunks_added,
-            report.total_files,
-            report.total_chunks,
-            report.dimensions,
-            report.model,
-            secs
-        );
-        if report.files_skipped > 0 || report.files_removed > 0 {
-            println!(
-                "  skipped={} removed={}",
-                report.files_skipped, report.files_removed
-            );
+impl CliBackend {
+    async fn connect(root_arg: &Path, runtime_dir: &Path, no_daemon: bool) -> Result<Self> {
+        if no_daemon {
+            return Ok(Self::Local {
+                engine: LocalEngine::new(root_arg)?,
+                canon_root: root_arg.canonicalize()?,
+            });
+        }
+        Ok(Self::Daemon {
+            canon_root: root_arg.canonicalize()?,
+            client: resolve_daemon_client(runtime_dir).await?,
+        })
+    }
+
+    async fn connect_for_clean(
+        root_arg: &Path,
+        runtime_dir: &Path,
+        no_daemon: bool,
+    ) -> Result<Self> {
+        if !no_daemon && runtime_dir.join("daemon.json").exists() {
+            if let Some((_, client)) = DaemonClient::discover_healthy(runtime_dir).await {
+                return Ok(Self::Daemon {
+                    canon_root: root_arg.canonicalize()?,
+                    client,
+                });
+            }
+        }
+        Ok(Self::Local {
+            engine: LocalEngine::new(root_arg)?,
+            canon_root: root_arg.canonicalize()?,
+        })
+    }
+
+    async fn files(&self, opts: &FilesOptions) -> Result<Vec<FileEntry>> {
+        match self {
+            Self::Local { engine, .. } => engine.files_sync(opts),
+            Self::Daemon { client, canon_root } => client.files(canon_root, opts.clone()).await,
         }
     }
-    for w in &report.warnings {
-        eprintln!("warning: {w}");
+
+    async fn outline(&self, file: &str) -> Result<Vec<SymbolOutline>> {
+        match self {
+            Self::Local { engine, .. } => engine.outline_sync(file),
+            Self::Daemon { client, canon_root } => client.outline(canon_root, file).await,
+        }
     }
-    Ok(())
+
+    async fn read(&self, file: &str, start_line: usize, end_line: usize) -> Result<String> {
+        match self {
+            Self::Local { engine, .. } => engine.read_sync(file, start_line, end_line),
+            Self::Daemon { client, canon_root } => {
+                client.read(canon_root, file, start_line, end_line).await
+            }
+        }
+    }
+
+    async fn read_symbol(
+        &self,
+        file: &str,
+        symbol: &str,
+        start_line: Option<usize>,
+        max_lines: Option<usize>,
+    ) -> Result<ReadSymbolResult> {
+        match self {
+            Self::Local { engine, .. } => {
+                engine.read_symbol_sync(file, symbol, start_line, max_lines)
+            }
+            Self::Daemon { client, canon_root } => {
+                client
+                    .read_symbol(canon_root, file, symbol, start_line, max_lines)
+                    .await
+            }
+        }
+    }
+
+    async fn index(&self, model: Option<String>, opts: &IndexOptions) -> Result<IndexReport> {
+        match self {
+            Self::Local { engine, .. } => {
+                maybe_reexec_with_cuda_env();
+                engine.index_auto_sync(model.as_deref(), opts)
+            }
+            Self::Daemon { client, canon_root } => {
+                client
+                    .index(&IndexRequest {
+                        root: canon_root.clone(),
+                        model,
+                        force: opts.force,
+                        switch_model: opts.switch_model,
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn status(&self) -> Result<IndexStatus> {
+        match self {
+            Self::Local { engine, .. } => engine.status_sync(),
+            Self::Daemon { client, canon_root } => client.status(canon_root).await,
+        }
+    }
+
+    async fn clean(&self) -> Result<CleanReport> {
+        match self {
+            Self::Local { engine, .. } => engine.clean_sync(),
+            Self::Daemon { client, canon_root } => client.clean(canon_root).await,
+        }
+    }
+
+    async fn repo_map(&self, opts: &RepoMapOptions) -> Result<RepoMapResult> {
+        match self {
+            Self::Local { engine, .. } => engine.repo_map_sync(opts),
+            Self::Daemon { client, canon_root } => client.repo_map(canon_root, opts).await,
+        }
+    }
+
+    async fn verify(&self, opts: &VerifyOptions) -> Result<VerifyResult> {
+        match self {
+            Self::Local { engine, .. } => engine.verify_sync(opts),
+            Self::Daemon { client, canon_root } => client.verify(canon_root, opts).await,
+        }
+    }
+
+    async fn search(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchHit>> {
+        match self {
+            Self::Local { engine, .. } => {
+                if opts.rerank {
+                    maybe_reexec_with_cuda_env();
+                }
+                engine.search_sync(query, opts)
+            }
+            Self::Daemon { client, canon_root } => {
+                client.search(canon_root, query, opts.clone()).await
+            }
+        }
+    }
+
+    async fn git_diff(&self, opts: &GitDiffOptions) -> Result<GitDiffResult> {
+        match self {
+            Self::Local { canon_root, .. } => smgrep_engine::git::git_diff(canon_root, opts).await,
+            Self::Daemon { client, canon_root } => client.git_diff(canon_root, opts.clone()).await,
+        }
+    }
+
+    async fn git_recent(&self, opts: &GitRecentOptions) -> Result<Vec<GitCommitEntry>> {
+        match self {
+            Self::Local { canon_root, .. } => {
+                smgrep_engine::git::git_recent(canon_root, opts).await
+            }
+            Self::Daemon { client, canon_root } => {
+                client.git_recent(canon_root, opts.clone()).await
+            }
+        }
+    }
 }
 
-fn render_files_output(entries: &[smgrep_core::FileEntry], json: bool) -> Result<()> {
-    if json {
-        return print_compact_json(&entries);
-    }
-    for entry in entries {
-        println!("{}", entry.path);
-    }
-    Ok(())
+fn run_regex_sync(
+    root: &Path,
+    pattern: String,
+    opts: RegexOptions,
+    json: bool,
+    jsonl: bool,
+) -> Result<()> {
+    let files_only = opts.files_with_matches;
+    let matches = LocalEngine::new(root)?.regex_sync(&pattern, &opts)?;
+    render_regex_output(&matches, files_only, json, jsonl)
 }
 
-fn render_outline_outputs(
-    groups: &[(String, Vec<smgrep_core::SymbolOutline>)],
+fn run_trust_command(
+    root: PathBuf,
+    revoke: bool,
+    list: bool,
+    status: bool,
     json: bool,
 ) -> Result<()> {
-    if json {
-        if groups.len() == 1 {
-            return print_compact_json(&groups[0].1);
-        }
-        let mapped: Vec<_> = groups
-            .iter()
-            .map(|(file, symbols)| serde_json::json!({ "path": file, "symbols": symbols }))
-            .collect();
-        return print_compact_json(&mapped);
-    }
-    for (idx, (file, symbols)) in groups.iter().enumerate() {
-        if idx > 0 {
-            println!();
-        }
-        if symbols.is_empty() {
-            println!("{file} (0 symbols)");
-            continue;
-        }
-        let noun = if symbols.len() == 1 {
-            "symbol"
+    if list {
+        render_trust_list(&list_trusted_workspaces()?, json)
+    } else if revoke {
+        let removed = untrust_workspace(&root)?;
+        if json {
+            print_compact_json(&serde_json::json!({
+                "root": root.canonicalize().unwrap_or(root),
+                "revoked": removed
+            }))
+        } else if removed {
+            println!("Revoked workspace trust.");
+            Ok(())
         } else {
-            "symbols"
-        };
-        println!(
-            "{file} ({} {noun})\n{}",
-            symbols.len(),
-            smgrep_core::format_symbol_outline_rows(symbols)
-        );
-    }
-    Ok(())
-}
-
-fn cap_read_end(start_line: usize, end_line: usize, full: bool) -> usize {
-    if full {
-        end_line
-    } else {
-        end_line.min(start_line.saturating_add(DEFAULT_READ_MAX_LINES - 1))
-    }
-}
-
-fn render_read_output(
-    file: &str,
-    start_line: usize,
-    requested_end: usize,
-    capped_end: usize,
-    snippet: &str,
-    json: bool,
-) -> Result<()> {
-    let line_count = snippet.lines().count();
-    let actual_end = if line_count == 0 {
-        start_line
-    } else {
-        start_line + line_count - 1
-    };
-    let truncated = requested_end > capped_end && line_count >= DEFAULT_READ_MAX_LINES;
-    if json {
-        return print_compact_json(&serde_json::json!({
-            "path": file,
-            "start": start_line,
-            "end": actual_end,
-            "truncated": truncated,
-            "content": snippet,
-        }));
-    }
-    let truncated_note = if truncated {
-        " (truncated to 150 lines; pass --full or smaller range)"
-    } else {
-        ""
-    };
-    if snippet.is_empty() {
-        println!("{file}:{start_line}-{actual_end}{truncated_note}\n(empty)");
-    } else {
-        println!(
-            "{file}:{start_line}-{actual_end}{truncated_note}\n{}",
-            smgrep_core::format_numbered_lines(snippet, start_line)
-        );
-    }
-    Ok(())
-}
-
-fn render_read_symbol_outputs(results: &[smgrep_core::ReadSymbolResult], json: bool) -> Result<()> {
-    if json {
-        if results.len() == 1 {
-            return print_compact_json(&results[0]);
+            println!("Workspace was not trusted.");
+            Ok(())
         }
-        return print_compact_json(&results);
-    }
-    for (idx, res) in results.iter().enumerate() {
-        if idx > 0 {
-            println!();
-        }
-        let suffix = if res.truncated {
-            format!(" (truncated, total {} lines)", res.total_lines)
-        } else {
-            String::new()
-        };
-        let numbered = smgrep_core::format_numbered_lines(&res.content, res.start);
-        println!(
-            "{}:{}-{} [{} {}]{suffix}\n{numbered}",
-            res.path, res.start, res.end, res.kind, res.symbol
-        );
-    }
-    Ok(())
-}
-
-fn render_status_output(st: &smgrep_core::IndexStatus, json: bool) -> Result<()> {
-    if json {
-        return print_compact_json(st);
-    }
-    println!("{}", smgrep_core::format_index_status(st));
-    Ok(())
-}
-
-fn render_clean_output(report: &smgrep_core::CleanReport, json: bool) -> Result<()> {
-    if json {
-        return print_compact_json(report);
-    }
-    if report.removed {
-        println!("removed index at {}", report.path);
+    } else if status {
+        let st = workspace_trust_status(&root)?;
+        render_trust_status(&st, json, false)
     } else {
-        println!("no index found at {}", report.path);
+        let st = trust_workspace(&root)?;
+        render_trust_status(&st, json, true)
     }
-    Ok(())
 }
 
-fn render_diff_output(res: &smgrep_core::GitDiffResult, json: bool) -> Result<()> {
-    if json {
-        return print_compact_json(res);
-    }
-    if res.clean || res.files.is_empty() {
-        println!("branch={} | clean", res.branch);
-    } else {
-        println!("branch={} | {} changed", res.branch, res.files.len());
-        for f in &res.files {
-            println!("  {}  {} (+{}/-{})", f.status, f.path, f.added, f.deleted);
+async fn run_daemon_lifecycle(runtime_dir: &Path, action: DaemonAction) -> Result<()> {
+    match action {
+        DaemonAction::Start {
+            port,
+            idle_secs,
+            reranker_idle_secs,
+            workspace_idle_secs,
+            lsp_idle_secs: _,
+            foreground: _,
+        } => {
+            let (info, _) = DaemonClient::ensure_running(
+                runtime_dir,
+                port,
+                idle_secs,
+                reranker_idle_secs,
+                workspace_idle_secs,
+            )
+            .await?;
+            print_compact_json(&info)?;
         }
-    }
-    if let Some(patch) = &res.patch {
-        let trimmed = patch.trim_end();
-        if !trimmed.is_empty() {
-            println!("{trimmed}");
-        }
-    }
-    Ok(())
-}
-
-fn render_recent_output(commits: &[smgrep_core::GitCommitEntry], json: bool) -> Result<()> {
-    if json {
-        return print_compact_json(&commits);
-    }
-    if commits.is_empty() {
-        println!("(no commits)");
-        return Ok(());
-    }
-    for c in commits {
-        let files: Vec<&str> = c.files.iter().map(String::as_str).collect();
-        println!(
-            "{}",
-            smgrep_core::format_git_commit_entry(&c.hash, &c.date, &c.author, &c.subject, &files)
-        );
-    }
-    Ok(())
-}
-
-fn format_doctor_llama_state(bin: &str, caps: LlamaServerCapabilities) -> String {
-    format!(
-        "ok ({bin}) [--pooling mean: {}, -fa on: {}, -mm: {}]",
-        if caps.pooling_mean {
-            "ok"
-        } else {
-            "unsupported"
-        },
-        if caps.flash_attn { "ok" } else { "unsupported" },
-        if caps.mmproj { "ok" } else { "unsupported" },
-    )
-}
-
-fn render_search_hits(hits: &[smgrep_core::SearchHit], json: bool, jsonl: bool) -> Result<()> {
-    if json {
-        print_compact_json(&hits)?;
-    } else if jsonl {
-        print_jsonl(hits)?;
-    } else {
-        for h in hits {
-            if let Some(visual_header) = smgrep_core::format_visual_hit_header(
-                &h.path,
-                h.start_line,
-                h.symbol.as_deref(),
-                h.signature.as_deref(),
-                h.kind.as_deref(),
-                h.score,
-                h.match_pct,
-            ) {
-                println!("{visual_header}");
-                continue;
+        DaemonAction::Stop => {
+            if let Some((_, client)) = DaemonClient::discover_healthy(runtime_dir).await {
+                let resp = client.shutdown().await?;
+                for _ in 0..25 {
+                    if DaemonClient::discover_healthy(runtime_dir).await.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                print_compact_json(&resp)?;
+            } else {
+                remove_discovery_force(runtime_dir);
+                print_compact_json(&serde_json::json!({
+                    "ok": true,
+                    "message": "Daemon was already stopped"
+                }))?;
             }
-            let display_path = if h.path.starts_with("./") {
-                h.path.clone()
+        }
+        DaemonAction::Status => {
+            if let Some((_, client)) = DaemonClient::discover_healthy_readonly(runtime_dir).await {
+                let health = client.health().await?;
+                print_compact_json(&health)?;
             } else {
-                format!("./{}", h.path)
-            };
-            if let Some(pct) = h.match_pct {
-                println!(
-                    "{display_path}:{}-{} ({pct:.1}% match)",
-                    h.start_line, h.end_line
-                );
-            } else {
-                println!(
-                    "{display_path}:{}-{} ({:.3})",
-                    h.start_line, h.end_line, h.score
+                print_compact_json(&serde_json::json!({
+                    "running": false
+                }))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_async_command(
+    root_arg: PathBuf,
+    no_daemon: bool,
+    runtime_dir: PathBuf,
+    command: Commands,
+) -> Result<()> {
+    match command {
+        Commands::Daemon { action } => run_daemon_lifecycle(&runtime_dir, action).await,
+        Commands::Doctor { json } => doctor::run_doctor(&root_arg, &runtime_dir, json).await,
+        Commands::Clean { json } => {
+            let backend = CliBackend::connect_for_clean(&root_arg, &runtime_dir, no_daemon).await?;
+            let report = backend.clean().await?;
+            render_clean_output(&report, json)
+        }
+        other => {
+            let backend = CliBackend::connect(&root_arg, &runtime_dir, no_daemon).await?;
+            dispatch_backend_command(&backend, other).await
+        }
+    }
+}
+
+async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Result<()> {
+    match command {
+        Commands::Files {
+            glob,
+            path,
+            limit,
+            json,
+        } => {
+            let opts = FilesOptions { glob, path, limit };
+            let entries = backend.files(&opts).await?;
+            render_files_output(&entries, json)?;
+        }
+        Commands::Outline { files, json } => {
+            let mut groups = Vec::with_capacity(files.len());
+            for file in files {
+                let symbols = backend.outline(&file).await?;
+                groups.push((file, symbols));
+            }
+            render_outline_outputs(&groups, json)?;
+        }
+        Commands::Read {
+            file,
+            start_line,
+            end_line,
+            full,
+            json,
+        } => {
+            let capped_end = cap_read_end(start_line, end_line, full);
+            let snippet = backend.read(&file, start_line, capped_end).await?;
+            render_read_output(&file, start_line, end_line, capped_end, &snippet, json)?;
+        }
+        Commands::ReadSymbol {
+            file,
+            symbols,
+            start_line,
+            max_lines,
+            json,
+        } => {
+            let hint = if symbols.len() == 1 { start_line } else { None };
+            let mut results = Vec::with_capacity(symbols.len());
+            for symbol in symbols {
+                results.push(
+                    backend
+                        .read_symbol(&file, &symbol, hint, Some(max_lines))
+                        .await?,
                 );
             }
-            if let Some(snip) = &h.snippet {
-                println!("{snip}");
-            }
-            if let Some(code) = &h.content {
-                let lang = smgrep_core::fence_lang_from_path(&h.path);
-                let numbered = smgrep_core::format_numbered_lines(code.trim_end(), h.start_line);
-                println!("```{lang}\n{numbered}\n```");
+            render_read_symbol_outputs(&results, json)?;
+        }
+        Commands::Index {
+            model,
+            force,
+            switch_model,
+            json,
+        } => {
+            let report = backend
+                .index(
+                    model,
+                    &IndexOptions {
+                        force,
+                        switch_model,
+                    },
+                )
+                .await?;
+            print_index_report(&report, json)?;
+        }
+        Commands::Status { json } => {
+            let st = backend.status().await?;
+            render_status_output(&st, json)?;
+        }
+        Commands::Search { query, args } => {
+            let opts = build_search_options(&args);
+            let hits = backend.search(&query, &opts).await?;
+            render_search_hits(&hits, args.json, args.jsonl)?;
+        }
+        Commands::RepoMap {
+            scope,
+            max_tokens,
+            json,
+        } => {
+            let res = backend
+                .repo_map(&RepoMapOptions {
+                    scope,
+                    max_tokens,
+                    max_sigs: None,
+                })
+                .await?;
+            if json {
+                print_compact_json(&res)?;
+            } else {
+                println!("{}", res.text);
             }
         }
+        Commands::Verify { cmd, json } => {
+            let res = backend
+                .verify(&VerifyOptions {
+                    command: cmd,
+                    ..VerifyOptions::default()
+                })
+                .await?;
+            if json {
+                print_compact_json(&res)?;
+            } else {
+                println!("{}", res.text);
+            }
+            if !res.ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::Diff {
+            base,
+            staged,
+            path,
+            patch,
+            limit,
+            json,
+        } => {
+            let res = backend
+                .git_diff(&GitDiffOptions {
+                    base,
+                    staged,
+                    path,
+                    patch,
+                    limit,
+                })
+                .await?;
+            render_diff_output(&res, json)?;
+        }
+        Commands::Recent {
+            limit,
+            path,
+            files,
+            json,
+        } => {
+            let res = backend
+                .git_recent(&GitRecentOptions { limit, path, files })
+                .await?;
+            render_recent_output(&res, json)?;
+        }
+        Commands::Clean { .. }
+        | Commands::Daemon { .. }
+        | Commands::Doctor { .. }
+        | Commands::Init { .. }
+        | Commands::Regex { .. }
+        | Commands::Mcp { .. }
+        | Commands::Trust { .. } => unreachable!(),
     }
     Ok(())
-}
-
-fn execute_search_sync_fast(root: &std::path::Path, query: String, args: SearchArgs) -> Result<()> {
-    let opts = build_search_options(&args);
-    if opts.rerank {
-        maybe_reexec_with_cuda_env();
-    }
-    let hits = LocalEngine::new(root)?.search_sync(&query, &opts)?;
-    render_search_hits(&hits, args.json, args.jsonl)
-}
-
-async fn execute_search(
-    root: &std::path::Path,
-    runtime_dir: &std::path::Path,
-    query: String,
-    args: SearchArgs,
-) -> Result<()> {
-    let opts = build_search_options(&args);
-    let canon = root.canonicalize()?;
-    let hits = resolve_daemon_client(runtime_dir)
-        .await?
-        .search(&canon, &query, opts)
-        .await?;
-    render_search_hits(&hits, args.json, args.jsonl)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let runtime_dir = cli.runtime_dir.clone().unwrap_or_else(default_runtime_dir);
 
-    let Some(command) = cli.command else {
-        if let Some(query) = cli.query {
-            if cli.regex_mode {
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => match cli.query {
+            Some(query) if cli.regex_mode => {
                 let opts = build_regex_options(
                     cli.search.path,
                     Vec::new(),
                     cli.rx,
                     cli.search.limit.unwrap_or(20),
                 );
-                let files_only = opts.files_with_matches;
-                let matches = LocalEngine::new(&cli.root)?.regex_sync(&query, &opts)?;
-                render_regex_output(&matches, files_only, cli.search.json, cli.search.jsonl)?;
-            } else if cli.no_daemon {
-                execute_search_sync_fast(&cli.root, query, cli.search)?;
-            } else {
-                block_on_client(execute_search(&cli.root, &runtime_dir, query, cli.search))?;
+                return run_regex_sync(&cli.root, query, opts, cli.search.json, cli.search.jsonl);
             }
-        } else {
-            Cli::command().print_help()?;
-            println!();
-        }
-        return Ok(());
+            Some(query) => Commands::Search {
+                query,
+                args: cli.search,
+            },
+            None => {
+                Cli::command().print_help()?;
+                println!();
+                return Ok(());
+            }
+        },
     };
 
     match command {
@@ -977,136 +1049,11 @@ fn main() -> Result<()> {
             jsonl,
         } => {
             let opts = build_regex_options(path, paths, flags, limit);
-            let files_only = opts.files_with_matches;
-            let matches = LocalEngine::new(&cli.root)?.regex_sync(&pattern, &opts)?;
-            render_regex_output(&matches, files_only, json, jsonl)?;
-        }
-        Commands::Files {
-            glob,
-            path,
-            limit,
-            json,
-        } if cli.no_daemon => {
-            let opts = FilesOptions { glob, path, limit };
-            let entries = LocalEngine::new(&cli.root)?.files_sync(&opts)?;
-            render_files_output(&entries, json)?;
-        }
-        Commands::Outline { files, json } if cli.no_daemon => {
-            let engine = LocalEngine::new(&cli.root)?;
-            let mut groups = Vec::with_capacity(files.len());
-            for file in files {
-                let symbols = engine.outline_sync(&file)?;
-                groups.push((file, symbols));
-            }
-            render_outline_outputs(&groups, json)?;
-        }
-        Commands::Read {
-            file,
-            start_line,
-            end_line,
-            full,
-            json,
-        } if cli.no_daemon => {
-            let capped_end = cap_read_end(start_line, end_line, full);
-            let snippet = LocalEngine::new(&cli.root)?.read_sync(&file, start_line, capped_end)?;
-            render_read_output(&file, start_line, end_line, capped_end, &snippet, json)?;
-        }
-        Commands::ReadSymbol {
-            file,
-            symbols,
-            start_line,
-            max_lines,
-            json,
-        } if cli.no_daemon => {
-            let engine = LocalEngine::new(&cli.root)?;
-            let hint = if symbols.len() == 1 { start_line } else { None };
-            let mut results = Vec::with_capacity(symbols.len());
-            for symbol in symbols {
-                results.push(engine.read_symbol_sync(&file, &symbol, hint, Some(max_lines))?);
-            }
-            render_read_symbol_outputs(&results, json)?;
-        }
-        Commands::Index {
-            model,
-            force,
-            switch_model,
-            json,
-        } if cli.no_daemon => {
-            maybe_reexec_with_cuda_env();
-            let report = LocalEngine::new(&cli.root)?.index_auto_sync(
-                model.as_deref(),
-                &IndexOptions {
-                    force,
-                    switch_model,
-                },
-            )?;
-            print_index_report(&report, json)?;
-        }
-        Commands::Status { json } if cli.no_daemon => {
-            let st = LocalEngine::new(&cli.root)?.status_sync()?;
-            render_status_output(&st, json)?;
-        }
-        Commands::Clean { json } if cli.no_daemon || !runtime_dir.join("daemon.json").exists() => {
-            let report = LocalEngine::new(&cli.root)?.clean_sync()?;
-            render_clean_output(&report, json)?;
+            run_regex_sync(&cli.root, pattern, opts, json, jsonl)
         }
         Commands::Init { force, json } => {
             let report = LocalEngine::new(&cli.root)?.init_sync(force)?;
-            if json {
-                print_compact_json(&report)?;
-            } else {
-                println!("stacks: {}", report.detected_stacks.join(", "));
-                if !report.noisy_dirs.is_empty() {
-                    println!("noisy dirs: {}", report.noisy_dirs.join(", "));
-                }
-                let state = |created: bool| {
-                    if created {
-                        "created"
-                    } else {
-                        "kept (use --force to overwrite)"
-                    }
-                };
-                println!("  {}: {}", report.ignore_path, state(report.created_ignore));
-                println!("  {}: {}", report.config_path, state(report.created_config));
-                if report.created_config {
-                    println!(
-                        "  next: review .smgrep.toml and run `smgrep trust` to allow verify/custom LSP commands"
-                    );
-                }
-            }
-        }
-        Commands::RepoMap {
-            scope,
-            max_tokens,
-            json,
-        } if cli.no_daemon => {
-            let res = LocalEngine::new(&cli.root)?.repo_map_sync(&RepoMapOptions {
-                scope,
-                max_tokens,
-                max_sigs: None,
-            })?;
-            if json {
-                print_compact_json(&res)?;
-            } else {
-                println!("{}", res.text);
-            }
-        }
-        Commands::Verify { cmd, json } if cli.no_daemon => {
-            let res = LocalEngine::new(&cli.root)?.verify_sync(&VerifyOptions {
-                command: cmd,
-                ..VerifyOptions::default()
-            })?;
-            if json {
-                print_compact_json(&res)?;
-            } else {
-                println!("{}", res.text);
-            }
-            if !res.ok {
-                std::process::exit(1);
-            }
-        }
-        Commands::Search { query, args } if cli.no_daemon => {
-            execute_search_sync_fast(&cli.root, query, args)?;
+            render_init_report(&report, json)
         }
         Commands::Daemon {
             action:
@@ -1118,20 +1065,18 @@ fn main() -> Result<()> {
                     lsp_idle_secs,
                     foreground: true,
                 },
-        } => {
-            block_on_server(async move {
-                let mut cfg = DaemonConfig {
-                    port,
-                    runtime_dir,
-                    daemon_idle_secs: idle_secs,
-                    reranker_idle_secs,
-                    workspace_idle_secs,
-                    ..DaemonConfig::default()
-                };
-                cfg.lsp.idle_secs = lsp_idle_secs;
-                run_daemon_foreground(cfg).await
-            })?;
-        }
+        } => block_on_server(async move {
+            let mut cfg = DaemonConfig {
+                port,
+                runtime_dir,
+                daemon_idle_secs: idle_secs,
+                reranker_idle_secs,
+                workspace_idle_secs,
+                ..DaemonConfig::default()
+            };
+            cfg.lsp.idle_secs = lsp_idle_secs;
+            run_daemon_foreground(cfg).await
+        }),
         Commands::Mcp {
             transport,
             allow_roots,
@@ -1165,751 +1110,29 @@ fn main() -> Result<()> {
                     allow_verify: !no_verify,
                     toolset: mcp_toolset,
                 },
-            ))?;
+            ))
         }
         Commands::Trust {
             revoke,
             list,
             status,
             json,
-        } => {
-            if list {
-                let entries = list_trusted_workspaces()?;
-                if json {
-                    let mapped: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
-                    print_compact_json(&mapped)?;
-                } else if entries.is_empty() {
-                    println!("No trusted workspaces recorded.");
-                } else {
-                    for (path, rec) in entries {
-                        let sha = rec.config_sha256.as_deref().unwrap_or("none");
-                        println!("{path} (.smgrep.toml sha256={sha})");
-                    }
-                }
-            } else if revoke {
-                let removed = untrust_workspace(&cli.root)?;
-                if json {
-                    print_compact_json(&serde_json::json!({
-                        "root": cli.root.canonicalize().unwrap_or(cli.root),
-                        "revoked": removed
-                    }))?;
-                } else if removed {
-                    println!("Revoked workspace trust.");
-                } else {
-                    println!("Workspace was not trusted.");
-                }
-            } else if status {
-                let st = workspace_trust_status(&cli.root)?;
-                if json {
-                    print_compact_json(&st)?;
-                } else {
-                    println!(
-                        "trust: {} ({})",
-                        if st.trusted { "trusted" } else { "untrusted" },
-                        st.reason
-                    );
-                    println!("  root: {}", st.root);
-                    if !st.verify_commands.is_empty() {
-                        println!("  [verify].commands: {}", st.verify_commands.join("; "));
-                    }
-                    if !st.custom_lsp_servers.is_empty() {
-                        println!("  [lsp.*]: {}", st.custom_lsp_servers.join("; "));
-                    }
-                }
-            } else {
-                let st = trust_workspace(&cli.root)?;
-                if json {
-                    print_compact_json(&st)?;
-                } else {
-                    println!("Trusted workspace: {}", st.root);
-                    if let Some(ref sha) = st.config_sha256 {
-                        println!("  .smgrep.toml sha256: {sha}");
-                    } else {
-                        println!("  .smgrep.toml: absent");
-                    }
-                    if !st.verify_commands.is_empty() {
-                        println!("  [verify].commands: {}", st.verify_commands.join("; "));
-                    }
-                    if !st.custom_lsp_servers.is_empty() {
-                        println!("  [lsp.*]: {}", st.custom_lsp_servers.join("; "));
-                    }
-                }
-            }
-        }
-        other => {
-            block_on_client(run_async_command(
-                cli.root,
-                cli.no_daemon,
-                runtime_dir,
-                other,
-            ))?;
-        }
+        } => run_trust_command(cli.root, revoke, list, status, json),
+        other => block_on_client(run_async_command(
+            cli.root,
+            cli.no_daemon,
+            runtime_dir,
+            other,
+        )),
     }
-
-    Ok(())
-}
-
-async fn run_async_command(
-    root_arg: PathBuf,
-    no_daemon: bool,
-    runtime_dir: PathBuf,
-    command: Commands,
-) -> Result<()> {
-    match command {
-        Commands::Daemon { action } => match action {
-            DaemonAction::Start {
-                port,
-                idle_secs,
-                reranker_idle_secs,
-                workspace_idle_secs,
-                lsp_idle_secs: _,
-                foreground: _,
-            } => {
-                let (info, _) = DaemonClient::ensure_running(
-                    &runtime_dir,
-                    port,
-                    idle_secs,
-                    reranker_idle_secs,
-                    workspace_idle_secs,
-                )
-                .await?;
-                print_compact_json(&info)?;
-            }
-            DaemonAction::Stop => {
-                if let Some((_, client)) = DaemonClient::discover_healthy(&runtime_dir).await {
-                    let resp = client.shutdown().await?;
-                    for _ in 0..25 {
-                        if DaemonClient::discover_healthy(&runtime_dir).await.is_none() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                    }
-                    print_compact_json(&resp)?;
-                } else {
-                    remove_discovery_force(&runtime_dir);
-                    print_compact_json(&serde_json::json!({
-                        "ok": true,
-                        "message": "Daemon was already stopped"
-                    }))?;
-                }
-            }
-            DaemonAction::Status => {
-                if let Some((_, client)) =
-                    DaemonClient::discover_healthy_readonly(&runtime_dir).await
-                {
-                    let health = client.health().await?;
-                    print_compact_json(&health)?;
-                } else {
-                    print_compact_json(&serde_json::json!({
-                        "running": false
-                    }))?;
-                }
-            }
-        },
-        Commands::Files {
-            glob,
-            path,
-            limit,
-            json,
-        } => {
-            let opts = FilesOptions { glob, path, limit };
-            let root = root_arg.canonicalize()?;
-            let entries = resolve_daemon_client(&runtime_dir)
-                .await?
-                .files(&root, opts)
-                .await?;
-            render_files_output(&entries, json)?;
-        }
-        Commands::Outline { files, json } => {
-            let root = root_arg.canonicalize()?;
-            let client = resolve_daemon_client(&runtime_dir).await?;
-            let mut groups = Vec::with_capacity(files.len());
-            for file in files {
-                let symbols = client.outline(&root, &file).await?;
-                groups.push((file, symbols));
-            }
-            render_outline_outputs(&groups, json)?;
-        }
-        Commands::Read {
-            file,
-            start_line,
-            end_line,
-            full,
-            json,
-        } => {
-            let root = root_arg.canonicalize()?;
-            let capped_end = cap_read_end(start_line, end_line, full);
-            let snippet = resolve_daemon_client(&runtime_dir)
-                .await?
-                .read(&root, &file, start_line, capped_end)
-                .await?;
-            render_read_output(&file, start_line, end_line, capped_end, &snippet, json)?;
-        }
-        Commands::ReadSymbol {
-            file,
-            symbols,
-            start_line,
-            max_lines,
-            json,
-        } => {
-            let root = root_arg.canonicalize()?;
-            let client = resolve_daemon_client(&runtime_dir).await?;
-            let hint = if symbols.len() == 1 { start_line } else { None };
-            let mut results = Vec::with_capacity(symbols.len());
-            for symbol in symbols {
-                results.push(
-                    client
-                        .read_symbol(&root, &file, &symbol, hint, Some(max_lines))
-                        .await?,
-                );
-            }
-            render_read_symbol_outputs(&results, json)?;
-        }
-        Commands::Index {
-            model,
-            force,
-            switch_model,
-            json,
-        } => {
-            let root = root_arg.canonicalize()?;
-            let report = resolve_daemon_client(&runtime_dir)
-                .await?
-                .index(&IndexRequest {
-                    root,
-                    model,
-                    force,
-                    switch_model,
-                })
-                .await?;
-            print_index_report(&report, json)?;
-        }
-        Commands::Status { json } => {
-            let root = root_arg.canonicalize()?;
-            let st = resolve_daemon_client(&runtime_dir)
-                .await?
-                .status(&root)
-                .await?;
-            render_status_output(&st, json)?;
-        }
-        Commands::Clean { json } => {
-            let report =
-                if let Some((_, client)) = DaemonClient::discover_healthy(&runtime_dir).await {
-                    let root = root_arg.canonicalize()?;
-                    client.clean(&root).await?
-                } else {
-                    LocalEngine::new(&root_arg)?.clean_sync()?
-                };
-            render_clean_output(&report, json)?;
-        }
-        Commands::Search { query, args } => {
-            execute_search(&root_arg, &runtime_dir, query, args).await?;
-        }
-        Commands::RepoMap {
-            scope,
-            max_tokens,
-            json,
-        } => {
-            let root = root_arg.canonicalize()?;
-            let res = resolve_daemon_client(&runtime_dir)
-                .await?
-                .repo_map(
-                    &root,
-                    &RepoMapOptions {
-                        scope,
-                        max_tokens,
-                        max_sigs: None,
-                    },
-                )
-                .await?;
-            if json {
-                print_compact_json(&res)?;
-            } else {
-                println!("{}", res.text);
-            }
-        }
-        Commands::Verify { cmd, json } => {
-            let root = root_arg.canonicalize()?;
-            let res = resolve_daemon_client(&runtime_dir)
-                .await?
-                .verify(
-                    &root,
-                    &VerifyOptions {
-                        command: cmd,
-                        ..VerifyOptions::default()
-                    },
-                )
-                .await?;
-            if json {
-                print_compact_json(&res)?;
-            } else {
-                println!("{}", res.text);
-            }
-            if !res.ok {
-                std::process::exit(1);
-            }
-        }
-        Commands::Doctor { json } => {
-            let gpu = if cfg!(feature = "cuda") {
-                "cuda (auto-fallback to CPU if unavailable)"
-            } else if cfg!(feature = "coreml") {
-                "coreml"
-            } else if cfg!(feature = "directml") {
-                "directml"
-            } else {
-                "cpu (portable default)"
-            };
-            let (daemon_state, daemon_version_mismatch) =
-                match DaemonClient::discover_healthy_readonly(&runtime_dir).await {
-                    Some((info, _)) => {
-                        let local_fp = current_binary_fingerprint();
-                        let mismatch = if info.version != env!("CARGO_PKG_VERSION") {
-                            Some(info.version.clone())
-                        } else if is_daemon_binary_stale(&info, local_fp.as_deref()) {
-                            Some(format!("{} (rebuilt binary on disk)", info.version))
-                        } else {
-                            None
-                        };
-                        (
-                            format!(
-                                "running at {} (pid {}, v{})",
-                                info.base_url(),
-                                info.pid,
-                                info.version
-                            ),
-                            mismatch,
-                        )
-                    }
-                    None => ("stopped (auto-start enabled)".to_string(), None),
-                };
-            let (llama_state, llama_pooling_mean, llama_flash_attn, llama_mmproj) =
-                match resolve_llama_server_embed_bin() {
-                    Ok(p) => {
-                        let caps = check_llama_server_capabilities(&p);
-                        (
-                            format_doctor_llama_state(&p, caps),
-                            caps.pooling_mean,
-                            caps.flash_attn,
-                            caps.mmproj,
-                        )
-                    }
-                    Err(_) => (
-                        format!(
-                            "not found in PATH / ~/.cache/smgrep/bin (required for default {DEFAULT_MODEL_ID} GPU preset)"
-                        ),
-                        false,
-                        false,
-                        false,
-                    ),
-                };
-            let home_dir = resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."));
-            let cache_root = home_dir.join(".cache/smgrep");
-            let hf_hub_cache = home_dir.join(".cache/huggingface/hub");
-
-            let resolve_cached_sha = |primary_dir: &str,
-                                      staging_dir: Option<&str>,
-                                      file: &str,
-                                      expected_sha: &str|
-             -> (bool, bool) {
-                let official = cache_root.join(primary_dir).join(file);
-                let candidate = if official.is_file() {
-                    Some(official)
-                } else {
-                    staging_dir
-                        .map(|s| cache_root.join(s).join(file))
-                        .filter(|p| p.is_file())
-                };
-                match candidate {
-                    Some(p) => {
-                        let ok = file_sha256_hex(&p)
-                            .map(|h| h == expected_sha)
-                            .unwrap_or(false);
-                        (true, ok)
-                    }
-                    None => (false, false),
-                }
-            };
-
-            let (gemma_gguf_present, gemma_gguf_sha_ok) = resolve_cached_sha(
-                GEMMA2_CACHE_DIR,
-                Some(GEMMA2_STAGING_CACHE_DIR),
-                GEMMA2_Q8_0_FILENAME,
-                GEMMA2_Q8_0_SHA256,
-            );
-            let (gemma_tok_present, gemma_tok_sha_ok) = resolve_cached_sha(
-                GEMMA2_CACHE_DIR,
-                Some(GEMMA2_STAGING_CACHE_DIR),
-                "tokenizer.json",
-                GEMMA2_TOKENIZER_SHA256,
-            );
-            let gemma_ok = gemma_gguf_sha_ok && gemma_tok_sha_ok;
-
-            let (nemotron_gguf_present, nemotron_gguf_sha_ok) = resolve_cached_sha(
-                NEMOTRON_CACHE_DIR,
-                None,
-                NEMOTRON_Q6_K_FILENAME,
-                NEMOTRON_Q6_K_SHA256,
-            );
-            let (nemotron_tok_present, nemotron_tok_sha_ok) = resolve_cached_sha(
-                NEMOTRON_CACHE_DIR,
-                None,
-                "tokenizer.json",
-                NEMOTRON_TOKENIZER_SHA256,
-            );
-            let nemotron_ok = nemotron_gguf_sha_ok && nemotron_tok_sha_ok;
-
-            let format_mmproj = |status: &MmprojCacheStatus, opt_in_hint: &str| match status {
-                MmprojCacheStatus::Cached { sha_ok: true, .. } => (
-                    "cached",
-                    format!("cached (sha256 ok, opt-in {opt_in_hint})"),
-                ),
-                MmprojCacheStatus::Cached { sha_ok: false, .. } => {
-                    ("corrupted", "corrupted (sha256 mismatch)".to_string())
-                }
-                MmprojCacheStatus::Staged { sha_ok: true, .. } => (
-                    "staged",
-                    format!("staged (reused on demand when {opt_in_hint} is enabled)"),
-                ),
-                MmprojCacheStatus::Staged { sha_ok: false, .. } => (
-                    "corrupted",
-                    "staged corrupted (sha256 mismatch)".to_string(),
-                ),
-                MmprojCacheStatus::Missing => (
-                    "not_downloaded",
-                    format!("not downloaded (opt-in via {opt_in_hint})"),
-                ),
-            };
-
-            let active_mmproj_model = if cfg!(feature = "cuda") {
-                DEFAULT_MODEL_ID
-            } else {
-                "embeddinggemma-2-q8-768"
-            };
-            let gemma_mmproj_status = inspect_mmproj_status_for_model("embeddinggemma-2-q8-768");
-            let nemotron_mmproj_status =
-                inspect_mmproj_status_for_model("nemotron-3.5-embed-q6-1024");
-            let active_mmproj_status = inspect_mmproj_status_for_model(active_mmproj_model);
-            let (gemma_mmproj_json, gemma_mmproj_label) =
-                format_mmproj(&gemma_mmproj_status, "[visual]/[audio]");
-            let (nemotron_mmproj_json, _) =
-                format_mmproj(&nemotron_mmproj_status, "[visual].enabled = true");
-            let (active_mmproj_json, _) = format_mmproj(&active_mmproj_status, "[visual]/[audio]");
-            let pdftoppm_bin = detect_pdftoppm_bin();
-            let ffmpeg_bin = detect_ffmpeg_bin();
-
-            let qwen_ok = cache_root
-                .join("qwen3_embedding_0.6b_gguf/Qwen3-Embedding-0.6B-Q8_0.gguf")
-                .is_file();
-            let qwen_tok_ok = cache_root
-                .join("qwen3_embedding_0.6b_gguf/tokenizer.json")
-                .is_file();
-            let jina_ok = cache_root
-                .join("jina_reranker_v2_fp16/model_fp16.onnx")
-                .is_file();
-            let mxbai_ok = hf_hub_cache
-                .join("models--mixedbread-ai--mxbai-embed-xsmall-v1")
-                .exists();
-
-            let ws_canon = root_arg.canonicalize().unwrap_or_else(|_| root_arg.clone());
-            let active_binary = std::env::current_exe()
-                .ok()
-                .map(|p| p.display().to_string());
-            let extra_bin_dirs = [home_dir.join(".cargo/bin"), home_dir.join(".local/bin")];
-            let installed_binaries =
-                detect_smgrep_binaries(std::env::var_os("PATH").as_deref(), &extra_bin_dirs);
-            let duplicate_binaries: Vec<String> = if installed_binaries.len() > 1 {
-                installed_binaries
-            } else {
-                Vec::new()
-            };
-            let lsp_servers = detected_native_lsp_servers(&ws_canon);
-            let custom_lsp_servers = detected_custom_lsp_servers(&ws_canon);
-            let stacks = detect_stacks(&ws_canon);
-            let has_ignore = ws_canon.join(IGNORE_FILENAME).is_file();
-            let has_config = ws_canon.join(CONFIG_FILENAME).is_file();
-            let trust_st = workspace_trust_status(&ws_canon).ok();
-            let workspace_trusted = trust_st.as_ref().is_some_and(|s| s.trusted);
-            let legacy_ignores: Vec<&str> = [".ckignore", ".osgrepignore"]
-                .into_iter()
-                .filter(|f| ws_canon.join(f).is_file())
-                .collect();
-            if json {
-                let custom_lsp_json: std::collections::BTreeMap<_, _> = custom_lsp_servers
-                    .iter()
-                    .map(|(name, bin, exts)| {
-                        (
-                            name.clone(),
-                            serde_json::json!({ "binary": bin, "extensions": exts }),
-                        )
-                    })
-                    .collect();
-                let payload = serde_json::json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "binaryPath": active_binary,
-                    "duplicateBinaries": duplicate_binaries,
-                    "daemonVersionMismatch": daemon_version_mismatch,
-                    "os": std::env::consts::OS,
-                    "arch": std::env::consts::ARCH,
-                    "defaultModel": DEFAULT_MODEL_ID,
-                    "onnxEp": gpu,
-                    "llamaServer": llama_state,
-                    "llamaPoolingMean": llama_pooling_mean,
-                    "llamaFlashAttn": llama_flash_attn,
-                    "llamaMmproj": llama_mmproj,
-                    "daemon": daemon_state,
-                    "models": {
-                        "embeddinggemma2Q8768": gemma_ok,
-                        "embeddinggemma2Sha256Ok": gemma_gguf_sha_ok,
-                        "embeddinggemma2TokenizerSha256Ok": gemma_tok_sha_ok,
-                        "embeddinggemma2Mmproj": gemma_mmproj_json,
-                        "mmproj": active_mmproj_json,
-                        "nemotron35EmbedQ61024": nemotron_ok,
-                        "nemotronSha256Ok": nemotron_gguf_sha_ok,
-                        "nemotronTokenizerSha256Ok": nemotron_tok_sha_ok,
-                        "nemotronMmproj": nemotron_mmproj_json,
-                        "qwen3Emb06bGguf": qwen_ok && qwen_tok_ok,
-                        "jinaV2Fp16": jina_ok,
-                        "mxbaiXsmall": mxbai_ok
-                    },
-                    "pdftoppm": pdftoppm_bin,
-                    "ffmpeg": ffmpeg_bin,
-                    "lspServers": lsp_servers.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>(),
-                    "customLspServers": custom_lsp_json,
-                    "workspace": {
-                        "root": ws_canon,
-                        "stacks": stacks,
-                        "hasSmgrepIgnore": has_ignore,
-                        "hasSmgrepToml": has_config,
-                        "trusted": workspace_trusted,
-                        "legacyIgnores": legacy_ignores
-                    }
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-                return Ok(());
-            }
-
-            println!("smgrep doctor v{}", env!("CARGO_PKG_VERSION"));
-            if let Some(ref exe) = active_binary {
-                println!("  {:<15} {exe}", "binary:");
-            }
-            println!(
-                "  {:<15} {}/{}",
-                "os/arch:",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            );
-            println!("  {:<15} {DEFAULT_MODEL_ID}", "default model:");
-            println!("  {:<15} {gpu}", "onnx ep:");
-            println!("  {:<15} {llama_state}", "llama-server:");
-            println!("  {:<15} {daemon_state}", "daemon:");
-            println!("  models (~/.cache/smgrep):");
-            let sha_label = |present: bool, sha_ok: bool| -> &'static str {
-                if !present {
-                    "missing (auto-downloaded on first index)"
-                } else if sha_ok {
-                    "present (sha256 ok)"
-                } else {
-                    "corrupted (sha256 mismatch)"
-                }
-            };
-            println!(
-                "    {:<28} {} (tokenizer.json: {})",
-                "embeddinggemma-2-q8-768:",
-                sha_label(gemma_gguf_present, gemma_gguf_sha_ok),
-                sha_label(gemma_tok_present, gemma_tok_sha_ok)
-            );
-            println!(
-                "    {:<28} {gemma_mmproj_label}",
-                "embeddinggemma-2-mmproj:"
-            );
-            println!(
-                "    {:<28} {}",
-                "pdftoppm (PDF visual):",
-                match &pdftoppm_bin {
-                    Some(bin) => format!("ok ({bin})"),
-                    None => "missing (optional; install poppler-utils for PDF visual search)"
-                        .to_string(),
-                }
-            );
-            println!(
-                "    {:<28} {}",
-                "ffmpeg (audio opt-in):",
-                match &ffmpeg_bin {
-                    Some(bin) => format!("ok ({bin})"),
-                    None => "missing (optional; install ffmpeg for [audio] indexing)".to_string(),
-                }
-            );
-            println!(
-                "    {:<28} {}",
-                "mxbai-xsmall:",
-                if mxbai_ok {
-                    "present (hf-hub CPU fallback)"
-                } else {
-                    "not cached (CPU fallback; auto-downloaded on CPU index)"
-                }
-            );
-            println!(
-                "    {:<28} {} (legacy GPU preset)",
-                "nemotron-3.5-embed-q6-1024:",
-                if nemotron_ok {
-                    "present (sha256 ok)"
-                } else if nemotron_gguf_present || nemotron_tok_present {
-                    "incomplete/corrupted"
-                } else {
-                    "not cached"
-                }
-            );
-            println!(
-                "    {:<28} {} (tokenizer.json: {})",
-                "qwen3-emb-0.6b-gguf:",
-                if qwen_ok {
-                    "present (legacy preset)"
-                } else {
-                    "not cached (optional legacy preset)"
-                },
-                if qwen_tok_ok { "present" } else { "not cached" }
-            );
-            println!(
-                "    {:<28} {}",
-                "jina-v2-fp16:",
-                if jina_ok {
-                    "present (optional legacy --rerank, CC-BY-NC-4.0)"
-                } else {
-                    "not cached (optional legacy --rerank only)"
-                }
-            );
-            println!("  lsp servers:");
-            for (lang, bin) in &lsp_servers {
-                println!("    {lang:<8} {bin}");
-            }
-            if !custom_lsp_servers.is_empty() {
-                println!("  custom lsp (.smgrep.toml):");
-                for (name, bin, exts) in &custom_lsp_servers {
-                    println!("    {name:<8} {bin} [{}]", exts.join(", "));
-                }
-            }
-            println!(
-                "  {:<15} stacks=[{}] .smgrepignore={} .smgrep.toml={} trusted={}",
-                "workspace:",
-                stacks.join(", "),
-                has_ignore,
-                has_config,
-                workspace_trusted
-            );
-            if !legacy_ignores.is_empty() {
-                println!(
-                    "  {:<15} legacy ignore file(s) detected ({}); prefer .smgrepignore",
-                    "warning:",
-                    legacy_ignores.join(", ")
-                );
-            }
-            if !duplicate_binaries.is_empty() {
-                println!(
-                    "  {:<15} multiple distinct `smgrep` binaries found ({}); remove older copies, run `smgrep daemon stop`, and restart your MCP client",
-                    "warning:",
-                    duplicate_binaries.join(", ")
-                );
-            }
-            if let Some(ref daemon_ver) = daemon_version_mismatch {
-                println!(
-                    "  {:<15} running daemon v{daemon_ver} differs from CLI v{}; run `smgrep daemon stop` and restart your MCP client",
-                    "warning:",
-                    env!("CARGO_PKG_VERSION")
-                );
-            }
-            if !cfg!(feature = "cuda") {
-                println!("  CPU-only tip: pass `--model mxbai-xsmall` when indexing without GPU");
-            }
-        }
-        Commands::Diff {
-            base,
-            staged,
-            path,
-            patch,
-            limit,
-            json,
-        } => {
-            let root = root_arg.canonicalize()?;
-            let opts = GitDiffOptions {
-                base,
-                staged,
-                path,
-                patch,
-                limit,
-            };
-            let res = if no_daemon {
-                smgrep_engine::git::git_diff(&root, &opts).await?
-            } else {
-                resolve_daemon_client(&runtime_dir)
-                    .await?
-                    .git_diff(&root, opts)
-                    .await?
-            };
-            render_diff_output(&res, json)?;
-        }
-        Commands::Recent {
-            limit,
-            path,
-            files,
-            json,
-        } => {
-            let root = root_arg.canonicalize()?;
-            let opts = GitRecentOptions { limit, path, files };
-            let res = if no_daemon {
-                smgrep_engine::git::git_recent(&root, &opts).await?
-            } else {
-                resolve_daemon_client(&runtime_dir)
-                    .await?
-                    .git_recent(&root, opts)
-                    .await?
-            };
-            render_recent_output(&res, json)?;
-        }
-        Commands::Init { .. }
-        | Commands::Regex { .. }
-        | Commands::Mcp { .. }
-        | Commands::Trust { .. } => unreachable!(),
-    }
-    Ok(())
-}
-
-fn detect_smgrep_binaries(
-    path_env: Option<&std::ffi::OsStr>,
-    extra_dirs: &[PathBuf],
-) -> Vec<String> {
-    let bin_name = if cfg!(windows) {
-        "smgrep.exe"
-    } else {
-        "smgrep"
-    };
-    let mut dirs: Vec<PathBuf> = path_env
-        .map(|raw| std::env::split_paths(raw).collect())
-        .unwrap_or_default();
-    for extra in extra_dirs {
-        if !dirs.iter().any(|d| d == extra) {
-            dirs.push(extra.clone());
-        }
-    }
-
-    let mut seen_canon: Vec<PathBuf> = Vec::new();
-    let mut distinct: Vec<String> = Vec::new();
-    for dir in dirs {
-        let cand = dir.join(bin_name);
-        if !cand.is_file() {
-            continue;
-        }
-        let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
-        if seen_canon.iter().any(|p| p == &canon) {
-            continue;
-        }
-        seen_canon.push(canon);
-        distinct.push(cand.display().to_string());
-    }
-    distinct
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::format_doctor_llama_state;
+    use smgrep_engine::embedder::LlamaServerCapabilities;
+    use smgrep_engine::read::DEFAULT_READ_MAX_LINES;
 
     #[test]
     fn cli_supports_direct_search_and_explicit_subcommand() {
@@ -2050,7 +1273,7 @@ mod tests {
         };
         let formatted = format_doctor_llama_state("/usr/bin/llama-server", caps);
         assert!(formatted.contains("-mm: ok"));
-        let report = smgrep_engine::store::IndexReport {
+        let report = IndexReport {
             model: "nemotron-3.5-embed-q6-1024".into(),
             dimensions: 1024,
             files_indexed: 1,
@@ -2067,41 +1290,85 @@ mod tests {
     }
 
     #[test]
-    fn detect_smgrep_binaries_ignores_symlinks_and_flags_distinct_copies() {
-        let base = std::env::temp_dir().join(format!("smgrep-cli-bin-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let bin_a_dir = base.join("cargo_bin");
-        let bin_b_dir = base.join("local_bin");
-        let bin_c_dir = base.join("old_bin");
-        std::fs::create_dir_all(&bin_a_dir).unwrap();
-        std::fs::create_dir_all(&bin_b_dir).unwrap();
-        std::fs::create_dir_all(&bin_c_dir).unwrap();
-
-        let bin_name = if cfg!(windows) {
-            "smgrep.exe"
-        } else {
-            "smgrep"
-        };
-        let bin_a = bin_a_dir.join(bin_name);
-        std::fs::write(&bin_a, b"v2").unwrap();
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&bin_a, bin_b_dir.join(bin_name)).unwrap();
-            let path_joined = std::env::join_paths([&bin_a_dir, &bin_b_dir]).unwrap();
-            let single = detect_smgrep_binaries(Some(path_joined.as_os_str()), &[]);
-            assert_eq!(single.len(), 1, "symlink should deduplicate: {single:?}");
-        }
-
-        let bin_c = bin_c_dir.join(bin_name);
-        std::fs::write(&bin_c, b"v1").unwrap();
-        let path_joined = std::env::join_paths([&bin_a_dir, &bin_c_dir]).unwrap();
-        let dup = detect_smgrep_binaries(Some(path_joined.as_os_str()), &[]);
-        assert_eq!(
-            dup.len(),
-            2,
-            "distinct copies must both be reported: {dup:?}"
+    fn build_regex_and_search_options_handle_paths_context_and_modes() {
+        let rx_opts = build_regex_options(
+            vec!["crates/a,.".into(), "crates/b".into()],
+            vec!["crates/b, crates/c".into()],
+            RegexFlags {
+                glob: Some("*.rs".into()),
+                case_insensitive: true,
+                line_number: false,
+                word_regexp: false,
+                fixed_strings: true,
+                files_with_matches: false,
+                context: Some(2),
+                before_context: Some(4),
+                after_context: None,
+            },
+            15,
         );
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(rx_opts.path.is_none());
+        assert_eq!(rx_opts.paths, vec!["crates/a", "crates/b", "crates/c"]);
+        assert_eq!(rx_opts.before_context, 4);
+        assert_eq!(rx_opts.after_context, 2);
+        assert_eq!(rx_opts.limit, 15);
+
+        let single = build_regex_options(vec!["src/".into()], Vec::new(), RegexFlags::default(), 5);
+        assert_eq!(single.path.as_deref(), Some("src/"));
+        assert!(single.paths.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "smgrep",
+            "--lex",
+            "--per-file",
+            "2",
+            "--snippet",
+            "4",
+            "-m",
+            "6",
+            "token",
+        ])
+        .unwrap();
+        let s_opts = build_search_options(&cli.search);
+        assert_eq!(s_opts.mode, SearchMode::Lex);
+        assert_eq!(s_opts.per_file, 2);
+        assert_eq!(s_opts.snippet_lines, Some(4));
+        assert_eq!(s_opts.limit, 6);
+    }
+
+    #[test]
+    fn cli_backend_uses_local_mode_without_spawning_daemon() {
+        let dir = std::env::temp_dir().join(format!("smgrep-cli-backend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend = CliBackend::connect(&dir, &rt_dir, true).await.unwrap();
+            assert!(matches!(backend, CliBackend::Local { .. }));
+            let files = backend
+                .files(&FilesOptions {
+                    glob: None,
+                    path: None,
+                    limit: 10,
+                })
+                .await
+                .unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "lib.rs");
+
+            let clean_backend = CliBackend::connect_for_clean(&dir, &rt_dir, false)
+                .await
+                .unwrap();
+            assert!(matches!(clean_backend, CliBackend::Local { .. }));
+            let clean = clean_backend.clean().await.unwrap();
+            assert!(!clean.removed);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

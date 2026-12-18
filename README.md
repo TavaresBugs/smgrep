@@ -85,20 +85,20 @@ Your agent gets 3 tools by default: declarative read-only `search` and `grep` (z
 
 Agents reach for grep by habit. Install the [workflow skill](skills/smgrep/SKILL.md) (plus [EDGE & troubleshooting references](skills/smgrep/references/workflows.md) and [`cli-hybrid` routing](skills/smgrep/references/cli-hybrid.md)) so yours knows when to search by meaning, use cascade auto-inlined results instead of duplicate file reads, and avoid search overhead on trivial single-file edits:
 
-| Agent | Copy `skills/smgrep/` to |
-| :--- | :--- |
+| Agent       | Copy `skills/smgrep/` to                                                      |
+| :---------- | :---------------------------------------------------------------------------- |
 | Claude Code | `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
-| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally) |
+| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally)      |
 
-*(Single-file mirror: [`configs/antigravity.skill.md`](configs/antigravity.skill.md). For read-only auto-approved MCP sessions, pass `["mcp", "--root", ".", "--read-only", "--no-verify"]`.)*
+_(Single-file mirror: [`configs/antigravity.skill.md`](configs/antigravity.skill.md). For read-only auto-approved MCP sessions, pass `["mcp", "--root", ".", "--read-only", "--no-verify"]`.)_
 
 If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
 
 ```markdown
 ## Code search
-Use smgrep `search` first when the task describes behavior without exact names, or the repo is unfamiliar or large (`search(query: "where do we retry failed requests")`, or `mode: "lex"` for fast BM25).
-Use `grep` directly when you already know identifiers, literals or error codes (`context`, or omit `pattern` to list filtered files).
-Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `smg.edit`) to inspect symbols and make safe AST/LSP edits.
+
+- Default 3-tool MCP (`search`, `grep`, `execute`): use `search` for unfamiliar behavior (`mode: "lex"` for BM25), `grep` for exact identifiers (omit `pattern` to list files), and `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `smg.edit`) for AST slices and LSP/edits.
+- `--toolset cli-hybrid` (`cli`, `execute`): use `cli` (`smgrep search`, `-r`, `outline`, `files`/`repo-map`) to locate & cascade-inline short symbols (`<=150L`), read larger spans via native `read_file`, and reserve `execute` for LSP/edits (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`).
 ```
 
 ## Why SMGrep
@@ -111,11 +111,11 @@ Use `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `sm
 
 104 queries on `openai/whisper`, RTX 3070 Laptop.
 
-| | Right file in top 5¹ | MRR@5² | Median query | Code leaves your machine |
-| :--- | ---: | ---: | ---: | :---: |
-| **SMGrep, GPU** | 100% | 0.94 | 21 ms | No |
-| **SMGrep, CPU** (default) | 94% | 0.78 | 20 ms | No |
-| mgrep (cloud) | 99% | 0.99 | 1,238 ms | Yes |
+|                           | Right file in top 5¹ | MRR@5² | Median query | Code leaves your machine |
+| :------------------------ | -------------------: | -----: | -----------: | :----------------------: |
+| **SMGrep, GPU**           |                 100% |   0.94 |        21 ms |            No            |
+| **SMGrep, CPU** (default) |                  94% |   0.78 |        20 ms |            No            |
+| mgrep (cloud)             |                  99% |   0.99 |     1,238 ms |           Yes            |
 
 ¹ 80 natural-language queries. The corpus is small (31 files), so read these as a sanity check, not a general ranking.
 ² All 104 queries; higher means the right file ranks closer to first.
@@ -126,14 +126,14 @@ Paired runs of a coding agent on two private repositories (a `1,238`-file TypeSc
 
 ![Agentic benchmark: SMGrep Hybrid vs. Raw Native](assets/benchmark-agentic.svg)
 
-| Slice | Fresh input tokens | Cache-read tokens | Task payload (KB) | Total wall time | Note |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **All 6 tasks (12 runs)** | **-41.6%** (1.45M → 844k) | **-41.9%** (11.1M → 6.46M) | **-33.5%** (2,092.5 → 1,392.1) | **-20.0%** (820s → 656s) | Includes +11.7% output tokens; -29.7% KB incl. cold-start schema reads |
-| **Codebase A** (TS/Next, LSP) | **-47.4%** (813k → 428k) | **-57.8%** (6.77M → 2.85M) | **-46.8%** (1,127.7 → 600.1) | **-39.1%** (537s → 327s) | -34.4% turns, -32.5% task calls |
-| **Codebase B** (Kotlin/JNI, no LSP) | **-34.1%** (632k → 417k) | **-17.2%** (4.36M → 3.61M) | **-17.9%** (964.8 → 792.0) | **+16.3%** (283s → 329s) | Granular `grep` fallback increased calls (+5.3%) & output tokens (+23.7%) |
-| **Round 2, reads with no identifier in the prompt** (`3` tasks) | +15.8% (500k → 579k) | **-4.9%** (2.93M → 2.78M) | **-6.7%** (787.9 → 735.3) | +3.8% (289s → 300s) | A tie on time. Started with `search` in `3/3` (Hybrid was told to use smgrep) |
-| **Round 2, code edits** (`2` tasks, checked with `tsc` + `vitest`) | +12.0% (137k → 153k) | **-12.9%** (720k → 627k) | **-50.3%** (141.9 → 70.5) | **-2.0%** (153s → 150s) | **-37.8%** calls; same test results |
-| **Follow-up on repo A after a skill rewrite** (`2` reads, single runs) | **-24.2%** (402k → 305k) | **-32.8%** (4.55M → 3.06M) | **-13.7%** (689.3 → 595.1) | **-21.3%** (263s → 207s) | Encouraging, not proven; the Raw baseline for one task was reused |
+| Slice                                                                  |        Fresh input tokens |          Cache-read tokens |              Task payload (KB) |          Total wall time | Note                                                                          |
+| :--------------------------------------------------------------------- | ------------------------: | -------------------------: | -----------------------------: | -----------------------: | :---------------------------------------------------------------------------- |
+| **All 6 tasks (12 runs)**                                              | **-41.6%** (1.45M → 844k) | **-41.9%** (11.1M → 6.46M) | **-33.5%** (2,092.5 → 1,392.1) | **-20.0%** (820s → 656s) | Includes +11.7% output tokens; -29.7% KB incl. cold-start schema reads        |
+| **Codebase A** (TS/Next, LSP)                                          |  **-47.4%** (813k → 428k) | **-57.8%** (6.77M → 2.85M) |   **-46.8%** (1,127.7 → 600.1) | **-39.1%** (537s → 327s) | -34.4% turns, -32.5% task calls                                               |
+| **Codebase B** (Kotlin/JNI, no LSP)                                    |  **-34.1%** (632k → 417k) | **-17.2%** (4.36M → 3.61M) |     **-17.9%** (964.8 → 792.0) | **+16.3%** (283s → 329s) | Granular `grep` fallback increased calls (+5.3%) & output tokens (+23.7%)     |
+| **Round 2, reads with no identifier in the prompt** (`3` tasks)        |      +15.8% (500k → 579k) |  **-4.9%** (2.93M → 2.78M) |      **-6.7%** (787.9 → 735.3) |      +3.8% (289s → 300s) | A tie on time. Started with `search` in `3/3` (Hybrid was told to use smgrep) |
+| **Round 2, code edits** (`2` tasks, checked with `tsc` + `vitest`)     |      +12.0% (137k → 153k) |   **-12.9%** (720k → 627k) |      **-50.3%** (141.9 → 70.5) |  **-2.0%** (153s → 150s) | **-37.8%** calls; same test results                                           |
+| **Follow-up on repo A after a skill rewrite** (`2` reads, single runs) |  **-24.2%** (402k → 305k) | **-32.8%** (4.55M → 3.06M) |     **-13.7%** (689.3 → 595.1) | **-21.3%** (263s → 207s) | Encouraging, not proven; the Raw baseline for one task was reused             |
 
 [Setup, column meanings, per-task tables and limitations](docs/BENCHMARK.md#agent-experiments-does-the-hybrid-tool-surface-help-a-coding-agent)
 

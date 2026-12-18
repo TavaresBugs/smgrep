@@ -1,45 +1,20 @@
-//! Testes de integração reais da Etapa 1C:
-//! 1. 2 workspaces simultâneos no mesmo daemon (1 única carga de modelo + isolamento de índices)
-//! 2. Watch incremental ao vivo (novo arquivo encontrado na busca sem `index` manual)
-//! 3. Política de Idle Shutdown (unload de reranker, parada de watcher, shutdown limpo e remoção do daemon.json)
-//! 4. Recuperação limpa de `daemon.json` órfão
+//! Multi-workspace daemon integration tests:
+//! 1. Shared model loading and per-workspace isolation on one daemon
+//! 2. Live incremental watch indexing of newly added files
+//! 3. Idle shutdown policy (reranker unload, watcher stop, discovery file cleanup)
+//! 4. Orphan `daemon.json` recovery and binary fingerprint staleness replacement
 
+mod common;
+
+use common::{mock_model_pool, test_daemon_config};
 use smgrep_core::{DaemonDiscoveryInfo, FilesOptions, RegexOptions, SearchOptions};
 use smgrep_engine::daemon::{
     current_binary_fingerprint, discovery_file_path, is_daemon_binary_stale, start_daemon,
-    write_discovery_atomic, DaemonClient, DaemonConfig, EmbedderFactory, IndexRequest, ModelPool,
-    RerankerFactory,
+    write_discovery_atomic, DaemonClient, IndexRequest,
 };
-use smgrep_engine::embedder::{Embedder, MockEmbedder};
-use smgrep_engine::reranker::{MockReranker, Reranker};
 use std::fs;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-
-fn mock_model_pool() -> Arc<ModelPool> {
-    let emb_factory: EmbedderFactory = Arc::new(|model_id: &str| {
-        Ok(Box::new(MockEmbedder::new(model_id, 64)) as Box<dyn Embedder>)
-    });
-    let rerank_factory: RerankerFactory =
-        Arc::new(|| Ok(Box::new(MockReranker) as Box<dyn Reranker>));
-    Arc::new(ModelPool::with_factories(emb_factory, rerank_factory))
-}
-
-fn test_daemon_config(runtime_dir: &std::path::Path) -> DaemonConfig {
-    DaemonConfig {
-        host: "127.0.0.1".into(),
-        port: 0,
-        auto_port_fallback: true,
-        runtime_dir: runtime_dir.to_path_buf(),
-        debounce_ms: 80,
-        daemon_idle_secs: 0,
-        reranker_idle_secs: 0,
-        workspace_idle_secs: 0,
-        idle_check_interval_ms: 100,
-        lsp: Default::default(),
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_workspace_single_model_and_isolation() {
@@ -52,12 +27,12 @@ async fn multi_workspace_single_model_and_isolation() {
 
     fs::write(
         ws_a.path().join("src/alpha.rs"),
-        "/// Processa faturas de pagamento alpha\npub fn alpha_invoice_settlement(total: u64) -> u64 { total + 1 }\n",
+        "/// Process alpha payment invoices\npub fn alpha_invoice_settlement(total: u64) -> u64 { total + 1 }\n",
     )
     .unwrap();
     fs::write(
         ws_b.path().join("src/beta.rs"),
-        "/// Renderiza malha de shader beta\npub fn beta_vulkan_shader_pipeline(nodes: usize) -> usize { nodes * 2 }\n",
+        "/// Render beta shader mesh\npub fn beta_vulkan_shader_pipeline(nodes: usize) -> usize { nodes * 2 }\n",
     )
     .unwrap();
 
@@ -66,7 +41,6 @@ async fn multi_workspace_single_model_and_isolation() {
         .unwrap();
     let client = DaemonClient::from_info(&daemon.info);
 
-    // Indexar ambos os workspaces com o mesmo modelo
     let rep_a = client
         .index(&IndexRequest {
             root: ws_a.path().to_path_buf(),
@@ -88,13 +62,11 @@ async fn multi_workspace_single_model_and_isolation() {
     assert_eq!(rep_a.files_indexed, 1);
     assert_eq!(rep_b.files_indexed, 1);
 
-    // Confirmar 1 única instância de modelo carregada e 2 workspaces ativos
     let health = client.health().await.unwrap();
     assert_eq!(health.embedder_loads_total, 1);
     assert_eq!(health.loaded_embedders, vec!["mxbai-xsmall".to_string()]);
     assert_eq!(health.active_workspaces.len(), 2);
 
-    // Confirmar isolamento total entre buscas nos dois repositórios
     let hits_a = client
         .search(
             ws_a.path(),
@@ -117,7 +89,6 @@ async fn multi_workspace_single_model_and_isolation() {
     assert!(!hits_b.is_empty());
     assert!(hits_b.iter().all(|h| h.path == "src/beta.rs"));
 
-    // Validar demais endpoints HTTP multi-repo
     let files_a = client
         .files(
             ws_a.path(),
@@ -190,11 +161,10 @@ async fn live_incremental_watch_indexes_new_file_automatically() {
         .await
         .unwrap();
 
-    // Criar novo arquivo enquanto o watcher está ativo (sem rodar `index` manual)
     tokio::time::sleep(Duration::from_millis(120)).await;
     fs::write(
         ws.path().join("src/live_added.rs"),
-        "/// Nova funcao detectada ao vivo pelo watcher incremental\npub fn quantum_flux_capacitor_handler() -> usize { 42 }\n",
+        "/// Live-indexed function detected by incremental watcher\npub fn quantum_flux_capacitor_handler() -> usize { 42 }\n",
     )
     .unwrap();
 
@@ -219,7 +189,7 @@ async fn live_incremental_watch_indexes_new_file_automatically() {
     }
     assert!(
         found,
-        "Watcher incremental deveria indexar src/live_added.rs automaticamente"
+        "incremental watcher should auto-index src/live_added.rs"
     );
 
     client.shutdown().await.unwrap();
@@ -241,7 +211,6 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
     cfg.reranker_idle_secs = 1;
     cfg.workspace_idle_secs = 1;
     cfg.daemon_idle_secs = 2;
-    cfg.idle_check_interval_ms = 100;
 
     let daemon = start_daemon(cfg, mock_model_pool()).await.unwrap();
     let client = DaemonClient::from_info(&daemon.info);
@@ -256,7 +225,6 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
         .await
         .unwrap();
 
-    // Ativar o reranker lazy via search(rerank: true)
     let opts = SearchOptions {
         rerank: true,
         ..SearchOptions::default()
@@ -267,31 +235,29 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
         .unwrap();
 
     let h_before = client.health().await.unwrap();
-    assert!(h_before.reranker_loaded, "reranker deveria estar carregado");
+    assert!(h_before.reranker_loaded, "reranker should be loaded");
     assert_eq!(h_before.active_workspaces.len(), 1);
     assert!(discovery_file_path(runtime.path()).exists());
 
-    // Aguardar expiração de reranker_idle_secs (1s) e workspace_idle_secs (1s)
     tokio::time::sleep(Duration::from_millis(1250)).await;
     let h_mid = client.health().await.unwrap();
     assert!(
         !h_mid.reranker_loaded,
-        "reranker deveria ter sido descarregado após reranker_idle_secs"
+        "reranker should unload after reranker_idle_secs"
     );
     assert!(
         h_mid.active_workspaces.is_empty(),
-        "workspace ocioso e watcher deveriam ter sido encerrados após workspace_idle_secs"
+        "idle workspace and watcher should close after workspace_idle_secs"
     );
 
-    // Aguardar expiração de daemon_idle_secs (2s) e encerramento limpo
     let join_res = tokio::time::timeout(Duration::from_secs(4), daemon.join_handle)
         .await
-        .expect("daemon deveria encerrar automaticamente por daemon_idle_secs");
+        .expect("daemon should shut down automatically after daemon_idle_secs");
     join_res.unwrap().unwrap();
 
     assert!(
         !discovery_file_path(runtime.path()).exists(),
-        "daemon.json deveria ter sido removido no shutdown limpo"
+        "daemon.json should be removed on clean idle shutdown"
     );
 }
 
@@ -299,7 +265,6 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
 async fn orphan_daemon_json_recovery() {
     let runtime = TempDir::new().unwrap();
 
-    // Gravar daemon.json órfão apontando para PID inexistente e porta morta
     let orphan = DaemonDiscoveryInfo {
         pid: 999_999,
         host: "127.0.0.1".into(),
@@ -312,30 +277,27 @@ async fn orphan_daemon_json_recovery() {
     let path = write_discovery_atomic(runtime.path(), &orphan).unwrap();
     assert!(path.exists());
 
-    // discover_healthy_readonly nunca deve remover daemon.json órfão
     assert!(DaemonClient::discover_healthy_readonly(runtime.path())
         .await
         .is_none());
     assert!(
         path.exists(),
-        "discover_healthy_readonly não deveria remover daemon.json"
+        "discover_healthy_readonly must not delete daemon.json"
     );
 
-    // discover_healthy deve detectar órfão, retornar None e limpar o arquivo
     let discovered = DaemonClient::discover_healthy(runtime.path()).await;
     assert!(discovered.is_none());
     assert!(
         !path.exists(),
-        "daemon.json órfão deveria ter sido removido automaticamente"
+        "orphan daemon.json should be removed automatically"
     );
 
-    // Subir daemon real no mesmo runtime_dir e confirmar recuperação limpa
     let daemon = start_daemon(test_daemon_config(runtime.path()), mock_model_pool())
         .await
         .unwrap();
     let (info, client) = DaemonClient::discover_healthy(runtime.path())
         .await
-        .expect("daemon saudável deveria ser descoberto");
+        .expect("healthy daemon should be discovered");
     assert_eq!(info.port, daemon.info.port);
     assert!(client.health().await.unwrap().ok);
 
@@ -409,7 +371,6 @@ async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_mode
     )
     .unwrap();
 
-    // 1. Index explicitly with custom model `nemotron-3.5-embed-q6-1024`, then shut daemon down.
     let d1 = start_daemon(test_daemon_config(runtime1.path()), mock_model_pool())
         .await
         .unwrap();
@@ -427,15 +388,12 @@ async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_mode
     c1.shutdown().await.unwrap();
     d1.join_handle.await.unwrap().unwrap();
 
-    // 2. Edit/add files while no daemon/watcher is running.
     fs::write(
         ws.path().join("src/offline_added.rs"),
         "/// Added while daemon was stopped\npub fn offline_catchup_sentinel() -> bool { true }\n",
     )
     .unwrap();
 
-    // 3. Re-open workspace on a new daemon: status/open detects stale file, triggers catch-up
-    // in background preserving nemotron-3.5-embed-q6-1024, and bare `model: None` index also reuses it.
     let runtime2 = TempDir::new().unwrap();
     let d2 = start_daemon(test_daemon_config(runtime2.path()), mock_model_pool())
         .await

@@ -933,7 +933,7 @@ fn classify_incoming_jsonrpc_line(line: &str) -> IncomingAction {
     }
 
     tracing::warn!(
-        "smgrep-mcp dropping unparseable JSON-RPC message: {}",
+        "smgrep-mcp dropping unparsable JSON-RPC message: {}",
         &trimmed[..trimmed.len().min(200)]
     );
     IncomingAction::Drop

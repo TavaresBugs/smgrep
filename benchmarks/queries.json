@@ -9,7 +9,7 @@
       "lang": "en",
       "query": "load audio ffmpeg resample",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[25, 63]]}
+      "critical_lines": { "whisper/audio.py": [[25, 63]] }
     },
     {
       "id": "q02",
@@ -17,7 +17,7 @@
       "lang": "en",
       "query": "log mel spectrogram computation",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[110, 157]]}
+      "critical_lines": { "whisper/audio.py": [[110, 157]] }
     },
     {
       "id": "q03",
@@ -25,7 +25,7 @@
       "lang": "en",
       "query": "pad or trim audio array",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[65, 89]]}
+      "critical_lines": { "whisper/audio.py": [[65, 89]] }
     },
     {
       "id": "q04",
@@ -44,7 +44,7 @@
       "lang": "en",
       "query": "beam search decoder candidates",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[301, 405]]}
+      "critical_lines": { "whisper/decoding.py": [[301, 405]] }
     },
     {
       "id": "q06",
@@ -52,7 +52,7 @@
       "lang": "en",
       "query": "detect spoken audio language",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[19, 78]]}
+      "critical_lines": { "whisper/decoding.py": [[19, 78]] }
     },
     {
       "id": "q07",
@@ -71,7 +71,7 @@
       "lang": "pt",
       "query": "carregar arquivo de audio 16khz",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[13, 63]]}
+      "critical_lines": { "whisper/audio.py": [[13, 63]] }
     },
     {
       "id": "q09",
@@ -79,7 +79,7 @@
       "lang": "pt",
       "query": "decodificacao busca por feixe",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[301, 405]]}
+      "critical_lines": { "whisper/decoding.py": [[301, 405]] }
     },
     {
       "id": "q10",
@@ -87,7 +87,7 @@
       "lang": "pt",
       "query": "escritor legendas formato srt vtt",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[238, 263]]}
+      "critical_lines": { "whisper/utils.py": [[238, 263]] }
     },
     {
       "id": "q11",
@@ -95,7 +95,12 @@
       "lang": "pt",
       "query": "normalizador de numeros por extenso",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[12, 116], [218, 304]]}
+      "critical_lines": {
+        "whisper/normalizers/english.py": [
+          [12, 116],
+          [218, 304]
+        ]
+      }
     },
     {
       "id": "q12",
@@ -103,7 +108,7 @@
       "lang": "pt",
       "query": "remover acentos e diacriticos texto",
       "expected_files": ["whisper/normalizers/basic.py"],
-      "critical_lines": {"whisper/normalizers/basic.py": [[27, 57]]}
+      "critical_lines": { "whisper/normalizers/basic.py": [[27, 57]] }
     },
     {
       "id": "q13",
@@ -111,7 +116,7 @@
       "lang": "en",
       "query": "suppress speaker annotations musical notes during token sampling",
       "expected_files": ["whisper/tokenizer.py"],
-      "critical_lines": {"whisper/tokenizer.py": [[242, 276]]}
+      "critical_lines": { "whisper/tokenizer.py": [[242, 276]] }
     },
     {
       "id": "q14",
@@ -119,7 +124,7 @@
       "lang": "en",
       "query": "forbid timestamp tokens from decreasing or looping infinitely",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[441, 485]]}
+      "critical_lines": { "whisper/decoding.py": [[441, 485]] }
     },
     {
       "id": "q15",
@@ -127,7 +132,7 @@
       "lang": "en",
       "query": "replace words in brackets and normalize accented characters",
       "expected_files": ["whisper/normalizers/basic.py"],
-      "critical_lines": {"whisper/normalizers/basic.py": [[60, 80]]}
+      "critical_lines": { "whisper/normalizers/basic.py": [[60, 80]] }
     },
     {
       "id": "q16",
@@ -135,7 +140,7 @@
       "lang": "en",
       "query": "convert double triple repeated digits and currency words into numbers",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[331, 375]]}
+      "critical_lines": { "whisper/normalizers/english.py": [[331, 375]] }
     },
     {
       "id": "q17",
@@ -143,7 +148,7 @@
       "lang": "en",
       "query": "verify sha256 checksum when downloading pretrained checkpoint",
       "expected_files": ["whisper/__init__.py"],
-      "critical_lines": {"whisper/__init__.py": [[54, 96]]}
+      "critical_lines": { "whisper/__init__.py": [[54, 96]] }
     },
     {
       "id": "q18",
@@ -151,7 +156,7 @@
       "lang": "en",
       "query": "generate sinusoidal positional embeddings for audio encoder",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[62, 69]]}
+      "critical_lines": { "whisper/model.py": [[62, 69]] }
     },
     {
       "id": "q19",
@@ -170,7 +175,12 @@
       "lang": "pt",
       "query": "descartar segmento silencioso quando no_speech passa do limiar",
       "expected_files": ["whisper/transcribe.py"],
-      "critical_lines": {"whisper/transcribe.py": [[214, 221], [298, 311]]}
+      "critical_lines": {
+        "whisper/transcribe.py": [
+          [214, 221],
+          [298, 311]
+        ]
+      }
     },
     {
       "id": "q21",
@@ -178,7 +188,12 @@
       "lang": "pt",
       "query": "reaproveitar cache chave valor entre passos da atencao cruzada",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[101, 110], [317, 349]]}
+      "critical_lines": {
+        "whisper/model.py": [
+          [101, 110],
+          [317, 349]
+        ]
+      }
     },
     {
       "id": "q22",
@@ -186,7 +201,7 @@
       "lang": "pt",
       "query": "juntar pontuacao separada antes ou depois da palavra",
       "expected_files": ["whisper/timing.py"],
-      "critical_lines": {"whisper/timing.py": [[245, 277]]}
+      "critical_lines": { "whisper/timing.py": [[245, 277]] }
     },
     {
       "id": "q23",
@@ -194,7 +209,7 @@
       "lang": "pt",
       "query": "truncar palavras anomalas na fronteira da frase silenciosa",
       "expected_files": ["whisper/timing.py"],
-      "critical_lines": {"whisper/timing.py": [[309, 388]]}
+      "critical_lines": { "whisper/timing.py": [[309, 388]] }
     },
     {
       "id": "q24",
@@ -202,7 +217,7 @@
       "lang": "pt",
       "query": "dividir tokens por pontos unicode para idiomas sem espaco",
       "expected_files": ["whisper/tokenizer.py"],
-      "critical_lines": {"whisper/tokenizer.py": [[277, 310]]}
+      "critical_lines": { "whisper/tokenizer.py": [[277, 310]] }
     },
     {
       "id": "q25",
@@ -300,7 +315,10 @@
       "query": "expansao de feixes e rearranjo do cache de atencao entre candidatos",
       "expected_files": ["whisper/decoding.py", "whisper/model.py"],
       "critical_lines": {
-        "whisper/decoding.py": [[172, 177], [323, 366]],
+        "whisper/decoding.py": [
+          [172, 177],
+          [323, 366]
+        ],
         "whisper/model.py": [[317, 348]]
       }
     },
@@ -332,7 +350,7 @@
       "lang": "en",
       "query": "SDPA_AVAILABLE",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[19, 22]]}
+      "critical_lines": { "whisper/model.py": [[19, 22]] }
     },
     {
       "id": "q37",
@@ -340,7 +358,7 @@
       "lang": "en",
       "query": "def exact_div",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[24, 26]]}
+      "critical_lines": { "whisper/utils.py": [[24, 26]] }
     },
     {
       "id": "q38",
@@ -348,7 +366,7 @@
       "lang": "en",
       "query": "class ApplyTimestampRules",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[441, 452]]}
+      "critical_lines": { "whisper/decoding.py": [[441, 452]] }
     },
     {
       "id": "q39",
@@ -356,7 +374,7 @@
       "lang": "en",
       "query": "def merge_punctuations",
       "expected_files": ["whisper/timing.py"],
-      "critical_lines": {"whisper/timing.py": [[245, 276]]}
+      "critical_lines": { "whisper/timing.py": [[245, 276]] }
     },
     {
       "id": "q40",
@@ -364,7 +382,7 @@
       "lang": "en",
       "query": "min=1e-10",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[154, 156]]}
+      "critical_lines": { "whisper/audio.py": [[154, 156]] }
     },
     {
       "id": "q41",
@@ -372,7 +390,7 @@
       "lang": "en",
       "query": "multi head self attention",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[81, 147]]}
+      "critical_lines": { "whisper/model.py": [[81, 147]] }
     },
     {
       "id": "q42",
@@ -380,7 +398,7 @@
       "lang": "en",
       "query": "text decoder masked logits",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[214, 257]]}
+      "critical_lines": { "whisper/model.py": [[214, 257]] }
     },
     {
       "id": "q43",
@@ -388,7 +406,7 @@
       "lang": "en",
       "query": "greedy token sampling probability",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[272, 299]]}
+      "critical_lines": { "whisper/decoding.py": [[272, 299]] }
     },
     {
       "id": "q44",
@@ -396,7 +414,7 @@
       "lang": "en",
       "query": "english spelling british american mapping",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[452, 465]]}
+      "critical_lines": { "whisper/normalizers/english.py": [[452, 465]] }
     },
     {
       "id": "q45",
@@ -404,7 +422,7 @@
       "lang": "en",
       "query": "word level timing dataclass",
       "expected_files": ["whisper/timing.py"],
-      "critical_lines": {"whisper/timing.py": [[154, 161]]}
+      "critical_lines": { "whisper/timing.py": [[154, 161]] }
     },
     {
       "id": "q46",
@@ -412,7 +430,7 @@
       "lang": "en",
       "query": "format subtitle timestamps hours",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[50, 68]]}
+      "critical_lines": { "whisper/utils.py": [[50, 68]] }
     },
     {
       "id": "q47",
@@ -420,7 +438,12 @@
       "lang": "en",
       "query": "available whisper pretrained checkpoints",
       "expected_files": ["whisper/__init__.py"],
-      "critical_lines": {"whisper/__init__.py": [[17, 52], [98, 101]]}
+      "critical_lines": {
+        "whisper/__init__.py": [
+          [17, 52],
+          [98, 101]
+        ]
+      }
     },
     {
       "id": "q48",
@@ -428,7 +451,7 @@
       "lang": "pt",
       "query": "atencao multi cabeca sdpa",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[81, 147]]}
+      "critical_lines": { "whisper/model.py": [[81, 147]] }
     },
     {
       "id": "q49",
@@ -436,7 +459,7 @@
       "lang": "pt",
       "query": "codificador audio convolucao gelu",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[181, 212]]}
+      "critical_lines": { "whisper/model.py": [[181, 212]] }
     },
     {
       "id": "q50",
@@ -444,7 +467,7 @@
       "lang": "pt",
       "query": "lista idiomas suportados alias",
       "expected_files": ["whisper/tokenizer.py"],
-      "critical_lines": {"whisper/tokenizer.py": [[10, 128]]}
+      "critical_lines": { "whisper/tokenizer.py": [[10, 128]] }
     },
     {
       "id": "q51",
@@ -452,7 +475,7 @@
       "lang": "pt",
       "query": "escritor transcricao json jsonl",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[287, 304]]}
+      "critical_lines": { "whisper/utils.py": [[287, 304]] }
     },
     {
       "id": "q52",
@@ -460,7 +483,7 @@
       "lang": "pt",
       "query": "razao compressao texto zlib",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[45, 48]]}
+      "critical_lines": { "whisper/utils.py": [[45, 48]] }
     },
     {
       "id": "q53",
@@ -468,7 +491,7 @@
       "lang": "pt",
       "query": "decodificador guloso temperatura zero",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[272, 299]]}
+      "critical_lines": { "whisper/decoding.py": [[272, 299]] }
     },
     {
       "id": "q54",
@@ -476,7 +499,7 @@
       "lang": "pt",
       "query": "janela deslizante quebra linha legenda",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[119, 195]]}
+      "critical_lines": { "whisper/utils.py": [[119, 195]] }
     },
     {
       "id": "q55",
@@ -484,7 +507,7 @@
       "lang": "en",
       "query": "broadcast single batch key value cross attention without copying tensor",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[124, 131]]}
+      "critical_lines": { "whisper/model.py": [[124, 131]] }
     },
     {
       "id": "q56",
@@ -492,7 +515,7 @@
       "lang": "en",
       "query": "cast layernorm input to float32 before restoring original dtype",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[39, 42]]}
+      "critical_lines": { "whisper/model.py": [[39, 42]] }
     },
     {
       "id": "q57",
@@ -500,7 +523,7 @@
       "lang": "en",
       "query": "mask non language token probabilities to negative infinity before argmax",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[59, 64]]}
+      "critical_lines": { "whisper/decoding.py": [[59, 64]] }
     },
     {
       "id": "q58",
@@ -508,7 +531,7 @@
       "lang": "en",
       "query": "length normalization penalty from Google NMT paper on candidate beams",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[190, 214]]}
+      "critical_lines": { "whisper/decoding.py": [[190, 214]] }
     },
     {
       "id": "q59",
@@ -516,7 +539,7 @@
       "lang": "en",
       "query": "suppress blank token and space at initial decoding step",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[423, 431]]}
+      "critical_lines": { "whisper/decoding.py": [[423, 431]] }
     },
     {
       "id": "q60",
@@ -524,7 +547,7 @@
       "lang": "en",
       "query": "decode base85 zlib compressed sparse alignment attention head masks",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[285, 293]]}
+      "critical_lines": { "whisper/model.py": [[285, 293]] }
     },
     {
       "id": "q61",
@@ -532,7 +555,7 @@
       "lang": "en",
       "query": "replace fraction and a half with point five when preceded by number words",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[388, 415]]}
+      "critical_lines": { "whisper/normalizers/english.py": [[388, 415]] }
     },
     {
       "id": "q62",
@@ -540,7 +563,7 @@
       "lang": "en",
       "query": "combine dollar integer and cents expressions postprocessing regex",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[417, 442]]}
+      "critical_lines": { "whisper/normalizers/english.py": [[417, 442]] }
     },
     {
       "id": "q63",
@@ -548,7 +571,7 @@
       "lang": "en",
       "query": "use integer milliseconds in tsv output avoiding locale decimal commas",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[265, 285]]}
+      "critical_lines": { "whisper/utils.py": [[265, 285]] }
     },
     {
       "id": "q64",
@@ -556,7 +579,7 @@
       "lang": "pt",
       "query": "forcar primeira amostra comecar em token de timestamp respeitando limite inicial",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[486, 496]]}
+      "critical_lines": { "whisper/decoding.py": [[486, 496]] }
     },
     {
       "id": "q65",
@@ -564,7 +587,7 @@
       "lang": "pt",
       "query": "inverter matriz de custos traco volta dtw alinhamento cpu",
       "expected_files": ["whisper/timing.py"],
-      "critical_lines": {"whisper/timing.py": [[57, 106]]}
+      "critical_lines": { "whisper/timing.py": [[57, 106]] }
     },
     {
       "id": "q66",
@@ -572,7 +595,7 @@
       "lang": "pt",
       "query": "substituir caracteres invalidos na codificacao padrao do sistema para evitar erro",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[10, 22]]}
+      "critical_lines": { "whisper/utils.py": [[10, 22]] }
     },
     {
       "id": "q67",
@@ -580,7 +603,7 @@
       "lang": "pt",
       "query": "carregar matriz mel filterbank compactada em npz desacoplando librosa",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[91, 108]]}
+      "critical_lines": { "whisper/audio.py": [[91, 108]] }
     },
     {
       "id": "q68",
@@ -588,7 +611,7 @@
       "lang": "pt",
       "query": "limpar segmentos instantaneos ou vazios antes de adicionar tokens ao contexto",
       "expected_files": ["whisper/transcribe.py"],
-      "critical_lines": {"whisper/transcribe.py": [[484, 502]]}
+      "critical_lines": { "whisper/transcribe.py": [[484, 502]] }
     },
     {
       "id": "q69",
@@ -596,7 +619,7 @@
       "lang": "pt",
       "query": "resetar historico de tokens quando temperatura excede meio",
       "expected_files": ["whisper/transcribe.py"],
-      "critical_lines": {"whisper/transcribe.py": [[503, 506]]}
+      "critical_lines": { "whisper/transcribe.py": [[503, 506]] }
     },
     {
       "id": "q70",
@@ -604,7 +627,7 @@
       "lang": "pt",
       "query": "converter contracoes inglesas e abreviacoes de titulos como doctor mister",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[467, 527]]}
+      "critical_lines": { "whisper/normalizers/english.py": [[467, 527]] }
     },
     {
       "id": "q71",
@@ -612,7 +635,7 @@
       "lang": "pt",
       "query": "mapear caracteres especiais adicionais como ae oe eszett alem do nfkd",
       "expected_files": ["whisper/normalizers/basic.py"],
-      "critical_lines": {"whisper/normalizers/basic.py": [[7, 48]]}
+      "critical_lines": { "whisper/normalizers/basic.py": [[7, 48]] }
     },
     {
       "id": "q72",
@@ -620,7 +643,7 @@
       "lang": "pt",
       "query": "ordenacao bolha desenrolada dentro do kernel triton para filtro de mediana",
       "expected_files": ["whisper/triton_ops.py"],
-      "critical_lines": {"whisper/triton_ops.py": [[62, 96]]}
+      "critical_lines": { "whisper/triton_ops.py": [[62, 96]] }
     },
     {
       "id": "q73",
@@ -629,7 +652,10 @@
       "query": "initial prompt budgeting left slicing carried tokens across decoding windows",
       "expected_files": ["whisper/transcribe.py", "whisper/decoding.py"],
       "critical_lines": {
-        "whisper/transcribe.py": [[238, 245], [288, 295]],
+        "whisper/transcribe.py": [
+          [238, 245],
+          [288, 295]
+        ],
         "whisper/decoding.py": [[587, 614]]
       }
     },
@@ -640,7 +666,10 @@
       "query": "hallucination silence threshold detection via anomaly word duration and probability",
       "expected_files": ["whisper/transcribe.py", "whisper/timing.py"],
       "critical_lines": {
-        "whisper/transcribe.py": [[316, 338], [419, 476]],
+        "whisper/transcribe.py": [
+          [316, 338],
+          [419, 476]
+        ],
         "whisper/timing.py": [[344, 388]]
       }
     },
@@ -661,7 +690,7 @@
       "lang": "en",
       "query": "load bpe tiktoken rank vocabulary with special transcript and timestamp tokens",
       "expected_files": ["whisper/tokenizer.py"],
-      "critical_lines": {"whisper/tokenizer.py": [[330, 395]]}
+      "critical_lines": { "whisper/tokenizer.py": [[330, 395]] }
     },
     {
       "id": "q77",
@@ -691,7 +720,12 @@
       "lang": "en",
       "query": "convert spelled numbers currency symbols and british spelling end to end",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[165, 387], [452, 552]]}
+      "critical_lines": {
+        "whisper/normalizers/english.py": [
+          [165, 387],
+          [452, 552]
+        ]
+      }
     },
     {
       "id": "q80",
@@ -710,7 +744,12 @@
       "lang": "pt",
       "query": "construcao completa do decoder com autoatencao atencao cruzada e mlp",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[149, 180], [214, 257]]}
+      "critical_lines": {
+        "whisper/model.py": [
+          [149, 180],
+          [214, 257]
+        ]
+      }
     },
     {
       "id": "q82",
@@ -718,7 +757,12 @@
       "lang": "pt",
       "query": "configuracao de sequencia inicial prefixo e tokens suprimidos no decodificador",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[514, 571], [587, 643]]}
+      "critical_lines": {
+        "whisper/decoding.py": [
+          [514, 571],
+          [587, 643]
+        ]
+      }
     },
     {
       "id": "q83",
@@ -726,7 +770,13 @@
       "lang": "pt",
       "query": "fatiamento de audio em janelas de 30s com padding e calculo de stft hann",
       "expected_files": ["whisper/audio.py"],
-      "critical_lines": {"whisper/audio.py": [[13, 23], [65, 89], [110, 157]]}
+      "critical_lines": {
+        "whisper/audio.py": [
+          [13, 23],
+          [65, 89],
+          [110, 157]
+        ]
+      }
     },
     {
       "id": "q84",
@@ -746,7 +796,10 @@
       "query": "selecao dos cabecalhos de atencao alinhamento gancho forward sem sdpa",
       "expected_files": ["whisper/model.py", "whisper/timing.py"],
       "critical_lines": {
-        "whisper/model.py": [[71, 79], [285, 293]],
+        "whisper/model.py": [
+          [71, 79],
+          [285, 293]
+        ],
         "whisper/timing.py": [[185, 217]]
       }
     },
@@ -758,7 +811,10 @@
       "expected_files": ["whisper/transcribe.py", "whisper/utils.py"],
       "critical_lines": {
         "whisper/transcribe.py": [[569, 620]],
-        "whisper/utils.py": [[85, 117], [306, 329]]
+        "whisper/utils.py": [
+          [85, 117],
+          [306, 329]
+        ]
       }
     },
     {
@@ -767,7 +823,7 @@
       "lang": "en",
       "query": "HOP_LENGTH",
       "expected_files": ["whisper/audio.py", "whisper/timing.py", "whisper/transcribe.py"],
-      "critical_lines": {"whisper/audio.py": [[15, 22]]}
+      "critical_lines": { "whisper/audio.py": [[15, 22]] }
     },
     {
       "id": "q88",
@@ -786,7 +842,7 @@
       "lang": "en",
       "query": "_ALIGNMENT_HEADS",
       "expected_files": ["whisper/__init__.py"],
-      "critical_lines": {"whisper/__init__.py": [[36, 51]]}
+      "critical_lines": { "whisper/__init__.py": [[36, 51]] }
     },
     {
       "id": "q90",
@@ -794,7 +850,12 @@
       "lang": "en",
       "query": "@triton.jit",
       "expected_files": ["whisper/triton_ops.py"],
-      "critical_lines": {"whisper/triton_ops.py": [[13, 15], [45, 47]]}
+      "critical_lines": {
+        "whisper/triton_ops.py": [
+          [13, 15],
+          [45, 47]
+        ]
+      }
     },
     {
       "id": "q91",
@@ -802,7 +863,7 @@
       "lang": "en",
       "query": "def dtw_kernel",
       "expected_files": ["whisper/triton_ops.py"],
-      "critical_lines": {"whisper/triton_ops.py": [[14, 16]]}
+      "critical_lines": { "whisper/triton_ops.py": [[14, 16]] }
     },
     {
       "id": "q92",
@@ -832,7 +893,7 @@
       "lang": "en",
       "query": "class ModelDimensions",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[26, 37]]}
+      "critical_lines": { "whisper/model.py": [[26, 37]] }
     },
     {
       "id": "q95",
@@ -840,7 +901,7 @@
       "lang": "en",
       "query": "install_kv_cache_hooks",
       "expected_files": ["whisper/model.py"],
-      "critical_lines": {"whisper/model.py": [[317, 349]]}
+      "critical_lines": { "whisper/model.py": [[317, 349]] }
     },
     {
       "id": "q96",
@@ -848,7 +909,7 @@
       "lang": "en",
       "query": "class MaximumLikelihoodRanker",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[190, 214]]}
+      "critical_lines": { "whisper/decoding.py": [[190, 214]] }
     },
     {
       "id": "q97",
@@ -856,7 +917,7 @@
       "lang": "en",
       "query": "SuppressBlank",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[423, 431]]}
+      "critical_lines": { "whisper/decoding.py": [[423, 431]] }
     },
     {
       "id": "q98",
@@ -864,7 +925,7 @@
       "lang": "en",
       "query": "def detect_language",
       "expected_files": ["whisper/decoding.py"],
-      "critical_lines": {"whisper/decoding.py": [[19, 78]]}
+      "critical_lines": { "whisper/decoding.py": [[19, 78]] }
     },
     {
       "id": "q99",
@@ -872,7 +933,13 @@
       "lang": "en",
       "query": "no_speech_threshold",
       "expected_files": ["whisper/transcribe.py"],
-      "critical_lines": {"whisper/transcribe.py": [[46, 46], [215, 221], [298, 311]]}
+      "critical_lines": {
+        "whisper/transcribe.py": [
+          [46, 46],
+          [215, 221],
+          [298, 311]
+        ]
+      }
     },
     {
       "id": "q100",
@@ -891,7 +958,7 @@
       "lang": "en",
       "query": "ADDITIONAL_DIACRITICS",
       "expected_files": ["whisper/normalizers/basic.py"],
-      "critical_lines": {"whisper/normalizers/basic.py": [[7, 24]]}
+      "critical_lines": { "whisper/normalizers/basic.py": [[7, 24]] }
     },
     {
       "id": "q102",
@@ -899,7 +966,7 @@
       "lang": "en",
       "query": "EnglishSpellingNormalizer",
       "expected_files": ["whisper/normalizers/english.py"],
-      "critical_lines": {"whisper/normalizers/english.py": [[452, 465]]}
+      "critical_lines": { "whisper/normalizers/english.py": [[452, 465]] }
     },
     {
       "id": "q103",
@@ -918,7 +985,7 @@
       "lang": "en",
       "query": "def get_writer",
       "expected_files": ["whisper/utils.py"],
-      "critical_lines": {"whisper/utils.py": [[306, 329]]}
+      "critical_lines": { "whisper/utils.py": [[306, 329]] }
     }
   ]
 }

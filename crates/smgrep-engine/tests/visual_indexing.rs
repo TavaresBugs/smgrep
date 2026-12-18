@@ -1,7 +1,11 @@
-use anyhow::Result;
+//! Visual indexing icon filtering, corrupted file isolation, and cleanup tests.
+
+mod common;
+
+use common::StubMediaEmbedder;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use smgrep_core::{format_visual_hit_header, SearchMode, SearchOptions};
-use smgrep_engine::embedder::{Embedder, MockEmbedder, VisualEmbedRequest};
+use smgrep_engine::embedder::MockEmbedder;
 use smgrep_engine::search::hybrid_search;
 use smgrep_engine::store::{index_status, index_workspace, IndexOptions};
 use std::fs;
@@ -47,7 +51,7 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
     assert_eq!(r1.files_indexed, 1);
     let baseline_chunks = r1.total_chunks;
 
-    // 2. Enable `[visual]` in `.smgrep.toml`, simulate missing `pdftoppm` -> PNG indexed, icon & PDF safely skipped
+    // 2. Enable `[visual]` in `.smgrep.toml`, simulate missing `pdftoppm` -> PNG indexed, icon & PDF skipped
     fs::write(
         root.join(".smgrep.toml"),
         "[visual]\nenabled = true\nmin_width = 128\nmin_height = 128\nmax_edge = 1120\n",
@@ -131,54 +135,6 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
     assert_eq!(r3.total_chunks, baseline_chunks);
 }
 
-struct NonVisualEmbedder(MockEmbedder);
-
-impl Embedder for NonVisualEmbedder {
-    fn model_id(&self) -> &str {
-        self.0.model_id()
-    }
-
-    fn dimensions(&self) -> usize {
-        self.0.dimensions()
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.0.embed_documents(texts)
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        self.0.embed_query(query)
-    }
-}
-
-struct FailingVisualEmbedder(MockEmbedder);
-
-impl Embedder for FailingVisualEmbedder {
-    fn model_id(&self) -> &str {
-        self.0.model_id()
-    }
-
-    fn dimensions(&self) -> usize {
-        self.0.dimensions()
-    }
-
-    fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.0.embed_documents(texts)
-    }
-
-    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
-        self.0.embed_query(query)
-    }
-
-    fn supports_visual(&self) -> bool {
-        true
-    }
-
-    fn embed_visual_items(&mut self, _items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
-        anyhow::bail!("simulated mmproj offline failure")
-    }
-}
-
 #[test]
 fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_emit_warnings() {
     let _guard = ENV_LOCK
@@ -226,7 +182,7 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
     write_png(&root2.join("assets/pic.png"), 256, 256);
     fs::write(root2.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
 
-    let mut cpu_emb = NonVisualEmbedder(MockEmbedder::new("mxbai-xsmall", 384));
+    let mut cpu_emb = StubMediaEmbedder::new("mxbai-xsmall", 384);
     let rep2 = index_workspace(root2, &mut cpu_emb, &IndexOptions::default()).unwrap();
     assert_eq!(rep2.files_indexed, 1, "code file still indexed");
     assert!(rep2
@@ -247,8 +203,8 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
     write_png(&root3.join("assets/pic.png"), 256, 256);
     fs::write(root3.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
 
-    let mut failing_emb =
-        FailingVisualEmbedder(MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024));
+    let mut failing_emb = StubMediaEmbedder::new("nemotron-3.5-embed-q6-1024", 1024)
+        .fail_visual("simulated mmproj offline failure");
     let rep3 = index_workspace(root3, &mut failing_emb, &IndexOptions::default()).unwrap();
     assert_eq!(
         rep3.files_indexed, 1,

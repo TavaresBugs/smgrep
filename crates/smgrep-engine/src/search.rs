@@ -13,47 +13,13 @@ use smgrep_core::{SearchHit, SearchMode, SearchOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Runs hybrid search with optional ONNX FP16 cross-encoder reranking, post-rerank
-/// docs/data/test hygiene penalties, and centered `--snippet N` output.
-pub fn hybrid_search(
-    workspace_root: &Path,
-    query: &str,
-    opts: &SearchOptions,
-    embedder: &mut dyn Embedder,
-    reranker: Option<&mut dyn Reranker>,
-) -> Result<Vec<SearchHit>> {
-    let weighted = vec![(query.to_string(), 1.0f32)];
-    hybrid_search_multi(
-        workspace_root,
-        query,
-        &weighted,
-        query,
-        None,
-        None,
-        opts,
-        embedder,
-        reranker,
-    )
+struct SearchScope {
+    allowed_ids: Option<HashSet<u32>>,
+    explicit_docs_scope: bool,
+    explicit_data_scope: bool,
 }
 
-/// Runs weighted hybrid search:
-/// - Combines vector search and BM25 via weighted RRF (`k = 60`), applying pre-Top-40 hygiene
-///   (`.md` 0.55, data 0.45, tests 0.45, and `per_file_candidates = 2`).
-/// - Optionally reranks top candidates with `jina-reranker-v2-base-multilingual` ONNX FP16.
-/// - Reapplies `post_rerank_multiplier` (`.md` 0.55, data 0.45, tests 0.45) after calibration.
-/// - Applies `per_file`, `--strict`, `limit`, and `--snippet N` (clean anchor + sliding window).
-#[allow(clippy::too_many_arguments)]
-pub fn hybrid_search_multi(
-    workspace_root: &Path,
-    orig_query: &str,
-    weighted_queries: &[(String, f32)],
-    rerank_query: &str,
-    extra_path: Option<&str>,
-    regex_hint: Option<&str>,
-    opts: &SearchOptions,
-    embedder: &mut dyn Embedder,
-    reranker: Option<&mut dyn Reranker>,
-) -> Result<Vec<SearchHit>> {
+fn open_validated_store(workspace_root: &Path, embedder: &dyn Embedder) -> Result<HybridStore> {
     let canon_root = workspace_root
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
@@ -76,27 +42,11 @@ pub fn hybrid_search_multi(
         );
     }
 
-    let store = HybridStore::open(&index_dir)?;
-    let limit = if opts.limit == 0 { 8 } else { opts.limit };
-    let per_file = if opts.per_file == 0 {
-        if limit <= 8 {
-            1
-        } else {
-            2
-        }
-    } else {
-        opts.per_file
-    };
-    let rerank_top = if opts.rerank_top == 0 {
-        40
-    } else {
-        opts.rerank_top
-    };
-    let retrieve_k = (limit * 6).max(rerank_top * 4).max(150);
-    let pre_filter_cap = retrieve_k.max(250);
+    HybridStore::open(&index_dir)
+}
 
-    // 1. Optional `path` pre-filter (plus optional caller hint if user omitted path)
-    let mut path_patterns: Vec<String> = opts
+fn resolve_search_scope(store: &HybridStore, opts: &SearchOptions) -> Result<Option<SearchScope>> {
+    let path_patterns: Vec<String> = opts
         .path
         .as_ref()
         .map(|p| p.to_patterns())
@@ -105,19 +55,11 @@ pub fn hybrid_search_multi(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if path_patterns.is_empty() {
-        if let Some(ep) = extra_path.map(str::trim).filter(|s| !s.is_empty()) {
-            // Only honor safe negative scope hints (e.g. "!docs/") to avoid clipping recall
-            if ep.starts_with('!') {
-                path_patterns.push(ep.to_string());
-            }
-        }
-    }
 
     let allowed_ids = if !path_patterns.is_empty() {
         let ids = store.chunk_ids_matching_filters(&path_patterns)?;
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         Some(ids)
     } else {
@@ -142,148 +84,141 @@ pub fn hybrid_search_multi(
             || norm.ends_with(".csv")
     });
 
-    // 2. Multi-query hybrid/sem/lex retrieval + weighted RRF fusion
-    let mut combined_scores: HashMap<u32, f32> = HashMap::new();
-    let mut bm25_hit_ids: HashSet<u32> = HashSet::new();
-    for (q_text, weight) in weighted_queries {
-        if q_text.trim().is_empty() || *weight <= 0.0 {
-            continue;
-        }
-        let vector_hits = if opts.mode != SearchMode::Lex {
-            let query_vec = embedder.embed_query(q_text)?;
-            store.vector_search_filtered(&query_vec, retrieve_k, allowed_ids.as_ref())?
-        } else {
-            Vec::new()
-        };
-        let bm25_hits = if opts.mode != SearchMode::Sem {
-            let hits = store.bm25_search_filtered(q_text, retrieve_k, allowed_ids.as_ref())?;
-            for &(id, _) in &hits {
-                bm25_hit_ids.insert(id);
-            }
-            hits
-        } else {
-            Vec::new()
-        };
-        let fused = rrf_fusion(&vector_hits, &bm25_hits, DEFAULT_RRF_K);
-        for cand in fused {
-            *combined_scores.entry(cand.chunk_id).or_insert(0.0) += cand.rrf_score * *weight;
-        }
-    }
+    Ok(Some(SearchScope {
+        allowed_ids,
+        explicit_docs_scope,
+        explicit_data_scope,
+    }))
+}
 
-    if combined_scores.is_empty() {
+fn collect_hybrid_candidates(
+    store: &HybridStore,
+    query: &str,
+    scope: &SearchScope,
+    opts: &SearchOptions,
+    retrieve_k: usize,
+    pre_filter_cap: usize,
+    embedder: &mut dyn Embedder,
+) -> Result<Vec<(CodeChunk, f32)>> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let vector_hits = if opts.mode != SearchMode::Lex {
+        let query_vec = embedder.embed_query(query)?;
+        store.vector_search_filtered(&query_vec, retrieve_k, scope.allowed_ids.as_ref())?
+    } else {
+        Vec::new()
+    };
+    let mut bm25_hit_ids: HashSet<u32> = HashSet::new();
+    let bm25_hits = if opts.mode != SearchMode::Sem {
+        let hits = store.bm25_search_filtered(query, retrieve_k, scope.allowed_ids.as_ref())?;
+        for &(id, _) in &hits {
+            bm25_hit_ids.insert(id);
+        }
+        hits
+    } else {
+        Vec::new()
+    };
+    let fused = rrf_fusion(&vector_hits, &bm25_hits, DEFAULT_RRF_K);
+    if fused.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut fused_sorted: Vec<(u32, f32)> = combined_scores.into_iter().collect();
-    fused_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    // Combined query terms for symbol boost and `--snippet` windowing
-    let combined_query_for_sym = weighted_queries
-        .iter()
-        .map(|(q, _)| q.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let regex_hint_lower = regex_hint
-        .map(str::trim)
-        .filter(|s| s.len() >= 3)
-        .map(|s| s.to_ascii_lowercase());
-
-    // 3. Load candidate metadata + pre-Top-40 hygiene (.md=0.55, tests=0.45, data=0.45)
     let mut candidates: Vec<(CodeChunk, f32)> = Vec::new();
-    for (chunk_id, rrf_score) in fused_sorted {
-        let Some(chunk) = store.get_chunk(chunk_id)? else {
+    for cand in fused {
+        let Some(chunk) = store.get_chunk(cand.chunk_id)? else {
             continue;
         };
-        let sym_mult = symbol_match_multiplier(&combined_query_for_sym, &chunk);
+        let sym_mult = symbol_match_multiplier(query, &chunk);
         let micro_mult = micro_chunk_multiplier(&chunk, sym_mult >= 1.75);
-        let regex_boost = if let Some(ref rh) = regex_hint_lower {
-            let in_sym = chunk
-                .symbol
-                .as_deref()
-                .map(|s| s.to_ascii_lowercase().contains(rh.as_str()))
-                .unwrap_or(false);
-            let in_content = chunk.content.to_ascii_lowercase().contains(rh.as_str());
-            if in_sym {
-                1.25
-            } else if in_content {
-                1.12
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
-        let hygiene =
-            hygiene_multiplier(&chunk, orig_query, explicit_docs_scope, explicit_data_scope);
+        let hygiene = hygiene_multiplier(
+            &chunk,
+            query,
+            scope.explicit_docs_scope,
+            scope.explicit_data_scope,
+        );
         let visual_rrf_mult =
-            visual_rrf_multiplier(&chunk, bm25_hit_ids.contains(&chunk_id), opts.mode);
-        let adjusted = rrf_score * visual_rrf_mult * hygiene * sym_mult * micro_mult * regex_boost;
+            visual_rrf_multiplier(&chunk, bm25_hit_ids.contains(&cand.chunk_id), opts.mode);
+        let adjusted = cand.rrf_score * visual_rrf_mult * hygiene * sym_mult * micro_mult;
         candidates.push((chunk, adjusted));
         if candidates.len() >= pre_filter_cap {
             break;
         }
     }
-
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(candidates)
+}
 
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // 4. Optional lazy ONNX FP16 reranking with per_file_candidates=2 before Top-40 + calibration
-    let mut ranked: Vec<(CodeChunk, f32, f32)> = if opts.rerank {
-        let Some(rr) = reranker else {
-            bail!("--rerank requested, but no Reranker was provided");
-        };
-        let mut rr_per_file: HashMap<String, usize> = HashMap::new();
-        let mut slice: Vec<(CodeChunk, f32)> = Vec::with_capacity(rerank_top);
-        for (ch, sc) in &candidates {
-            let cnt = rr_per_file.entry(ch.path.clone()).or_insert(0);
-            if *cnt >= 2 {
-                continue;
-            }
-            *cnt += 1;
-            slice.push((ch.clone(), *sc));
-            if slice.len() >= rerank_top {
-                break;
-            }
-        }
-        let docs: Vec<String> = slice
-            .iter()
-            .map(|(ch, _)| format_reranker_doc(ch))
-            .collect();
-        let rrf_scores: Vec<f32> = slice.iter().map(|(_, s)| *s).collect();
-        let rerank_raw = rr.rerank(rerank_query, &docs)?;
-        let calibrated = fuse_and_calibrate_rerank(&rerank_raw, &rrf_scores);
-
-        calibrated
-            .into_iter()
-            .filter_map(|(idx, score, pct)| slice.get(idx).map(|(ch, _)| (ch.clone(), score, pct)))
-            .collect()
-    } else {
+fn rerank_and_calibrate(
+    candidates: Vec<(CodeChunk, f32)>,
+    query: &str,
+    scope: &SearchScope,
+    opts: &SearchOptions,
+    rerank_top: usize,
+    reranker: Option<&mut dyn Reranker>,
+) -> Result<Vec<(CodeChunk, f32, f32)>> {
+    if !opts.rerank {
         let raw_rrf: Vec<f32> = candidates.iter().map(|(_, s)| *s).collect();
         let z_rrf = z_normalize(&raw_rrf);
-        candidates
+        return Ok(candidates
             .into_iter()
             .zip(z_rrf)
             .map(|((ch, s), z)| (ch, s, calibrate_stage1_rrf_pct(z)))
-            .collect()
-    };
-
-    // 5. Post-rerank penalty for .md (0.55), data (0.45), and tests (0.45) + final sort
-    if opts.rerank {
-        for (chunk, score, match_pct) in &mut ranked {
-            let post_mult =
-                post_rerank_multiplier(chunk, orig_query, explicit_docs_scope, explicit_data_scope);
-            if (post_mult - 1.0).abs() > f32::EPSILON {
-                *match_pct = (*match_pct * post_mult).clamp(0.0, 100.0);
-                *score *= post_mult;
-            }
-        }
-        ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+            .collect());
     }
 
-    // 6. Apply `per_file` cap + optional `--strict` cutoff (keep >= 1 hit) + `limit` + `--snippet`
+    let Some(rr) = reranker else {
+        bail!("--rerank requested, but no Reranker was provided");
+    };
+    let mut rr_per_file: HashMap<String, usize> = HashMap::new();
+    let mut slice: Vec<(CodeChunk, f32)> = Vec::with_capacity(rerank_top);
+    for (ch, sc) in &candidates {
+        let cnt = rr_per_file.entry(ch.path.clone()).or_insert(0);
+        if *cnt >= 2 {
+            continue;
+        }
+        *cnt += 1;
+        slice.push((ch.clone(), *sc));
+        if slice.len() >= rerank_top {
+            break;
+        }
+    }
+    let docs: Vec<String> = slice
+        .iter()
+        .map(|(ch, _)| format_reranker_doc(ch))
+        .collect();
+    let rrf_scores: Vec<f32> = slice.iter().map(|(_, s)| *s).collect();
+    let rerank_raw = rr.rerank(query, &docs)?;
+    let calibrated = fuse_and_calibrate_rerank(&rerank_raw, &rrf_scores);
+
+    let mut ranked: Vec<(CodeChunk, f32, f32)> = calibrated
+        .into_iter()
+        .filter_map(|(idx, score, pct)| slice.get(idx).map(|(ch, _)| (ch.clone(), score, pct)))
+        .collect();
+
+    for (chunk, score, match_pct) in &mut ranked {
+        let post_mult = post_rerank_multiplier(
+            chunk,
+            query,
+            scope.explicit_docs_scope,
+            scope.explicit_data_scope,
+        );
+        if (post_mult - 1.0).abs() > f32::EPSILON {
+            *match_pct = (*match_pct * post_mult).clamp(0.0, 100.0);
+            *score *= post_mult;
+        }
+    }
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    Ok(ranked)
+}
+
+fn materialize_search_hits(
+    ranked: Vec<(CodeChunk, f32, f32)>,
+    query: &str,
+    opts: &SearchOptions,
+    limit: usize,
+    per_file: usize,
+) -> Vec<SearchHit> {
     let strict_cutoff_pct = DEFAULT_STRICT_THRESHOLD * 100.0;
     let mut per_file_counts: HashMap<String, usize> = HashMap::new();
     let mut deduped: Vec<(CodeChunk, f32, f32)> = Vec::with_capacity(limit);
@@ -315,17 +250,6 @@ pub fn hybrid_search_multi(
         deduped
     };
 
-    // Extra terms for centering `--snippet`: explicit terms + subqueries + regex_hint
-    let mut snippet_extra = opts.snippet_terms.clone();
-    for (q, _) in weighted_queries {
-        if q != orig_query {
-            snippet_extra.push(q.clone());
-        }
-    }
-    if let Some(rh) = regex_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        snippet_extra.push(rh.to_string());
-    }
-
     let mut hits = Vec::with_capacity(final_items.len());
     for (chunk, score, match_pct) in final_items {
         let is_media = is_non_text_media_kind(chunk.kind.as_deref());
@@ -340,8 +264,8 @@ pub fn hybrid_search_multi(
                         &chunk.content,
                         chunk.start_line,
                         chunk.signature.as_deref(),
-                        orig_query,
-                        &snippet_extra,
+                        query,
+                        &opts.snippet_terms,
                         n,
                     ))
                 }
@@ -365,8 +289,57 @@ pub fn hybrid_search_multi(
             },
         });
     }
+    hits
+}
 
-    Ok(hits)
+/// Runs hybrid search (`vector` + `BM25` via RRF `k = 60`), applying pre-Top-40
+/// docs/data/tests hygiene penalties, optional ONNX FP16 cross-encoder reranking,
+/// post-rerank calibration, `per_file`/`--strict`/`limit`, and centered `--snippet N`.
+pub fn hybrid_search(
+    workspace_root: &Path,
+    query: &str,
+    opts: &SearchOptions,
+    embedder: &mut dyn Embedder,
+    reranker: Option<&mut dyn Reranker>,
+) -> Result<Vec<SearchHit>> {
+    let store = open_validated_store(workspace_root, embedder)?;
+    let limit = if opts.limit == 0 { 8 } else { opts.limit };
+    let per_file = if opts.per_file == 0 {
+        if limit <= 8 {
+            1
+        } else {
+            2
+        }
+    } else {
+        opts.per_file
+    };
+    let rerank_top = if opts.rerank_top == 0 {
+        40
+    } else {
+        opts.rerank_top
+    };
+    let retrieve_k = (limit * 6).max(rerank_top * 4).max(150);
+    let pre_filter_cap = retrieve_k.max(250);
+
+    let Some(scope) = resolve_search_scope(&store, opts)? else {
+        return Ok(Vec::new());
+    };
+    let candidates = collect_hybrid_candidates(
+        &store,
+        query,
+        &scope,
+        opts,
+        retrieve_k,
+        pre_filter_cap,
+        embedder,
+    )?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ranked = rerank_and_calibrate(candidates, query, &scope, opts, rerank_top, reranker)?;
+    Ok(materialize_search_hits(
+        ranked, query, opts, limit, per_file,
+    ))
 }
 
 /// Unified hygiene (pre-Top-40 and post-rerank) preventing docs (`.md`), data files,

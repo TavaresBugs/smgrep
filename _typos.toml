@@ -1,0 +1,19 @@
+# Typo scanner policy for SMGrep (`typos`).
+# Verified with: `typos`
+
+[files]
+extend-exclude = [
+    "assets/*.svg",
+    "benchmarks/queries.json",
+    "benchmarks/results.json",
+    ".closeout/*",
+    "dist/*",
+]
+
+[default]
+extend-ignore-re = [
+    # Latin-1 raw byte escape test literal (`// café` in ISO-8859-1)
+    'caf\\xe9',
+    # Windows `tasklist` CLI output-format flag (`tasklist /FI ... /FO CSV /NH`)
+    '"/FO"',
+]

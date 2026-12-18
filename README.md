@@ -40,22 +40,25 @@ Run these inside your project.
 
 ```bash
 smgrep "retry logic for failed requests"
-smgrep "retry logic" --path src/ -m 5       # only under src/, top 5
-smgrep "retry logic" --snippet 5            # with a code preview
+smgrep -o "retry logic"                    # unique file paths only
+smgrep -c "retry logic" -m 4               # include matched snippet/code
+smgrep "retry logic" --path src/ -m 5      # only under src/, top 5
+smgrep "retry logic" --snippet 5           # with a 5-line code preview
 ```
 
 **Search exact text or regex** (no index needed)
 
 ```bash
 smgrep -r "TODO|FIXME" --glob "*.rs"
-smgrep -r -F "parse_config(" -C 2           # literal text, 2 lines of context
+smgrep -r -o "verifyToken"                 # unique file paths only
+smgrep -r -F "parse_config(" -C 2          # literal text, 2 lines of context
 ```
 
-**Explore without opening whole files**
+**Explore & read AST symbols without opening whole files**
 
 ```bash
-smgrep repo-map                             # most central files and signatures
-smgrep outline src/main.rs                  # symbols and line bounds in a file
+smgrep outline src/main.rs                           # symbols and line bounds in a file
+smgrep symbol src/auth.ts:verifyToken src/db.ts:open # complete AST symbols across files (<=150L each)
 ```
 
 **Maintain the index**
@@ -82,7 +85,7 @@ smgrep init                                 # optional: per-project ignore rules
 }
 ```
 
-Passing `--toolset cli-hybrid` opts into the experimental 2-tool warm-daemon surface (`cli` batch locator with `<=150L` cascade auto-inline + `execute` strictly for LSP/edits, delegating remaining reads to your host's native `read_file`; mixed single-run results with `n = 1` — see [Experiment 4](docs/BENCHMARK.md#experiment-4-cli-hybrid-and-round-3-evolution) and [EDGE playbook](docs/EDGES.md)). Omitting `--toolset` exposes the default 3-tool surface (`hybrid`: declarative read-only `search` and `grep`, plus Code Mode `execute` with 9 `smg.*` methods including `smg.read`), suited for backwards compatibility, clients requiring strict JSON schemas, or hosts lacking native `read_file` (used in Exp. 1–3 below).
+Passing `--toolset cli` exposes a single warm-daemon `cli` tool (`search` with `-o`/`-c`/`--no-inline`, `regex`, `files`, `outline`, and batched `symbol path:sym1,sym2`, with `<=150L` cascade auto-inline), keeping QuickJS and LSP out of the default agent loop (add `--with-lsp` or `--toolset cli-hybrid` when LSP `execute` is explicitly needed). Omitting `--toolset` preserves the legacy default 3-tool surface (`hybrid`: `search`, `grep`, `execute`) for clients needing strict JSON schemas or lacking native `read_file`. See [EDGE playbook](docs/EDGES.md) for latency measurements and surface trade-offs.
 
 ### Teach your agent when to use it
 
@@ -100,8 +103,8 @@ If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
 ```markdown
 ## Code search
 
-- Default 3-tool MCP (`search`, `grep`, `execute`): use `search` for unfamiliar behavior (`mode: "lex"` for BM25), `grep` for exact identifiers (omit `pattern` to list files), and `execute` (`smg.outline`, `smg.read`, `smg.refs`, `smg.def`, `smg.diag`, `smg.edit`) for AST slices and LSP/edits.
-- `--toolset cli-hybrid` (`cli`, `execute`): use `cli` (`smgrep search`, `-r`, `outline`, `files`/`repo-map`) to locate & cascade-inline short symbols (`<=150L`), read larger spans via native `read_file`, and reserve `execute` for LSP/edits (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`).
+- `--toolset cli` (1 tool: `cli`): batch `search` (`-o` / `-c` / `--no-inline`), `regex` (`-o`), `outline`, and complete AST `symbol path:sym1,sym2`; read larger spans via native `read_file`.
+- Add `--with-lsp` (or `--toolset cli-hybrid`) if you also want `execute` (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`).
 ```
 
 ## Why SMGrep
@@ -120,26 +123,8 @@ If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
 | **SMGrep, CPU** (default) |                  94% |   0.78 |        20 ms |            No            |
 | mgrep (cloud)             |                  99% |   0.99 |     1,238 ms |           Yes            |
 
-¹ 80 natural-language queries. The corpus is small (31 files), so read these as a sanity check, not a general ranking.
-² All 104 queries; higher means the right file ranks closer to first.
-
-### Held-Out Agentic Workflow (Hybrid `smgrep` vs. Raw Native)
-
-Paired runs of a coding agent on two private repositories (a `1,238`-file TypeScript/Next.js monorepo working tree in Exp. 1–3 — or clean `1,235`-file checkout `d3efd47` in Exp. 4 — with an active TypeScript language server, and a `930`-file Kotlin/Java/JNI C++/Rust app with none), comparing **SMGrep 3-Tool Hybrid** (`search` + `grep` + `execute`) against **Raw Native** (shell `rg` + file reads). Exp. 1–3 forced both arms (Hybrid had to use smgrep, Raw could not); [Experiment 4](docs/BENCHMARK.md#experiment-4-cli-hybrid-and-round-3-evolution) also reports free-adoption Round 3 (`30` runs) and exploratory `--toolset cli-hybrid` single runs. Repositories are private and single-run cells carry unmeasured variance, so these workflows are **not reproducible**. They measure context cost and time, not retrieval quality (the Whisper table above covers that).
-
-![Agentic benchmark: SMGrep Hybrid vs. Raw Native](assets/benchmark-agentic.svg)
-
-| Slice                                                                    |        Fresh input tokens |          Cache-read tokens |              Task payload (KB) |          Total wall time | Note                                                                                 |
-| :----------------------------------------------------------------------- | ------------------------: | -------------------------: | -----------------------------: | -----------------------: | :----------------------------------------------------------------------------------- |
-| **All 6 tasks (12 runs)**                                                | **-41.6%** (1.45M → 844k) | **-41.9%** (11.1M → 6.46M) | **-33.5%** (2,092.5 → 1,392.1) | **-20.0%** (820s → 656s) | Includes +11.7% output tokens; -29.7% KB incl. cold-start schema reads               |
-| **Codebase A** (TS/Next, LSP)                                            |  **-47.4%** (813k → 428k) | **-57.8%** (6.77M → 2.85M) |   **-46.8%** (1,127.7 → 600.1) | **-39.1%** (537s → 327s) | -34.4% turns, -32.5% task calls                                                      |
-| **Codebase B** (Kotlin/JNI, no LSP)                                      |  **-34.1%** (632k → 417k) | **-17.2%** (4.36M → 3.61M) |     **-17.9%** (964.8 → 792.0) | **+16.3%** (283s → 329s) | Granular `grep` fallback increased calls (+5.3%) & output tokens (+23.7%)            |
-| **Round 2, reads with no identifier in the prompt** (`3` tasks)          |      +15.8% (500k → 579k) |  **-4.9%** (2.93M → 2.78M) |      **-6.7%** (787.9 → 735.3) |      +3.8% (289s → 300s) | A tie on time. Started with `search` in `3/3` (Hybrid was told to use smgrep)        |
-| **Round 2, code edits** (`2` tasks, checked with `tsc` + `vitest`)       |      +12.0% (137k → 153k) |   **-12.9%** (720k → 627k) |      **-50.3%** (141.9 → 70.5) |  **-2.0%** (153s → 150s) | **-37.8%** calls; same test results                                                  |
-| **Follow-up on repo A after a skill rewrite** (`2` reads, single runs)   |  **-24.2%** (402k → 305k) | **-32.8%** (4.55M → 3.06M) |     **-13.7%** (689.3 → 595.1) | **-21.3%** (263s → 207s) | Encouraging, not proven; the Raw baseline for one task was reused                    |
-| **Round 3 on repo A, free adoption** (`30` runs: `3-tool` + `read_file`) | **-5.1%** (1.89M → 1.80M) | **-16.4%** (22.6M → 18.9M) |  **-5.5%** (3,599.7 → 3,400.8) |  +1.6% (1,785s → 1,814s) | Unforced adoption (`n = 30`); `SKILL.md` v2 pushed `read_file`, mostly overlaps/ties |
-
-[Setup, column meanings, per-task tables, Experiment 4 (`cli-hybrid` + Round 3) and limitations](docs/BENCHMARK.md#agent-experiments-does-the-hybrid-tool-surface-help-a-coding-agent)
+¹ 80 natural-language queries. The corpus is small (32 files), so read these as a sanity check, not a general ranking.
+² All 104 queries; higher means the right file ranks closer to first. See [benchmarks & pending agentic tests](docs/BENCHMARK.md).
 
 ## GPU preset (optional)
 

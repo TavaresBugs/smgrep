@@ -115,9 +115,9 @@ language_id = "zig"
 
 Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entries resolved from `.smgrep.toml`. External bridges (`SMGREP_LSP_COMMAND=serena`) remain available as a global override, alongside Tree-sitter `outline` / `read-symbol` / `repo-map`.
 
-## 5. MCP Server Setup (`--toolset hybrid` vs. `--toolset cli-hybrid`)
+## 5. MCP Server Setup (`--toolset cli`, `--with-lsp`, `--toolset hybrid`)
 
-Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). Passing `--toolset cli-hybrid` opts into the experimental two-tool warm-daemon workflow (`cli` closed batch locator/outliner with `<=150L` cascade auto-inline + `execute` strictly for LSP/edits; mixed single-run results with `n = 1`, see [Experiment 4](BENCHMARK.md#experiment-4-cli-hybrid-and-round-3-evolution)). Omitting `--toolset` exposes the default three-tool surface (`hybrid`: `search`, `grep`, and Code Mode `execute` with 9 `smg.*` helpers including `smg.read`), suited for clients needing strict JSON tool schemas or lacking native `read_file`. See [`EDGES.md`](EDGES.md) for the empirical EDGE playbook and CLI vs. MCP trade-offs:
+Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). Passing `--toolset cli` exposes a single warm-daemon `cli` batch tool (`search` with `-o`/`-c`/`--no-inline`, `regex`, `files`, `outline`, and batched `symbol path:sym1,sym2`, with `<=150L` cascade auto-inline) without QuickJS or LSP schema overhead; add `--with-lsp` (or `--toolset cli-hybrid`) when you also want `execute` for LSP/atomic edits. Omitting `--toolset` preserves the legacy three-tool surface (`hybrid`: `search`, `grep`, and Code Mode `execute` with 9 `smg.*` helpers including `smg.read`), suited for clients needing strict JSON tool schemas or lacking native `read_file`. See [`EDGES.md`](EDGES.md) for measured latencies and CLI vs. MCP trade-offs:
 
 ```json
 {

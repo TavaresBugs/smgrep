@@ -1,40 +1,33 @@
 ---
 name: smgrep
-description: Use SMGrep for semantic search, zero-embedding regex search (replacing external rg), AST line-bounding, and atomic LSP edits.
+description: Use SMGrep for local semantic search, zero-embedding regex search, AST symbol outlines, and bounded complete-symbol reads.
 ---
 
 # SMGrep
 
-| Need                      | Command                                           | Why (EDGE)                                                                                                                             |
-| :------------------------ | :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------- |
-| Find by meaning           | `cli`: `search`                                   | Warm daemon (~21 ms), cascade-inlines short top hits (`<=150L`) inside MCP `cli` so you skip extra reads                               |
-| Find exact text / symbols | `cli`: `regex` _(shell: `smgrep -r --path ...`)_  | 5–21 ms, 0 AI, AST `[kind sym] (NL)` bounds; MCP `cli` adds `<=150L` cascade + `0`-hit fallback (shell `smgrep -r` emits POSIX 1-line) |
-| Bound large unknown files | `cli`: `outline`                                  | Gets `[Lstart-end]` symbol bounds before host `read_file` on big files                                                                 |
-| Rename / edit safely      | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST + rollback + typecheck (`-50.3%` task payload in Exp. 2)                                                                |
+| Need                          | Command                                                      | When / Effect                                                                                                  |
+| :---------------------------- | :----------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------- |
+| Find files by meaning         | `search -o "concept"`                                        | Deduplicated matching file paths (minimal tokens)                                                              |
+| Locate code by meaning        | `search "concept" [--no-inline]`                             | Full symbol (`<=150L`, border-completed) if it fits, else file + lines `[Lstart-end]`                          |
+| Exact text / strings / logs   | `regex "A\|B" [paths...] [-o]` _(shell: `smgrep -r`)_        | `0` embeddings, `.smgrepignore`-aware, AST bounds + `0`-hit fallback; use for literals, comments, logs, config |
+| Map big files                 | `outline path1 path2`                                        | AST symbols and `[Lstart-end]` ranges without function bodies                                                  |
+| Read complete symbols         | `symbol path fn1 fn2` _(multi-file: `&&` or `a:f1,f2 b:f3`)_ | Bounded complete AST symbol bodies (`<=150L` each) in 1 call                                                   |
+| Exact callers / types / edits | `execute`: `smg.refs` / `def` / `diag` / `rename` / `edit`   | Native LSP (TS/JS, Rust, Py, Go, C/C++, Java, C#) — use instead of `regex` for real refs, types, and refactors |
 
-### Examples (`cli` locate + `execute` LSP/edits)
+### Examples (`cli` / `smgrep cli` batch with `&&`)
 
 ```sh
-search "retry failed HTTP requests" --snippet 3 -m 4      # inside MCP cli (or --lookup -m 3)
-regex "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25   # MCP cli multi-path (shell: smgrep -r --path P1,P2)
-outline src/auth.ts src/errors.ts                         # optional: [Lstart-end] map before reading large files
+search -o "duplicate execution hash"
+search "retry failed HTTP requests" -m 4
+regex "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25
+outline src/auth.ts src/errors.ts
+symbol src/auth.ts verifyToken AuthError
+symbol src/auth.ts:verifyToken,AuthError src/errors.ts:formatErr
 ```
 
-```js
-// Grab { line } via smgrep -r or outline before smg.rename, then sweep strings/docs with smgrep -r
-const ren = await smg.rename("src/auth.ts", "verifyToken", "verifyAuthToken", { line: 42 });
-return { ren, diag: await smg.diag(ren.edits.map((e) => e.path)) };
-```
+## Rules
 
-## Where to Run
-
-- **MCP `cli` (locator & cascade-inliner):** default for `search`, `-r`, and `outline` (keeps daemon warm `~21 ms` vs. `2.4 s` shell cold-start; chains up to 8 commands via `&&`; cascade auto-inline returns full short symbols up to `150L` directly in search/regex results to avoid extra read calls; active cap set by `SMGREP_MAX_OUTPUT_BYTES`, `24 KB` default or e.g. `~9.3 KB` when overridden). Never try standalone `read`/`read-symbol` inside `cli`.
-- **Host `read_file` / `edit_file`:** read files directly with your native `read_file` whenever code wasn't already returned inline (using `[Lstart-end]` bounds on big files and skipping duplicate re-reads of symbols `cli` already printed inline).
-- **MCP `execute` (`smg.*`):** use strictly for LSP & multi-file edits (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`). _(Default 3-tool servers without `cli`—`--toolset hybrid`, suited for clients needing strict JSON schemas or lacking native `read_file`—also expose `search`, `grep`, and `execute` helpers `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status`.)_
-- **Shell terminal (`run_command`):** `smgrep index`, `doctor`, `trust`, `tsc`, `vitest`, `cargo test` only. Never run external `rg`/`grep`.
-
-## Hard Rules & Troubleshooting
-
-- Avoid extra read calls when `search`/`-r` already cascade-inlined the target symbol, never run `--content -m 20`, and map unfamiliar package/monorepo roots once (`files` / `repo-map`) before filtering `regex` subpaths (skip `repo-map` only once directories are known).
-- Only `search` requires an index (`h.symbol` on hits; `s.name` on `outline` items incl. top-level JS/TS `const`s). Unindexed -> `smgrep index`; mismatch -> `smgrep index --switch-model`; visual/audio hits -> open directly.
-- Protected paths (`.smgrep.toml`, `.smgrepignore`, `node_modules/`, `.venv/`, `.git/`, `.smgrep/`, `.env*`) cannot be edited; custom `[lsp.*]` requires `smgrep trust`. Respect `--read-only` / `--no-verify`.
+- **Use `cli`** (or `smgrep cli` in shell-only hosts) for `search`, `regex`/`-r`, `outline`, `files`, and `symbol` (chains up to `8` subcommands via `&&`; respects `24 KB` default or `SMGREP_MAX_OUTPUT_BYTES`). For unfamiliar repos or after compaction, `smgrep repo-map` is available in the shell. Default 3-tool `--toolset hybrid` also exposes `search`, `grep`, `smg.repoMap`, `smg.outline`, `smg.read`, and `smg.status` in `execute`.
+- **Use host `read_file`** for spans `>150` lines (using `[Lstart-end]` bounds from `outline`/`regex`) or trivial 1-file tasks where the exact path is already known. Never duplicate-read symbols already returned inline by cascade or `symbol`, and never run unbounded `--content -m 20`.
+- **Use LSP (`execute`) vs `regex`:** prefer `regex` for literal text, strings, comments, config keys, or languages without an LSP server; prefer `execute` (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`, enabled on `--toolset cli-hybrid`, `--with-lsp`, or default `--toolset hybrid`) when you need true callers without homonym false positives, type diagnostics, or atomic cross-file refactors. Pass `{ line }` from `regex`/`outline` before `smg.rename`.
+- **Shell terminal:** `smgrep index`, `repo-map`, `doctor`, `trust`, `tsc`, `vitest`, `cargo test`. Protected paths (`.smgrep.toml`, `.smgrepignore`, `node_modules/`, `.git/`, `.smgrep/`, `.env*`) cannot be edited; `smgrep index --switch-model` fixes model mismatches.

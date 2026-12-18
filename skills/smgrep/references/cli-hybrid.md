@@ -1,24 +1,26 @@
 ---
 name: smgrep
-description: Opt-in 2-tool SMGrep MCP playbook (cli locator/cascade-inliner + execute LSP/edits) alongside native host read_file and edit_file.
+description: 1-tool (`--toolset cli`) or 2-tool (`--with-lsp`) SMGrep MCP playbook (`search`, `regex`, `outline`, `symbol`) alongside host `read_file` and `edit_file`.
 ---
 
-# SMGrep (`--toolset cli-hybrid`: `cli` + `execute`)
+# SMGrep (`--toolset cli` / `--with-lsp`)
 
-| Need                   | Command                                           | Why (EDGE)                                                                                                                             |
-| :--------------------- | :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------- |
-| Find by meaning        | `cli`: `search`                                   | Warm daemon (~21 ms), cascade-inlines short top hits (`<=150L`) inside MCP `cli` to save read calls                                    |
-| Find exact text        | `cli`: `regex` _(shell: `smgrep -r --path ...`)_  | 5–21 ms, 0 AI, AST `[kind sym] (NL)` bounds; MCP `cli` adds `<=150L` cascade + `0`-hit fallback (shell `smgrep -r` emits POSIX 1-line) |
-| Bound huge files       | `cli`: `outline`                                  | Gets `[Lstart-end]` bounds before host `read_file` when exploring big files                                                            |
-| Safe rename / edit     | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST + rollback + typecheck                                                                                                  |
-| Index / tests / builds | Shell `run_command`                               | `smgrep index`, `doctor`, `trust`, `tsc`, `vitest`, `cargo test`                                                                       |
+| Need                          | Command                                                        | Why                                                                                                          |
+| :---------------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| Find files by meaning         | `cli`: `search -o "concept"`                                   | Deduplicated paths only                                                                                      |
+| Locate code by meaning        | `cli`: `search "concept" [--no-inline]`                        | Full symbol (`<=150L`, border-completed) if it fits, else file + lines `[Lstart-end]`                        |
+| Exact text / strings / logs   | `cli`: `regex "A\|B" [paths...] [-o]`                          | `0` embeddings, replaces `rg`, AST bounds + `0`-hit fallback; use for literals, comments, logs, config       |
+| Map big files                 | `cli`: `outline path1 path2`                                   | `[Lstart-end]` symbol bounds before host `read_file`                                                         |
+| Read complete symbols         | `cli`: `symbol path fn1 fn2` _(multi: `&&` or `a:f1,f2 b:f3`)_ | Bounded complete AST symbol bodies (`<=150L` each) in 1 call                                                 |
+| Exact callers / types / edits | `execute` (LSP: `--with-lsp` / `--toolset cli-hybrid`)         | `smg.refs` / `def` / `diag` / `rename` / `edit` — use instead of `regex` for true refs, types, and refactors |
 
 ### Examples
 
 ```sh
-search "retry failed HTTP requests" --snippet 3 -m 4      # inside MCP cli (or --lookup -m 3)
-regex "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25   # MCP cli multi-path (shell: smgrep -r --path P1,P2)
-outline src/auth.ts src/errors.ts                         # optional [Lstart-end] map for huge files
+search -o "auth session validation"
+search "retry failed HTTP requests" -m 4
+regex "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25
+outline src/auth.ts src/errors.ts
+symbol src/auth.ts verifyToken AuthError
+symbol src/auth.ts:verifyToken,AuthError src/errors.ts:formatErr
 ```
-
-**Rules:** Use `cli` (`search`, `-r`, `outline`) to locate targets—cascade auto-inline pulls short symbols (`<=150L`) inside the search call itself so you skip extra read round-trips. In unfamiliar monorepos, list subdirs once (`files` or `repo-map`) before guessing path filters (skip `repo-map` only once directories are known). Read any remaining files or large spans directly via host `read_file` (skip duplicate re-reads of code `cli` already printed inline, and do not try `read`/`read-symbol` inside `cli`). Never run `--content -m 20`, and grab `{ line }` via `smgrep -r` before `smg.rename`.

@@ -2,7 +2,7 @@
   "mcpServers": {
     "smgrep": {
       "command": "smgrep",
-      "args": ["mcp", "--root", "."],
+      "args": ["mcp", "--toolset", "cli-hybrid", "--root", "."],
       "env": {
         "SMGREP_LOG": "warn"
       }

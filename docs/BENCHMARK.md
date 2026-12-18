@@ -123,36 +123,40 @@ python3 benchmarks/render_svgs.py --sample-id q22
 
 ## Agent Experiments: Does the Hybrid Tool Surface Help a Coding Agent?
 
-The Whisper benchmark above measures **retrieval** (does the right file come back?). It does not say whether a coding agent finishes real work with less context or time. The experiments below test that, in three steps. Each step exists because the previous one left a gap.
+The Whisper benchmark above measures **retrieval** (does the right file come back?). It does not say whether a coding agent finishes real work with less context or time. The experiments below test that across four stages. Each step exists because the previous one left a gap.
 
 > [!IMPORTANT]
-> These runs use two **private** repositories and agent transcripts, so only aggregated numbers are published and **nobody else can reproduce them**. Each cell is **one run per arm per task**; run-to-run variance was not measured. Read [Limitations](#limitations-read-before-quoting-any-number) before quoting any number.
+> These runs use two **private** repositories (and `smgrep` itself for the `58`-file Rust CLI micro-benchmarks), so only aggregated numbers and per-run telemetry tables are published and **nobody else can reproduce the private-repo runs**. Unless `n > 1` is shown, each `cli-hybrid` cell is a **single run (`n = 1` per arm)**; run-to-run variance was not measured for those single runs. Read [Limitations](#limitations-read-before-quoting-any-number) before quoting any number.
 
 ### Experiments at a glance
 
-| #                | Question                                                                                                                                   | What we ran                                                                                        | Runs | Result in one line                                                                                                                                                                                              |
-| :--------------- | :----------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | ---: | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Round 1**   | Does `search` + `grep` + `execute` cut context and time on multi-file investigation tasks?                                                 | 6 read-only tasks, prompts **named** identifiers, repos A and B                                    |   12 | Repo A (TypeScript, LSP active): `-39.1%` wall time, `-47.4%` fresh tokens. Repo B (Kotlin/JNI, no LSP): `-34.1%` fresh tokens but `+16.3%` **slower**.                                                         |
-| **2. Round 2**   | (a) With **no identifier** in the prompt, does the agent start with `search`? (b) Do `rename` / `diag` / `edit` help on real code changes? | 3 zero-identifier reads (`S1`-`S3`) + 2 TypeScript edits (`W1`-`W2`) checked with `tsc` + `vitest` |   10 | (a) Yes, but see the note on why that is weaker than it sounds. Reads were a **tie** on time and `+15.8%` fresh tokens. (b) Same correctness with `-37.8%` calls and `-50.3%` payload, but wall time was a tie. |
-| **3. Follow-up** | Round 2 exposed two avoidable mistakes (a useless `repoMap`, files read twice). Does rewriting the skill fix them?                         | `S1` re-run + one new task (`S4`) on repo A                                                        |    4 | Hybrid finished faster on both (`-18.4%`, `-23.1%`). Encouraging, **not proven** (single runs, reused Raw baseline).                                                                                            |
+| #                | Question                                                                                                                                   | What we ran                                                                                                                            | Runs | Result in one line                                                                                                                                                                                                                                               |
+| :--------------- | :----------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- | ---: | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Round 1**   | Does `search` + `grep` + `execute` cut context and time on multi-file investigation tasks?                                                 | 6 read-only tasks, prompts **named** identifiers, repos A (`1,238` files) and B (`930` files)                                          |   12 | Repo A (TypeScript, LSP active): `-39.1%` wall time, `-47.4%` fresh tokens. Repo B (Kotlin/JNI, no LSP): `-34.1%` fresh tokens but `+16.3%` **slower**.                                                                                                          |
+| **2. Round 2**   | (a) With **no identifier** in the prompt, does the agent start with `search`? (b) Do `rename` / `diag` / `edit` help on real code changes? | 3 zero-identifier reads (`S1`-`S3`) + 2 TypeScript edits (`W1`-`W2`) checked with `tsc` + `vitest`                                     |   10 | (a) `search` started `3/3` when instructed, but reads tied on time (`+15.8%` fresh). (b) Edits matched correctness with `-37.8%` calls and `-50.3%` payload, tie on wall time.                                                                                   |
+| **3. Follow-up** | Round 2 exposed two avoidable mistakes (a useless `repoMap`, files read twice). Does rewriting the skill fix them?                         | `S1` re-run + one new task (`S4`) on repo A (`1,238` files)                                                                            |    4 | Hybrid finished faster on both (`-18.4%`, `-23.1%`). Encouraging, **not proven** (single runs, reused Raw baseline).                                                                                                                                             |
+| **4. Exp. 4**    | Does free adoption (`Round 3`) keep Round 1's gains, and how does shipped `--toolset cli-hybrid` compare vs. `Raw`?                        | `Round 3` (`30` runs, `9d8f097`) + prototype `Mini` (`4`) / `Phase 4 v1–v4` (`7`) + **shipped `v5`/`v4` (`4` single runs, `f0478a2`)** |   45 | Free-adoption `Round 3` fell to `-5.1%` fresh (`+1.6%` wall). Shipped `cli-hybrid` `v5`/`v4` had mixed `n = 1` results: `R1` `-2.3%` fresh, `-48.3%` cache, `17 vs 28` turns, `+9.4%` wall; `W2` `+23.0%` fresh, `+37.1%` cache, `17 vs 17` turns, `+7.8%` wall. |
 
-### Setup shared by all three experiments
+### Setup shared by the experiments
 
-**The two arms**
+**The arms**
 
-| Arm               | What the agent may use                                                                                                                                                      |
-| :---------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Raw Native**    | Built-in tools only: shell (`rg`, `find`, ...), `read_file`, `edit_file`. `smgrep` is forbidden.                                                                            |
-| **SMGrep Hybrid** | Told to read the smgrep skill and use `search`, `grep`, `execute` (plus `read_file` / `edit_file` / shell for builds and tests). Shell `rg` / `grep` / `find` is forbidden. |
+| Arm                        | What the agent may use                                                                                                                                                                                                 |
+| :------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Raw Native**             | Built-in tools only: shell (`rg`, `find`, ...), `read_file`, `edit_file`. `smgrep` is forbidden.                                                                                                                       |
+| **SMGrep 3-Tool Hybrid**   | `search`, `grep`, `execute` (9 `smg.*` incl. `smg.read`), plus `read_file`/`edit_file`/shell. Forced in Exp. 1–3 (`rg` forbidden); **unforced free adoption** in Round 3.                                              |
+| **`--toolset cli-hybrid`** | 2-tool `cli` + lean `execute` (no `smg.read`; opt-in, mixed single-run `n = 1` results). Prototype `Mini` & `Phase 4 v1–v3` still exposed `cli read`; **shipped `v4`/`v5` (`f0478a2`) disables `read`/`read-symbol`**. |
 
-Same model, same prompt, fresh conversation, semantic index already built. The telemetry script flags any arm that breaks these rules; none did.
+Same model within each paired experiment, fresh conversation, semantic index already built. The telemetry script flags any arm that breaks rule constraints; none did.
 
-**The two repositories** (names, paths and symbols are intentionally omitted)
+**The repositories** (names, paths and symbols are intentionally omitted)
 
-| Repo  | Stack and size                                                          | Index                                | LSP available to `smg.refs` / `rename` / `diag`                                                                                      |
-| :---- | :---------------------------------------------------------------------- | :----------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
-| **A** | TypeScript / Next.js monorepo, `1,238` files, `5,675` chunks            | `71.2 MB`, `embeddinggemma-2-q8-768` | Yes (TypeScript)                                                                                                                     |
-| **B** | Android Kotlin / Java + JNI C++ / Rust app, `930` files, `3,042` chunks | `37.5 MB`, `embeddinggemma-2-q8-768` | No in Round 1 (no Kotlin adapter; `jdtls` / `clangd` were not installed yet), so `smg.refs` failed and the agent fell back to `grep` |
+| Repo            | Stack and snapshot reconciliation                                                                                                   | Index                                | LSP available to `smg.refs` / `rename` / `diag`                                                                                      |
+| :-------------- | :---------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
+| **A (`1,238`)** | Exp. 1–3: TypeScript / Next.js monorepo live working tree (`1,238` tracked + `3` untracked local helper/test files, `5,675` chunks) | `71.2 MB`, `embeddinggemma-2-q8-768` | Yes (TypeScript)                                                                                                                     |
+| **A (`1,235`)** | Exp. 4: Clean git checkout `d3efd47` of the same Repo A (`1,235` tracked files, excluding those `3` untracked local files)          | `71.2 MB`, `embeddinggemma-2-q8-768` | Yes (TypeScript)                                                                                                                     |
+| **B**           | Android Kotlin / Java + JNI C++ / Rust app, `930` files, `3,042` chunks                                                             | `37.5 MB`, `embeddinggemma-2-q8-768` | No in Round 1 (no Kotlin adapter; `jdtls` / `clangd` were not installed yet), so `smg.refs` failed and the agent fell back to `grep` |
+| **Rust CLI**    | CLI/LSP latency micro-benchmarks only: `smgrep` itself at `9d8f097` (`58` Rust files)                                               | `embeddinggemma-2-q8-768`            | `rust-analyzer`                                                                                                                      |
 
 **How to read the columns**
 
@@ -307,9 +311,104 @@ Same model, same prompt, fresh conversation, semantic index already built. The t
 
 ### Limitations (read before quoting any number)
 
-- **One run per arm per task.** Agent runs vary; we did not measure by how much. Differences of roughly 20% or less on a single task should not be treated as established.
-- **Forced arms.** Hybrid was told to use smgrep and forbidden from shell search; Raw was forbidden from smgrep. This compares two toolkits, not what an agent chooses unprompted.
-- **Reused baseline.** Raw `S1` in experiment 3 is the Round 2 run.
-- **No automated grader for read tasks.** Correctness of `W1` / `W2` is checked by `tsc` and `vitest`; answers to `A`, `B` and `S` tasks have no ground-truth test.
-- **Private repos.** Aggregates only; not reproducible. For reproducible retrieval numbers use the Whisper section above.
-- **Cold start is counted unevenly.** "Task" columns leave out the `~10-15 KB` of skill and schema reads; "total" columns include them. In a long session that cost is paid once.
+- **Single runs in Exp. 1–3, `Mini`, and `Phase 4` (`cli-hybrid`).** Agent runs vary; only `Round 3` (`n = 3` per cell) measured run-to-run variance, where most task metrics overlapped. Single-run differences should be read as directional and exploratory, not established wins.
+- **Changing baselines & tool surfaces.** Exp. 1–3 used `Repo A`'s `1,238`-file working tree with forced `3-tool` prompts; `Round 3` (`3-tool`, free adoption) and `cli-hybrid` (`Mini`, `Phase 4`) used clean checkout `d3efd47` (`1,235` tracked files) and different `SKILL.md` / server caps across commits `9d8f097..f0478a2`.
+- **Reused baseline.** Raw `S1` in Experiment 3 is the Round 2 run; `CH-R1-Raw` / `CH-W2-Raw` in Experiment 4 serve as the shared `XHigh` baselines across `Phase 4 v1–v5`.
+- **No automated grader for read tasks.** Correctness of edit tasks (`W1` / `W2` / `CH-W2-*` / `MINI-W1-*`) is checked by `tsc` and `vitest`; read answers (`A`, `B`, `S`, `R1`–`R3`) used manual or blind rubrics rather than compiler suites.
+- **Private repos.** Aggregates and anonymized run tables only; not reproducible by third parties. For reproducible retrieval numbers use the Whisper section above.
+- **Cold start is counted unevenly.** In Exp. 1–3, "Task" columns exclude `~10-15 KB` of schema/skill meta-reads; `Exp. 4` reports exact session turns, fresh input tokens, cache-read tokens, `read_file` call counts, wall time, and error counts directly from agent transcripts.
+
+---
+
+## Experiment 4: CLI-Hybrid and Round 3 Evolution
+
+**Need:** Two questions remained after Experiment 3: (1) under **free adoption** (nothing forbidden, `SKILL.md` v2 telling agents to use host `read_file`), do Round 1's token/time gains hold across repetitions? (2) does replacing standalone MCP reads with the `--toolset cli-hybrid` batch locator (`<=150L` cascade auto-inline + native `read_file` + lean `execute`) eliminate multi-turn `grep` bloat and `9,500`-byte truncation retries?
+
+### Final Cli-Hybrid Single Runs
+
+These are the **shipped `--toolset cli-hybrid`** runs (`smgrep` commit `f0478a2`, where standalone `read`/`read-symbol` are disabled in MCP `cli` and `smg.read` is omitted from `execute`), evaluated on clean `Repo A` checkout `d3efd47` (`1,235` tracked files, single run per arm — **exploratory, not statistically established**):
+
+| ID                                     | Toolset                    | `cli read`? | Skill version                   | Model / effort    |   n |  Turns |   Fresh |    Cache-read | `read_file` | Wall time | Errors | Result / Note                                                                                                                                      |
+| :------------------------------------- | :------------------------- | :---------- | :------------------------------ | :---------------- | --: | -----: | ------: | ------------: | ----------: | --------: | -----: | :------------------------------------------------------------------------------------------------------------------------------------------------- |
+| <a id="exp4-ch-r1-raw"></a>`CH-R1-Raw` | `Raw Native`               | `n/a`       | `none`                          | G4 Hydrogen XHigh |   1 |     28 | 186,799 |     2,659,910 |          56 |   159.0 s |      1 | Multi-file dedup audit (`R1`, shell `rg` + `read_file`)                                                                                            |
+| <a id="exp4-ch-r1-v5"></a>`CH-R1-v5`   | **`--toolset cli-hybrid`** | **No**      | **`cli-hybrid v5` (`f0478a2`)** | G4 Hydrogen XHigh |   1 | **17** | 182,587 | **1,374,148** |          43 |   174.0 s |  **0** | **Mixed single run:** `-2.3%` fresh (`182,587 vs 186,799`), `-48.3%` cache, `17 vs 28` turns, `43 vs 56` `read_file`, slower wall (`174s vs 159s`) |
+| <a id="exp4-ch-w2-raw"></a>`CH-W2-Raw` | `Raw Native`               | `n/a`       | `none`                          | G4 Hydrogen XHigh |   1 |     17 |  71,946 |       655,268 |          12 |   102.0 s |      0 | Reset helper fix (`W2`, `tsc` + `26/26` Vitest + `5/5` hidden pass)                                                                                |
+| <a id="exp4-ch-w2-v4"></a>`CH-W2-v4`   | **`--toolset cli-hybrid`** | **No**      | `cli-hybrid v4` (pre-`f0478a2`) | G4 Hydrogen XHigh |   1 |     17 |  88,510 |       898,288 |          15 |   110.0 s |      1 | **Mixed single run:** `+23.0%` fresh (`88,510 vs 71,946`), `+37.1%` cache (`898,288 vs 655,268`), `17 vs 17` turns, `+8.0 s` wall, gates pass      |
+
+**Reading the final shipped runs honestly (`n = 1` per cell):**
+
+- On multi-file investigation (`CH-R1-v5`), shipped `--toolset cli-hybrid` had **`-2.3%` fresh** (`182,587` vs. `186,799`), **`-48.3%` cache-read** (`1,374,148` vs. `2,659,910`), **`17` vs. `28` turns**, `43` vs. `56` `read_file` calls, `0` vs. `1` error, and slower wall clock (`174.0 s` vs. `159.0 s`, `+9.4%`).
+- On the code-editing task (`CH-W2-v4`), both arms finished in `17` turns and passed `tsc` + `26/26` Vitest + `5` hidden acceptance tests, while `cli-hybrid` was worse on fresh tokens (`+23.0%`: `88,510` vs. `71,946`), cache-read tokens (`+37.1%`: `898,288` vs. `655,268`), `read_file` count (`15` vs. `12`), and wall clock (`110.0 s` vs. `102.0 s`, `+7.8%`).
+
+### Historical Prototyping Runs
+
+Early single-run iterations built while evolving `cli-hybrid` (before removing `read`/`read-symbol` from MCP `cli` and landing `v5` partial-path tolerance in `f0478a2`):
+
+| ID                                               | Toolset                           | `cli read`?    | Skill version            | Model / effort     |   n | Turns | Fresh (`NetFresh`) | Cache-read |  `read_file` | Wall time | Errors | Result / Note                                                                                                      |
+| :----------------------------------------------- | :-------------------------------- | :------------- | :----------------------- | :----------------- | --: | ----: | -----------------: | ---------: | -----------: | --------: | -----: | :----------------------------------------------------------------------------------------------------------------- |
+| <a id="exp4-ch-r1-v1"></a>`CH-R1-v1`             | `cli-hybrid` (early `9.5 KB` cap) | `Yes (in cli)` | `cli-hybrid v1`          | G4 Hydrogen XHigh  |   1 |    38 |            156,029 |  2,831,505 | 0 (`71 smg`) |   205.0 s |      0 | **`+10` turns vs. `CH-R1-Raw` (`38 vs 28`):** `9,500 B` cap chopped `execute` `smg.read` retries; resolved by `v5` |
+| <a id="exp4-ch-r1-v2"></a>`CH-R1-v2`             | `cli-hybrid` (prototype)          | `Yes (unused)` | `cli-hybrid v2` (`40L`)  | G4 Hydrogen XHigh  |   1 |    20 |            156,886 |  1,541,291 |           48 |   125.0 s |      1 | Water-filling + `40L` auto-inline prototype                                                                        |
+| <a id="exp4-ch-r1-v3"></a>`CH-R1-v3`             | `cli-hybrid` (prototype)          | `Yes (unused)` | `cli-hybrid v3` (`150L`) | G4 Hydrogen XHigh  |   1 |    22 |            158,880 |  2,034,192 |           49 |   143.0 s |      0 | `150L` cascade + multi-path `regex` prototype                                                                      |
+| <a id="exp4-ch-r1-v4"></a>`CH-R1-v4`             | `--toolset cli-hybrid`            | `No`           | `cli-hybrid v4`          | G4 Hydrogen XHigh  |   1 |    24 |            169,488 |  2,088,391 |           45 |   152.0 s |      3 | Strict missing-subpath errors before `v5` partial-path tolerance                                                   |
+| <a id="exp4-ch-w2-v1"></a>`CH-W2-v1`             | `cli-hybrid` (early `9.5 KB` cap) | `Yes (in cli)` | `cli-hybrid v1`          | G4 Hydrogen XHigh  |   1 |    21 |             82,894 |    870,467 |           14 |   113.0 s |      1 | `tsc` + `26/26` + `5/5` hidden pass (`1` truncation)                                                               |
+| <a id="exp4-ch-w2-v2"></a>`CH-W2-v2`             | `cli-hybrid` (prototype)          | `Yes (unused)` | `cli-hybrid v2`          | G4 Hydrogen XHigh  |   1 |    18 |             79,727 |    806,053 |           11 |   130.0 s |      1 | Clean checkout; verify log not captured                                                                            |
+| <a id="exp4-ch-w2-v3"></a>`CH-W2-v3`             | `cli-hybrid` (prototype)          | `Yes (unused)` | `cli-hybrid v3`          | G4 Hydrogen XHigh  |   1 |    19 |            149,775 |    782,933 |           14 |   133.0 s |      1 | `tsc` + `26/26` + `5/5` hidden pass                                                                                |
+| <a id="exp4-mini-r1-r"></a>`MINI-R1-R`           | `Raw Native`                      | `n/a`          | `none`                   | G4 Hydrogen Medium |   1 |    11 |             57,640 |    328,164 |            9 |    40.0 s |      0 | Short `R1` baseline (`74.0 KB` non-meta payload)                                                                   |
+| <a id="exp4-mini-r1-clih"></a>`MINI-R1-CliH`     | `cli-hybrid` (early `v1`)         | `Yes (in cli)` | `cli-hybrid draft`       | G4 Hydrogen Medium |   1 |    12 |  91,053 (`50,509`) |    299,898 |            0 |    40.0 s |      0 | `cli` still exposed `read`/`read-symbol` (`52.2 KB` payload, `+40,544` cache miss, `-8.6%` cache-read)             |
+| <a id="exp4-mini-w1-shell"></a>`MINI-W1-Shell`   | `Shell CLI + mcp execute`         | `Yes (OS CLI)` | `none`                   | G4 Hydrogen Medium |   1 |     8 |             40,431 |    149,251 |            1 |    41.0 s |      0 | Rename across `8` TS files (`13.7 KB` non-meta, `tsc` + `63/63` pass)                                              |
+| <a id="exp4-mini-w1-mcpcli"></a>`MINI-W1-McpCli` | `cli-hybrid` (early `v1`)         | `Yes (in cli)` | `cli-hybrid draft`       | G4 Hydrogen Medium |   1 |     7 |             36,866 |    135,007 |            0 |    46.0 s |      0 | Rename across `8` TS files (`12.9 KB` non-meta, `-8.8%` fresh, `-9.5%` cache-read, `tsc` + `63/63` pass)           |
+
+### CLI and 58-File Rust Micro-Benchmarks
+
+Measured directly via OS CLI and `execute` on `smgrep` itself at `9d8f097` (`58` Rust files) and clean `Repo A` `d3efd47` (`1,235` TS files) with `embeddinggemma-2-q8-768`:
+
+- **Cold shell vs. warm daemon `search`:** `search --no-daemon -m 5` / ephemeral-sandbox cold start took `1,905–2,396 ms`, vs. **`21.1 ms`** (`58` Rust) and **`28.4 ms`** (`1,235` TS) warm (`~10 ms` for `search --lex`).
+- **Unbounded `--content -m 20` vs. regex:** `search --content -m 20` returned `52.1 KB` (`1,313` lines) in Rust and `52.4 KB` (`1,192` lines) in TS (~`70–85%` tail noise). Alternated `smgrep -r "A|B|C|D" -m 30` finished in `5.2 ms` (`58` Rust) and `20.6 ms` (`1,235` TS) with zero embeddings.
+- **LSP latency (`execute` on `58` Rust files, `rust-analyzer`):** `smg.refs` took `6,968 ms` (`~7.0 s`) and `smg.diag` took `3,513 ms` (`~3.5 s`), motivating fast alternated `regex` for text sweeps and reserving `execute` for typed LSP operations (`smg.refs`, `smg.rename`, `smg.diag`, `smg.edit`).
+
+### Round 3 Baseline
+
+`30` paired runs (`3` reps x `5` tasks x `2` arms) at `smgrep` `9d8f097` on clean `Repo A` checkout `d3efd47` (`1,235` tracked files, `Gemini 4 Hydrogen XHigh`). Unlike Experiments 1–3, the `3-tool hybrid` arm had **free adoption** (nothing forbidden) and used `SKILL.md` `v2` (`9d8f097`, advising direct host `read_file`). Task IDs are prefixed `R3-` so they do not collide with Experiment 2's `W1`.
+
+| ID                                     | Toolset                        | `cli read`? | Skill version    | Model / effort    |   n | Turns |     Fresh | Cache-read | `read_file` | Wall time | Errors | Result / Note                                                                             |
+| :------------------------------------- | :----------------------------- | :---------- | :--------------- | :---------------- | --: | ----: | --------: | ---------: | ----------: | --------: | -----: | :---------------------------------------------------------------------------------------- |
+| <a id="exp4-r3-total-raw"></a>`R3-Raw` | `Raw Native` (sum, `15` runs)  | `n/a`       | `none`           | G4 Hydrogen XHigh |  15 |   261 | 1,893,811 | 22,616,437 |         492 | 1,785.0 s |      4 | `6/6` edit gates pass; `2/15` vs `15/15` smgrep adoption                                  |
+| <a id="exp4-r3-total"></a>`R3-Total`   | `3-tool hybrid` (sum, `15` r.) | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |  15 |   242 | 1,796,546 | 18,913,033 |         480 | 1,814.0 s |      9 | **`-5.1%` fresh**, `-16.4%` cache-read, `+1.6%` wall; `10/15` read `SKILL.md`, `6/6` pass |
+
+<details>
+<summary>Round 3 per-run rows (30 runs: R3-R1 through R3-W2)</summary>
+
+| ID                                     | Toolset         | `cli read`? | Skill version    | Model / effort    |   n | Turns |   Fresh | Cache-read | `read_file` | Wall time | Errors | Result / Note   |
+| :------------------------------------- | :-------------- | :---------- | :--------------- | :---------------- | --: | ----: | ------: | ---------: | ----------: | --------: | -----: | :-------------- |
+| <a id="exp4-r3-r1-r-1"></a>`R3-R1-R-1` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    21 | 184,360 |  2,261,735 |          61 |   138.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r1-h-1"></a>`R3-R1-H-1` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    20 | 160,816 |  1,998,716 |          59 |   132.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r1-r-2"></a>`R3-R1-R-2` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    36 | 195,585 |  3,930,697 |          69 |   211.0 s |      1 | `8/8` rubric    |
+| <a id="exp4-r3-r1-h-2"></a>`R3-R1-H-2` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    21 | 223,656 |  2,468,847 |          77 |   155.0 s |      1 | `8/8` rubric    |
+| <a id="exp4-r3-r1-r-3"></a>`R3-R1-R-3` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    23 | 219,880 |  2,807,448 |          69 |   139.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r1-h-3"></a>`R3-R1-H-3` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    19 | 159,658 |  1,751,476 |          53 |   130.0 s |      1 | `8/8` rubric    |
+| <a id="exp4-r3-r2-r-1"></a>`R3-R2-R-1` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    21 | 187,739 |  2,159,276 |          47 |   202.0 s |      0 | `8/10` rubric   |
+| <a id="exp4-r3-r2-h-1"></a>`R3-R2-H-1` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    22 | 222,982 |  2,826,519 |          56 |   182.0 s |      0 | `9/10` rubric   |
+| <a id="exp4-r3-r2-r-2"></a>`R3-R2-R-2` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    26 | 206,265 |  3,379,690 |          60 |   186.0 s |      0 | `9/10` rubric   |
+| <a id="exp4-r3-r2-h-2"></a>`R3-R2-H-2` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    19 | 200,663 |  2,463,901 |          61 |   160.0 s |      0 | `8/10` rubric   |
+| <a id="exp4-r3-r2-r-3"></a>`R3-R2-R-3` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    25 | 214,237 |  3,469,592 |          70 |   178.0 s |      1 | `9/10` rubric   |
+| <a id="exp4-r3-r2-h-3"></a>`R3-R2-H-3` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    20 | 169,500 |  1,948,848 |          60 |   152.0 s |      0 | `8/10` rubric   |
+| <a id="exp4-r3-r3-r-1"></a>`R3-R3-R-1` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |     7 |  59,499 |    260,492 |          14 |    59.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r3-h-1"></a>`R3-R3-H-1` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    11 |  96,506 |    580,819 |          17 |   107.0 s |      1 | `8/8` rubric    |
+| <a id="exp4-r3-r3-r-2"></a>`R3-R3-R-2` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    12 |  64,955 |    530,495 |          17 |    86.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r3-h-2"></a>`R3-R3-H-2` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    13 |  55,770 |    539,079 |          17 |    71.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r3-r-3"></a>`R3-R3-R-3` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    12 |  63,232 |    502,190 |          14 |    84.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-r3-h-3"></a>`R3-R3-H-3` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    11 |  61,214 |    490,980 |          11 |    86.0 s |      0 | `8/8` rubric    |
+| <a id="exp4-r3-w1-r-1"></a>`R3-W1-R-1` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    14 | 141,767 |    573,712 |          18 |    92.0 s |      0 | Write gate pass |
+| <a id="exp4-r3-w1-h-1"></a>`R3-W1-H-1` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    11 |  72,758 |    370,290 |           5 |    93.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w1-r-2"></a>`R3-W1-R-2` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    11 |  53,854 |    443,293 |          10 |    77.0 s |      0 | Write gate pass |
+| <a id="exp4-r3-w1-h-2"></a>`R3-W1-H-2` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    13 |  83,085 |    461,366 |           7 |    84.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w1-r-3"></a>`R3-W1-R-3` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    11 |  50,662 |    408,447 |          11 |    62.0 s |      0 | Write gate pass |
+| <a id="exp4-r3-w1-h-3"></a>`R3-W1-H-3` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    13 |  55,382 |    581,179 |          20 |   107.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w2-r-1"></a>`R3-W2-R-1` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    15 | 139,658 |    675,678 |          12 |    92.0 s |      0 | Write gate pass |
+| <a id="exp4-r3-w2-h-1"></a>`R3-W2-H-1` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    16 |  81,464 |    751,898 |          12 |   104.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w2-r-2"></a>`R3-W2-R-2` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    13 |  54,792 |    567,079 |           8 |    87.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w2-h-2"></a>`R3-W2-H-2` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    17 |  87,596 |    883,905 |          13 |   126.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w2-r-3"></a>`R3-W2-R-3` | `Raw Native`    | `n/a`       | `none`           | G4 Hydrogen XHigh |   1 |    14 |  57,326 |    646,613 |          12 |    92.0 s |      1 | Write gate pass |
+| <a id="exp4-r3-w2-h-3"></a>`R3-W2-H-3` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    16 |  65,496 |    795,210 |          12 |   125.0 s |      1 | Write gate pass |
+
+</details>

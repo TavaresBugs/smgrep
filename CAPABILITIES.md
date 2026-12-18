@@ -29,7 +29,7 @@ _(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 
-- `init` (generates `.smgrepignore` + `.smgrep.toml`), `trust` (`--status | --revoke | --list`), `index`, `clean`, `doctor [--json]`, `daemon`, `mcp [--toolset hybrid|cli-hybrid] [--read-only] [--no-verify]`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
+- `init` (generates `.smgrepignore` + `.smgrep.toml`), `trust` (`--status | --revoke | --list`), `index`, `clean`, `doctor [--json]`, `daemon`, `cli "<batch>"` (read-only cascade-enabled batch runner matching MCP `cli`), `mcp [--toolset hybrid|cli-hybrid] [--read-only] [--no-verify]`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
 
 ## 3. Internal Engine Modules (Not Exposed as Tools)
 

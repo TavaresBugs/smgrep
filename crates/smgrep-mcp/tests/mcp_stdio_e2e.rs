@@ -10,8 +10,8 @@ use smgrep_engine::daemon::{
 use smgrep_engine::embedder::{Embedder, MockEmbedder};
 use smgrep_engine::reranker::{MockReranker, Reranker};
 use smgrep_mcp::{
-    skill_sha256_hex, DaemonSandboxBackend, McpToolset, SmgrepMcpService, EMBEDDED_SKILL_MD,
-    SKILL_RESOURCE_URI,
+    run_cli_direct_command_with_config, skill_sha256_hex, DaemonSandboxBackend, McpToolset,
+    SmgrepMcpService, EMBEDDED_SKILL_MD, SKILL_RESOURCE_URI,
 };
 use smgrep_sandbox::{SandboxConfig, UNAUTHORIZED_ROOT_ERR};
 use std::fs;
@@ -74,6 +74,15 @@ struct TestMcpHarness {
 
 impl TestMcpHarness {
     async fn start(toolset: McpToolset, with_weights: bool, init_git: bool) -> Self {
+        Self::start_with_max_bytes(toolset, with_weights, init_git, None).await
+    }
+
+    async fn start_with_max_bytes(
+        toolset: McpToolset,
+        with_weights: bool,
+        init_git: bool,
+        max_output_bytes: Option<usize>,
+    ) -> Self {
         let runtime = TempDir::new().unwrap();
         let ws = TempDir::new().unwrap();
         fs::create_dir_all(ws.path().join("src")).unwrap();
@@ -147,10 +156,14 @@ impl TestMcpHarness {
         let (server_tx, server_to_client_rx) = tokio::io::duplex(64 * 1024);
 
         let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
+        let mut sandbox_cfg = SandboxConfig::default();
+        if let Some(cap) = max_output_bytes {
+            sandbox_cfg.max_output_bytes = cap;
+        }
         let service = SmgrepMcpService::new_with_toolset(
             backend,
             ws.path().canonicalize().unwrap(),
-            SandboxConfig::default(),
+            sandbox_cfg,
             toolset,
         );
 
@@ -693,4 +706,89 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
     }
 
     mcp.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_cli_matches_shell_cli_direct_byte_for_byte_e2e() {
+    const CAP_MATCH: usize = 9500;
+    const CAP_TIGHT: usize = 1200;
+    let batch = "search \"session token\" --snippet 2 -m 3 && regex \"validate_session_token|EDGE_WEIGHTS\" -m 10 && regex \"validate_session_token_missing\" -m 5 && outline src/weights.ts";
+
+    let mut mcp =
+        TestMcpHarness::start_with_max_bytes(McpToolset::CliHybrid, true, true, Some(CAP_MATCH))
+            .await;
+    let _ = mcp.initialize().await;
+
+    let mcp_resp = mcp.call_tool(2, "cli", json!({ "command": batch })).await;
+    assert_ne!(mcp_resp["result"]["isError"], json!(true));
+    let mcp_out = mcp_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let shell_cfg = SandboxConfig {
+        max_output_bytes: CAP_MATCH,
+        read_only: true,
+        ..SandboxConfig::default()
+    };
+    let shell_out = run_cli_direct_command_with_config(
+        mcp.ws.path().to_path_buf(),
+        mcp._runtime.path().to_path_buf(),
+        false,
+        shell_cfg,
+        batch.to_string(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        shell_out, mcp_out,
+        "shell `smgrep cli` and MCP `cli` diverged at {CAP_MATCH} B cap"
+    );
+    assert!(shell_out.contains("=== [1/4]") && shell_out.contains("src/auth.rs"));
+    assert!(shell_out.contains("=== [2/4]") && shell_out.contains("profitFactor: 25"));
+    assert!(
+        shell_out.contains("=== [3/4]")
+            && shell_out.contains("0 exact matches for `validate_session_token_missing`")
+    );
+    assert!(shell_out.contains("=== [4/4]") && shell_out.contains("EDGE_WEIGHTS"));
+    mcp.shutdown().await;
+
+    // Verify identical water-fill budgeting / truncation under a tight output cap.
+    let mut mcp_tight =
+        TestMcpHarness::start_with_max_bytes(McpToolset::CliHybrid, true, true, Some(CAP_TIGHT))
+            .await;
+    let _ = mcp_tight.initialize().await;
+    let mcp_tight_resp = mcp_tight
+        .call_tool(2, "cli", json!({ "command": batch }))
+        .await;
+    assert_ne!(mcp_tight_resp["result"]["isError"], json!(true));
+    let mcp_tight_out = mcp_tight_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shell_tight_out = run_cli_direct_command_with_config(
+        mcp_tight.ws.path().to_path_buf(),
+        mcp_tight._runtime.path().to_path_buf(),
+        false,
+        SandboxConfig {
+            max_output_bytes: CAP_TIGHT,
+            read_only: true,
+            ..SandboxConfig::default()
+        },
+        batch.to_string(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        shell_tight_out, mcp_tight_out,
+        "shell `smgrep cli` and MCP `cli` diverged under tight cap {CAP_TIGHT} B"
+    );
+    assert!(
+        shell_tight_out.len() < shell_out.len(),
+        "expected tight cap {CAP_TIGHT} B to truncate output below {len}",
+        len = shell_out.len()
+    );
+    mcp_tight.shutdown().await;
 }

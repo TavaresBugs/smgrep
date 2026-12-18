@@ -412,3 +412,32 @@ Measured directly via OS CLI and `execute` on `smgrep` itself at `9d8f097` (`58`
 | <a id="exp4-r3-w2-h-3"></a>`R3-W2-H-3` | `3-tool hybrid` | `n/a`       | `v2` (`9d8f097`) | G4 Hydrogen XHigh |   1 |    16 |  65,496 |    795,210 |          12 |   125.0 s |      1 | Write gate pass |
 
 </details>
+
+### Addendum H3: Shell `smgrep cli` Cascade vs. Shell No-Cascade vs. MCP `cli` (Exploratory, `n = 1`, Inconclusive)
+
+**Scope and binary provenance:** Exploratory single-run check (`n = 1` per arm, **inconclusive**) testing whether exposing the cascade engine via an experimental OS subcommand (`smgrep cli "<batch>"`, built on top of `86a7d97` in the `exp/h3-cli-cascade` working tree with deterministic byte-for-byte parity later verified in [`mcp_cli_matches_shell_cli_direct_byte_for_byte_e2e`](../crates/smgrep-mcp/tests/mcp_stdio_e2e.rs)) behaves comparably to MCP `cli`. All `3` arms ran **in parallel** on clean `Repo A` `d3efd47` (`1,235` tracked files, `embeddinggemma-2-q8-768`) sharing an already-warm daemon (`Gemini 4 Hydrogen XHigh`, `SMGREP_MAX_OUTPUT_BYTES=9500` in both cascade arms, `R1` prompt body, arm-specific usage instructions rather than identical word-for-word preambles).
+
+| ID                                 | Tool surface                                   | Cap       | Model / effort    |   n | Turns |   Fresh | Cache-read | `smgrep` calls | `read_file` | Task payload | Wall time | Errors | Result / Note                                                                                                           |
+| :--------------------------------- | :--------------------------------------------- | :-------- | :---------------- | --: | ----: | ------: | ---------: | -------------: | ----------: | -----------: | --------: | -----: | :---------------------------------------------------------------------------------------------------------------------- |
+| <a id="exp4-h3-a-r1"></a>`H3-A-R1` | Shell `smgrep` (`search`/`-r`, no cascade)     | default   | G4 Hydrogen XHigh |   1 |    20 | 161,179 |  1,682,711 |             26 |          50 |     325.8 KB |   148.0 s |      0 | Baseline without cascade (`491` words, `26,181` output tok; omitted `seenSignatures` symbol name)                       |
+| <a id="exp4-h3-b-r1"></a>`H3-B-R1` | Experimental shell `smgrep cli` (cascade `&&`) | `9,500 B` | G4 Hydrogen XHigh |   1 |    17 | 135,131 |  1,227,000 |             12 |          34 |     264.2 KB |   115.0 s |      0 | `-16.2%` fresh vs `A`, `-27.1%` cache, `-22.3%` wall, `-53.8%` search calls; used `outline` + line-bounded reads        |
+| <a id="exp4-h3-c-r1"></a>`H3-C-R1` | MCP `smgrep:cli` (`--toolset cli-hybrid`)      | `9,500 B` | G4 Hydrogen XHigh |   1 |    18 | 162,936 |  1,438,294 |             13 |          38 |     317.2 KB |   133.0 s |      0 | **`+1.1%` fresh vs `A`** (`-14.5%` cache, `-10.1%` wall, `1` `meta_read` `1,236 B`); skipped `outline`, read full files |
+
+**Round 3 `R1` single-arm noise band (`n = 3`, rows [`R3-R1-R-1`](#exp4-r3-r1-r-1)–[`R3-R1-H-3`](#exp4-r3-r1-h-3) above):**
+
+| Round 3 `R1` arm (`n = 3`) | Metric         | Min – Max               | Mean ± SD (`CV`)             | Spread `(max-min)/mean` |
+| :------------------------- | :------------- | :---------------------- | :--------------------------- | ----------------------: |
+| `R1-R` (`Raw Native`)      | `fresh_in_tok` | `184,360`–`219,880`     | `199,942 ± 18,156` (`9.1%`)  |                 `17.8%` |
+| `R1-R` (`Raw Native`)      | `cache_in_tok` | `2,261,735`–`3,930,697` | `3.00M ± 850,973` (`28.4%`)  |                 `55.6%` |
+| `R1-R` (`Raw Native`)      | `read_file`    | `61`–`69`               | `66.3 ± 4.6` (`7.0%`)        |                 `12.1%` |
+| `R1-R` (`Raw Native`)      | `wall_s`       | `138.0`–`211.0 s`       | `162.7 ± 41.9 s` (`25.7%`)   |                 `44.9%` |
+| `R1-H` (`3-tool free`)     | `fresh_in_tok` | `159,658`–`223,656`     | `181,377 ± 36,620` (`20.2%`) |                 `35.3%` |
+| `R1-H` (`3-tool free`)     | `cache_in_tok` | `1,751,476`–`2,468,847` | `2.07M ± 364,411` (`17.6%`)  |                 `34.6%` |
+| `R1-H` (`3-tool free`)     | `read_file`    | `53`–`77`               | `63.0 ± 12.5` (`19.8%`)      |                 `38.1%` |
+| `R1-H` (`3-tool free`)     | `wall_s`       | `130.0`–`155.0 s`       | `139.0 ± 13.9 s` (`10.0%`)   |                 `18.0%` |
+
+**Why H3 is inconclusive (`n = 1`):**
+
+- `H3-C-R1` (with cascade via MCP `cli`) finished **`+1.1%` fresh tokens** vs. `H3-A-R1` (`162,936` vs. `161,179`); only `H3-B-R1` reduced fresh tokens (`135,131`), while both cascade arms reduced search calls (`12` and `13` vs. `26`) and `read_file` calls (`34` and `38` vs. `50`).
+- The **`H3-B-R1` vs. `H3-C-R1` gap** (`135,131` vs. `162,936` = **`-17.1%` fresh**, `264.2 KB` vs. `317.2 KB` task payload) occurs on **identical underlying cascade code** and is slightly larger than the observed **`H3-B-R1` vs. `H3-A-R1` delta (`-16.2%`)**. Both fall comfortably inside the single-arm `R1` fresh noise band (`17.8%–35.3%` spread, `9.1%–20.2%` `CV` in Round 3).
+- No causal separation between **cascade batching** and **MCP/daemon transport** can be drawn from `n = 1` parallel runs with non-identical preambles. Attributing any token or latency effect is deferred to a future pre-registered **Experiment 5** (`>= 5` runs per arm on held-out tasks, sequential execution in randomized order with isolated/standardized daemon state, identical word-for-word preambles/skills varying only the tool surface, and blind automated identifier-checklist grading). Until then, `smgrep cli` is documented solely as an experimental surface verified by deterministic output parity against MCP `cli`.

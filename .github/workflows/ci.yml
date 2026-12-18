@@ -30,7 +30,7 @@ jobs:
       - name: Run repository hygiene checks
         run: python3 -B scripts/check_repo.py
       - name: Check typos
-        uses: crate-ci/typos-action@v1
+        uses: crate-ci/typos@v1.53.0
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

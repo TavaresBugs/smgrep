@@ -15,6 +15,7 @@ cuda = []
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+globset.workspace = true
 smgrep-core.workspace = true
 smgrep-engine.workspace = true
 rquickjs.workspace = true

@@ -387,11 +387,7 @@ pub fn hygiene_multiplier(
         return 0.55;
     }
 
-    let is_data = lower_path.ends_with(".json")
-        || lower_path.ends_with(".jsonl")
-        || lower_path.ends_with(".tsv")
-        || lower_path.ends_with(".csv")
-        || lower_path.ends_with(".ipynb");
+    let is_data = smgrep_core::is_data_rel_path(&lower_path);
     if is_data && !explicit_data_scope {
         return 0.45;
     }
@@ -433,15 +429,7 @@ fn query_mentions_test(query: &str) -> bool {
 }
 
 fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
-    if lower_path.starts_with("tests/")
-        || lower_path.starts_with("e2e/")
-        || lower_path.contains("/tests/")
-        || lower_path.contains("/test/")
-        || lower_path.contains("/e2e/")
-        || lower_path.contains("_test.")
-        || lower_path.contains(".test.")
-        || lower_path.contains(".spec.")
-    {
+    if smgrep_core::is_test_rel_path(lower_path) {
         return true;
     }
     if let Some(ref sym) = ch.symbol {

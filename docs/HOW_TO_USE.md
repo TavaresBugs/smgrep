@@ -115,9 +115,9 @@ language_id = "zig"
 
 Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entries resolved from `.smgrep.toml`. External bridges (`SMGREP_LSP_COMMAND=serena`) remain available as a global override, alongside Tree-sitter `outline` / `read-symbol` / `repo-map`.
 
-## 5. MCP Server Setup (`search`, `grep`, and Code Mode `execute`)
+## 5. MCP Server Setup (`--toolset hybrid` vs. `--toolset cli-hybrid`)
 
-Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). The server exposes three tools (`search` and `grep` for declarative read-only single lookups, plus `execute` for composite Code Mode workflows, AST reading, LSP, and edits):
+Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). The default surface exposes three tools (`search`, `grep`, and Code Mode `execute`), while `--toolset cli-hybrid` exposes a token-lean two-tool warm-daemon workflow (`cli` closed batch locator/outliner with `<=150L` cascade auto-inline + `execute` strictly for LSP/edits, delegating standalone file reads directly to the host's native reader). See [`EDGES.md`](EDGES.md) for the empirical EDGE playbook and CLI vs. MCP trade-offs:
 
 ```json
 {

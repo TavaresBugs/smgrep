@@ -252,6 +252,8 @@ pub struct RegexContextLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegexOptions {
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     pub glob: Option<String>,
     #[serde(default)]
     pub case_insensitive: bool,
@@ -269,10 +271,33 @@ pub struct RegexOptions {
     pub limit: usize,
 }
 
+impl RegexOptions {
+    /// Returns normalized, deduplicated non-empty target path filters (`path` + `paths`).
+    pub fn effective_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self
+            .path
+            .iter()
+            .chain(self.paths.iter())
+            .map(String::as_str)
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                continue;
+            }
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+}
+
 impl Default for RegexOptions {
     fn default() -> Self {
         Self {
             path: None,
+            paths: Vec::new(),
             glob: None,
             case_insensitive: false,
             word_regexp: false,
@@ -289,12 +314,18 @@ fn default_regex_limit() -> usize {
     20
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RegexMatch {
     pub path: String,
     pub line: usize,
     pub column: usize,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_range: Option<[usize; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<RegexContextLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -512,6 +543,72 @@ fn match_line_end_or_start(symbol: Option<&str>, fallback: usize) -> usize {
         .and_then(|s| s.rsplit('-').next())
         .and_then(|end| end.trim().parse::<usize>().ok())
         .unwrap_or(fallback)
+}
+
+/// Formats a compact enclosing AST symbol tag for regex matches (e.g. `[function foo L10-42] (33L)`).
+pub fn format_match_symbol_tag(
+    symbol: Option<&str>,
+    kind: Option<&str>,
+    range: Option<[usize; 2]>,
+) -> Option<String> {
+    let sym = symbol.map(str::trim).filter(|s| !s.is_empty())?;
+    let kind_prefix = kind
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| format!("{k} "))
+        .unwrap_or_default();
+    let (range_suffix, span_suffix) = match range {
+        Some([start, end]) if start > 0 && end >= start => (
+            format!(" L{start}-{end}"),
+            format!(" ({}L)", end - start + 1),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    Some(format!("[{kind_prefix}{sym}{range_suffix}]{span_suffix}"))
+}
+
+/// Returns `true` if a lowercased relative workspace path points to tests or specs.
+pub fn is_test_rel_path(lower_path: &str) -> bool {
+    lower_path.starts_with("tests/")
+        || lower_path.starts_with("test/")
+        || lower_path.starts_with("e2e/")
+        || lower_path.contains("/tests/")
+        || lower_path.contains("/test/")
+        || lower_path.contains("/e2e/")
+        || lower_path.contains("_test.")
+        || lower_path.contains(".test.")
+        || lower_path.contains(".spec.")
+}
+
+/// Returns `true` if a lowercased relative workspace path points to structured data or notebooks.
+pub fn is_data_rel_path(lower_path: &str) -> bool {
+    lower_path.ends_with(".json")
+        || lower_path.ends_with(".jsonl")
+        || lower_path.ends_with(".tsv")
+        || lower_path.ends_with(".csv")
+        || lower_path.ends_with(".ipynb")
+}
+
+/// Classifies a relative workspace path into search priority tiers:
+/// `0` = production/source code, `1` = tests/specs/fixtures, `2` = docs/data.
+pub fn path_search_tier(rel_path: &str) -> u8 {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".md")
+        || lower.ends_with(".mdx")
+        || lower.starts_with("docs/")
+        || lower.contains("/docs/")
+        || is_data_rel_path(&lower)
+    {
+        return 2;
+    }
+    if is_test_rel_path(&lower)
+        || lower.starts_with("fixtures/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/__fixtures__/")
+    {
+        return 1;
+    }
+    0
 }
 
 /// Infers a clean Markdown code-fence language tag from a workspace file path.

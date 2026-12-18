@@ -2330,8 +2330,7 @@ fn parse_lsp_locations_as_matches(
             line,
             column: col,
             text,
-            before: Vec::new(),
-            after: Vec::new(),
+            ..Default::default()
         });
         if out.len() >= limit {
             break;
@@ -2896,8 +2895,7 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
                             line,
                             column: 1,
                             text,
-                            before: Vec::new(),
-                            after: Vec::new(),
+                            ..Default::default()
                         });
                         if out.len() >= limit {
                             return out;
@@ -2958,8 +2956,7 @@ fn parse_serena_refs(canon_root: &Path, result: &Value, limit: usize) -> Vec<Reg
             line,
             column: col,
             text: truncate_single_line(text_raw, 200),
-            before: Vec::new(),
-            after: Vec::new(),
+            ..Default::default()
         });
         if out.len() >= limit {
             break;

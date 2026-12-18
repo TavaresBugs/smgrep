@@ -1,6 +1,9 @@
-//! Deterministic lexical/regex search (`smg.regex`) using `grep-searcher` and `grep-regex` (ripgrep core).
+//! Deterministic lexical/regex search (`smg.regex`) using `grep-searcher` and `grep-regex` (ripgrep core),
+//! enhanced with production-first hygiene ranking, definition prioritization, and enclosing Tree-sitter AST bounds.
 
 use crate::ignore_rules::build_fast_regex_walker;
+use crate::language::Language;
+use crate::outline::{extract_outline_from_str, load_ts_language};
 use anyhow::{Context, Result};
 use globset::{Glob, GlobMatcher};
 use grep_regex::RegexMatcherBuilder;
@@ -8,14 +11,17 @@ use grep_searcher::sinks::UTF8;
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use ignore::WalkState;
 use smgrep_core::{
-    normalize_rel_path, resolve_workspace_path, RegexContextLine, RegexMatch, RegexOptions,
+    normalize_rel_path, path_search_tier, resolve_workspace_path_checked, RegexContextLine,
+    RegexMatch, RegexOptions, SymbolOutline, WorkspacePathError,
 };
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const MAX_SNIPPET_CHARS: usize = 240;
+const MAX_AST_ENRICH_FILES: usize = 30;
 
 #[derive(Clone, Copy)]
 struct FileRegexCtx<'a> {
@@ -23,8 +29,11 @@ struct FileRegexCtx<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     glob_matcher: Option<&'a GlobMatcher>,
     opts: &'a RegexOptions,
-    limit: usize,
-    shared_count: Option<&'a AtomicUsize>,
+    per_file_cap: usize,
+    prod_target: usize,
+    collect_cap: usize,
+    prod_count: Option<&'a AtomicUsize>,
+    total_count: Option<&'a AtomicUsize>,
 }
 
 fn search_single_file(
@@ -34,6 +43,8 @@ fn search_single_file(
     out: &mut Vec<RegexMatch>,
 ) -> bool {
     let mut rel_cached: Option<String> = None;
+    let mut tier_cached: Option<u8> = None;
+
     if let Some(gm) = ctx.glob_matcher {
         let Ok(rel) = normalize_rel_path(ctx.canon_root, file_path) else {
             return true;
@@ -41,7 +52,17 @@ fn search_single_file(
         if rel.is_empty() || !gm.is_match(&rel) {
             return true;
         }
+        let tier = path_search_tier(&rel);
+        if let (Some(pc), Some(tc)) = (ctx.prod_count, ctx.total_count) {
+            if tc.load(Ordering::Relaxed) >= ctx.collect_cap {
+                return false;
+            }
+            if pc.load(Ordering::Relaxed) >= ctx.prod_target {
+                return tier == 0;
+            }
+        }
         rel_cached = Some(rel);
+        tier_cached = Some(tier);
     }
 
     let need_context =
@@ -51,11 +72,14 @@ fn search_single_file(
         ctx.matcher,
         file_path,
         UTF8(|line_num, line| {
-            if let Some(cnt) = ctx.shared_count {
-                if cnt.load(Ordering::Relaxed) >= ctx.limit {
+            if let (Some(pc), Some(tc)) = (ctx.prod_count, ctx.total_count) {
+                if tc.load(Ordering::Relaxed) >= ctx.collect_cap
+                    || pc.load(Ordering::Relaxed) >= ctx.prod_target
+                {
                     return Ok(false);
                 }
-            } else if out.len() >= ctx.limit {
+            }
+            if out.len().saturating_sub(start_idx) >= ctx.per_file_cap {
                 return Ok(false);
             }
 
@@ -69,6 +93,12 @@ fn search_single_file(
                     _ => return Ok(false),
                 },
             };
+            let tier = *tier_cached.get_or_insert_with(|| path_search_tier(&rel));
+            if let Some(pc) = ctx.prod_count {
+                if tier > 0 && pc.load(Ordering::Relaxed) >= ctx.prod_target {
+                    return Ok(false);
+                }
+            }
 
             let col = match grep_matcher::Matcher::find(ctx.matcher, line.as_bytes()) {
                 Ok(Some(m)) => line[..m.start()].chars().count() + 1,
@@ -83,13 +113,18 @@ fn search_single_file(
                 line: line_num as usize,
                 column: col,
                 text: snippet,
-                before: Vec::new(),
-                after: Vec::new(),
+                ..Default::default()
             });
 
-            if let Some(cnt) = ctx.shared_count {
-                let prev = cnt.fetch_add(1, Ordering::Relaxed);
-                if ctx.opts.files_with_matches || prev + 1 >= ctx.limit {
+            if let (Some(pc), Some(tc)) = (ctx.prod_count, ctx.total_count) {
+                let tot = tc.fetch_add(1, Ordering::Relaxed) + 1;
+                let prod = if tier == 0 {
+                    pc.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    pc.load(Ordering::Relaxed)
+                };
+                if ctx.opts.files_with_matches || tot >= ctx.collect_cap || prod >= ctx.prod_target
+                {
                     return Ok(false);
                 }
                 return Ok(true);
@@ -97,7 +132,7 @@ fn search_single_file(
             if ctx.opts.files_with_matches {
                 return Ok(false);
             }
-            Ok(out.len() < ctx.limit)
+            Ok(out.len().saturating_sub(start_idx) < ctx.per_file_cap)
         }),
     );
 
@@ -129,11 +164,135 @@ fn search_single_file(
         }
     }
 
-    if let Some(cnt) = ctx.shared_count {
-        cnt.load(Ordering::Relaxed) < ctx.limit
+    if let (Some(pc), Some(tc)) = (ctx.prod_count, ctx.total_count) {
+        tc.load(Ordering::Relaxed) < ctx.collect_cap && pc.load(Ordering::Relaxed) < ctx.prod_target
     } else {
-        out.len() < ctx.limit
+        out.len() < ctx.per_file_cap
     }
+}
+
+/// Finds the narrowest enclosing AST outline symbol for a 1-indexed line.
+fn enclosing_symbol_for_line(outlines: &[SymbolOutline], line: usize) -> Option<&SymbolOutline> {
+    outlines
+        .iter()
+        .filter(|sym| sym.start_line <= line && line <= sym.end_line)
+        .min_by_key(|sym| {
+            (
+                sym.end_line.saturating_sub(sym.start_line),
+                if sym.start_line == line { 0u8 } else { 1u8 },
+                sym.start_line,
+            )
+        })
+}
+
+/// Enriches candidate matches with enclosing Tree-sitter AST symbols and prioritizes
+/// source files over tests/docs and definition files before call sites.
+fn enrich_and_rank_matches(
+    canon_root: &Path,
+    matches: &mut Vec<RegexMatch>,
+    limit: usize,
+    files_only: bool,
+) {
+    if matches.is_empty() {
+        return;
+    }
+
+    // Group cleanly by hygiene tier first (`0` source, `1` tests/fixtures, `2` docs/data).
+    matches.sort_by(|a, b| {
+        path_search_tier(&a.path)
+            .cmp(&path_search_tier(&b.path))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    if files_only {
+        matches.truncate(limit);
+        return;
+    }
+
+    let mut outlines_by_path: HashMap<String, Vec<SymbolOutline>> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    for m in matches.iter() {
+        if !visited.insert(m.path.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_AST_ENRICH_FILES {
+            break;
+        }
+        let abs = canon_root.join(&m.path);
+        let lang = Language::from_path(&abs);
+        if load_ts_language(lang).is_none() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&abs) else {
+            continue;
+        };
+        let src = String::from_utf8_lossy(&bytes);
+        if let Ok(syms) = extract_outline_from_str(lang, &src) {
+            if !syms.is_empty() {
+                outlines_by_path.insert(m.path.clone(), syms);
+            }
+        }
+    }
+
+    let mut decl_files: HashSet<String> = HashSet::new();
+    for m in matches.iter_mut() {
+        let Some(syms) = outlines_by_path.get(&m.path) else {
+            continue;
+        };
+        if let Some(sym) = enclosing_symbol_for_line(syms, m.line) {
+            if sym.start_line == m.line {
+                decl_files.insert(m.path.clone());
+            }
+            m.symbol = Some(sym.name.clone());
+            m.symbol_kind = Some(sym.kind.clone());
+            m.symbol_range = Some([sym.start_line, sym.end_line]);
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        let a_tier = path_search_tier(&a.path);
+        let b_tier = path_search_tier(&b.path);
+        let a_decl = u8::from(!decl_files.contains(&a.path));
+        let b_decl = u8::from(!decl_files.contains(&b.path));
+        a_tier
+            .cmp(&b_tier)
+            .then_with(|| a_decl.cmp(&b_decl))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    matches.truncate(limit);
+}
+
+fn resolve_regex_targets(canon_root: &Path, opts: &RegexOptions) -> Result<Vec<PathBuf>> {
+    let rels = opts.effective_paths();
+    if rels.is_empty() {
+        return Ok(vec![canon_root.to_path_buf()]);
+    }
+    let mut targets = Vec::with_capacity(rels.len());
+    let mut seen = HashSet::with_capacity(rels.len());
+    let mut first_missing: Option<WorkspacePathError> = None;
+    for rel in rels {
+        match resolve_workspace_path_checked(canon_root, &rel) {
+            Ok(resolved) => {
+                if seen.insert(resolved.clone()) {
+                    targets.push(resolved);
+                }
+            }
+            Err(err @ WorkspacePathError::NotFound { .. }) => {
+                if first_missing.is_none() {
+                    first_missing = Some(err);
+                }
+            }
+            Err(fatal) => return Err(fatal.into()),
+        }
+    }
+    if targets.is_empty() {
+        if let Some(err) = first_missing {
+            return Err(err.into());
+        }
+    }
+    Ok(targets)
 }
 
 pub fn regex_search(
@@ -145,10 +304,7 @@ pub fn regex_search(
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
-    let search_root = match opts.path.as_deref() {
-        Some(rel) if !rel.is_empty() && rel != "." => resolve_workspace_path(&canon_root, rel)?,
-        _ => canon_root.clone(),
-    };
+    let targets = resolve_regex_targets(&canon_root, opts)?;
 
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(opts.case_insensitive)
@@ -168,7 +324,7 @@ pub fn regex_search(
 
     let limit = if opts.limit == 0 { 20 } else { opts.limit };
 
-    if search_root.is_file() {
+    if targets.iter().all(|p| p.is_file()) {
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
             .line_number(true)
@@ -179,20 +335,41 @@ pub fn regex_search(
             matcher: &matcher,
             glob_matcher: glob_matcher.as_ref(),
             opts,
-            limit,
-            shared_count: None,
+            per_file_cap: limit,
+            prod_target: limit,
+            collect_cap: limit,
+            prod_count: None,
+            total_count: None,
         };
-        let _ = search_single_file(ctx, &search_root, &mut searcher, &mut matches);
+        for file_target in &targets {
+            let _ = search_single_file(ctx, file_target, &mut searcher, &mut matches);
+        }
+        enrich_and_rank_matches(&canon_root, &mut matches, limit, opts.files_with_matches);
         return Ok(matches);
     }
+
+    let prod_target = if opts.files_with_matches {
+        (limit * 2).clamp(20, 80)
+    } else {
+        (limit * 3).clamp(30, 120)
+    };
+    let collect_cap = if opts.files_with_matches {
+        (limit * 4).clamp(40, 160)
+    } else {
+        (limit * 6).clamp(80, 240)
+    };
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
-    let mut wb = build_fast_regex_walker(&canon_root, &search_root);
+    let mut wb = build_fast_regex_walker(&canon_root, &targets[0]);
+    for extra in &targets[1..] {
+        wb.add(extra);
+    }
     wb.threads(threads);
 
-    let shared_count = AtomicUsize::new(0);
+    let prod_count = AtomicUsize::new(0);
+    let total_count = AtomicUsize::new(0);
     let collected: Mutex<Vec<RegexMatch>> = Mutex::new(Vec::new());
 
     wb.build_parallel().run(|| {
@@ -205,15 +382,21 @@ pub fn regex_search(
             matcher: &matcher,
             glob_matcher: glob_matcher.as_ref(),
             opts,
-            limit,
-            shared_count: Some(&shared_count),
+            per_file_cap: limit,
+            prod_target,
+            collect_cap,
+            prod_count: Some(&prod_count),
+            total_count: Some(&total_count),
         };
-        let count_ref = &shared_count;
+        let prod_ref = &prod_count;
+        let total_ref = &total_count;
         let collected_ref = &collected;
         let mut local_hits: Vec<RegexMatch> = Vec::new();
 
         Box::new(move |dent_res| {
-            if count_ref.load(Ordering::Relaxed) >= limit {
+            if total_ref.load(Ordering::Relaxed) >= collect_cap
+                || prod_ref.load(Ordering::Relaxed) >= prod_target
+            {
                 return WalkState::Quit;
             }
             let Ok(dent) = dent_res else {
@@ -241,8 +424,7 @@ pub fn regex_search(
     });
 
     let mut matches = collected.into_inner().unwrap_or_default();
-    matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-    matches.truncate(limit);
+    enrich_and_rank_matches(&canon_root, &mut matches, limit, opts.files_with_matches);
     Ok(matches)
 }
 
@@ -253,4 +435,130 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
     out.push_str("...");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::regex_search;
+    use smgrep_core::RegexOptions;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn prioritizes_source_and_definitions_above_tests_and_annotates_ast_symbols() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+
+        fs::write(
+            dir.path().join("src/use_it.ts"),
+            "export function runFlow() {\n  return computeTokenHash('abc');\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/ids.ts"),
+            "export function computeTokenHash(raw: string): string {\n  return raw.trim();\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("tests/ids.test.ts"),
+            "describe('computeTokenHash', () => {\n  it('works', () => computeTokenHash('x'));\n});\n",
+        )
+        .unwrap();
+
+        let matches = regex_search(
+            dir.path(),
+            "computeTokenHash",
+            &RegexOptions {
+                limit: 3,
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].path, "src/ids.ts");
+        assert_eq!(matches[0].symbol.as_deref(), Some("computeTokenHash"));
+        assert_eq!(matches[0].symbol_kind.as_deref(), Some("function"));
+        assert_eq!(matches[0].symbol_range, Some([1, 3]));
+        assert_eq!(matches[1].path, "src/use_it.ts");
+        assert_eq!(matches[1].symbol.as_deref(), Some("runFlow"));
+        assert_eq!(matches[1].symbol_range, Some([1, 3]));
+        assert_eq!(matches[2].path, "tests/ids.test.ts");
+    }
+
+    #[test]
+    fn supports_multiple_explicit_files_and_directories() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("pkg_a")).unwrap();
+        fs::create_dir_all(dir.path().join("pkg_b")).unwrap();
+        fs::create_dir_all(dir.path().join("pkg_c")).unwrap();
+
+        fs::write(dir.path().join("pkg_a/one.ts"), "const needle = 1;\n").unwrap();
+        fs::write(dir.path().join("pkg_a/two.ts"), "const needle = 2;\n").unwrap();
+        fs::write(dir.path().join("pkg_b/three.ts"), "const needle = 3;\n").unwrap();
+        fs::write(dir.path().join("pkg_c/ignored.ts"), "const needle = 4;\n").unwrap();
+
+        let file_matches = regex_search(
+            dir.path(),
+            "needle",
+            &RegexOptions {
+                paths: vec!["pkg_a/one.ts".into(), "pkg_b/three.ts".into()],
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap();
+        let file_paths: Vec<&str> = file_matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(file_paths, vec!["pkg_a/one.ts", "pkg_b/three.ts"]);
+
+        let dir_matches = regex_search(
+            dir.path(),
+            "needle",
+            &RegexOptions {
+                paths: vec!["pkg_a".into(), "pkg_b".into()],
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dir_matches.len(), 3);
+        assert!(dir_matches.iter().all(|m| !m.path.starts_with("pkg_c/")));
+
+        // Partial missing paths in multi-path filters preserve existing directories
+        let partial_missing = regex_search(
+            dir.path(),
+            "needle",
+            &RegexOptions {
+                paths: vec!["pkg_a".into(), "missing_pkg".into()],
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(partial_missing.len(), 2);
+
+        // If all targets are missing, still fail explicitly
+        let all_missing = regex_search(
+            dir.path(),
+            "needle",
+            &RegexOptions {
+                paths: vec!["missing_a".into(), "missing_b".into()],
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(all_missing.contains("File not found: missing_a."));
+
+        // Security boundary escapes always fail immediately even beside valid targets
+        let escape_err = regex_search(
+            dir.path(),
+            "needle",
+            &RegexOptions {
+                paths: vec!["pkg_a".into(), "../outside".into()],
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(escape_err, smgrep_core::WORKSPACE_ESCAPE_ERR);
+    }
 }

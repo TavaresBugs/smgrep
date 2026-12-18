@@ -6,6 +6,11 @@
 use serde_json::{Map, Value};
 use smgrep_core::strip_empty_json;
 
+/// Measures the byte size a compact-rendered JSON value will occupy before budget enforcement.
+pub(crate) fn measure_compact_output_bytes(value: &Value) -> usize {
+    render_value(value).len()
+}
+
 /// Renders a QuickJS script value plus optional logs as compact text,
 /// enforcing the `max_bytes` guardrail **after** rendering.
 pub fn render_compact_output(value: &Value, logs: &[String], max_bytes: usize) -> String {
@@ -473,6 +478,7 @@ struct MatchRow {
     line: u64,
     is_context: bool,
     text: String,
+    symbol_tag: Option<String>,
 }
 
 fn format_match_list(items: &[Value]) -> String {
@@ -501,6 +507,26 @@ fn format_match_list(items: &[Value]) -> String {
             &mut groups.last_mut().expect("pushed group").1
         };
 
+        let symbol_tag = {
+            let sym = m.get("symbol").and_then(|v| v.as_str());
+            let kind = m
+                .get("symbolKind")
+                .or_else(|| m.get("symbol_kind"))
+                .and_then(|v| v.as_str());
+            let range = m
+                .get("symbolRange")
+                .or_else(|| m.get("symbol_range"))
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    if arr.len() == 2 {
+                        Some([arr[0].as_u64()? as usize, arr[1].as_u64()? as usize])
+                    } else {
+                        None
+                    }
+                });
+            smgrep_core::format_match_symbol_tag(sym, kind, range)
+        };
+
         let push_ctx = |rows: &mut Vec<MatchRow>, arr_key: &str| {
             if let Some(ctx_arr) = m.get(arr_key).and_then(|v| v.as_array()) {
                 for ctx in ctx_arr {
@@ -513,6 +539,7 @@ fn format_match_list(items: &[Value]) -> String {
                                 line: cl,
                                 is_context: true,
                                 text: ct.trim_end().to_string(),
+                                symbol_tag: None,
                             });
                         }
                     }
@@ -524,11 +551,13 @@ fn format_match_list(items: &[Value]) -> String {
         if let Some(existing) = rows.iter_mut().find(|r| r.line == line) {
             existing.is_context = false;
             existing.text = text;
+            existing.symbol_tag = symbol_tag;
         } else {
             rows.push(MatchRow {
                 line,
                 is_context: false,
                 text,
+                symbol_tag,
             });
         }
         push_ctx(rows, "after");
@@ -545,11 +574,23 @@ fn format_match_list(items: &[Value]) -> String {
                 .map(|r| r.line.to_string().len())
                 .max()
                 .unwrap_or(1);
+            let mut last_sym_tag: Option<String> = None;
             let body = rows
                 .into_iter()
                 .map(|r| {
                     let sep = if r.is_context { "-" } else { "|" };
-                    format!("{:>max_width$} {sep} {}", r.line, r.text)
+                    let suffix = if !r.is_context {
+                        match r.symbol_tag {
+                            Some(ref tag) if last_sym_tag.as_deref() != Some(tag.as_str()) => {
+                                last_sym_tag = Some(tag.clone());
+                                format!("  {tag}")
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!("{:>max_width$} {sep} {}{suffix}", r.line, r.text)
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -737,13 +778,13 @@ fn format_sym_list(items: &[Value]) -> String {
         .join("\n\n")
 }
 
-fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
+pub(crate) fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }
     let orig_len = text.len();
     let notice = format!(
-        "\n\n[truncated: {orig_len} bytes > {max_bytes} bytes limit — filter, slice, or reduce limit in your script]"
+        "\n\n[truncated: {orig_len} bytes > {max_bytes} bytes limit — narrow limit/path or read target lines directly via host read_file]"
     );
     let keep_budget = max_bytes.saturating_sub(notice.len());
     let mut cut = keep_budget.min(text.len());
@@ -1104,11 +1145,14 @@ mod tests {
                 "line": 10,
                 "col": 1,
                 "text": "let ok = verify();",
+                "symbol": "check",
+                "symbolKind": "function",
+                "symbolRange": [8, 12],
                 "before": [{ "line": 9, "text": "// check token" }],
                 "after": [{ "line": 11, "text": "return ok;" }]
             }
         ]);
         let ctx_out = render_compact_output(&ctx_matches, &[], 8192);
-        assert!(ctx_out.contains("src/a.rs (1 match)\n```rs\n 9 - // check token\n10 | let ok = verify();\n11 - return ok;\n```"));
+        assert!(ctx_out.contains("src/a.rs (1 match)\n```rs\n 9 - // check token\n10 | let ok = verify();  [function check L8-12] (5L)\n11 - return ok;\n```"));
     }
 }

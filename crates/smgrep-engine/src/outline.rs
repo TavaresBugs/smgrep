@@ -217,6 +217,8 @@ fn classify_definition(node: Node, lang: Language) -> Option<&'static str> {
                     Some("arrow_function" | "function_expression" | "function")
                 ) {
                     Some("function")
+                } else if is_module_level_js_const(node) {
+                    Some("const")
                 } else {
                     None
                 }
@@ -281,6 +283,31 @@ fn classify_definition(node: Node, lang: Language) -> Option<&'static str> {
         },
         _ => None,
     }
+}
+
+fn is_module_level_js_const(node: Node) -> bool {
+    if node.kind() != "variable_declarator" {
+        return false;
+    }
+    if !node
+        .child_by_field_name("name")
+        .is_some_and(|n| n.kind() == "identifier")
+    {
+        return false;
+    }
+    let Some(decl) = node.parent() else {
+        return false;
+    };
+    if decl.kind() != "lexical_declaration" || !decl.child(0).is_some_and(|c| c.kind() == "const") {
+        return false;
+    }
+    let Some(parent) = decl.parent() else {
+        return false;
+    };
+    if parent.kind() == "program" {
+        return true;
+    }
+    parent.kind() == "export_statement" && parent.parent().is_some_and(|gp| gp.kind() == "program")
 }
 
 fn has_ancestor(mut node: Node, kind: &str) -> bool {
@@ -549,6 +576,43 @@ pub fn resolve_symbol_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_extracts_module_level_ts_consts_without_locals() {
+        let src = r#"export const EDGE_SCORE_VERSION = 2;
+
+export const EDGE_SCORE_WEIGHTS: Record<string, number> = {
+  winRate: 15,
+  profitFactor: 25,
+};
+
+const { destructured } = EDGE_SCORE_WEIGHTS;
+
+export const computeScore = (x: number): number => {
+  const localHelper = x * 2;
+  return localHelper;
+};
+"#;
+        let syms = extract_outline_from_str(Language::TypeScript, src).unwrap();
+        let summary: Vec<(&str, &str)> = syms
+            .iter()
+            .map(|s| (s.kind.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("const", "EDGE_SCORE_VERSION"),
+                ("const", "EDGE_SCORE_WEIGHTS"),
+                ("function", "computeScore"),
+            ]
+        );
+        let weights = syms
+            .iter()
+            .find(|s| s.name == "EDGE_SCORE_WEIGHTS")
+            .unwrap();
+        assert_eq!(weights.start_line, 3);
+        assert_eq!(weights.end_line, 6);
+    }
 
     #[test]
     fn outline_extracts_exported_ts_arrow_functions() {

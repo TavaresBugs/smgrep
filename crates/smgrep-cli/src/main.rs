@@ -24,6 +24,7 @@ use smgrep_engine::models::{
     GEMMA2_STAGING_CACHE_DIR, GEMMA2_TOKENIZER_SHA256, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME,
     NEMOTRON_Q6_K_SHA256, NEMOTRON_TOKENIZER_SHA256,
 };
+use smgrep_engine::read::DEFAULT_READ_MAX_LINES;
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::repo_map::RepoMapOptions;
 use smgrep_engine::store::IndexOptions;
@@ -149,6 +150,14 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum McpToolsetArg {
+    #[default]
+    Hybrid,
+    #[value(name = "cli-hybrid")]
+    CliHybrid,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List workspace files respecting .gitignore and .smgrepignore (plus legacy .ckignore/.osgrepignore)
@@ -170,9 +179,11 @@ enum Commands {
     Regex {
         /// Regular expression pattern (or literal text when -F is set)
         pattern: String,
-        /// Restrict search to a relative file or subdirectory
+        /// Restrict search to relative file(s) or subdirector(y/ies)
         #[arg(long)]
-        path: Option<String>,
+        path: Vec<String>,
+        /// Optional relative file(s) or subdirector(y/ies)
+        paths: Vec<String>,
         #[command(flatten)]
         flags: RegexFlags,
         /// Maximum matches returned (default: 20)
@@ -187,13 +198,14 @@ enum Commands {
     },
     /// Extract AST symbol outline (Tree-sitter + Markdown headings) without loading function bodies
     Outline {
-        /// Relative workspace file path
-        file: String,
-        /// Emit compact JSON array output
+        /// Relative workspace file path(s)
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// Emit compact JSON output
         #[arg(long)]
         json: bool,
     },
-    /// Surgical 1-indexed line-range read (with path traversal guard)
+    /// Surgical 1-indexed line-range read (capped at 150 lines by default unless --full is set)
     Read {
         /// Relative workspace file path
         file: String,
@@ -201,23 +213,27 @@ enum Commands {
         start_line: usize,
         /// Last 1-indexed line to read (inclusive)
         end_line: usize,
+        /// Bypass the 150-line safety cap and print the entire requested range
+        #[arg(long, default_value_t = false)]
+        full: bool,
         /// Emit compact JSON object output
         #[arg(long)]
         json: bool,
     },
-    /// Read a single symbol body via AST outline (hard cap: 150 lines)
+    /// Read one or more complete symbols via AST outline (hard cap: 150 lines per symbol)
     ReadSymbol {
         /// Relative workspace file path
         file: String,
-        /// Symbol name to read from the AST outline
-        symbol: String,
+        /// One or more symbol names to read from the AST outline
+        #[arg(required = true)]
+        symbols: Vec<String>,
         /// Start line hint when multiple overloaded symbols match
         #[arg(long)]
         start_line: Option<usize>,
         /// Maximum lines returned per symbol body (hard cap: 150)
         #[arg(long, default_value_t = 150)]
         max_lines: usize,
-        /// Emit compact JSON object output
+        /// Emit compact JSON output
         #[arg(long)]
         json: bool,
     },
@@ -357,6 +373,14 @@ enum Commands {
             default_value_t = false
         )]
         no_verify: bool,
+        /// Select MCP tool surface (`hybrid`: 3 tools; `cli-hybrid`: batched `cli` + `execute`)
+        #[arg(
+            long = "toolset",
+            env = "SMGREP_MCP_TOOLSET",
+            value_enum,
+            default_value_t = McpToolsetArg::Hybrid
+        )]
+        toolset: McpToolsetArg,
     },
     /// Authorize (or inspect/revoke) execution of repository commands (.smgrep.toml, verify, local LSP)
     Trust {
@@ -416,9 +440,32 @@ fn print_jsonl<T: serde::Serialize>(items: &[T]) -> Result<()> {
     Ok(())
 }
 
-fn build_regex_options(path: Option<String>, flags: RegexFlags, limit: usize) -> RegexOptions {
+fn build_regex_options(
+    raw_paths: Vec<String>,
+    extra_paths: Vec<String>,
+    flags: RegexFlags,
+    limit: usize,
+) -> RegexOptions {
+    let mut all = Vec::new();
+    for raw in raw_paths.into_iter().chain(extra_paths) {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                continue;
+            }
+            if !all.iter().any(|p| p == trimmed) {
+                all.push(trimmed.to_string());
+            }
+        }
+    }
+    let (path, paths) = match all.len() {
+        0 => (None, Vec::new()),
+        1 => (Some(all.remove(0)), Vec::new()),
+        _ => (None, all),
+    };
     RegexOptions {
         path,
+        paths,
         glob: flags.glob,
         case_insensitive: flags.case_insensitive,
         word_regexp: flags.word_regexp,
@@ -448,14 +495,32 @@ fn render_regex_output(
         let has_context = matches
             .iter()
             .any(|m| !m.before.is_empty() || !m.after.is_empty());
+        let mut last_path: Option<&str> = None;
+        let mut last_tag: Option<String> = None;
         for (idx, m) in matches.iter().enumerate() {
             if has_context && idx > 0 {
                 println!("--");
             }
+            if last_path != Some(m.path.as_str()) {
+                last_path = Some(&m.path);
+                last_tag = None;
+            }
             for ctx in &m.before {
                 println!("./{}-{}- {}", m.path, ctx.line, ctx.text);
             }
-            println!("./{}:{}: {}", m.path, m.line, m.text);
+            let tag = smgrep_core::format_match_symbol_tag(
+                m.symbol.as_deref(),
+                m.symbol_kind.as_deref(),
+                m.symbol_range,
+            );
+            let suffix = match tag {
+                Some(ref t) if last_tag.as_deref() != Some(t.as_str()) => {
+                    last_tag = Some(t.clone());
+                    format!("  {t}")
+                }
+                _ => String::new(),
+            };
+            println!("./{}:{}: {}{suffix}", m.path, m.line, m.text);
             for ctx in &m.after {
                 println!("./{}-{}- {}", m.path, ctx.line, ctx.text);
             }
@@ -620,72 +685,112 @@ fn render_files_output(entries: &[smgrep_core::FileEntry], json: bool) -> Result
     Ok(())
 }
 
-fn render_outline_output(
-    file: &str,
-    symbols: &[smgrep_core::SymbolOutline],
+fn render_outline_outputs(
+    groups: &[(String, Vec<smgrep_core::SymbolOutline>)],
     json: bool,
 ) -> Result<()> {
     if json {
-        return print_compact_json(&symbols);
+        if groups.len() == 1 {
+            return print_compact_json(&groups[0].1);
+        }
+        let mapped: Vec<_> = groups
+            .iter()
+            .map(|(file, symbols)| serde_json::json!({ "path": file, "symbols": symbols }))
+            .collect();
+        return print_compact_json(&mapped);
     }
-    if symbols.is_empty() {
-        println!("{file} (0 symbols)");
-        return Ok(());
+    for (idx, (file, symbols)) in groups.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        if symbols.is_empty() {
+            println!("{file} (0 symbols)");
+            continue;
+        }
+        let noun = if symbols.len() == 1 {
+            "symbol"
+        } else {
+            "symbols"
+        };
+        println!(
+            "{file} ({} {noun})\n{}",
+            symbols.len(),
+            smgrep_core::format_symbol_outline_rows(symbols)
+        );
     }
-    let noun = if symbols.len() == 1 {
-        "symbol"
-    } else {
-        "symbols"
-    };
-    println!(
-        "{file} ({} {noun})\n{}",
-        symbols.len(),
-        smgrep_core::format_symbol_outline_rows(symbols)
-    );
     Ok(())
 }
 
-fn render_read_output(file: &str, start_line: usize, snippet: &str, json: bool) -> Result<()> {
+fn cap_read_end(start_line: usize, end_line: usize, full: bool) -> usize {
+    if full {
+        end_line
+    } else {
+        end_line.min(start_line.saturating_add(DEFAULT_READ_MAX_LINES - 1))
+    }
+}
+
+fn render_read_output(
+    file: &str,
+    start_line: usize,
+    requested_end: usize,
+    capped_end: usize,
+    snippet: &str,
+    json: bool,
+) -> Result<()> {
     let line_count = snippet.lines().count();
     let actual_end = if line_count == 0 {
         start_line
     } else {
         start_line + line_count - 1
     };
+    let truncated = requested_end > capped_end && line_count >= DEFAULT_READ_MAX_LINES;
     if json {
         return print_compact_json(&serde_json::json!({
             "path": file,
             "start": start_line,
             "end": actual_end,
+            "truncated": truncated,
             "content": snippet,
         }));
     }
+    let truncated_note = if truncated {
+        " (truncated to 150 lines; pass --full or smaller range)"
+    } else {
+        ""
+    };
     if snippet.is_empty() {
-        println!("{file}:{start_line}-{actual_end}\n(empty)");
+        println!("{file}:{start_line}-{actual_end}{truncated_note}\n(empty)");
     } else {
         println!(
-            "{file}:{start_line}-{actual_end}\n{}",
+            "{file}:{start_line}-{actual_end}{truncated_note}\n{}",
             smgrep_core::format_numbered_lines(snippet, start_line)
         );
     }
     Ok(())
 }
 
-fn render_read_symbol_output(res: &smgrep_core::ReadSymbolResult, json: bool) -> Result<()> {
+fn render_read_symbol_outputs(results: &[smgrep_core::ReadSymbolResult], json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string(res)?);
-        return Ok(());
+        if results.len() == 1 {
+            return print_compact_json(&results[0]);
+        }
+        return print_compact_json(&results);
     }
-    let suffix = if res.truncated {
-        format!(" (truncated, total {} lines)", res.total_lines)
-    } else {
-        String::new()
-    };
-    let numbered = smgrep_core::format_numbered_lines(&res.content, res.start);
-    println!(
-        "{}:{}-{} [{} {}]{suffix}\n{numbered}",
-        res.path, res.start, res.end, res.kind, res.symbol
-    );
+    for (idx, res) in results.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        let suffix = if res.truncated {
+            format!(" (truncated, total {} lines)", res.total_lines)
+        } else {
+            String::new()
+        };
+        let numbered = smgrep_core::format_numbered_lines(&res.content, res.start);
+        println!(
+            "{}:{}-{} [{} {}]{suffix}\n{numbered}",
+            res.path, res.start, res.end, res.kind, res.symbol
+        );
+    }
     Ok(())
 }
 
@@ -840,13 +945,9 @@ fn main() -> Result<()> {
     let Some(command) = cli.command else {
         if let Some(query) = cli.query {
             if cli.regex_mode {
-                if cli.search.path.len() > 1 {
-                    anyhow::bail!(
-                        "-r/--regex accepts a single --path prefix; pass one path or combine with --glob"
-                    );
-                }
                 let opts = build_regex_options(
-                    cli.search.path.into_iter().next(),
+                    cli.search.path,
+                    Vec::new(),
                     cli.rx,
                     cli.search.limit.unwrap_or(20),
                 );
@@ -869,12 +970,13 @@ fn main() -> Result<()> {
         Commands::Regex {
             pattern,
             path,
+            paths,
             flags,
             limit,
             json,
             jsonl,
         } => {
-            let opts = build_regex_options(path, flags, limit);
+            let opts = build_regex_options(path, paths, flags, limit);
             let files_only = opts.files_with_matches;
             let matches = LocalEngine::new(&cli.root)?.regex_sync(&pattern, &opts)?;
             render_regex_output(&matches, files_only, json, jsonl)?;
@@ -889,33 +991,40 @@ fn main() -> Result<()> {
             let entries = LocalEngine::new(&cli.root)?.files_sync(&opts)?;
             render_files_output(&entries, json)?;
         }
-        Commands::Outline { file, json } if cli.no_daemon => {
-            let symbols = LocalEngine::new(&cli.root)?.outline_sync(&file)?;
-            render_outline_output(&file, &symbols, json)?;
+        Commands::Outline { files, json } if cli.no_daemon => {
+            let engine = LocalEngine::new(&cli.root)?;
+            let mut groups = Vec::with_capacity(files.len());
+            for file in files {
+                let symbols = engine.outline_sync(&file)?;
+                groups.push((file, symbols));
+            }
+            render_outline_outputs(&groups, json)?;
         }
         Commands::Read {
             file,
             start_line,
             end_line,
+            full,
             json,
         } if cli.no_daemon => {
-            let snippet = LocalEngine::new(&cli.root)?.read_sync(&file, start_line, end_line)?;
-            render_read_output(&file, start_line, &snippet, json)?;
+            let capped_end = cap_read_end(start_line, end_line, full);
+            let snippet = LocalEngine::new(&cli.root)?.read_sync(&file, start_line, capped_end)?;
+            render_read_output(&file, start_line, end_line, capped_end, &snippet, json)?;
         }
         Commands::ReadSymbol {
             file,
-            symbol,
+            symbols,
             start_line,
             max_lines,
             json,
         } if cli.no_daemon => {
-            let res = LocalEngine::new(&cli.root)?.read_symbol_sync(
-                &file,
-                &symbol,
-                start_line,
-                Some(max_lines),
-            )?;
-            render_read_symbol_output(&res, json)?;
+            let engine = LocalEngine::new(&cli.root)?;
+            let hint = if symbols.len() == 1 { start_line } else { None };
+            let mut results = Vec::with_capacity(symbols.len());
+            for symbol in symbols {
+                results.push(engine.read_symbol_sync(&file, &symbol, hint, Some(max_lines))?);
+            }
+            render_read_symbol_outputs(&results, json)?;
         }
         Commands::Index {
             model,
@@ -1028,6 +1137,7 @@ fn main() -> Result<()> {
             allow_roots,
             read_only,
             no_verify,
+            toolset,
         } => {
             if transport != "stdio" {
                 anyhow::bail!("Unsupported MCP transport: '{transport}'. Use 'stdio'.");
@@ -1042,6 +1152,10 @@ fn main() -> Result<()> {
                 .into_iter()
                 .filter_map(|p| p.canonicalize().ok())
                 .collect();
+            let mcp_toolset = match toolset {
+                McpToolsetArg::Hybrid => smgrep_mcp::McpToolset::Hybrid,
+                McpToolsetArg::CliHybrid => smgrep_mcp::McpToolset::CliHybrid,
+            };
             block_on_server(smgrep_mcp::run_mcp_stdio_with_options(
                 workspace_root,
                 runtime_dir,
@@ -1049,6 +1163,7 @@ fn main() -> Result<()> {
                     allowed_roots: canon_allowed,
                     read_only,
                     allow_verify: !no_verify,
+                    toolset: mcp_toolset,
                 },
             ))?;
         }
@@ -1205,40 +1320,50 @@ async fn run_async_command(
                 .await?;
             render_files_output(&entries, json)?;
         }
-        Commands::Outline { file, json } => {
+        Commands::Outline { files, json } => {
             let root = root_arg.canonicalize()?;
-            let symbols = resolve_daemon_client(&runtime_dir)
-                .await?
-                .outline(&root, &file)
-                .await?;
-            render_outline_output(&file, &symbols, json)?;
+            let client = resolve_daemon_client(&runtime_dir).await?;
+            let mut groups = Vec::with_capacity(files.len());
+            for file in files {
+                let symbols = client.outline(&root, &file).await?;
+                groups.push((file, symbols));
+            }
+            render_outline_outputs(&groups, json)?;
         }
         Commands::Read {
             file,
             start_line,
             end_line,
+            full,
             json,
         } => {
             let root = root_arg.canonicalize()?;
+            let capped_end = cap_read_end(start_line, end_line, full);
             let snippet = resolve_daemon_client(&runtime_dir)
                 .await?
-                .read(&root, &file, start_line, end_line)
+                .read(&root, &file, start_line, capped_end)
                 .await?;
-            render_read_output(&file, start_line, &snippet, json)?;
+            render_read_output(&file, start_line, end_line, capped_end, &snippet, json)?;
         }
         Commands::ReadSymbol {
             file,
-            symbol,
+            symbols,
             start_line,
             max_lines,
             json,
         } => {
             let root = root_arg.canonicalize()?;
-            let res = resolve_daemon_client(&runtime_dir)
-                .await?
-                .read_symbol(&root, &file, &symbol, start_line, Some(max_lines))
-                .await?;
-            render_read_symbol_output(&res, json)?;
+            let client = resolve_daemon_client(&runtime_dir).await?;
+            let hint = if symbols.len() == 1 { start_line } else { None };
+            let mut results = Vec::with_capacity(symbols.len());
+            for symbol in symbols {
+                results.push(
+                    client
+                        .read_symbol(&root, &file, &symbol, hint, Some(max_lines))
+                        .await?,
+                );
+            }
+            render_read_symbol_outputs(&results, json)?;
         }
         Commands::Index {
             model,
@@ -1889,6 +2014,34 @@ mod tests {
 
         let doc = Cli::try_parse_from(["smgrep", "doctor"]).unwrap();
         assert!(matches!(doc.command, Some(Commands::Doctor { .. })));
+
+        let mcp_cli_hyb =
+            Cli::try_parse_from(["smgrep", "mcp", "--toolset", "cli-hybrid"]).unwrap();
+        assert!(matches!(
+            mcp_cli_hyb.command,
+            Some(Commands::Mcp {
+                toolset: McpToolsetArg::CliHybrid,
+                ..
+            })
+        ));
+
+        let rs_batch =
+            Cli::try_parse_from(["smgrep", "read-symbol", "src/a.ts", "fnA", "CONST_B"]).unwrap();
+        match rs_batch.command {
+            Some(Commands::ReadSymbol { file, symbols, .. }) => {
+                assert_eq!(file, "src/a.ts");
+                assert_eq!(symbols, vec!["fnA", "CONST_B"]);
+            }
+            _ => panic!("expected Commands::ReadSymbol"),
+        }
+
+        let r_capped = Cli::try_parse_from(["smgrep", "read", "src/a.ts", "1", "500"]).unwrap();
+        assert!(matches!(
+            r_capped.command,
+            Some(Commands::Read { full: false, .. })
+        ));
+        assert_eq!(cap_read_end(1, 500, false), DEFAULT_READ_MAX_LINES);
+        assert_eq!(cap_read_end(1, 500, true), 500);
 
         let caps = LlamaServerCapabilities {
             pooling_mean: true,

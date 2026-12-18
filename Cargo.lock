@@ -3341,6 +3341,7 @@ version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "globset",
  "rquickjs",
  "serde",
  "serde_json",

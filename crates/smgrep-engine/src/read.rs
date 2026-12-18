@@ -103,7 +103,51 @@ pub fn read_lines(
     Ok(selected.join("\n"))
 }
 
-pub const DEFAULT_READ_SYMBOL_MAX_LINES: usize = 150;
+pub const DEFAULT_READ_MAX_LINES: usize = 150;
+pub const DEFAULT_READ_SYMBOL_MAX_LINES: usize = DEFAULT_READ_MAX_LINES;
+
+/// Result of a bounded line-range read.
+#[derive(Debug, Clone)]
+pub struct BoundedReadResult {
+    pub content: String,
+    pub actual_end: usize,
+    pub line_count: usize,
+    pub truncated: bool,
+}
+
+/// Reads lines `start_line..=end_line`, optionally capping the slice to `max_lines`.
+pub fn read_lines_bounded(
+    workspace_root: &Path,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+    max_lines: Option<usize>,
+) -> Result<BoundedReadResult> {
+    if start_line == 0 || end_line == 0 {
+        bail!("start_line and end_line are 1-indexed and must be >= 1");
+    }
+    if end_line < start_line {
+        bail!("end_line ({end_line}) must be >= start_line ({start_line})");
+    }
+    let effective_end = match max_lines {
+        Some(cap) => end_line.min(start_line.saturating_add(cap.max(1) - 1)),
+        None => end_line,
+    };
+    let content = read_lines(workspace_root, path, start_line, effective_end)?;
+    let line_count = content.lines().count();
+    let actual_end = if line_count == 0 {
+        start_line
+    } else {
+        start_line + line_count - 1
+    };
+    let truncated = max_lines.is_some_and(|cap| end_line > effective_end && line_count >= cap);
+    Ok(BoundedReadResult {
+        content,
+        actual_end,
+        line_count,
+        truncated,
+    })
+}
 
 /// Reads a single symbol's body via native Tree-sitter outline + bounded line slice (hard cap: 150 lines).
 pub fn read_symbol(
@@ -185,6 +229,29 @@ mod tests {
         assert_eq!(huge.symbol, "hugeFn");
         assert!(huge.truncated);
         assert_eq!(huge.end - huge.start + 1, DEFAULT_READ_SYMBOL_MAX_LINES);
+    }
+
+    #[test]
+    fn read_symbol_reads_exported_ts_const_object() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("weights.ts");
+        std::fs::write(
+            &file,
+            "export const WEIGHTS = {\n  winRate: 15,\n  profitFactor: 25,\n};\nexport function noop() { return 0; }\n",
+        )
+        .unwrap();
+
+        let weights = read_symbol(dir.path(), "weights.ts", "WEIGHTS", None, None).unwrap();
+        assert_eq!(weights.symbol, "WEIGHTS");
+        assert_eq!(weights.kind, "const");
+        assert_eq!(weights.start, 1);
+        assert_eq!(weights.end, 4);
+        assert!(!weights.truncated);
+        assert!(weights.content.contains("profitFactor: 25"));
+
+        let bounded = read_lines_bounded(dir.path(), "weights.ts", 1, 500, Some(2)).unwrap();
+        assert_eq!(bounded.actual_end, 2);
+        assert!(bounded.truncated);
     }
 
     #[test]

@@ -31,14 +31,27 @@ use smgrep_engine::daemon::{
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_sandbox::{
-    DirectGrepOpts, DirectSearchOpts, SandboxBackend, SandboxConfig, SandboxRunner,
+    DirectCliOpts, DirectGrepOpts, DirectSearchOpts, SandboxBackend, SandboxConfig, SandboxRunner,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const SKILL_RESOURCE_URI: &str = "skill://smgrep/SKILL.md";
+pub const CLI_HYBRID_RESOURCE_URI: &str = "skill://smgrep/cli-hybrid.md";
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../skills/smgrep/SKILL.md");
+pub const EMBEDDED_CLI_HYBRID_MD: &str =
+    include_str!("../../../skills/smgrep/references/cli-hybrid.md");
+
+/// Selects which MCP tool surface `smgrep mcp` exposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpToolset {
+    /// Default 3-tool hybrid surface (`search`, `grep`, `execute`).
+    #[default]
+    Hybrid,
+    /// Experimental 2-tool surface (`cli` warm batch reader + `execute` for LSP/edit).
+    CliHybrid,
+}
 
 pub fn skill_sha256_hex() -> String {
     let mut h = Sha256::new();
@@ -53,6 +66,25 @@ pub const SERVER_INSTRUCTIONS: &str = "smgrep exposes three MCP tools for hybrid
 `grep` (declarative filtered literal/regex search, `context`, or file listing by `glob`/`path` omitting `pattern`), and \
 `execute` (QuickJS Code Mode exposing 9 boosted AST/LSP/edit tools: `repoMap`, `outline(p|p[])`, `read(p, line|sym)`, `status`, `refs`, `def`(+hover), `diag`, `rename`, `edit`(AST symbol or `{oldText,newText}` patch)). \
 Use native read/edit directly when exact paths are known (or for `.smgrepignore`-excluded files), `search` for behavior without names, `grep` for exact symbols, and `execute` when batching AST/LSP calls or refactoring. Full guide: resource skill://smgrep/SKILL.md.";
+
+pub const SERVER_INSTRUCTIONS_CLI_HYBRID: &str = "smgrep exposes two warm-daemon MCP tools alongside native file tools (`read_file`/`edit_file`/`run_command`): \
+`cli` to locate code (`search \"behavior\" --snippet 3 -m 4`, `regex \"symA|symB\" -m 25`, `outline a.ts b.ts`), auto-inlining short symbols (`<=150L`) right inside search/regex responses to save read calls, and \
+`execute` ONLY for LSP (`refs`/`def`/`diag`/`rename`) and AST/literal `edit`. \
+Use host `read_file` directly whenever you need to read files or spans not returned inline. Guide: skill://smgrep/cli-hybrid.md.";
+
+pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/outliner (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [--snippet 3 -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `repo-map`, `status`, `diff`, `recent`. Cascade auto-inline pulls short symbols (`<=150L`) into leftover budget during search/focused regex so you skip extra read calls; read other spans/files directly via host `read_file`. Use `execute` for LSP/edits only.";
+
+pub const CLI_HYBRID_EXECUTE_DTS: &str = r#"type O={root?:string};
+type Hit={path:string;start:number;end:number;symbol?:string;kind?:string;sig?:string;score:number;matchPct?:number;snippet?:string};
+type Match={path:string;line:number;col:number;text:string};
+type DiffRes={ok:boolean;path:string;linesChanged:number;diff?:string;syntaxErrorsDelta?:number};
+declare const smg:{
+  refs(p:string,sym:string,o?:O&{limit?:number}):Promise<Match[]>;
+  def(p:string,sym:string,o?:O&{hover?:boolean}):Promise<Hit[]>;
+  diag(paths:string|string[],o?:O&{severity?:string;limit?:number}):Promise<{path:string;line:number;col:number;severity:string;code?:string;message:string}[]>;
+  rename(p:string,sym:string,newName:string,o?:O&{line?:number}):Promise<{ok:boolean;symbol:string;newName:string;filesChanged:number;edits:{path:string;count:number}[]}>;
+  edit(p:string,target:string|{oldText:string;newText:string;replaceAll?:boolean},body?:string|O,o?:O&{startLine?:number;literal?:boolean;replaceAll?:boolean}):Promise<DiffRes&{symbol?:string;replacements?:number}>;
+};"#;
 
 pub const EXECUTE_TOOL_DESCRIPTION: &str = r#"Code Mode (QuickJS `smg.*`) for batched AST outline/read, LSP refs/def/diag/rename, AST/literal edit, and repoMap. Skip for plain search/grep or single known files. Plain JS (await/return, no TS syntax), 24KB default max.
 type O={root?:string};
@@ -346,6 +378,14 @@ pub struct GrepToolRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CliToolRequest {
+    /// One or more read-only `smgrep` commands separated by newlines or `&&` (e.g. `search "auth" --snippet 3 && regex "verify|check" -m 20`). Leading `smgrep ` is optional.
+    pub command: String,
+    /// Optional workspace root override.
+    pub root: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExecuteRequest {
     /// JavaScript code using `smg.*` (top-level await, Promise.all, and return).
     pub code: String,
@@ -357,6 +397,46 @@ pub struct ExecuteRequest {
 pub struct SmgrepMcpService {
     tool_router: ToolRouter<Self>,
     runner: Arc<SandboxRunner>,
+    toolset: McpToolset,
+    instructions: String,
+}
+
+fn format_budget_label(max_output_bytes: usize) -> String {
+    let kb = (max_output_bytes as f64) / 1024.0;
+    let approx_lines = (max_output_bytes / 52).max(20);
+    format!("{kb:.1} KB (~{approx_lines} lines)")
+}
+
+fn build_cli_hybrid_execute_description(max_output_bytes: usize) -> String {
+    let cap = format_budget_label(max_output_bytes);
+    format!(
+        "LSP & atomic edit ONLY (`refs`/`def`/`diag`/`rename`/`edit`; max {cap}). Use `cli` for search/outline and host `read_file` directly to read files. Plain JS (await/return, no TS syntax).\n{CLI_HYBRID_EXECUTE_DTS}"
+    )
+}
+
+fn build_cli_description(max_output_bytes: usize) -> String {
+    let cap = format_budget_label(max_output_bytes);
+    CLI_TOOL_DESCRIPTION.replacen(
+        "(output capped, no OS shell)",
+        &format!("(max {cap} total, no OS shell)"),
+        1,
+    )
+}
+
+fn build_runtime_instructions(toolset: McpToolset, max_output_bytes: usize) -> String {
+    match toolset {
+        McpToolset::Hybrid => SERVER_INSTRUCTIONS.to_string(),
+        McpToolset::CliHybrid => {
+            if max_output_bytes == smgrep_core::DEFAULT_MAX_OUTPUT_BYTES {
+                SERVER_INSTRUCTIONS_CLI_HYBRID.to_string()
+            } else {
+                format!(
+                    "{SERVER_INSTRUCTIONS_CLI_HYBRID} Active MCP output cap: {} per call.",
+                    format_budget_label(max_output_bytes)
+                )
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for SmgrepMcpService {
@@ -391,9 +471,48 @@ impl SmgrepMcpService {
         default_root: PathBuf,
         config: SandboxConfig,
     ) -> Self {
+        Self::new_with_toolset(backend, default_root, config, McpToolset::Hybrid)
+    }
+
+    pub fn new_with_toolset(
+        backend: Arc<dyn SandboxBackend>,
+        default_root: PathBuf,
+        config: SandboxConfig,
+        toolset: McpToolset,
+    ) -> Self {
         let mut tool_router = Self::tool_router();
+        match toolset {
+            McpToolset::Hybrid => {
+                tool_router.map.remove("cli");
+                if config.max_output_bytes != smgrep_core::DEFAULT_MAX_OUTPUT_BYTES {
+                    if let Some(route) = tool_router.map.get_mut("execute") {
+                        let cap = format_budget_label(config.max_output_bytes);
+                        route.attr.description =
+                            Some(std::borrow::Cow::Owned(EXECUTE_TOOL_DESCRIPTION.replacen(
+                                "24KB default max",
+                                &format!("{cap} max"),
+                                1,
+                            )));
+                    }
+                }
+            }
+            McpToolset::CliHybrid => {
+                tool_router.map.remove("search");
+                tool_router.map.remove("grep");
+                if let Some(route) = tool_router.map.get_mut("cli") {
+                    route.attr.description = Some(std::borrow::Cow::Owned(build_cli_description(
+                        config.max_output_bytes,
+                    )));
+                }
+                if let Some(route) = tool_router.map.get_mut("execute") {
+                    route.attr.description = Some(std::borrow::Cow::Owned(
+                        build_cli_hybrid_execute_description(config.max_output_bytes),
+                    ));
+                }
+            }
+        }
         let read_only_mcp = config.read_only;
-        for name in ["search", "grep", "execute"] {
+        for name in ["search", "grep", "cli", "execute"] {
             if let Some(route) = tool_router.map.get_mut(name) {
                 let mut meta_map = serde_json::Map::new();
                 meta_map.insert("anthropic/alwaysLoad".into(), serde_json::json!(true));
@@ -407,10 +526,31 @@ impl SmgrepMcpService {
                     Some(ToolAnnotations::new().read_only(is_ro).destructive(!is_ro));
             }
         }
+        let instructions = build_runtime_instructions(toolset, config.max_output_bytes);
         Self {
             tool_router,
             runner: Arc::new(SandboxRunner::new(backend, default_root, config)),
+            toolset,
+            instructions,
         }
+    }
+
+    #[tool(
+        name = "cli",
+        description = "Closed read-only batch `smgrep` locator/outliner (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [--snippet 3 -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `repo-map`, `status`, `diff`, `recent`. Cascade auto-inline pulls short symbols (`<=150L`) into leftover budget during search/focused regex so you skip extra read calls; read other spans/files directly via host `read_file`. Use `execute` for LSP/edits only."
+    )]
+    async fn cli(
+        &self,
+        Parameters(req): Parameters<CliToolRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let res = self
+            .runner
+            .cli_direct(DirectCliOpts {
+                command: req.command,
+                root: req.root,
+            })
+            .await;
+        render_tool_result(res)
     }
 
     #[tool(
@@ -433,6 +573,7 @@ impl SmgrepMcpService {
                 snippet_lines: None,
                 strict: req.strict.unwrap_or(false),
                 lookup: req.lookup.unwrap_or(false),
+                inline_max_lines: None,
             })
             .await;
         render_tool_result(res)
@@ -452,6 +593,7 @@ impl SmgrepMcpService {
                 pattern: req.pattern,
                 root: req.root,
                 path: req.path,
+                paths: Vec::new(),
                 glob: req.glob,
                 fixed: req.fixed.unwrap_or(false),
                 case_insensitive: req.case_insensitive.unwrap_or(false),
@@ -459,6 +601,7 @@ impl SmgrepMcpService {
                 files_only: req.files_only.unwrap_or(false),
                 context: req.context,
                 limit: req.limit,
+                inline_max_lines: None,
             })
             .await;
         render_tool_result(res)
@@ -492,7 +635,7 @@ impl ServerHandler for SmgrepMcpService {
         .with_server_info(
             Implementation::new("smgrep", env!("CARGO_PKG_VERSION")).with_title("smgrep"),
         )
-        .with_instructions(SERVER_INSTRUCTIONS)
+        .with_instructions(self.instructions.as_str())
     }
 
     async fn list_resources(
@@ -502,14 +645,26 @@ impl ServerHandler for SmgrepMcpService {
     ) -> std::result::Result<ListResourcesResult, McpError> {
         let digest = skill_sha256_hex();
         let byte_len = EMBEDDED_SKILL_MD.len();
-        let res = Resource::new(SKILL_RESOURCE_URI, "smgrep")
+        let main_res = Resource::new(SKILL_RESOURCE_URI, "smgrep")
             .with_title("smgrep Workflow Skill (SEP-2640)")
             .with_description(format!(
                 "Semantic-first workflow skill for smgrep execute (smg.*); bytes={byte_len}; sha256:{digest}"
             ))
             .with_mime_type("text/markdown")
             .with_size(byte_len as u64);
-        Ok(ListResourcesResult::with_all_items(vec![res]))
+        let mut items = Vec::new();
+        if self.toolset == McpToolset::CliHybrid {
+            let cli_res = Resource::new(CLI_HYBRID_RESOURCE_URI, "smgrep-cli-hybrid")
+                .with_title("smgrep cli-hybrid Workflow Skill")
+                .with_description(
+                    "2-tool warm-daemon CLI + execute workflow for smgrep --toolset cli-hybrid",
+                )
+                .with_mime_type("text/markdown")
+                .with_size(EMBEDDED_CLI_HYBRID_MD.len() as u64);
+            items.push(cli_res);
+        }
+        items.push(main_res);
+        Ok(ListResourcesResult::with_all_items(items))
     }
 
     async fn read_resource(
@@ -517,6 +672,14 @@ impl ServerHandler for SmgrepMcpService {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ReadResourceResponse, McpError> {
+        if request.uri == CLI_HYBRID_RESOURCE_URI {
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                EMBEDDED_CLI_HYBRID_MD,
+                CLI_HYBRID_RESOURCE_URI,
+            )
+            .with_mime_type("text/markdown")])
+            .into());
+        }
         if request.uri != SKILL_RESOURCE_URI {
             return Err(McpError::resource_not_found(
                 format!("Resource not found: {}", request.uri),
@@ -549,6 +712,7 @@ pub struct McpServerOptions {
     pub allowed_roots: Vec<PathBuf>,
     pub read_only: bool,
     pub allow_verify: bool,
+    pub toolset: McpToolset,
 }
 
 /// Starts the MCP server over `stdio` transport (logs always go to `stderr`).
@@ -564,6 +728,7 @@ pub async fn run_mcp_stdio(
             allowed_roots,
             read_only: false,
             allow_verify: true,
+            toolset: McpToolset::Hybrid,
         },
     )
     .await
@@ -592,7 +757,7 @@ pub async fn run_mcp_stdio_with_options(
             cfg.timeout_ms = parsed.max(1000);
         }
     }
-    let service = SmgrepMcpService::new(backend, default_root, cfg);
+    let service = SmgrepMcpService::new_with_toolset(backend, default_root, cfg, opts.toolset);
     let transport = sanitizing_stdio_transport();
     let server = service.serve(transport).await?;
     server.waiting().await?;
@@ -900,5 +1065,22 @@ mod tests {
             classify_incoming_jsonrpc_line(unknown_notif),
             IncomingAction::Drop
         ));
+    }
+
+    #[test]
+    fn cli_hybrid_surfaces_runtime_budget_and_omits_execute_reads() {
+        let instr = build_runtime_instructions(McpToolset::CliHybrid, 9500);
+        assert!(instr.contains("9.3 KB (~182 lines)"));
+        assert!(!instr.contains("read-symbol"));
+        let cli_desc = build_cli_description(9500);
+        assert!(cli_desc.contains("max 9.3 KB (~182 lines) total"));
+        assert!(cli_desc.contains("read_file"));
+        assert!(!cli_desc.contains("read-symbol"));
+        assert!(!cli_desc.contains("`read <path>"));
+        let exec_desc = build_cli_hybrid_execute_description(9500);
+        assert!(exec_desc.contains("max 9.3 KB (~182 lines)"));
+        assert!(!exec_desc.contains("read("));
+        assert!(!exec_desc.contains("ReadSym"));
+        assert!(exec_desc.contains("declare const smg:{"));
     }
 }

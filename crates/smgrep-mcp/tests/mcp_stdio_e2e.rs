@@ -651,3 +651,254 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
+    let runtime = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/auth.rs"),
+        "/// Validate session token\npub fn validate_session_token(tok: &str) -> bool {\n    tok.len() >= 8\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/weights.ts"),
+        "export const EDGE_WEIGHTS = {\n  winRate: 15,\n  profitFactor: 25,\n};\n\nexport const score = (v: number): number => v * EDGE_WEIGHTS.winRate;\n",
+    )
+    .unwrap();
+
+    run_git(ws.path(), &["init", "-b", "main"]);
+    run_git(ws.path(), &["add", "."]);
+    run_git(ws.path(), &["commit", "-m", "init cli-hybrid fixture"]);
+
+    let daemon = start_daemon(
+        DaemonConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            auto_port_fallback: true,
+            runtime_dir: runtime.path().to_path_buf(),
+            debounce_ms: 80,
+            daemon_idle_secs: 0,
+            reranker_idle_secs: 0,
+            workspace_idle_secs: 0,
+            idle_check_interval_ms: 500,
+            lsp: Default::default(),
+        },
+        mock_model_pool(),
+    )
+    .await
+    .unwrap();
+
+    let client = DaemonClient::from_info(&daemon.info);
+    client
+        .index(&IndexRequest {
+            root: ws.path().to_path_buf(),
+            model: Some("mxbai-xsmall".into()),
+            force: false,
+            switch_model: false,
+        })
+        .await
+        .unwrap();
+
+    let (client_to_server_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client_rx) = tokio::io::duplex(64 * 1024);
+
+    let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
+    let service = SmgrepMcpService::new_with_toolset(
+        backend,
+        ws.path().canonicalize().unwrap(),
+        SandboxConfig::default(),
+        smgrep_mcp::McpToolset::CliHybrid,
+    );
+
+    let server_task = tokio::spawn(async move {
+        let running = service.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let mut writer = client_to_server_tx;
+    let mut reader = BufReader::new(server_to_client_rx);
+
+    async fn send_rpc(writer: &mut tokio::io::DuplexStream, msg: &Value) {
+        let line = format!("{}\n", serde_json::to_string(msg).unwrap());
+        writer.write_all(line.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn recv_rpc(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).expect("JSON-RPC válido do servidor MCP")
+    }
+
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test-cli-hyb", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let init_resp = recv_rpc(&mut reader).await;
+    assert_eq!(
+        init_resp["result"]["instructions"],
+        smgrep_mcp::SERVER_INSTRUCTIONS_CLI_HYBRID
+    );
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let list_resp = recv_rpc(&mut reader).await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, vec!["cli", "execute"]);
+    let cli_tool = tools.iter().find(|t| t["name"] == "cli").unwrap();
+    assert_eq!(cli_tool["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(cli_tool["_meta"]["anthropic/alwaysLoad"], json!(true));
+    let exec_tool = tools.iter().find(|t| t["name"] == "execute").unwrap();
+    let cli_desc = cli_tool["description"].as_str().unwrap();
+    let exec_desc = exec_tool["description"].as_str().unwrap();
+    assert!(!cli_desc.contains("read-symbol") && !cli_desc.contains("`read <path>"));
+    assert!(!exec_desc.contains("read(") && !exec_desc.contains("ReadSym"));
+    let schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
+    assert!(
+        schema_bytes <= 3600,
+        "cli-hybrid tools/list schema unexpectedly large: {schema_bytes}"
+    );
+
+    // Execute a 1-turn batched cli discovery: cascade auto-inline returns short definitions without extra read calls
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "cli",
+                "arguments": {
+                    "command": "search \"session token\" --snippet 2 -m 3 && regex \"validate_session_token|EDGE_WEIGHTS\" -m 10 && outline src/weights.ts"
+                }
+            }
+        }),
+    )
+    .await;
+    let batch_resp = recv_rpc(&mut reader).await;
+    assert_ne!(batch_resp["result"]["isError"], json!(true));
+    let batch_txt = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(batch_txt.contains("=== [1/3]"));
+    assert!(batch_txt.contains("=== [2/3]"));
+    assert!(batch_txt.contains("[function validate_session_token L2-4]"));
+    assert!(
+        batch_txt.contains("profitFactor: 25"),
+        "expected cascade auto-inline in regex output: {batch_txt}"
+    );
+    assert!(batch_txt.contains("=== [3/3]"));
+    assert!(batch_txt.contains("EDGE_WEIGHTS"));
+
+    // Preserve valid sections in `&&` batches when a sibling subcommand hits a missing path
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "cli",
+                "arguments": {
+                    "command": "files src && files missing_pkg"
+                }
+            }
+        }),
+    )
+    .await;
+    let partial_resp = recv_rpc(&mut reader).await;
+    assert_ne!(partial_resp["result"]["isError"], json!(true));
+    let partial_txt = partial_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(partial_txt.contains("=== [1/2]") && partial_txt.contains("src/auth.rs"));
+    assert!(
+        partial_txt.contains("=== [2/2]")
+            && partial_txt.contains("[error] File not found: missing_pkg.")
+    );
+
+    // Verify 0-hit regex returns semantic/BM25 fallback hints from the warm daemon
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "cli",
+                "arguments": {
+                    "command": "regex \"validate_session_token_missing\" -m 5"
+                }
+            }
+        }),
+    )
+    .await;
+    let fallback_resp = recv_rpc(&mut reader).await;
+    assert_ne!(fallback_resp["result"]["isError"], json!(true));
+    let fallback_txt = fallback_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fallback_txt.contains("0 exact matches for `validate_session_token_missing`")
+            && fallback_txt.contains("src/auth.rs"),
+        "expected semantic/BM25 fallback hint on 0-hit regex, got: {fallback_txt}"
+    );
+
+    // Reject shell pipe, write subcommand, and unauthorized root inside cli
+    for (id, bad_cmd, expected) in [
+        (4, "search token | head", "without shell pipes"),
+        (5, "rename src/auth.rs a b", "execute"),
+        (6, "search passwd --root /etc", UNAUTHORIZED_ROOT_ERR),
+        (
+            11,
+            "search token && search passwd --root /etc",
+            UNAUTHORIZED_ROOT_ERR,
+        ),
+        (8, "read src/auth.rs 1 10", "native file reader"),
+        (
+            9,
+            "read-symbol src/weights.ts EDGE_WEIGHTS",
+            "native file reader",
+        ),
+    ] {
+        send_rpc(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "cli", "arguments": { "command": bad_cmd } }
+            }),
+        )
+        .await;
+        let err_resp = recv_rpc(&mut reader).await;
+        assert_eq!(err_resp["result"]["isError"], json!(true));
+        let txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains(expected), "cmd={bad_cmd}, got={txt}");
+    }
+
+    drop(writer);
+    let _ = server_task.await;
+    client.shutdown().await.unwrap();
+    daemon.join_handle.await.unwrap().unwrap();
+}

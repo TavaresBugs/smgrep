@@ -4,7 +4,10 @@
 //! memory (`32 MB`) and CPU timeout (`15 s`) limits, zero `fs`/`net`/`process` access,
 //! and compact auto-rendered text output capped at `24 KB`.
 
+pub mod cli;
 pub mod render;
+
+pub use cli::DirectCliOpts;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -23,6 +26,7 @@ use smgrep_core::{
 };
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -229,6 +233,20 @@ struct FlatMatch {
     line: usize,
     col: usize,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    #[serde(
+        default,
+        rename = "symbolKind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    symbol_kind: Option<String>,
+    #[serde(
+        default,
+        rename = "symbolRange",
+        skip_serializing_if = "Option::is_none"
+    )]
+    symbol_range: Option<[usize; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     before: Vec<RegexContextLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -236,7 +254,7 @@ struct FlatMatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FlatSym {
+pub(crate) struct FlatSym {
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     kind: String,
@@ -253,7 +271,7 @@ fn is_zero_usize(v: &usize) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct FlatStatus {
+pub(crate) struct FlatStatus {
     ready: bool,
     model: String,
     dims: usize,
@@ -498,6 +516,7 @@ pub struct DirectSearchOpts {
     pub snippet_lines: Option<usize>,
     pub strict: bool,
     pub lookup: bool,
+    pub inline_max_lines: Option<usize>,
 }
 
 /// Direct options for declarative MCP `grep` (skips QuickJS VM overhead).
@@ -506,6 +525,7 @@ pub struct DirectGrepOpts {
     pub pattern: Option<String>,
     pub root: Option<String>,
     pub path: Option<String>,
+    pub paths: Vec<String>,
     pub glob: Option<String>,
     pub fixed: bool,
     pub case_insensitive: bool,
@@ -513,13 +533,36 @@ pub struct DirectGrepOpts {
     pub files_only: bool,
     pub context: Option<usize>,
     pub limit: Option<usize>,
+    pub inline_max_lines: Option<usize>,
+}
+
+const DEFAULT_SMART_INLINE_MAX_LINES: usize = 150;
+const SMART_INLINE_BROAD_SWEEP_MAX_LINES: usize = 40;
+const SMART_INLINE_FOCUSED_MAX_SYMBOLS: usize = 4;
+const SMART_INLINE_MAX_CANDIDATES: usize = 8;
+const SMART_INLINE_BUDGET_SAFETY_MARGIN: usize = 256;
+
+fn merged_grep_paths(path: Option<&str>, paths: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in path.into_iter().chain(paths.iter().map(String::as_str)) {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                continue;
+            }
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Executor de scripts JavaScript isolados no QuickJS com namespace `smg.*`.
 pub struct SandboxRunner {
-    backend: Arc<dyn SandboxBackend>,
-    default_root: PathBuf,
-    config: SandboxConfig,
+    pub(crate) backend: Arc<dyn SandboxBackend>,
+    pub(crate) default_root: PathBuf,
+    pub(crate) config: SandboxConfig,
 }
 
 impl SandboxRunner {
@@ -539,8 +582,22 @@ impl SandboxRunner {
         self.config.read_only
     }
 
+    /// Executes a closed batch of read-only `smgrep` CLI subcommands against the warm daemon.
+    pub async fn cli_direct(&self, opts: DirectCliOpts) -> Result<String> {
+        cli::run_cli_batch(self, opts).await
+    }
+
     /// Executes declarative semantic/hybrid/lexical search directly via backend without spawning QuickJS.
     pub async fn search_direct(&self, opts: DirectSearchOpts) -> Result<String> {
+        self.search_direct_with_budget(opts, self.config.max_output_bytes)
+            .await
+    }
+
+    pub(crate) async fn search_direct_with_budget(
+        &self,
+        opts: DirectSearchOpts,
+        max_output_bytes: usize,
+    ) -> Result<String> {
         let trimmed = opts.query.trim();
         if trimmed.is_empty() {
             anyhow::bail!("search: `query` cannot be empty");
@@ -564,11 +621,7 @@ impl SandboxRunner {
             )
             .await?;
             let val = serde_json::to_value(flat)?;
-            return Ok(render::render_compact_output(
-                &val,
-                &[],
-                self.config.max_output_bytes,
-            ));
+            return Ok(render::render_compact_output(&val, &[], max_output_bytes));
         }
 
         let search_opts = SearchOptions {
@@ -585,8 +638,17 @@ impl SandboxRunner {
             ..SearchOptions::default()
         };
 
+        let inline_max = opts
+            .inline_max_lines
+            .unwrap_or(DEFAULT_SMART_INLINE_MAX_LINES);
         let val = match self.backend.search(&root, trimmed, search_opts).await {
-            Ok(hits) => serde_json::to_value(hits_to_flat(hits))?,
+            Ok(mut hits) => {
+                if !opts.content && inline_max > 0 {
+                    self.promote_short_search_hits(&root, &mut hits, inline_max, max_output_bytes)
+                        .await;
+                }
+                serde_json::to_value(hits_to_flat(hits))?
+            }
             Err(err)
                 if opts.mode == SearchMode::Hybrid && !opts.strict && is_unindexed_error(&err) =>
             {
@@ -605,16 +667,21 @@ impl SandboxRunner {
             }
             Err(err) => return Err(err),
         };
-        Ok(render::render_compact_output(
-            &val,
-            &[],
-            self.config.max_output_bytes,
-        ))
+        Ok(render::render_compact_output(&val, &[], max_output_bytes))
     }
 
     /// Executes filtered `grep-searcher` regex/literal search (or filtered file listing when `pattern` is omitted)
     /// directly via backend without spawning QuickJS.
     pub async fn grep_direct(&self, opts: DirectGrepOpts) -> Result<String> {
+        self.grep_direct_with_budget(opts, self.config.max_output_bytes)
+            .await
+    }
+
+    pub(crate) async fn grep_direct_with_budget(
+        &self,
+        opts: DirectGrepOpts,
+        max_output_bytes: usize,
+    ) -> Result<String> {
         let root = resolve_target_root(
             &self.default_root,
             &self.config.allowed_roots,
@@ -626,11 +693,19 @@ impl SandboxRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let merged_paths = merged_grep_paths(opts.path.as_deref(), &opts.paths);
+        let (rx_path, rx_paths) = match merged_paths.len() {
+            0 => (None, Vec::new()),
+            1 => (Some(merged_paths[0].clone()), Vec::new()),
+            _ => (None, merged_paths),
+        };
+
         let val = if let Some(pat) = pattern {
             let ctx = opts.context.unwrap_or(0).min(5);
             let rx_opts = RegexOptions {
-                path: opts.path,
-                glob: opts.glob,
+                path: rx_path,
+                paths: rx_paths,
+                glob: opts.glob.clone(),
                 case_insensitive: opts.case_insensitive,
                 word_regexp: opts.word,
                 fixed_strings: opts.fixed,
@@ -639,11 +714,31 @@ impl SandboxRunner {
                 after_context: ctx,
                 limit: opts.limit.unwrap_or(20).clamp(1, 200),
             };
-            let matches = self.backend.regex(&root, pat, rx_opts).await?;
+            let mut matches = self.backend.regex(&root, pat, rx_opts).await?;
             if opts.files_only {
                 let paths: Vec<String> = matches.into_iter().map(|m| m.path).collect();
                 serde_json::to_value(paths)?
+            } else if matches.is_empty() {
+                if let Some(hint_output) = self
+                    .regex_zero_hit_fallback(&root, pat, &opts, max_output_bytes)
+                    .await
+                {
+                    return Ok(hint_output);
+                }
+                serde_json::to_value(Vec::<FlatMatch>::new())?
             } else {
+                let inline_max = opts
+                    .inline_max_lines
+                    .unwrap_or(DEFAULT_SMART_INLINE_MAX_LINES);
+                if ctx == 0 && inline_max >= 2 {
+                    self.inline_short_regex_symbols(
+                        &root,
+                        &mut matches,
+                        inline_max,
+                        max_output_bytes,
+                    )
+                    .await;
+                }
                 let flat: Vec<FlatMatch> = matches.into_iter().map(match_to_flat).collect();
                 serde_json::to_value(flat)?
             }
@@ -654,7 +749,7 @@ impl SandboxRunner {
                     &root,
                     FilesOptions {
                         glob: opts.glob,
-                        path: opts.path,
+                        path: rx_path.or_else(|| rx_paths.into_iter().next()),
                         limit: opts.limit.unwrap_or(60).clamp(1, 200),
                     },
                 )
@@ -662,11 +757,7 @@ impl SandboxRunner {
             let paths: Vec<String> = entries.into_iter().map(|e| e.path).collect();
             serde_json::to_value(paths)?
         };
-        Ok(render::render_compact_output(
-            &val,
-            &[],
-            self.config.max_output_bytes,
-        ))
+        Ok(render::render_compact_output(&val, &[], max_output_bytes))
     }
 
     /// Executa `code` em um contexto QuickJS isolado (em thread dedicada `Send`-safe para
@@ -1228,18 +1319,7 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let mut flat = Vec::new();
-            for p in paths.into_iter().take(25) {
-                let syms = backend.outline(&root, &p).await?;
-                flat.extend(syms.into_iter().map(|s| FlatSym {
-                    path: Some(p.clone()),
-                    kind: s.kind,
-                    name: s.name,
-                    start: s.start_line,
-                    end: s.end_line,
-                    sig: s.signature,
-                }));
-            }
+            let flat = execute_outline_flat(backend, &root, &paths).await?;
             Ok(serde_json::to_value(flat)?)
         }
         "read" => {
@@ -1254,35 +1334,7 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            const DEFAULT_READ_MAX_LINES: usize = 150;
-            let capped_end = end.min(start.saturating_add(DEFAULT_READ_MAX_LINES - 1));
-            let raw = backend.read(&root, path, start, capped_end).await?;
-            let line_count = raw.lines().count();
-            let actual_end = if line_count == 0 {
-                start
-            } else {
-                start + line_count - 1
-            };
-            let truncated_note = if end > capped_end && line_count >= DEFAULT_READ_MAX_LINES {
-                " (truncated to 150 lines; pass smaller range)"
-            } else {
-                ""
-            };
-            let header = format!("{path}:{start}-{actual_end}{truncated_note}");
-            let rendered = if raw.is_empty() {
-                format!("{header}\n(empty)")
-            } else {
-                let inferred = render::fence_lang_from_path(path);
-                let lang = if inferred.is_empty() {
-                    "text"
-                } else {
-                    inferred
-                };
-                format!(
-                    "{header}\n{}",
-                    render::fence_block(lang, &format_numbered_lines(&raw, start))
-                )
-            };
+            let rendered = execute_bounded_read(backend, &root, path, start, end).await?;
             Ok(JsonValue::String(rendered))
         }
         "read_symbol" => {
@@ -1296,11 +1348,16 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let mut res = backend
-                .read_symbol(&root, path, symbol, opts.start_line, opts.max_lines)
-                .await?;
-            res.content = format_numbered_lines(&res.content, res.start);
-            Ok(serde_json::to_value(res)?)
+            let mut results = execute_read_symbols(
+                backend,
+                &root,
+                path,
+                &[symbol.to_string()],
+                opts.start_line,
+                opts.max_lines,
+            )
+            .await?;
+            Ok(serde_json::to_value(results.remove(0))?)
         }
         "status" => {
             let opts: JsRootOpts = payload
@@ -1310,17 +1367,7 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let st = backend.status(&root).await?;
-            let size_mb = ((st.index_size_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
-            let flat = FlatStatus {
-                ready: st.ready,
-                model: st.model,
-                dims: st.dimensions,
-                files: st.indexed_files,
-                chunks: st.indexed_chunks,
-                size_mb,
-                stale_files: st.stale_files,
-            };
+            let flat = execute_status_flat(backend, &root).await?;
             Ok(serde_json::to_value(flat)?)
         }
         "refs" => {
@@ -1573,14 +1620,348 @@ async fn dispatch_smg_call(
     }
 }
 
+pub(crate) async fn execute_outline_flat(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    paths: &[String],
+) -> Result<Vec<FlatSym>> {
+    let mut flat = Vec::new();
+    for p in paths.iter().take(25) {
+        let syms = backend.outline(root, p).await?;
+        flat.extend(syms.into_iter().map(|s| FlatSym {
+            path: Some(p.clone()),
+            kind: s.kind,
+            name: s.name,
+            start: s.start_line,
+            end: s.end_line,
+            sig: s.signature,
+        }));
+    }
+    Ok(flat)
+}
+
+pub(crate) async fn execute_bounded_read(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    path: &str,
+    start: usize,
+    end: usize,
+) -> Result<String> {
+    let max_lines = smgrep_engine::read::DEFAULT_READ_MAX_LINES;
+    let capped_end = end.min(start.saturating_add(max_lines - 1));
+    let raw = backend.read(root, path, start, capped_end).await?;
+    let line_count = raw.lines().count();
+    let actual_end = if line_count == 0 {
+        start
+    } else {
+        start + line_count - 1
+    };
+    let truncated_note = if end > capped_end && line_count >= max_lines {
+        " (truncated to 150 lines; pass smaller range)"
+    } else {
+        ""
+    };
+    let header = format!("{path}:{start}-{actual_end}{truncated_note}");
+    if raw.is_empty() {
+        return Ok(format!("{header}\n(empty)"));
+    }
+    let inferred = render::fence_lang_from_path(path);
+    let lang = if inferred.is_empty() {
+        "text"
+    } else {
+        inferred
+    };
+    Ok(format!(
+        "{header}\n{}",
+        render::fence_block(lang, &format_numbered_lines(&raw, start))
+    ))
+}
+
+pub(crate) async fn execute_read_symbols(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    path: &str,
+    symbols: &[String],
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<Vec<ReadSymbolResult>> {
+    let mut results = Vec::with_capacity(symbols.len());
+    let hint = if symbols.len() == 1 { start_line } else { None };
+    for sym in symbols {
+        let mut res = backend
+            .read_symbol(root, path, sym, hint, max_lines)
+            .await?;
+        res.content = format_numbered_lines(&res.content, res.start);
+        results.push(res);
+    }
+    Ok(results)
+}
+
+pub(crate) async fn execute_status_flat(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+) -> Result<FlatStatus> {
+    let st = backend.status(root).await?;
+    let size_mb = ((st.index_size_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    Ok(FlatStatus {
+        ready: st.ready,
+        model: st.model,
+        dims: st.dimensions,
+        files: st.indexed_files,
+        chunks: st.indexed_chunks,
+        size_mb,
+        stale_files: st.stale_files,
+    })
+}
+
 fn match_to_flat(m: RegexMatch) -> FlatMatch {
     FlatMatch {
         path: m.path,
         line: m.line,
         col: m.column,
         text: m.text,
+        symbol: m.symbol,
+        symbol_kind: m.symbol_kind,
+        symbol_range: m.symbol_range,
         before: m.before,
         after: m.after,
+    }
+}
+
+/// Converts a regex/literal pattern into clean query terms for semantic/BM25 fallback on `0` hits.
+fn build_semantic_fallback_query(pattern: &str) -> Option<String> {
+    let mut tokens: Vec<&str> = Vec::new();
+    for tok in pattern.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let trimmed = tok.trim();
+        if trimmed.len() >= 3 && !tokens.contains(&trimmed) {
+            tokens.push(trimmed);
+            if tokens.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+impl SandboxRunner {
+    /// Expands top short search hits (`<= max_lines`) into full numbered code when they fit cleanly
+    /// Cascade-fills top ranked search hits (`<= max_lines`) into leftover `max_output_bytes`
+    /// slack after reserving space for all candidate paths/snippets so later results never truncate.
+    async fn promote_short_search_hits(
+        &self,
+        root: &Path,
+        hits: &mut [SearchHit],
+        max_lines: usize,
+        max_output_bytes: usize,
+    ) {
+        let Ok(base_val) = serde_json::to_value(hits_to_flat(hits.to_vec())) else {
+            return;
+        };
+        let base_bytes = render::measure_compact_output_bytes(&base_val);
+        let mut remaining = max_output_bytes
+            .saturating_sub(base_bytes)
+            .saturating_sub(SMART_INLINE_BUDGET_SAFETY_MARGIN);
+        if remaining < 80 {
+            return;
+        }
+
+        let mut expanded = 0usize;
+        for hit in hits.iter_mut() {
+            if expanded >= SMART_INLINE_MAX_CANDIDATES || remaining < 80 {
+                break;
+            }
+            if hit.content.is_some()
+                || hit.start_line == 0
+                || hit.end_line < hit.start_line
+                || hit
+                    .kind
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("visual:") || k.starts_with("audio:"))
+            {
+                continue;
+            }
+            let span = hit.end_line - hit.start_line + 1;
+            if span > max_lines {
+                continue;
+            }
+            let Ok(code) = self
+                .backend
+                .read(root, &hit.path, hit.start_line, hit.end_line)
+                .await
+            else {
+                continue;
+            };
+            let trimmed = code.trim_end_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let formatted_len = smgrep_core::format_numbered_lines(trimmed, hit.start_line).len();
+            let old_snippet_len = hit.snippet.as_ref().map_or(0, |s| s.trim_end().len());
+            let delta_bytes = formatted_len.saturating_sub(old_snippet_len) + 16;
+            if delta_bytes > remaining {
+                continue;
+            }
+            remaining = remaining.saturating_sub(delta_bytes);
+            hit.content = Some(trimmed.to_string());
+            expanded += 1;
+        }
+    }
+
+    /// Cascade-fills enclosing AST symbols (`2..=max_lines`) into leftover `max_output_bytes` slack
+    /// for top definitions or focused source matches (`<= 4` prod symbols) without truncating later matches.
+    async fn inline_short_regex_symbols(
+        &self,
+        root: &Path,
+        matches: &mut [RegexMatch],
+        max_lines: usize,
+        max_output_bytes: usize,
+    ) {
+        let mut unique_prod_symbols: HashSet<(&str, usize, usize)> = HashSet::new();
+        for m in matches.iter() {
+            if smgrep_core::path_search_tier(&m.path) == 0 {
+                if let Some([s, e]) = m.symbol_range {
+                    if s > 0 && e >= s {
+                        unique_prod_symbols.insert((m.path.as_str(), s, e));
+                    }
+                }
+            }
+        }
+        let focused_source = !unique_prod_symbols.is_empty()
+            && unique_prod_symbols.len() <= SMART_INLINE_FOCUSED_MAX_SYMBOLS;
+
+        let flat_base: Vec<FlatMatch> = matches.iter().cloned().map(match_to_flat).collect();
+        let Ok(base_val) = serde_json::to_value(flat_base) else {
+            return;
+        };
+        let base_bytes = render::measure_compact_output_bytes(&base_val);
+        let mut remaining = max_output_bytes
+            .saturating_sub(base_bytes)
+            .saturating_sub(SMART_INLINE_BUDGET_SAFETY_MARGIN);
+        if remaining < 80 {
+            return;
+        }
+
+        let mut expanded_symbols: HashSet<(String, usize, usize)> = HashSet::new();
+        for m in matches.iter_mut() {
+            if expanded_symbols.len() >= SMART_INLINE_MAX_CANDIDATES || remaining < 80 {
+                break;
+            }
+            let Some([s, e]) = m.symbol_range else {
+                continue;
+            };
+            if s == 0 || e <= s || m.line < s || m.line > e {
+                continue;
+            }
+            let span = e - s + 1;
+            let tier = smgrep_core::path_search_tier(&m.path);
+            let is_definition = m.line == s;
+            let is_focused_prod = focused_source && tier == 0;
+            if !is_definition && !is_focused_prod {
+                continue;
+            }
+            let allowed_span =
+                if focused_source || (is_definition && tier == 0 && expanded_symbols.is_empty()) {
+                    max_lines
+                } else {
+                    max_lines.min(SMART_INLINE_BROAD_SWEEP_MAX_LINES)
+                };
+            if span > allowed_span {
+                continue;
+            }
+            let key = (m.path.clone(), s, e);
+            if expanded_symbols.contains(&key) {
+                continue;
+            }
+
+            let Ok(raw) = self.backend.read(root, &m.path, s, e).await else {
+                continue;
+            };
+            let lines: Vec<&str> = raw.split('\n').collect();
+            if lines.len() != span {
+                continue;
+            }
+            let delta_bytes = raw
+                .len()
+                .saturating_sub(m.text.len())
+                .saturating_add(span * 8);
+            if delta_bytes > remaining {
+                continue;
+            }
+
+            for (offset, text) in lines.iter().enumerate() {
+                let line_no = s + offset;
+                let clean = text.trim_end().to_string();
+                if line_no < m.line {
+                    m.before.push(RegexContextLine {
+                        line: line_no,
+                        text: clean,
+                    });
+                } else if line_no > m.line {
+                    m.after.push(RegexContextLine {
+                        line: line_no,
+                        text: clean,
+                    });
+                }
+            }
+            remaining = remaining.saturating_sub(delta_bytes);
+            expanded_symbols.insert(key);
+        }
+    }
+
+    async fn regex_zero_hit_fallback(
+        &self,
+        root: &Path,
+        pattern: &str,
+        opts: &DirectGrepOpts,
+        max_output_bytes: usize,
+    ) -> Option<String> {
+        let fallback_query = build_semantic_fallback_query(pattern)?;
+        let path_filter =
+            PathFilter::from_vec(merged_grep_paths(opts.path.as_deref(), &opts.paths));
+
+        let search_opts = SearchOptions {
+            limit: if opts.glob.is_some() { 10 } else { 3 },
+            content: false,
+            mode: SearchMode::Hybrid,
+            rerank: false,
+            rerank_top: 0,
+            path: path_filter,
+            per_file: 1,
+            strict: false,
+            snippet_lines: Some(2),
+            snippet_terms: Vec::new(),
+        };
+
+        let mut hits = self
+            .backend
+            .search(root, &fallback_query, search_opts)
+            .await
+            .ok()?;
+
+        if let Some(ref g) = opts.glob {
+            if let Ok(gm) = globset::Glob::new(g).map(|compiled| compiled.compile_matcher()) {
+                hits.retain(|h| gm.is_match(&h.path));
+            }
+        }
+        hits.truncate(3);
+        if hits.is_empty() {
+            return None;
+        }
+
+        let flat = hits_to_flat(hits);
+        let val = serde_json::to_value(flat).ok()?;
+        let body = render::render_compact_output(&val, &[], max_output_bytes.saturating_sub(140));
+        if body.is_empty() || body == "(empty)" {
+            return None;
+        }
+        let note = format!(
+            "(0 exact matches for `{pattern}`; closest indexed hints for `{fallback_query}` — verify before citing)\n{body}"
+        );
+        Some(render::enforce_byte_budget(note, max_output_bytes))
     }
 }
 
@@ -1987,8 +2368,7 @@ mod tests {
                 line: 42,
                 column: 5,
                 text: format!("matched {pattern}"),
-                before: Vec::new(),
-                after: Vec::new(),
+                ..Default::default()
             }])
         }
 
@@ -2071,8 +2451,7 @@ mod tests {
                 line: 15,
                 column: 3,
                 text: format!("call {symbol}()"),
-                before: Vec::new(),
-                after: Vec::new(),
+                ..Default::default()
             }])
         }
 
@@ -2896,8 +3275,7 @@ mod tests {
                     line: 12,
                     column: 1,
                     text: "pub fn check_path_guard() -> bool {".into(),
-                    before: Vec::new(),
-                    after: Vec::new(),
+                    ..Default::default()
                 }])
             }
             async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
@@ -3108,5 +3486,513 @@ mod tests {
             .await
             .unwrap_err();
         assert!(exec_escape.to_string().contains(UNAUTHORIZED_ROOT_ERR));
+    }
+
+    #[tokio::test]
+    async fn regex_zero_hit_returns_semantic_fallback_or_empty_when_unindexed() {
+        struct ZeroRegexBackend {
+            indexed: bool,
+        }
+        #[async_trait::async_trait]
+        impl SandboxBackend for ZeroRegexBackend {
+            async fn search(
+                &self,
+                _r: &Path,
+                q: &str,
+                _o: SearchOptions,
+            ) -> Result<Vec<SearchHit>> {
+                if !self.indexed {
+                    anyhow::bail!("Workspace not yet indexed");
+                }
+                assert!(q.contains("missingTokenHelper"));
+                Ok(vec![
+                    SearchHit {
+                        path: "src/auth.rs".into(),
+                        start_line: 1,
+                        end_line: 5,
+                        symbol: Some("verify_token".into()),
+                        kind: Some("function".into()),
+                        signature: Some("pub fn verify_token()".into()),
+                        score: 0.9,
+                        match_pct: Some(92.0),
+                        snippet: Some("1 | pub fn verify_token()".into()),
+                        content: None,
+                    },
+                    SearchHit {
+                        path: "web/app.ts".into(),
+                        start_line: 10,
+                        end_line: 15,
+                        symbol: Some("checkAuth".into()),
+                        kind: Some("function".into()),
+                        signature: None,
+                        score: 0.7,
+                        match_pct: Some(74.0),
+                        snippet: None,
+                        content: None,
+                    },
+                ])
+            }
+            async fn regex(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _o: RegexOptions,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
+                Ok(Vec::new())
+            }
+            async fn read(&self, _r: &Path, _p: &str, _s: usize, _e: usize) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn read_symbol(
+                &self,
+                _r: &Path,
+                p: &str,
+                s: &str,
+                _sl: Option<usize>,
+                _ml: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                anyhow::bail!("no symbol {s} in {p}")
+            }
+            async fn status(&self, _r: &Path) -> Result<IndexStatus> {
+                unreachable!()
+            }
+            async fn lsp_refs(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _l: usize,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_def(&self, _r: &Path, _p: &str, _s: &str) -> Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_hover(&self, _r: &Path, _p: &str, _s: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            async fn lsp_diag(
+                &self,
+                _r: &Path,
+                _p: Vec<String>,
+                _o: DiagOptions,
+            ) -> Result<Vec<DiagnosticItem>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_rename(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _n: &str,
+                _l: Option<usize>,
+            ) -> Result<LspRenameResult> {
+                unreachable!()
+            }
+            async fn edit_symbol(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _nb: &str,
+                _sl: Option<usize>,
+            ) -> Result<LspEditResult> {
+                unreachable!()
+            }
+            async fn patch(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _o: &str,
+                _n: &str,
+                _opts: PatchOptions,
+            ) -> Result<PatchResult> {
+                unreachable!()
+            }
+            async fn repo_map(&self, _r: &Path, _o: RepoMapOptions) -> Result<RepoMapResult> {
+                unreachable!()
+            }
+            async fn git_diff(&self, _r: &Path, _o: GitDiffOptions) -> Result<GitDiffResult> {
+                unreachable!()
+            }
+            async fn git_recent(
+                &self,
+                _r: &Path,
+                _o: GitRecentOptions,
+            ) -> Result<Vec<GitCommitEntry>> {
+                unreachable!()
+            }
+            async fn verify(&self, _r: &Path, _o: VerifyOptions) -> Result<VerifyResult> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let indexed_runner = SandboxRunner::new(
+            Arc::new(ZeroRegexBackend { indexed: true }),
+            dir.path().to_path_buf(),
+            SandboxConfig::default(),
+        );
+        let hinted = indexed_runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("missingTokenHelper".into()),
+                glob: Some("*.rs".into()),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(hinted.contains("0 exact matches for `missingTokenHelper`"));
+        assert!(hinted.contains("src/auth.rs:1-5"));
+        assert!(!hinted.contains("web/app.ts"));
+
+        let unindexed_runner = SandboxRunner::new(
+            Arc::new(ZeroRegexBackend { indexed: false }),
+            dir.path().to_path_buf(),
+            SandboxConfig::default(),
+        );
+        let empty = unindexed_runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("missingTokenHelper".into()),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(empty, "(empty)");
+    }
+
+    #[tokio::test]
+    async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
+        struct SmartInlineBackend;
+        #[async_trait]
+        impl SandboxBackend for SmartInlineBackend {
+            async fn search(
+                &self,
+                _r: &Path,
+                _q: &str,
+                _o: SearchOptions,
+            ) -> Result<Vec<SearchHit>> {
+                Ok(vec![
+                    SearchHit {
+                        path: "src/small.ts".into(),
+                        start_line: 10,
+                        end_line: 14,
+                        symbol: Some("addTax".into()),
+                        kind: Some("function".into()),
+                        signature: None,
+                        score: 0.99,
+                        match_pct: Some(98.0),
+                        snippet: Some("10 | export function addTax(n: number) {\n  ...".into()),
+                        content: None,
+                    },
+                    SearchHit {
+                        path: "src/medium.ts".into(),
+                        start_line: 1,
+                        end_line: 65,
+                        symbol: Some("processOrder".into()),
+                        kind: Some("function".into()),
+                        signature: None,
+                        score: 0.95,
+                        match_pct: Some(94.0),
+                        snippet: Some(" 1 | export function processOrder() {\n  ...".into()),
+                        content: None,
+                    },
+                    SearchHit {
+                        path: "src/huge.ts".into(),
+                        start_line: 1,
+                        end_line: 200,
+                        symbol: Some("hugeImporter".into()),
+                        kind: Some("function".into()),
+                        signature: None,
+                        score: 0.91,
+                        match_pct: Some(90.0),
+                        snippet: Some(" 1 | export function hugeImporter() {\n  ...".into()),
+                        content: None,
+                    },
+                ])
+            }
+            async fn regex(
+                &self,
+                _r: &Path,
+                pattern: &str,
+                opts: RegexOptions,
+            ) -> Result<Vec<RegexMatch>> {
+                if pattern == "wide_sweep" {
+                    return Ok((1..=6)
+                        .map(|i| RegexMatch {
+                            path: format!("src/caller_{i}.ts"),
+                            line: 15,
+                            column: 5,
+                            text: "  callHelper();".into(),
+                            symbol: Some(format!("caller{i}")),
+                            symbol_kind: Some("function".into()),
+                            symbol_range: Some([10, 18]),
+                            ..Default::default()
+                        })
+                        .collect());
+                }
+                let mut rows = vec![
+                    RegexMatch {
+                        path: "src/small.ts".into(),
+                        line: 10,
+                        column: 1,
+                        text: "export function addTax(n: number) {".into(),
+                        symbol: Some("addTax".into()),
+                        symbol_kind: Some("function".into()),
+                        symbol_range: Some([10, 14]),
+                        ..Default::default()
+                    },
+                    RegexMatch {
+                        path: "src/medium.ts".into(),
+                        line: 1,
+                        column: 1,
+                        text: "export function processOrder() {".into(),
+                        symbol: Some("processOrder".into()),
+                        symbol_kind: Some("function".into()),
+                        symbol_range: Some([1, 65]),
+                        ..Default::default()
+                    },
+                    RegexMatch {
+                        path: "src/huge.ts".into(),
+                        line: 40,
+                        column: 3,
+                        text: "  const t = addTax(10);".into(),
+                        symbol: Some("hugeImporter".into()),
+                        symbol_kind: Some("function".into()),
+                        symbol_range: Some([1, 200]),
+                        ..Default::default()
+                    },
+                ];
+                if !opts.paths.is_empty() {
+                    rows.retain(|m| opts.paths.iter().any(|p| m.path.starts_with(p)));
+                }
+                Ok(rows)
+            }
+            async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
+                unreachable!()
+            }
+            async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
+                unreachable!()
+            }
+            async fn read(
+                &self,
+                _r: &Path,
+                path: &str,
+                start: usize,
+                end: usize,
+            ) -> Result<String> {
+                if path == "src/small.ts" && start == 10 {
+                    return Ok(
+                        "export function addTax(n: number) {\n  const rate = 0.1;\n  const fee = n * rate;\n  return n + fee;\n}"
+                            .into(),
+                    );
+                }
+                if path == "src/medium.ts" {
+                    let body = (start..=end)
+                        .map(|n| {
+                            if n == 1 {
+                                "export function processOrder() {".to_string()
+                            } else if n == end {
+                                "}".to_string()
+                            } else {
+                                format!("  const step{n} = {n};")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Ok(body);
+                }
+                Ok(["  // caller line"; 9].join("\n"))
+            }
+            async fn read_symbol(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _sl: Option<usize>,
+                _ml: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                unreachable!()
+            }
+            async fn status(&self, _r: &Path) -> Result<IndexStatus> {
+                unreachable!()
+            }
+            async fn lsp_refs(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _l: usize,
+            ) -> Result<Vec<RegexMatch>> {
+                unreachable!()
+            }
+            async fn lsp_def(&self, _r: &Path, _p: &str, _s: &str) -> Result<Vec<SearchHit>> {
+                unreachable!()
+            }
+            async fn edit_symbol(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _b: &str,
+                _sl: Option<usize>,
+            ) -> Result<LspEditResult> {
+                unreachable!()
+            }
+            async fn lsp_diag(
+                &self,
+                _r: &Path,
+                _p: Vec<String>,
+                _o: DiagOptions,
+            ) -> Result<Vec<DiagnosticItem>> {
+                unreachable!()
+            }
+            async fn lsp_rename(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _s: &str,
+                _n: &str,
+                _line: Option<usize>,
+            ) -> Result<LspRenameResult> {
+                unreachable!()
+            }
+            async fn lsp_hover(&self, _r: &Path, _p: &str, _s: &str) -> Result<Option<String>> {
+                unreachable!()
+            }
+            async fn repo_map(&self, _r: &Path, _o: RepoMapOptions) -> Result<RepoMapResult> {
+                unreachable!()
+            }
+            async fn verify(&self, _r: &Path, _o: VerifyOptions) -> Result<VerifyResult> {
+                unreachable!()
+            }
+            async fn patch(
+                &self,
+                _r: &Path,
+                _p: &str,
+                _o: &str,
+                _n: &str,
+                _po: PatchOptions,
+            ) -> Result<PatchResult> {
+                unreachable!()
+            }
+            async fn git_diff(&self, _r: &Path, _o: GitDiffOptions) -> Result<GitDiffResult> {
+                unreachable!()
+            }
+            async fn git_recent(
+                &self,
+                _r: &Path,
+                _o: GitRecentOptions,
+            ) -> Result<Vec<GitCommitEntry>> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let runner = SandboxRunner::new(
+            Arc::new(SmartInlineBackend),
+            dir.path().to_path_buf(),
+            SandboxConfig {
+                max_output_bytes: 9500,
+                ..SandboxConfig::default()
+            },
+        );
+
+        let s_out = runner
+            .search_direct(DirectSearchOpts {
+                query: "tax calculation".into(),
+                ..DirectSearchOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            s_out.contains("12 |   const fee = n * rate;"),
+            "s_out={s_out}"
+        );
+        assert!(
+            s_out.contains("42 |   const step42 = 42;"),
+            "expected cascade fill for 65L hit: s_out={s_out}"
+        );
+        assert!(
+            s_out.contains("./src/huge.ts:1-200 [hugeImporter]"),
+            "s_out={s_out}"
+        );
+        assert!(!s_out.contains("[truncated:"), "s_out={s_out}");
+
+        let g_out = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("addTax".into()),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            g_out.contains("[function addTax L10-14] (5L)"),
+            "g_out={g_out}"
+        );
+        assert!(g_out.contains("13 -   return n + fee;"), "g_out={g_out}");
+        assert!(
+            g_out.contains("42 -   const step42 = 42;"),
+            "expected cascade fill for 65L regex def: g_out={g_out}"
+        );
+        assert!(
+            g_out.contains("[function hugeImporter L1-200] (200L)"),
+            "g_out={g_out}"
+        );
+        assert!(!g_out.contains("caller line"), "g_out={g_out}");
+        assert!(!g_out.contains("[truncated:"), "g_out={g_out}");
+
+        let capped_out = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("addTax".into()),
+                inline_max_lines: Some(30),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(capped_out.contains("13 -   return n + fee;"));
+        assert!(!capped_out.contains("const step42"));
+
+        let sweep_out = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("wide_sweep".into()),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !sweep_out.contains("// caller line"),
+            "sweep_out={sweep_out}"
+        );
+
+        let disabled_out = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("addTax".into()),
+                inline_max_lines: Some(0),
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !disabled_out.contains("13 -   return n + fee;"),
+            "disabled={disabled_out}"
+        );
+
+        let multi_path_out = runner
+            .grep_direct(DirectGrepOpts {
+                pattern: Some("addTax".into()),
+                paths: vec!["src/small.ts".into(), "src/huge.ts".into()],
+                ..DirectGrepOpts::default()
+            })
+            .await
+            .unwrap();
+        assert!(multi_path_out.contains("src/small.ts"));
+        assert!(multi_path_out.contains("src/huge.ts"));
+        assert!(!multi_path_out.contains("src/medium.ts"));
     }
 }

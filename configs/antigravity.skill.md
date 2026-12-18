@@ -5,19 +5,19 @@ description: Use SMGrep for semantic search, zero-embedding regex search (replac
 
 # SMGrep
 
-| Need                      | Command                                           | Why (EDGE)                                                                                         |
-| :------------------------ | :------------------------------------------------ | :------------------------------------------------------------------------------------------------- |
-| Find by meaning           | `smgrep search`                                   | Warm daemon (~21 ms), cascade-inlines top hits (`<=150L`) so you skip extra reads                  |
-| Find exact text / symbols | `smgrep -r`                                       | 5–20 ms, 0 AI, AST `[kind sym] (NL)` bounds, cascade-inlines short hits (`<=150L`), 0-hit fallback |
-| Bound large unknown files | `smgrep outline`                                  | Gets `[Lstart-end]` symbol bounds before host `read_file` on big files                             |
-| Rename / edit safely      | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST + rollback + typecheck (50–87% smaller payload)                                     |
+| Need                      | Command                                           | Why (EDGE)                                                                                                                             |
+| :------------------------ | :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------- |
+| Find by meaning           | `cli`: `search`                                   | Warm daemon (~21 ms), cascade-inlines short top hits (`<=150L`) inside MCP `cli` so you skip extra reads                               |
+| Find exact text / symbols | `cli`: `regex` _(shell: `smgrep -r --path ...`)_  | 5–21 ms, 0 AI, AST `[kind sym] (NL)` bounds; MCP `cli` adds `<=150L` cascade + `0`-hit fallback (shell `smgrep -r` emits POSIX 1-line) |
+| Bound large unknown files | `cli`: `outline`                                  | Gets `[Lstart-end]` symbol bounds before host `read_file` on big files                                                                 |
+| Rename / edit safely      | `execute`: `smg.rename` / `smg.edit` / `smg.diag` | Atomic LSP/AST + rollback + typecheck (`-50.3%` task payload in Exp. 2)                                                                |
 
 ### Examples (`cli` locate + `execute` LSP/edits)
 
 ```sh
-smgrep search "retry failed HTTP requests" --snippet 3 -m 4   # or --lookup -m 3 for full declarations
-smgrep -r "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25   # or --path P1,P2; replaces external rg
-smgrep outline src/auth.ts src/errors.ts                      # optional: [Lstart-end] map before reading large files
+search "retry failed HTTP requests" --snippet 3 -m 4      # inside MCP cli (or --lookup -m 3)
+regex "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25   # MCP cli multi-path (shell: smgrep -r --path P1,P2)
+outline src/auth.ts src/errors.ts                         # optional: [Lstart-end] map before reading large files
 ```
 
 ```js
@@ -28,9 +28,9 @@ return { ren, diag: await smg.diag(ren.edits.map((e) => e.path)) };
 
 ## Where to Run
 
-- **MCP `cli` (locator & cascade-inliner):** default for `search`, `-r`, and `outline` (keeps daemon warm `~21 ms` vs. `2.4 s` shell cold-start; chains up to 8 commands via `&&`; cascade auto-inline returns full short symbols up to `150L` directly in search/regex results to avoid extra read calls; active cap set by `SMGREP_MAX_OUTPUT_BYTES`, e.g. `~9.3 KB`). Never try standalone `read`/`read-symbol` inside `cli`.
+- **MCP `cli` (locator & cascade-inliner):** default for `search`, `-r`, and `outline` (keeps daemon warm `~21 ms` vs. `2.4 s` shell cold-start; chains up to 8 commands via `&&`; cascade auto-inline returns full short symbols up to `150L` directly in search/regex results to avoid extra read calls; active cap set by `SMGREP_MAX_OUTPUT_BYTES`, `24 KB` default or e.g. `~9.3 KB` when overridden). Never try standalone `read`/`read-symbol` inside `cli`.
 - **Host `read_file` / `edit_file`:** read files directly with your native `read_file` whenever code wasn't already returned inline (using `[Lstart-end]` bounds on big files and skipping duplicate re-reads of symbols `cli` already printed inline).
-- **MCP `execute` (`smg.*`):** use strictly for LSP & multi-file edits (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`). _(Legacy 3-tool servers without `cli` also expose `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status`.)_
+- **MCP `execute` (`smg.*`):** use strictly for LSP & multi-file edits (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`). _(Default 3-tool servers without `cli`—`--toolset hybrid`, suited for clients needing strict JSON schemas or lacking native `read_file`—also expose `search`, `grep`, and `execute` helpers `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status`.)_
 - **Shell terminal (`run_command`):** `smgrep index`, `doctor`, `trust`, `tsc`, `vitest`, `cargo test` only. Never run external `rg`/`grep`.
 
 ## Hard Rules & Troubleshooting

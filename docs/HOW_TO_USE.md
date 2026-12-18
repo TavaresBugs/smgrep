@@ -117,14 +117,14 @@ Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entri
 
 ## 5. MCP Server Setup (`--toolset hybrid` vs. `--toolset cli-hybrid`)
 
-Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). The default surface exposes three tools (`search`, `grep`, and Code Mode `execute`), while `--toolset cli-hybrid` exposes a token-lean two-tool warm-daemon workflow (`cli` closed batch locator/outliner with `<=150L` cascade auto-inline + `execute` strictly for LSP/edits, delegating standalone file reads directly to the host's native reader). See [`EDGES.md`](EDGES.md) for the empirical EDGE playbook and CLI vs. MCP trade-offs:
+Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). Passing `--toolset cli-hybrid` opts into the experimental two-tool warm-daemon workflow (`cli` closed batch locator/outliner with `<=150L` cascade auto-inline + `execute` strictly for LSP/edits; mixed single-run results with `n = 1`, see [Experiment 4](BENCHMARK.md#experiment-4-cli-hybrid-and-round-3-evolution)). Omitting `--toolset` exposes the default three-tool surface (`hybrid`: `search`, `grep`, and Code Mode `execute` with 9 `smg.*` helpers including `smg.read`), suited for clients needing strict JSON tool schemas or lacking native `read_file`. See [`EDGES.md`](EDGES.md) for the empirical EDGE playbook and CLI vs. MCP trade-offs:
 
 ```json
 {
   "mcpServers": {
     "smgrep": {
       "command": "smgrep",
-      "args": ["mcp", "--root", "/path/to/your/repo"]
+      "args": ["mcp", "--toolset", "cli-hybrid", "--root", "/path/to/your/repo"]
     }
   }
 }
@@ -136,7 +136,7 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
 - **Protected write paths:** `smg.edit` (AST symbol or `{ oldText, newText }` literal patch) and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and `.env*` secret files.
 - **Auto-approve hardening:** if you configure your MCP client to auto-approve `execute` for read-only research—or want to prevent an agent from modifying test files and running legacy `verify`—pass `--read-only` (and/or `--no-verify`) to `smgrep mcp` (see [`skills/smgrep/SKILL.md`](../skills/smgrep/SKILL.md) for the agent workflow skill and `python3 scripts/package-skill.py` to build a `.skill` bundle):
   ```json
-  "args": ["mcp", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
+  "args": ["mcp", "--toolset", "cli-hybrid", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
   ```
 
 Example composite `execute` call combining index status, batch AST `outline`, and smart symbol `read` in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](../CAPABILITIES.md)):

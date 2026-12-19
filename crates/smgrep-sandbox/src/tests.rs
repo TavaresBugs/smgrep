@@ -653,7 +653,7 @@ async fn smg_defaults_read_cap_and_verify_filter() {
     {
         let seen = backend.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0].snippet_lines, Some(5));
+        assert_eq!(seen[0].snippet_lines, None);
         assert!(!seen[0].rerank);
         assert_eq!(seen[1].snippet_lines, None);
         assert!(!seen[1].rerank);
@@ -1276,7 +1276,8 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
     struct SmartInlineBackend;
     #[async_trait]
     impl SandboxBackend for SmartInlineBackend {
-        async fn search(&self, _r: &Path, _q: &str, _o: SearchOptions) -> Result<Vec<SearchHit>> {
+        async fn search(&self, _r: &Path, _q: &str, opts: SearchOptions) -> Result<Vec<SearchHit>> {
+            let snip = |text: &str| opts.snippet_lines.map(|_| text.to_string());
             Ok(vec![
                 SearchHit {
                     path: "src/small.ts".into(),
@@ -1287,7 +1288,7 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
                     signature: None,
                     score: 0.99,
                     match_pct: Some(98.0),
-                    snippet: Some("10 | export function addTax(n: number) {\n  ...".into()),
+                    snippet: snip("10 | export function addTax(n: number) {\n  ..."),
                     content: None,
                 },
                 SearchHit {
@@ -1299,7 +1300,7 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
                     signature: None,
                     score: 0.95,
                     match_pct: Some(94.0),
-                    snippet: Some(" 1 | export function processOrder() {\n  ...".into()),
+                    snippet: snip(" 1 | export function processOrder() {\n  ..."),
                     content: None,
                 },
                 SearchHit {
@@ -1311,7 +1312,7 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
                     signature: None,
                     score: 0.91,
                     match_pct: Some(90.0),
-                    snippet: Some(" 1 | export function hugeImporter() {\n  ...".into()),
+                    snippet: snip(" 1 | export function hugeImporter() {\n  ..."),
                     content: None,
                 },
             ])
@@ -1376,8 +1377,26 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
         async fn files(&self, _r: &Path, _o: FilesOptions) -> Result<Vec<FileEntry>> {
             unreachable!()
         }
-        async fn outline(&self, _r: &Path, _p: &str) -> Result<Vec<SymbolOutline>> {
-            unreachable!()
+        async fn outline(&self, _r: &Path, path: &str) -> Result<Vec<SymbolOutline>> {
+            if path == "src/medium.ts" {
+                return Ok(vec![SymbolOutline {
+                    name: "processOrder".into(),
+                    kind: "function".into(),
+                    start_line: 1,
+                    end_line: 65,
+                    signature: None,
+                }]);
+            }
+            if path == "src/huge.ts" {
+                return Ok(vec![SymbolOutline {
+                    name: "HugeClass".into(),
+                    kind: "class".into(),
+                    start_line: 1,
+                    end_line: 300,
+                    signature: None,
+                }]);
+            }
+            Ok(Vec::new())
         }
         async fn read(&self, _r: &Path, path: &str, start: usize, end: usize) -> Result<String> {
             if path == "src/small.ts" && start == 10 {
@@ -1512,7 +1531,25 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
         s_out.contains("./src/huge.ts:1-200 [hugeImporter]"),
         "s_out={s_out}"
     );
+    assert!(
+        !s_out.contains("export function hugeImporter()"),
+        "oversized hit must stay pointer-only with no loose snippet: s_out={s_out}"
+    );
     assert!(!s_out.contains("[truncated:"), "s_out={s_out}");
+
+    let s_no_inline = runner
+        .search_direct(DirectSearchOpts {
+            query: "tax calculation".into(),
+            inline_max_lines: Some(0),
+            ..DirectSearchOpts::default()
+        })
+        .await
+        .unwrap();
+    assert!(s_no_inline.contains("./src/small.ts:10-14 [addTax] (98.0% match)"));
+    assert!(
+        !s_no_inline.contains("```"),
+        "--no-inline default must return pointers only: s_no_inline={s_no_inline}"
+    );
 
     let g_out = runner
         .grep_direct(DirectGrepOpts {

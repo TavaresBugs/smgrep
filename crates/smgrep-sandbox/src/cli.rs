@@ -4,16 +4,14 @@
 //! [`SandboxRunner`], preventing OS shell injection, unbounded content dumps, and cross-root escapes.
 
 use crate::{
+    cascade::execute_read_symbols,
     execute_outline_flat, execute_status_flat,
-    render::{enforce_byte_budget, fence_block, render_compact_output},
+    render::{enforce_byte_budget, render_compact_output},
     resolve_target_root, DirectGrepOpts, DirectSearchOpts, SandboxRunner, UNAUTHORIZED_ROOT_ERR,
 };
 use anyhow::{bail, Result};
-use smgrep_core::{
-    GitDiffOptions, GitRecentOptions, PathFilter, SearchMode, DEFAULT_MAX_OUTPUT_BYTES,
-    WORKSPACE_ESCAPE_ERR,
-};
-use smgrep_engine::repo_map::RepoMapOptions;
+use smgrep_core::{PathFilter, SearchMode, DEFAULT_MAX_OUTPUT_BYTES, WORKSPACE_ESCAPE_ERR};
+use smgrep_engine::read::DEFAULT_READ_MAX_LINES;
 
 pub const MAX_CLI_BATCH_CMDS: usize = 8;
 
@@ -33,6 +31,7 @@ enum ParsedCliCmd {
         mode: SearchMode,
         limit: Option<usize>,
         snippet_lines: Option<usize>,
+        files_only: bool,
         content: bool,
         lookup: bool,
         strict: bool,
@@ -61,35 +60,21 @@ enum ParsedCliCmd {
         root: Option<String>,
         paths: Vec<String>,
     },
-    RepoMap {
+    Symbol {
         root: Option<String>,
-        scope: Option<String>,
-        max_tokens: Option<usize>,
-        max_sigs: Option<usize>,
+        targets: Vec<(String, Vec<String>)>,
+        max_lines: Option<usize>,
     },
     Status {
         root: Option<String>,
-    },
-    Diff {
-        root: Option<String>,
-        base: Option<String>,
-        staged: bool,
-        path: Option<String>,
-        patch: bool,
-        limit: Option<usize>,
-    },
-    Recent {
-        root: Option<String>,
-        limit: Option<usize>,
-        path: Option<String>,
-        files: bool,
     },
 }
 
 const BLOCKED_LSP_OR_WRITE_CMDS: &[&str] =
     &["refs", "def", "diag", "rename", "edit", "patch", "hover"];
 const BLOCKED_HOST_ONLY_CMDS: &[&str] = &[
-    "index", "clean", "trust", "daemon", "verify", "mcp", "doctor", "init",
+    "index", "clean", "trust", "daemon", "verify", "mcp", "doctor", "init", "diff", "recent",
+    "repo-map", "repoMap", "repo_map",
 ];
 const BLOCKED_READ_CMDS: &[&str] = &["read", "read-symbol", "readSymbol", "read_symbol"];
 const KNOWN_SHELL_BINARIES: &[&str] = &[
@@ -301,19 +286,21 @@ fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
         bail!("`{head}` requires AST/LSP or code mutation: use the `execute` tool instead.");
     }
     if BLOCKED_HOST_ONLY_CMDS.contains(&head) {
-        bail!("`{head}` is not exposed in read-only MCP `cli`; run it in a shell if authorized.");
+        bail!("`{head}` is not exposed in `cli`; use git/host shell or `search`/`regex`/`outline`/`symbol`.");
+    }
+    if head == "read" {
+        bail!("`read` is disabled in `cli`: use `symbol path:sym1,sym2` for complete AST symbols (<=150L) or host `read_file` for arbitrary ranges.");
     }
     if BLOCKED_READ_CMDS.contains(&head) {
-        bail!("`{head}` is disabled in MCP `cli`: `search` and `regex` already cascade-inline short symbols (<=150L) during lookup; read files directly with the host's native file reader.");
+        bail!("Use `symbol path:sym1,sym2` in `cli` for complete AST symbols (<=150L), or host `read_file`.");
     }
 
     match head {
         "search" => parse_search_args(&cleaned[1..], global_root),
-        "regex" => parse_regex_args(&cleaned[1..], global_root),
-        "grep" => parse_regex_args(&cleaned[1..], global_root),
+        "regex" | "grep" => parse_regex_args(&cleaned[1..], global_root),
         "files" => parse_files_args(&cleaned[1..], global_root),
         "outline" => parse_outline_args(&cleaned[1..], global_root),
-        "repo-map" | "repoMap" | "repo_map" => parse_repo_map_args(&cleaned[1..], global_root),
+        "symbol" => parse_symbol_args(&cleaned[1..], global_root),
         "status" => {
             if cleaned.len() > 1 {
                 bail!(
@@ -323,8 +310,6 @@ fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
             }
             Ok(ParsedCliCmd::Status { root: global_root })
         }
-        "diff" => parse_diff_args(&cleaned[1..], global_root),
-        "recent" => parse_recent_args(&cleaned[1..], global_root),
         tok if tok.starts_with('-') => {
             let has_rx = cleaned.iter().any(|t| {
                 t == "-r"
@@ -353,7 +338,7 @@ fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
         }
         tok if KNOWN_SHELL_BINARIES.contains(&tok) && cleaned.len() > 1 => {
             bail!(
-                "Unknown MCP cli subcommand `{tok}` (no OS shell). Use read-only smgrep subcommands: search, regex, files, outline, repo-map, status, diff, recent."
+                "Unknown `cli` subcommand `{tok}` (no OS shell). Use read-only smgrep subcommands: search, regex, files, outline, symbol, status."
             );
         }
         _ => parse_search_args(&cleaned, global_root),
@@ -367,6 +352,7 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
     let mut limit = None;
     let mut snippet_lines = None;
     let mut content = false;
+    let mut files_only = false;
     let mut lookup = false;
     let mut strict = false;
     let mut inline_max_lines = None;
@@ -394,7 +380,8 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
             }
             "--sem" => mode = SearchMode::Sem,
             "--lex" => mode = SearchMode::Lex,
-            "--content" => content = true,
+            "-o" | "--files-only" => files_only = true,
+            "-c" | "--content" => content = true,
             "--lookup" => lookup = true,
             "--strict" => strict = true,
             "--rerank" | "--json" | "--jsonl" => {}
@@ -421,6 +408,7 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
         mode,
         limit,
         snippet_lines,
+        files_only,
         content,
         lookup,
         strict,
@@ -462,7 +450,7 @@ fn parse_regex_args(args: &[String], mut root: Option<String>) -> Result<ParsedC
             "-F" | "--fixed" | "--fixed-strings" => fixed = true,
             "-i" | "--case-insensitive" => case_insensitive = true,
             "-w" | "--word" | "--word-regexp" => word = true,
-            "-l" | "--files-only" | "--files-with-matches" => files_only = true,
+            "-l" | "-o" | "--files-only" | "--files-with-matches" => files_only = true,
             "-n" | "--line-number" => {}
             short if short.starts_with('-') && !short.starts_with("--") && short.len() > 2 => {
                 // Handle compact short flags like `-iF`, `-m20`, `-C2`.
@@ -576,91 +564,31 @@ fn parse_outline_args(args: &[String], mut root: Option<String>) -> Result<Parse
     Ok(ParsedCliCmd::Outline { root, paths })
 }
 
-fn parse_repo_map_args(args: &[String], mut root: Option<String>) -> Result<ParsedCliCmd> {
-    let mut scope = None;
-    let mut max_tokens = None;
-    let mut max_sigs = None;
+fn parse_symbol_args(args: &[String], mut root: Option<String>) -> Result<ParsedCliCmd> {
+    let mut positional = Vec::new();
+    let mut max_lines = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag_eq(&args[i]);
         match flag {
             "--root" => root = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--scope" => scope = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--max-tokens" => max_tokens = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            "--max-sigs" => max_sigs = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            unknown if unknown.starts_with('-') => {
-                bail!("cli repo-map: unsupported option `{unknown}`");
+            "--max-lines" => {
+                max_lines = Some(
+                    next_flag_usize(flag, inline, args, &mut i)?.clamp(1, DEFAULT_READ_MAX_LINES),
+                );
             }
-            pos if scope.is_none() => scope = Some(pos.to_string()),
-            extra => bail!("cli repo-map: unexpected argument `{extra}`"),
+            unknown if unknown.starts_with('-') => {
+                bail!("cli symbol: unsupported option `{unknown}`");
+            }
+            pos => positional.push(pos.to_string()),
         }
         i += 1;
     }
-    Ok(ParsedCliCmd::RepoMap {
+    let targets = smgrep_core::parse_symbol_targets(&positional)?;
+    Ok(ParsedCliCmd::Symbol {
         root,
-        scope,
-        max_tokens,
-        max_sigs,
-    })
-}
-
-fn parse_diff_args(args: &[String], mut root: Option<String>) -> Result<ParsedCliCmd> {
-    let mut base = None;
-    let mut staged = false;
-    let mut path = None;
-    let mut patch = false;
-    let mut limit = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag_eq(&args[i]);
-        match flag {
-            "--root" => root = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--base" => base = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--staged" => staged = true,
-            "--path" => path = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--patch" => patch = true,
-            "-m" | "--limit" => limit = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            unknown if unknown.starts_with('-') => {
-                bail!("cli diff: unsupported option `{unknown}`");
-            }
-            pos => bail!("cli diff: unexpected positional argument `{pos}`"),
-        }
-        i += 1;
-    }
-    Ok(ParsedCliCmd::Diff {
-        root,
-        base,
-        staged,
-        path,
-        patch,
-        limit,
-    })
-}
-
-fn parse_recent_args(args: &[String], mut root: Option<String>) -> Result<ParsedCliCmd> {
-    let mut limit = None;
-    let mut path = None;
-    let mut files = false;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag_eq(&args[i]);
-        match flag {
-            "--root" => root = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--path" => path = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--files" => files = true,
-            "-n" | "-m" | "--limit" => limit = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            unknown if unknown.starts_with('-') => {
-                bail!("cli recent: unsupported option `{unknown}`");
-            }
-            pos => bail!("cli recent: unexpected positional argument `{pos}`"),
-        }
-        i += 1;
-    }
-    Ok(ParsedCliCmd::Recent {
-        root,
-        limit,
-        path,
-        files,
+        targets,
+        max_lines,
     })
 }
 
@@ -691,6 +619,7 @@ async fn execute_parsed_cli_cmd(
             mode,
             limit,
             snippet_lines,
+            files_only,
             content,
             lookup,
             strict,
@@ -699,16 +628,18 @@ async fn execute_parsed_cli_cmd(
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
             let eff_limit = if lookup {
                 limit.unwrap_or(3).clamp(1, 6)
+            } else if files_only {
+                limit.unwrap_or(10).clamp(1, 30)
             } else if content {
-                // Hard cap `--content` in cli batches so agents cannot dump 50+ KB of tail noise.
+                // Hard cap `-c`/`--content` in cli batches so agents cannot dump 50+ KB of tail noise.
                 limit.unwrap_or(4).clamp(1, 6)
             } else {
                 limit.unwrap_or(5).clamp(1, 15)
             };
-            let eff_snippet = if content || lookup {
+            let eff_snippet = if content || lookup || files_only {
                 None
             } else {
-                Some(snippet_lines.unwrap_or(3))
+                snippet_lines.filter(|&n| n > 0)
             };
             runner
                 .search_direct_with_budget(
@@ -720,6 +651,7 @@ async fn execute_parsed_cli_cmd(
                         limit: Some(eff_limit),
                         content,
                         snippet_lines: eff_snippet,
+                        files_only,
                         strict,
                         lookup,
                         inline_max_lines,
@@ -789,82 +721,37 @@ async fn execute_parsed_cli_cmd(
             let val = serde_json::to_value(flat)?;
             Ok(render_compact_output(&val, &[], section_budget))
         }
-        ParsedCliCmd::RepoMap {
+        ParsedCliCmd::Symbol {
             root,
-            scope,
-            max_tokens,
-            max_sigs,
+            targets,
+            max_lines,
         } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
-            let res = runner
-                .backend
-                .repo_map(
+            let cap = Some(
+                max_lines
+                    .unwrap_or(DEFAULT_READ_MAX_LINES)
+                    .clamp(1, DEFAULT_READ_MAX_LINES),
+            );
+            let mut all_results = Vec::new();
+            for (path, syms) in targets {
+                let mut part = execute_read_symbols(
+                    runner.backend.as_ref(),
                     &eff_root,
-                    RepoMapOptions {
-                        scope,
-                        max_tokens,
-                        max_sigs,
-                    },
+                    &path,
+                    &syms,
+                    None,
+                    cap,
                 )
                 .await?;
-            let (head, rest) = res.text.split_once('\n').unwrap_or((&res.text, ""));
-            let formatted = if rest.is_empty() {
-                head.to_string()
-            } else {
-                format!("{head}\n{}", fence_block("text", rest))
-            };
-            Ok(enforce_byte_budget(formatted, section_budget))
+                all_results.append(&mut part);
+            }
+            let val = serde_json::to_value(all_results)?;
+            Ok(render_compact_output(&val, &[], section_budget))
         }
         ParsedCliCmd::Status { root } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
             let flat = execute_status_flat(runner.backend.as_ref(), &eff_root).await?;
             let val = serde_json::to_value(flat)?;
-            Ok(render_compact_output(&val, &[], section_budget))
-        }
-        ParsedCliCmd::Diff {
-            root,
-            base,
-            staged,
-            path,
-            patch,
-            limit,
-        } => {
-            let eff_root = effective_root(runner, root.as_deref(), top_root)?;
-            let res = runner
-                .backend
-                .git_diff(
-                    &eff_root,
-                    GitDiffOptions {
-                        base,
-                        staged,
-                        path,
-                        patch,
-                        limit: limit.unwrap_or(30),
-                    },
-                )
-                .await?;
-            let val = serde_json::to_value(res)?;
-            Ok(render_compact_output(&val, &[], section_budget))
-        }
-        ParsedCliCmd::Recent {
-            root,
-            limit,
-            path,
-            files,
-        } => {
-            let eff_root = effective_root(runner, root.as_deref(), top_root)?;
-            let res = runner
-                .backend
-                .git_recent(
-                    &eff_root,
-                    GitRecentOptions {
-                        limit: limit.unwrap_or(10).clamp(1, 30),
-                        path,
-                        files,
-                    },
-                )
-                .await?;
-            let val = serde_json::to_value(res)?;
             Ok(render_compact_output(&val, &[], section_budget))
         }
     }
@@ -973,13 +860,9 @@ fn is_fatal_cli_batch_error(msg: &str) -> bool {
 fn cmd_budget_weight(cmd: &ParsedCliCmd) -> usize {
     match cmd {
         ParsedCliCmd::Status { .. } => 1,
-        ParsedCliCmd::Files { .. }
-        | ParsedCliCmd::Outline { .. }
-        | ParsedCliCmd::Diff { .. }
-        | ParsedCliCmd::Recent { .. } => 3,
-        ParsedCliCmd::Search { .. } | ParsedCliCmd::Regex { .. } | ParsedCliCmd::RepoMap { .. } => {
-            10
-        }
+        ParsedCliCmd::Files { .. } | ParsedCliCmd::Outline { .. } => 3,
+        ParsedCliCmd::Symbol { .. } => 8,
+        ParsedCliCmd::Search { .. } | ParsedCliCmd::Regex { .. } => 10,
     }
 }
 
@@ -1087,15 +970,51 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
 
         let cat_cmds = split_and_tokenize_cli("cat /etc/passwd").unwrap();
         let err = parse_cli_tokens(&cat_cmds[0].1).unwrap_err().to_string();
-        assert!(err.contains("Unknown MCP cli subcommand"));
+        assert!(err.contains("Unknown `cli` subcommand"));
 
         let read_cmds = split_and_tokenize_cli("read src/a.rs 1 50").unwrap();
         let read_err = parse_cli_tokens(&read_cmds[0].1).unwrap_err().to_string();
-        assert!(read_err.contains("native file reader"));
+        assert!(read_err.contains("host `read_file`"));
 
         let rsym_cmds = split_and_tokenize_cli("read-symbol src/a.ts foo").unwrap();
         let rsym_err = parse_cli_tokens(&rsym_cmds[0].1).unwrap_err().to_string();
-        assert!(rsym_err.contains("native file reader"));
+        assert!(rsym_err.contains("Use `symbol path:sym1,sym2`"));
+
+        let sym_cmds =
+            split_and_tokenize_cli("symbol src/a.ts:fnA,fnB src/b.ts:fnC --max-lines 90").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&sym_cmds[0].1).unwrap(),
+            ParsedCliCmd::Symbol {
+                targets,
+                max_lines: Some(90),
+                ..
+            } if targets.len() == 2
+        ));
+
+        let files_only_cmds = split_and_tokenize_cli("search -o \"auth flow\"").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&files_only_cmds[0].1).unwrap(),
+            ParsedCliCmd::Search {
+                files_only: true,
+                snippet_lines: None,
+                query,
+                ..
+            } if query == "auth flow"
+        ));
+        let default_search_cmds = split_and_tokenize_cli("search \"auth flow\"").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&default_search_cmds[0].1).unwrap(),
+            ParsedCliCmd::Search {
+                snippet_lines: None,
+                inline_max_lines: None,
+                query,
+                ..
+            } if query == "auth flow"
+        ));
+
+        let rm_cmds = split_and_tokenize_cli("repo-map").unwrap();
+        let rm_err = parse_cli_tokens(&rm_cmds[0].1).unwrap_err().to_string();
+        assert!(rm_err.contains("not exposed in `cli`"));
 
         let no_inline_cmds = split_and_tokenize_cli("regex foo --no-inline").unwrap();
         assert!(matches!(

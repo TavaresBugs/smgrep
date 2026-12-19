@@ -19,6 +19,34 @@ pub const DEFAULT_MAX_CHUNK_LINES: usize = 100;
 pub const DEFAULT_OVERLAP_LINES: usize = 10;
 /// Safety character cap per chunk (prevents overflow on long minified lines).
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 8000;
+/// Minimum line span for emitting a standalone symbol chunk in `ChunkMode::Ast`.
+pub const AST_MIN_STANDALONE_LINES: usize = 10;
+/// Maximum line span for emitting a single unsplit symbol chunk in `ChunkMode::Ast`.
+pub const AST_MAX_SYMBOL_LINES: usize = 150;
+
+/// Chunking strategy (`Lines65` default vs opt-in `Ast` symbol-aligned chunking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkMode {
+    #[default]
+    Lines65,
+    Ast,
+}
+
+impl ChunkMode {
+    /// Reads `SMGREP_CHUNK_MODE` (`"ast"` / `"symbol"` enables `Ast`; default is `Lines65`).
+    pub fn from_env() -> Self {
+        match std::env::var("SMGREP_CHUNK_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("ast" | "symbol") => Self::Ast,
+            _ => Self::Lines65,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeChunk {
@@ -38,6 +66,16 @@ pub struct ChunkerConfig {
     pub max_lines: usize,
     pub overlap_lines: usize,
     pub max_chunk_chars: usize,
+    pub mode: ChunkMode,
+}
+
+impl ChunkerConfig {
+    pub fn from_env() -> Self {
+        Self {
+            mode: ChunkMode::from_env(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ChunkerConfig {
@@ -48,12 +86,14 @@ impl Default for ChunkerConfig {
             max_lines: DEFAULT_MAX_CHUNK_LINES,
             overlap_lines: DEFAULT_OVERLAP_LINES,
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
+            mode: ChunkMode::Lines65,
         }
     }
 }
 
-/// Splits a file into coherent ~65-line chunks (`min_lines=30..max_lines=100`, `overlap=10`),
-/// grouping small adjacent definitions and preserving AST/structural boundaries whenever possible.
+/// Splits a file into coherent ~65-line chunks (default `ChunkMode::Lines65`) or
+/// AST symbol-aligned chunks (`ChunkMode::Ast`: standalone `10..=150L` symbols,
+/// micro definitions grouped, oversized symbols split with parent symbol metadata).
 pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> Vec<CodeChunk> {
     if source.trim().is_empty() {
         return Vec::new();
@@ -66,9 +106,6 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
 
     let n = lines.len();
     let max_lines = cfg.max_lines.max(cfg.min_lines).max(1);
-    let min_lines = cfg.min_lines.min(max_lines).max(1);
-    let target_lines = cfg.target_lines.clamp(min_lines, max_lines);
-    let overlap_lines = cfg.overlap_lines.min(max_lines.saturating_sub(1));
     let max_chars = cfg.max_chunk_chars.max(256);
 
     let lang = Language::from_path(Path::new(rel_path));
@@ -78,6 +115,10 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         .into_iter()
         .filter(|s| !(s.kind == "impl" && has_methods))
         .collect();
+
+    if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
+        return chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg);
+    }
 
     // Whole file fits in 1 coherent chunk (<= 100 lines and <= character cap).
     if n <= max_lines && source.len() <= max_chars {
@@ -97,16 +138,233 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         }];
     }
 
+    chunk_lines_range(rel_path, &lines, &symbols, lang, 0, n, cfg, None)
+}
+
+fn is_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class" | "impl" | "mod" | "module" | "trait" | "namespace"
+    )
+}
+
+fn slice_char_len(lines: &[&str], start: usize, end: usize) -> usize {
+    lines[start..end].iter().map(|l| l.len() + 1).sum()
+}
+
+fn flush_micro_buffer(
+    out: &mut Vec<CodeChunk>,
+    rel_path: &str,
+    lines: &[&str],
+    symbols: &[SymbolOutline],
+    lang: Language,
+    pending: &mut Option<(usize, usize)>,
+) {
+    let Some((start, end)) = pending.take() else {
+        return;
+    };
+    let content = lines[start..end].join("\n");
+    if content.trim().is_empty() {
+        return;
+    }
+    let start_line = start + 1;
+    let end_line = end;
+    let meta = pick_chunk_metadata(symbols, lang, start_line, end_line);
+    out.push(CodeChunk {
+        path: rel_path.to_string(),
+        start_line,
+        end_line,
+        symbol: meta.symbol,
+        kind: meta.kind,
+        signature: meta.signature,
+        content,
+    });
+}
+
+fn chunk_file_content_ast(
+    rel_path: &str,
+    lines: &[&str],
+    symbols: &[SymbolOutline],
+    lang: Language,
+    cfg: ChunkerConfig,
+) -> Vec<CodeChunk> {
+    let n = lines.len();
+    let max_chars = cfg.max_chunk_chars.max(256);
+    let target_lines = cfg.target_lines.max(AST_MIN_STANDALONE_LINES);
+
+    // Drop container symbols that enclose other extracted symbols so classes/impls do not duplicate methods.
+    let mut leaves: Vec<&SymbolOutline> = symbols
+        .iter()
+        .filter(|sym| {
+            if !is_container_kind(&sym.kind) {
+                return true;
+            }
+            !symbols.iter().any(|other| {
+                !std::ptr::eq(*sym, other)
+                    && other.start_line >= sym.start_line
+                    && other.end_line <= sym.end_line
+                    && other.end_line.saturating_sub(other.start_line)
+                        < sym.end_line.saturating_sub(sym.start_line)
+            })
+        })
+        .collect();
+    leaves.sort_by_key(|s| (s.start_line, std::cmp::Reverse(s.end_line)));
+
+    // Keep non-overlapping top symbols (inner helpers stay inside their enclosing <=150L function).
+    let mut chosen: Vec<&SymbolOutline> = Vec::new();
+    let mut covered_end = 0usize;
+    for sym in leaves {
+        let s = sym.start_line.clamp(1, n);
+        let e = sym.end_line.clamp(s, n);
+        if s > covered_end {
+            chosen.push(sym);
+            covered_end = e;
+        }
+    }
+
+    if chosen.is_empty() {
+        return chunk_lines_range(rel_path, lines, symbols, lang, 0, n, cfg, None);
+    }
+
+    struct Segment<'a> {
+        start: usize,
+        end: usize,
+        sym: Option<&'a SymbolOutline>,
+    }
+
+    let mut segments: Vec<Segment<'_>> = Vec::new();
+    let mut cursor = 0usize;
+    for sym in chosen {
+        let s = sym.start_line.saturating_sub(1).min(n);
+        let e = sym.end_line.min(n).max(s);
+        if s > cursor {
+            segments.push(Segment {
+                start: cursor,
+                end: s,
+                sym: None,
+            });
+        }
+        if e > s {
+            segments.push(Segment {
+                start: s,
+                end: e,
+                sym: Some(sym),
+            });
+        }
+        cursor = e;
+    }
+    if cursor < n {
+        segments.push(Segment {
+            start: cursor,
+            end: n,
+            sym: None,
+        });
+    }
+
+    let mut chunks = Vec::new();
+    let mut pending: Option<(usize, usize)> = None;
+
+    for seg in segments {
+        let span = seg.end - seg.start;
+        let chars = slice_char_len(lines, seg.start, seg.end);
+        if let Some(sym) = seg.sym {
+            if (AST_MIN_STANDALONE_LINES..=AST_MAX_SYMBOL_LINES).contains(&span)
+                && chars <= max_chars
+            {
+                flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+                let content = lines[seg.start..seg.end].join("\n");
+                if !content.trim().is_empty() {
+                    chunks.push(CodeChunk {
+                        path: rel_path.to_string(),
+                        start_line: seg.start + 1,
+                        end_line: seg.end,
+                        symbol: Some(sym.name.clone()),
+                        kind: Some(sym.kind.clone()),
+                        signature: sym.signature.clone(),
+                        content,
+                    });
+                }
+                continue;
+            }
+            if span > AST_MAX_SYMBOL_LINES || chars > max_chars {
+                flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+                let parent_meta = ChunkMeta {
+                    symbol: Some(sym.name.clone()),
+                    kind: Some(sym.kind.clone()),
+                    signature: sym.signature.clone(),
+                };
+                chunks.extend(chunk_lines_range(
+                    rel_path,
+                    lines,
+                    symbols,
+                    lang,
+                    seg.start,
+                    seg.end,
+                    cfg,
+                    Some(&parent_meta),
+                ));
+                continue;
+            }
+        }
+
+        // Micro symbol (<10L) or non-symbol gap: pack adjacent items cleanly up to target_lines.
+        let is_blank = lines[seg.start..seg.end]
+            .iter()
+            .all(|l| l.trim().is_empty());
+        if is_blank {
+            continue;
+        }
+        if let Some((ps, _pe)) = pending {
+            let combined_span = seg.end - ps;
+            let combined_chars = slice_char_len(lines, ps, seg.end);
+            if combined_span > target_lines || combined_chars > max_chars {
+                flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+                pending = Some((seg.start, seg.end));
+            } else {
+                pending = Some((ps, seg.end));
+            }
+        } else {
+            pending = Some((seg.start, seg.end));
+        }
+    }
+    flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+
+    chunks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunk_lines_range(
+    rel_path: &str,
+    lines: &[&str],
+    symbols: &[SymbolOutline],
+    lang: Language,
+    range_start: usize,
+    range_end: usize,
+    cfg: ChunkerConfig,
+    override_meta: Option<&ChunkMeta>,
+) -> Vec<CodeChunk> {
+    let n = range_end.min(lines.len());
+    let max_lines = cfg.max_lines.max(cfg.min_lines).max(1);
+    let min_lines = cfg.min_lines.min(max_lines).max(1);
+    let target_lines = cfg.target_lines.clamp(min_lines, max_lines);
+    let overlap_lines = cfg.overlap_lines.min(max_lines.saturating_sub(1));
+    let max_chars = cfg.max_chunk_chars.max(256);
+
     // Collect structural boundaries (0-based): AST symbols + top/low-indentation declarations.
     let mut b_set: BTreeSet<usize> = BTreeSet::new();
-    b_set.insert(0);
-    for sym in &symbols {
+    b_set.insert(range_start);
+    for sym in symbols {
         let idx = sym.start_line.saturating_sub(1);
-        if idx > 0 && idx < n {
+        if idx > range_start && idx < n {
             b_set.insert(idx);
         }
     }
-    for (idx, line) in lines.iter().enumerate().skip(1) {
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(n)
+        .skip(range_start.saturating_add(1))
+    {
         let stripped = line.trim_start();
         let indent = line.len().saturating_sub(stripped.len());
         if indent <= 4 && looks_like_structural_boundary(stripped) {
@@ -116,7 +374,7 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
     let boundaries: Vec<usize> = b_set.into_iter().collect();
 
     let mut chunks = Vec::new();
-    let mut i = 0usize;
+    let mut i = range_start;
     while i < n {
         let remaining = n - i;
         let mut end = if remaining <= max_lines {
@@ -165,7 +423,14 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         if !content.trim().is_empty() {
             let start_line = i + 1;
             let end_line = end;
-            let meta = pick_chunk_metadata(&symbols, lang, start_line, end_line);
+            let meta = match override_meta {
+                Some(m) => ChunkMeta {
+                    symbol: m.symbol.clone(),
+                    kind: m.kind.clone(),
+                    signature: m.signature.clone(),
+                },
+                None => pick_chunk_metadata(symbols, lang, start_line, end_line),
+            };
             chunks.push(CodeChunk {
                 path: rel_path.to_string(),
                 start_line,
@@ -376,5 +641,46 @@ mod tests {
                 || c.symbol
                     .as_deref()
                     .is_some_and(|s| s.starts_with("handleDrop"))));
+    }
+
+    #[test]
+    fn ast_mode_keeps_medium_functions_exact_and_groups_micro_helpers() {
+        let mut src = String::from("def tiny_a(x):\n    y = x + 1\n    return y\n\n");
+        src.push_str("def tiny_b(x):\n    y = x + 2\n    return y\n\n");
+        src.push_str("def alpha(items):\n");
+        for i in 0..14 {
+            src.push_str(&format!(
+                "    v{i} = items[{i}] if len(items) > {i} else 0\n"
+            ));
+        }
+        src.push_str("    return v0\n\n");
+        src.push_str("def huge_fn(data):\n");
+        for i in 0..168 {
+            src.push_str(&format!("    acc{i} = data.get('k{i}', {i})\n"));
+        }
+        src.push_str("    return acc0\n");
+
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("whisper/demo.py", &src, cfg);
+        let alpha = chunks
+            .iter()
+            .find(|c| c.symbol.as_deref() == Some("alpha"))
+            .expect("alpha chunk");
+        assert_eq!(alpha.start_line, 9);
+        assert_eq!(alpha.end_line, 24);
+        assert!(chunks
+            .iter()
+            .any(|c| c.content.contains("def tiny_a") && c.content.contains("def tiny_b")));
+        let huge_slices: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.symbol.as_deref() == Some("huge_fn"))
+            .collect();
+        assert!(
+            huge_slices.len() >= 2,
+            "expected huge_fn split into >=2 slices"
+        );
     }
 }

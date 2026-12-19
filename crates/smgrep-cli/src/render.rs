@@ -400,6 +400,7 @@ pub(crate) fn format_doctor_llama_state(bin: &str, caps: LlamaServerCapabilities
 pub(crate) fn render_search_hits_to<W: std::io::Write>(
     w: &mut W,
     hits: &[smgrep_core::SearchHit],
+    files_only: bool,
     json: bool,
     jsonl: bool,
 ) -> Result<()> {
@@ -407,6 +408,14 @@ pub(crate) fn render_search_hits_to<W: std::io::Write>(
         write_compact_json(w, &hits)?;
     } else if jsonl {
         write_jsonl(w, hits)?;
+    } else if files_only {
+        let mut seen = std::collections::HashSet::new();
+        for h in hits {
+            let clean = h.path.strip_prefix("./").unwrap_or(&h.path);
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
+                writeln!(w, "./{clean}")?;
+            }
+        }
     } else {
         for h in hits {
             if let Some(visual_header) = smgrep_core::format_visual_hit_header(
@@ -454,11 +463,12 @@ pub(crate) fn render_search_hits_to<W: std::io::Write>(
 
 pub(crate) fn render_search_hits(
     hits: &[smgrep_core::SearchHit],
+    files_only: bool,
     json: bool,
     jsonl: bool,
 ) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    render_search_hits_to(&mut out, hits, json, jsonl)
+    render_search_hits_to(&mut out, hits, files_only, json, jsonl)
 }
 
 pub(crate) fn render_init_report(report: &InitReport, json: bool) -> Result<()> {
@@ -657,11 +667,18 @@ mod tests {
             },
         ];
         let mut search_buf = Vec::new();
-        render_search_hits_to(&mut search_buf, &hits, false, false).unwrap();
+        render_search_hits_to(&mut search_buf, &hits, false, false, false).unwrap();
         let search_txt = String::from_utf8(search_buf).unwrap();
         assert!(search_txt.contains("./assets/arch.png [visual 800x600] (92.4% match)"));
         assert!(search_txt.contains("./src/lib.rs:4-6 (0.775)"));
         assert!(search_txt.contains("```rs\n4 | pub fn verify() {}\n```"));
+
+        let mut files_buf = Vec::new();
+        render_search_hits_to(&mut files_buf, &hits, true, false, false).unwrap();
+        assert_eq!(
+            String::from_utf8(files_buf).unwrap(),
+            "./assets/arch.png\n./src/lib.rs\n"
+        );
 
         let mut clean_buf = Vec::new();
         render_clean_to(

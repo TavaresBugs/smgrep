@@ -341,11 +341,15 @@ async fn mcp_hybrid_execute_and_declarative_search_grep_flows_e2e() {
         .await;
     assert_ne!(call_resp["result"]["isError"], json!(true));
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("## rx (1)\nsrc/auth.rs (1 match)\n```rs\n2 |"));
+    assert!(
+        text.contains("## rx (1)\n./src/auth.rs:")
+            && text.contains("[function validate_session_token]")
+            && text.contains("```rs\n2 |")
+    );
     assert!(
         text.contains("## hits (1)\n./src/auth.rs:")
             && text.contains("[validate_session_token]")
-            && text.contains("% match)")
+            && text.contains("%)")
     );
     assert!(text.contains(
         "## syms (1)\nsrc/auth.rs (1 symbol)\n```rs\n2-2 | pub fn validate_session_token"
@@ -426,7 +430,7 @@ async fn mcp_hybrid_execute_and_declarative_search_grep_flows_e2e() {
     assert_ne!(decl_grep["result"]["isError"], json!(true));
     let decl_grep_txt = decl_grep["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        decl_grep_txt.contains("src/auth.rs (1 match)")
+        decl_grep_txt.contains("./src/auth.rs:2-2 (1L) [function validate_session_token]")
             && decl_grep_txt.contains("2 | pub fn validate_session_token"),
         "unexpected declarative grep output: {decl_grep_txt}"
     );
@@ -465,7 +469,7 @@ async fn mcp_hybrid_execute_and_declarative_search_grep_flows_e2e() {
         .as_str()
         .unwrap();
     assert!(
-        grep_ctx_txt.contains("1 - /// Validate session token")
+        grep_ctx_txt.contains("1 | /// Validate session token")
             && grep_ctx_txt.contains("2 | pub fn validate_session_token"),
         "grep with context=1 should render context line cleanly: {grep_ctx_txt}"
     );
@@ -634,14 +638,14 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
         .await;
     assert_ne!(batch_resp["result"]["isError"], json!(true));
     let batch_txt = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(batch_txt.contains("=== [1/3]"));
-    assert!(batch_txt.contains("=== [2/3]"));
-    assert!(batch_txt.contains("[function validate_session_token L2-4]"));
+    assert!(batch_txt.contains("[1/3]"));
+    assert!(batch_txt.contains("[2/3]"));
+    assert!(batch_txt.contains(":2-4 (3L) [function validate_session_token]"));
     assert!(
         batch_txt.contains("profitFactor: 25"),
         "expected cascade auto-inline in regex output: {batch_txt}"
     );
-    assert!(batch_txt.contains("=== [3/3]"));
+    assert!(batch_txt.contains("[3/3]"));
     assert!(batch_txt.contains("EDGE_WEIGHTS"));
 
     // 2. Preserve valid sections in `&&` batches when a sibling misses a directory
@@ -656,9 +660,9 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
     let partial_txt = partial_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(partial_txt.contains("=== [1/2]") && partial_txt.contains("src/auth.rs"));
+    assert!(partial_txt.contains("[1/2]") && partial_txt.contains("src/auth.rs"));
     assert!(
-        partial_txt.contains("=== [2/2]")
+        partial_txt.contains("[2/2]")
             && partial_txt.contains("[error] File not found: missing_pkg.")
     );
 
@@ -748,13 +752,13 @@ async fn mcp_cli_matches_shell_cli_direct_byte_for_byte_e2e() {
         shell_out, mcp_out,
         "shell `smgrep cli` and MCP `cli` diverged at {CAP_MATCH} B cap"
     );
-    assert!(shell_out.contains("=== [1/4]") && shell_out.contains("src/auth.rs"));
-    assert!(shell_out.contains("=== [2/4]") && shell_out.contains("profitFactor: 25"));
+    assert!(shell_out.contains("[1/4]") && shell_out.contains("src/auth.rs"));
+    assert!(shell_out.contains("[2/4]") && shell_out.contains("profitFactor: 25"));
     assert!(
-        shell_out.contains("=== [3/4]")
+        shell_out.contains("[3/4]")
             && shell_out.contains("0 exact matches for `validate_session_token_missing`")
     );
-    assert!(shell_out.contains("=== [4/4]") && shell_out.contains("EDGE_WEIGHTS"));
+    assert!(shell_out.contains("[4/4]") && shell_out.contains("EDGE_WEIGHTS"));
     mcp.shutdown().await;
 
     // Verify identical water-fill budgeting / truncation under a tight output cap.
@@ -823,8 +827,8 @@ async fn mcp_cli_only_toolset_exposes_one_tool_with_symbol_and_files_only_e2e() 
         .await;
     assert_ne!(resp["result"]["isError"], json!(true));
     let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(txt.contains("=== [1/2]") && txt.contains("src/auth.rs"));
-    assert!(txt.contains("=== [2/2]"));
+    assert!(txt.contains("[1/2]") && txt.contains("src/auth.rs"));
+    assert!(txt.contains("[2/2]"));
     assert!(txt.contains("tok.len() >= 8"));
     assert!(txt.contains("profitFactor: 25"));
     assert!(txt.contains("v * EDGE_WEIGHTS.winRate"));

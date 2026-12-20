@@ -309,7 +309,7 @@ async fn top_level_await_promise_all_and_flat_smg_contract() {
     assert!(out.contains(
         "## st\nready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
     ));
-    assert!(out.contains("## hits (1)\nsrc/read.rs:10-25 [function read_lines] (0.912)"));
+    assert!(out.contains("## hits (1)\nsrc/read.rs:10-25 (16L) [function read_lines] (0.912)"));
     assert!(out.contains("## rx (1)\nsrc/lib.rs (1 match)\n```rs\n42 | matched foo"));
     assert!(out.contains("## files (2)\n```text\nsrc/lib.rs\nsrc/read.rs"));
     assert!(out.contains("## syms (1)\nsrc/read.rs (1 symbol)\n```rs\n10-25 | pub fn read_lines()"));
@@ -420,7 +420,7 @@ async fn smg_diag_rename_and_patch_render_compactly() {
         .execute("return await smg.def('src/lib.rs', 'verify');")
         .await
         .unwrap();
-    assert!(def_with_hover.contains("src/lib.rs:10-20 [function verify]"));
+    assert!(def_with_hover.contains("src/lib.rs:10-20 (11L) [function verify]"));
     assert!(def_with_hover.contains("fn verify() -> bool"));
 
     let smart_reads = runner
@@ -1019,7 +1019,7 @@ async fn lookup_falls_back_to_declaration_symbol_when_unindexed() {
         .await
         .unwrap();
     assert!(
-        out.contains("src/patch.rs:12-14 [function check_path_guard]"),
+        out.contains("src/patch.rs:12-14 (3L) [function check_path_guard]"),
         "out={out}"
     );
     assert!(
@@ -1528,7 +1528,7 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
         "expected cascade fill for 65L hit: s_out={s_out}"
     );
     assert!(
-        s_out.contains("./src/huge.ts:1-200 [hugeImporter]"),
+        s_out.contains("./src/huge.ts:1-200 (200L) [hugeImporter]"),
         "s_out={s_out}"
     );
     assert!(
@@ -1545,7 +1545,7 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
         })
         .await
         .unwrap();
-    assert!(s_no_inline.contains("./src/small.ts:10-14 [addTax] (98.0% match)"));
+    assert!(s_no_inline.contains("./src/small.ts:10-14 (5L) [addTax] (98.0%)"));
     assert!(
         !s_no_inline.contains("```"),
         "--no-inline default must return pointers only: s_no_inline={s_no_inline}"
@@ -1559,16 +1559,16 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
         .await
         .unwrap();
     assert!(
-        g_out.contains("[function addTax L10-14] (5L)"),
+        g_out.contains(":10-14 (5L) [function addTax]"),
         "g_out={g_out}"
     );
-    assert!(g_out.contains("13 -   return n + fee;"), "g_out={g_out}");
+    assert!(g_out.contains("13 |   return n + fee;"), "g_out={g_out}");
     assert!(
-        g_out.contains("42 -   const step42 = 42;"),
+        g_out.contains("42 |   const step42 = 42;"),
         "expected cascade fill for 65L regex def: g_out={g_out}"
     );
     assert!(
-        g_out.contains("[function hugeImporter L1-200] (200L)"),
+        g_out.contains(":1-200 (200L) [function hugeImporter]"),
         "g_out={g_out}"
     );
     assert!(!g_out.contains("caller line"), "g_out={g_out}");
@@ -1582,7 +1582,7 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
         })
         .await
         .unwrap();
-    assert!(capped_out.contains("13 -   return n + fee;"));
+    assert!(capped_out.contains("13 |   return n + fee;"));
     assert!(!capped_out.contains("const step42"));
 
     let sweep_out = runner

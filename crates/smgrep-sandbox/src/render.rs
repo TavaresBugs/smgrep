@@ -478,7 +478,30 @@ struct MatchRow {
     line: u64,
     is_context: bool,
     text: String,
-    symbol_tag: Option<String>,
+    symbol_header: Option<String>,
+}
+
+fn format_sandbox_symbol_header(
+    path: &str,
+    sym: Option<&str>,
+    kind: Option<&str>,
+    range: Option<[usize; 2]>,
+) -> Option<String> {
+    let clean_sym = sym.map(str::trim).filter(|s| !s.is_empty())?;
+    let clean_kind = kind.map(str::trim).filter(|s| !s.is_empty());
+    let prefix = if path.starts_with("./") { "" } else { "./" };
+    let (range_part, len_part) = match range.filter(|[rs, re]| *rs > 0 && *re >= *rs) {
+        Some([rs, re]) => (
+            format!(":{rs}-{re}"),
+            format!(" ({}L)", re.saturating_sub(rs) + 1),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let tag = match clean_kind {
+        Some(k) => format!(" [{k} {clean_sym}]"),
+        None => format!(" [{clean_sym}]"),
+    };
+    Some(format!("{prefix}{path}{range_part}{len_part}{tag}"))
 }
 
 fn format_match_list(items: &[Value]) -> String {
@@ -500,14 +523,7 @@ fn format_match_list(items: &[Value]) -> String {
             .trim_end()
             .to_string();
 
-        let rows = if let Some((_, existing)) = groups.iter_mut().find(|(p, _)| *p == path) {
-            existing
-        } else {
-            groups.push((path, Vec::new()));
-            &mut groups.last_mut().expect("pushed group").1
-        };
-
-        let symbol_tag = {
+        let symbol_header = {
             let sym = m.get("symbol").and_then(|v| v.as_str());
             let kind = m
                 .get("symbolKind")
@@ -524,7 +540,14 @@ fn format_match_list(items: &[Value]) -> String {
                         None
                     }
                 });
-            smgrep_core::format_match_symbol_tag(sym, kind, range)
+            format_sandbox_symbol_header(&path, sym, kind, range)
+        };
+
+        let rows = if let Some((_, existing)) = groups.iter_mut().find(|(p, _)| *p == path) {
+            existing
+        } else {
+            groups.push((path, Vec::new()));
+            &mut groups.last_mut().expect("pushed group").1
         };
 
         let push_ctx = |rows: &mut Vec<MatchRow>, arr_key: &str| {
@@ -539,7 +562,7 @@ fn format_match_list(items: &[Value]) -> String {
                                 line: cl,
                                 is_context: true,
                                 text: ct.trim_end().to_string(),
-                                symbol_tag: None,
+                                symbol_header: None,
                             });
                         }
                     }
@@ -551,13 +574,13 @@ fn format_match_list(items: &[Value]) -> String {
         if let Some(existing) = rows.iter_mut().find(|r| r.line == line) {
             existing.is_context = false;
             existing.text = text;
-            existing.symbol_tag = symbol_tag;
+            existing.symbol_header = symbol_header;
         } else {
             rows.push(MatchRow {
                 line,
                 is_context: false,
                 text,
-                symbol_tag,
+                symbol_header,
             });
         }
         push_ctx(rows, "after");
@@ -574,33 +597,82 @@ fn format_match_list(items: &[Value]) -> String {
                 .map(|r| r.line.to_string().len())
                 .max()
                 .unwrap_or(1);
-            let mut last_sym_tag: Option<String> = None;
-            let body = rows
-                .into_iter()
-                .map(|r| {
-                    let sep = if r.is_context { "-" } else { "|" };
-                    let suffix = if !r.is_context {
-                        match r.symbol_tag {
-                            Some(ref tag) if last_sym_tag.as_deref() != Some(tag.as_str()) => {
-                                last_sym_tag = Some(tag.clone());
-                                format!("  {tag}")
-                            }
-                            _ => String::new(),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    format!("{:>max_width$} {sep} {}{suffix}", r.line, r.text)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
             let inferred = fence_lang_from_path(&path);
             let lang = if inferred.is_empty() {
                 "text"
             } else {
                 inferred
             };
-            format!("{path} ({count} {noun})\n{}", fence_block(lang, &body))
+
+            let mut unique_headers: Vec<&str> = Vec::new();
+            for r in &rows {
+                if !r.is_context {
+                    if let Some(h) = r.symbol_header.as_deref() {
+                        if !unique_headers.contains(&h) {
+                            unique_headers.push(h);
+                        }
+                    }
+                }
+            }
+
+            if unique_headers.len() == 1
+                && rows
+                    .iter()
+                    .filter(|r| !r.is_context)
+                    .all(|r| r.symbol_header.is_some())
+            {
+                let body = rows
+                    .iter()
+                    .map(|r| format!("{:>max_width$} | {}", r.line, r.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let suffix = if count > 1 {
+                    format!(" ({count} {noun})")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{suffix}\n{}",
+                    unique_headers[0],
+                    fence_block(lang, &body)
+                )
+            } else if unique_headers.is_empty() {
+                let body = rows
+                    .iter()
+                    .map(|r| format!("{:>max_width$} | {}", r.line, r.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{path} ({count} {noun})\n{}", fence_block(lang, &body))
+            } else {
+                // Multi-symbol file: keep each symbol header cleanly above its pure code lines
+                let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
+                for r in &rows {
+                    let line_str = format!("{:>max_width$} | {}", r.line, r.text);
+                    if !r.is_context {
+                        if sections.last().is_none_or(|(h, _)| h != &r.symbol_header) {
+                            sections.push((r.symbol_header.clone(), Vec::new()));
+                        }
+                    } else if sections.is_empty() {
+                        sections.push((None, Vec::new()));
+                    }
+                    sections
+                        .last_mut()
+                        .expect("section exists")
+                        .1
+                        .push(line_str);
+                }
+                sections
+                    .into_iter()
+                    .map(|(hdr, lines)| {
+                        let header = hdr.unwrap_or_else(|| {
+                            let prefix = if path.starts_with("./") { "" } else { "./" };
+                            format!("{prefix}{path}")
+                        });
+                        format!("{header}\n{}", fence_block(lang, &lines.join("\n")))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -660,6 +732,11 @@ fn format_hit(m: &Map<String, Value>) -> String {
     }
 
     let lang = fence_lang_from_path(path);
+    let len_tag = if start > 0 && end >= start {
+        format!(" ({}L)", end.saturating_sub(start) + 1)
+    } else {
+        String::new()
+    };
     let mut out = if let Some(pct) = match_pct {
         let display_path = if path.starts_with("./") {
             path.to_string()
@@ -667,7 +744,7 @@ fn format_hit(m: &Map<String, Value>) -> String {
             format!("./{path}")
         };
         let sym_tag = symbol.map(|s| format!(" [{s}]")).unwrap_or_default();
-        format!("{display_path}:{start}-{end}{sym_tag} ({pct:.1}% match)")
+        format!("{display_path}:{start}-{end}{len_tag}{sym_tag} ({pct:.1}%)")
     } else {
         let tag = match (kind, symbol) {
             (Some(k), Some(s)) => format!(" [{k} {s}]"),
@@ -675,7 +752,7 @@ fn format_hit(m: &Map<String, Value>) -> String {
             (None, Some(s)) => format!(" [{s}]"),
             (None, None) => String::new(),
         };
-        let mut s = format!("{path}:{start}-{end}{tag} ({score:.3})");
+        let mut s = format!("{path}:{start}-{end}{len_tag}{tag} ({score:.3})");
         if let Some(sig) = sig {
             let sig_lang = if lang.is_empty() { "text" } else { lang };
             s.push('\n');
@@ -890,7 +967,7 @@ mod tests {
         ]);
         assert_eq!(
             render_compact_output(&hits, &[], 8192),
-            "src/read.rs:10-28 [function read_lines] (0.875)\n```rs\npub fn read_lines()\n```"
+            "src/read.rs:10-28 (19L) [function read_lines] (0.875)\n```rs\npub fn read_lines()\n```"
         );
 
         // Diag[] includes column when col > 0
@@ -1002,8 +1079,8 @@ mod tests {
             }
         ]);
         let rendered = render_compact_output(&hits, &[], 8192);
-        assert!(rendered.starts_with("./src/search.rs:10-42 (72.8% match)\n"));
-        assert!(rendered.contains("./src/auth.rs:1-12 [verify_token] (68.4% match)\n"));
+        assert!(rendered.starts_with("./src/search.rs:10-42 (33L) (72.8%)\n"));
+        assert!(rendered.contains("./src/auth.rs:1-12 (12L) [verify_token] (68.4%)\n"));
         assert!(rendered.contains("25 |   let score = 0.60 * z_rerank;"));
         assert!(rendered.contains("```rs\n"));
     }
@@ -1091,7 +1168,7 @@ mod tests {
         let rendered = render_compact_output(&hits, &[], 8192);
         assert_eq!(
             rendered,
-            "./docs/architecture.pdf [page 2, visual] (84.2% match)\n\n./assets/diagram.png [visual 1120x487] (89.1% match)\n\n./calls/reuniao.mp3 [00:30-01:00, audio] (89.1% match)"
+            "./docs/architecture.pdf [page 2, visual] (84.2%)\n\n./assets/diagram.png [visual 1120x487] (89.1%)\n\n./calls/reuniao.mp3 [00:30-01:00, audio] (89.1%)"
         );
 
         // Object containing only multiline read strings uses `## key` sections consistently
@@ -1125,7 +1202,7 @@ mod tests {
             }
         });
         let grouped_hit = render_compact_output(&single_hit_group, &[], 8192);
-        assert!(grouped_hit.contains("## best\n./src/auth.rs:10-22 [check_token] (88.0% match)"));
+        assert!(grouped_hit.contains("## best\n./src/auth.rs:10-22 (13L) [check_token] (88.0%)"));
         assert!(grouped_hit.contains("## status\nready | model=mxbai-xsmall (384d)"));
     }
 
@@ -1153,6 +1230,6 @@ mod tests {
             }
         ]);
         let ctx_out = render_compact_output(&ctx_matches, &[], 8192);
-        assert!(ctx_out.contains("src/a.rs (1 match)\n```rs\n 9 - // check token\n10 | let ok = verify();  [function check L8-12] (5L)\n11 - return ok;\n```"));
+        assert!(ctx_out.contains("./src/a.rs:8-12 (5L) [function check]\n```rs\n 9 | // check token\n10 | let ok = verify();\n11 | return ok;\n```"));
     }
 }

@@ -1,26 +1,26 @@
 <div align="center">
 
-<img src="assets/hero.svg" alt="SMGrep — Local semantic code search for you and your coding agent" width="680" />
+<img src="assets/hero.svg" alt="SMGrep banner with >SMGrep terminal wordmark and tagline: Local semantic code search for you and your coding agent" width="100%" />
 
-[![CI](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml/badge.svg)](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg?logo=apache&logoColor=white)](LICENSE)
-[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg?logo=rust&logoColor=white)](Cargo.toml)
-[![MCP: Code Mode (smg.*)](https://img.shields.io/badge/MCP-Code%20Mode%20%28smg.*%29-6E56CF.svg?logo=modelcontextprotocol&logoColor=white)](#use-it-from-your-agent)
-[![Models: EmbeddingGemma 2](https://img.shields.io/badge/Models-EmbeddingGemma%202-4285F4.svg?logo=google&logoColor=white)](#gpu-preset-optional)
+[![CI](https://img.shields.io/github/actions/workflow/status/TavaresBugs/smgrep/ci.yml?style=flat&label=CI&labelColor=111113&color=242428)](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-242428?style=flat&labelColor=111113&logo=apache&logoColor=A1A1AA)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-242428?style=flat&labelColor=111113&logo=rust&logoColor=A1A1AA)](Cargo.toml)
+[![MCP: --toolset cli](https://img.shields.io/badge/MCP---toolset%20cli-242428?style=flat&labelColor=111113&logo=modelcontextprotocol&logoColor=A1A1AA)](#how-to-use)
+[![Models: EmbeddingGemma 2](https://img.shields.io/badge/Models-EmbeddingGemma%202-242428?style=flat&labelColor=111113&logo=google&logoColor=A1A1AA)](#quick-start)
 
 </div>
 
-A Portuguese question over English Python code with zero shared keywords (GPU preset, on [openai/whisper](https://github.com/openai/whisper)):
+# SMGrep
 
-<div align="center">
-<img src="assets/demo-whisper.svg" alt="SMGrep CLI demo showing a Portuguese semantic query hitting English Python code in openai/whisper" width="100%" />
-<br /><br />
-<img src="assets/demo-terminal.svg" alt="SMGrep CLI demo showing cross-language semantic snippet search and regex search" width="100%" />
-</div>
+Local semantic code search, exact regex, and code-structure reading in one Rust binary (`v1.2.1`). Search by meaning across languages at ~20 ms locally, jump straight to the right lines instead of reading whole files, and let coding agents batch up to 8 lookups in one call via MCP `--toolset cli`.
+
+![Comparison showing how SMGrep replaces exact-word guessing and full-file reads with ranked semantic results, compact line pointers, and single-turn batching](docs/images/overview.svg)
+
+_Find by meaning, read less, and batch checks locally — see [Architecture](#architecture) for how the pieces fit together._
 
 ## Quick start
 
-Download a prebuilt CPU binary from [GitHub Releases](https://github.com/TavaresBugs/smgrep/releases/latest) (`linux-x86_64`, `macos-aarch64`, `windows-x86_64`), or build from source with [Rust](https://rustup.rs). No account, no API key:
+Prerequisites: a prebuilt CPU binary from [GitHub Releases](https://github.com/TavaresBugs/smgrep/releases/latest) (`linux-x86_64`, `macos-aarch64`, `windows-x86_64`) or [Rust](https://rustup.rs) — no account, no API key.
 
 ```bash
 cargo install --locked --git https://github.com/TavaresBugs/smgrep smgrep-cli
@@ -30,110 +30,12 @@ smgrep index
 smgrep "where do we validate file paths"
 ```
 
-The first `smgrep index` downloads the CPU embedding model once; after that it works offline.
-
-## How to use
-
-Run these inside your project.
-
-**Search by meaning**
-
-```bash
-smgrep "retry logic for failed requests"
-smgrep -o "retry logic"                    # unique file paths only
-smgrep -c "retry logic" -m 4               # include matched snippet/code
-smgrep "retry logic" --path src/ -m 5      # only under src/, top 5
-smgrep "retry logic" --snippet 5           # with a 5-line code preview
-```
-
-**Search exact text or regex** (no index needed)
-
-```bash
-smgrep -r "TODO|FIXME" --glob "*.rs"
-smgrep -r -o "verifyToken"                 # unique file paths only
-smgrep -r -F "parse_config(" -C 2          # literal text, 2 lines of context
-```
-
-**Explore & read AST symbols without opening whole files**
-
-```bash
-smgrep outline src/main.rs                           # symbols and line bounds in a file
-smgrep symbol src/auth.ts:verifyToken src/db.ts:open # complete AST symbols across files (<=150L each)
-```
-
-**Maintain the index**
-
-```bash
-smgrep index                                # update, only changed files
-smgrep status                               # what is indexed
-smgrep doctor                               # diagnose setup problems
-smgrep init                                 # optional: per-project ignore rules and config
-```
-
-[Full guide: configuration, LSP, multimodal, models and environment variables](docs/HOW_TO_USE.md) · [EDGE playbook: when SMGrep wins + CLI vs. MCP trade-offs](docs/EDGES.md)
-
-## Use it from your agent
-
-```json
-{
-  "mcpServers": {
-    "smgrep": {
-      "command": "smgrep",
-      "args": ["mcp", "--toolset", "cli-hybrid", "--root", "."]
-    }
-  }
-}
-```
-
-Passing `--toolset cli` exposes a single warm-daemon `cli` tool (`search` with `-o`/`-c`/`--no-inline`, `regex`, `files`, `outline`, and batched `symbol path:sym1,sym2`, with `<=150L` cascade auto-inline), keeping QuickJS and LSP out of the default agent loop (add `--with-lsp` or `--toolset cli-hybrid` when LSP `execute` is explicitly needed). Omitting `--toolset` preserves the legacy default 3-tool surface (`hybrid`: `search`, `grep`, `execute`) for clients needing strict JSON schemas or lacking native `read_file`. See [EDGE playbook](docs/EDGES.md) for latency measurements and surface trade-offs.
-
-### Teach your agent when to use it
-
-Agents reach for grep by habit. Install the [workflow skill](skills/smgrep/SKILL.md) (plus [EDGE & troubleshooting references](skills/smgrep/references/workflows.md) and [`cli-hybrid` routing](skills/smgrep/references/cli-hybrid.md)) so yours knows when to search by meaning, use cascade auto-inlined results instead of duplicate file reads, and avoid search overhead on trivial single-file edits:
-
-| Agent       | Copy `skills/smgrep/` to                                                      |
-| :---------- | :---------------------------------------------------------------------------- |
-| Claude Code | `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
-| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally)      |
-
-_(Single-file mirror: [`configs/antigravity.skill.md`](configs/antigravity.skill.md). For read-only auto-approved MCP sessions, pass `["mcp", "--toolset", "cli-hybrid", "--root", ".", "--read-only", "--no-verify"]`.)_
-
-If your agent reads `AGENTS.md` or `CLAUDE.md`, add this too:
-
-```markdown
-## Code search
-
-- `--toolset cli` (1 tool: `cli`): batch `search` (`-o` / `-c` / `--no-inline`), `regex` (`-o`), `outline`, and complete AST `symbol path:sym1,sym2`; read larger spans via native `read_file`.
-- Add `--with-lsp` (or `--toolset cli-hybrid`) if you also want `execute` (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`).
-```
-
-## Why SMGrep
-
-- **Your code stays on your machine.** No uploads, no telemetry.
-- **Fast enough to call on every step.** About 20 ms per query with the local daemon.
-- **More than search.** Regex, AST-aware reading and editing, LSP and Git, in the same binary.
-
-## Benchmark
-
-104 queries on `openai/whisper`, RTX 3070 Laptop.
-
-|                           | Right file in top 5¹ | MRR@5² | Median query | Code leaves your machine |
-| :------------------------ | -------------------: | -----: | -----------: | :----------------------: |
-| **SMGrep, GPU**           |                 100% |   0.94 |        21 ms |            No            |
-| **SMGrep, CPU** (default) |                  94% |   0.78 |        20 ms |            No            |
-| mgrep (cloud)             |                  99% |   0.99 |     1,238 ms |           Yes            |
-
-¹ 80 natural-language queries. The corpus is small (32 files), so read these as a sanity check, not a general ranking.
-² All 104 queries; higher means the right file ranks closer to first. See [benchmarks & pending agentic tests](docs/BENCHMARK.md).
-
-## GPU preset (optional)
-
-Better ranking and better non-English queries, using EmbeddingGemma 2 (about 550 MiB of VRAM).
+The first `smgrep index` downloads the CPU embedding model (`mxbai-xsmall`, Apache-2.0) once; after that it works offline.
 
 <details>
-<summary>Setup</summary>
+<summary>Optional GPU preset (EmbeddingGemma 2, ~550 MiB VRAM)</summary>
 
-Needs an NVIDIA GPU and a CUDA build of [`llama-server`](https://github.com/ggml-org/llama.cpp) (`b12969` or newer) in your `PATH`.
+Requires an NVIDIA GPU and a CUDA build of [`llama-server`](https://github.com/ggml-org/llama.cpp) (`b12969` or newer) in `PATH`.
 
 ```bash
 cargo install --locked --force --git https://github.com/TavaresBugs/smgrep smgrep-cli --features cuda
@@ -141,18 +43,90 @@ smgrep doctor
 smgrep index --switch-model
 ```
 
-> **Upgrading:** if you previously installed a release binary (e.g. `~/.local/bin/smgrep`) and later run `cargo install` (`~/.cargo/bin/smgrep`), or vice versa, run `smgrep doctor` (or `which -a smgrep`) to remove duplicate older binaries. Updated CLI/MCP sessions auto-replace stale background daemons via `binary_fingerprint`; restart your MCP client after upgrading so updated schemas load.
+> **Upgrading:** run `smgrep doctor` (or `which -a smgrep`) to remove duplicate older binaries between `~/.local/bin/smgrep` and `~/.cargo/bin/smgrep`. Restart your MCP client after upgrading so updated tool schemas load.
 
 </details>
 
-## Limits
+## Features
 
-- The CPU default is weaker than the GPU preset on non-English queries (88% vs. 100% on the Portuguese set).
-- Images, PDFs and audio are skipped unless you [enable them](docs/HOW_TO_USE.md).
-- Very large monorepos need a bigger index limit (`SMGREP_LMDB_MAP_MB`).
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/demo-whisper.svg" alt="Terminal output of a Portuguese semantic query returning ranked Python files in openai/whisper" width="100%" /><br />
+      <b>Cross-language semantic search.</b> A Portuguese query finds English Python code in <code>openai/whisper</code> with zero shared keywords (GPU preset, offline).
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/demo-cli-batch.svg" alt="Terminal output of smgrep cli chaining semantic file search and regex with automatic 6-line function inlining" width="100%" /><br />
+      <b>Single-turn <code>cli</code> batching + cascade.</b> Chain up to 8 commands with <code>&amp;&amp;</code>; short matching symbols (<code>&lt;=150L</code>) inline automatically inside the 24 KB cap.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/demo-regex-symbol.svg" alt="Terminal output of smgrep -r with AST symbol tags followed by batched smgrep symbol reading two symbols from cascade.rs" width="100%" /><br />
+      <b>Zero-AI regex + batched AST symbols.</b> <code>smgrep -r</code> loads zero embeddings and tags matches with AST bounds; <code>symbol path:a,b</code> reads complete bodies in one call.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/benchmark-chart.svg" alt="Chart comparing query latency and Semantic Recall@5 across rg, smgrep, ck, and mgrep on 104 openai/whisper queries" width="100%" /><br />
+      <b>104-query Whisper benchmark.</b> GPU reaches 100% R@5 (21.4 ms p50, 0.936 MRR@5) and CPU reaches 93.8% semantic R@5 (19.6 ms p50), both offline.
+    </td>
+  </tr>
+</table>
 
-## Documentation
+<sub>Corpus is 32 files (RTX 3070 Laptop); default noise guard skips <code>*.tiktoken</code> (155 vs. 1,981 raw chunks). See <a href="docs/BENCHMARK.md">full methodology &amp; caveats</a>.</sub>
 
-[How to use](docs/HOW_TO_USE.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARK.md) · [Capabilities](CAPABILITIES.md) · [Security](SECURITY.md)
+## How to use
 
-Apache-2.0, including the default models. The optional legacy reranker is CC-BY-NC-4.0 (non-commercial).
+Run commands directly in your terminal, or chain read-only commands inside `smgrep cli` / MCP `--toolset cli` (`--no-inline` is `cli`-only; `--snippet N` is explicit opt-in).
+
+| Command                                        | Does                                                                                    |
+| :--------------------------------------------- | :-------------------------------------------------------------------------------------- |
+| `smgrep "retry logic for failed requests"`     | Hybrid semantic + BM25 search; returns file + lines (add `-o` for paths only)           |
+| `smgrep -m 4 "retry logic" --path src/`        | Limit hits and scope results under `src/` (supports `!prefix` exclusions)               |
+| `smgrep -c "retry logic"` / `--snippet 5`      | Opt in to full chunk content (`-c`) or a centered 5-line anchor preview (`--snippet 5`) |
+| `smgrep -r "TODO\|FIXME" --glob "*.rs"`        | Deterministic regex search (`grep-searcher`), zero embeddings, `.smgrepignore`-aware    |
+| `smgrep -r -F "parse_config(" -C 2`            | Fixed literal match with 2 lines of context (`-l` / `-o` for paths only)                |
+| `smgrep outline src/main.rs`                   | Tree-sitter AST symbol names and `[Lstart-end]` bounds without function bodies          |
+| `smgrep symbol a.rs:fn1,fn2 b.rs:fn3`          | Read complete AST symbol bodies across files (`<=150L` cap per symbol)                  |
+| `smgrep cli 'search -o "..." && regex "A\|B"'` | Warm batch runner (up to 8 read-only cmds, `<=150L` cascade, `--no-inline` supported)   |
+| `smgrep index` / `status` / `doctor` / `init`  | Incremental index update, index stats, runtime diagnostics, or `.smgrep.toml` setup     |
+
+### Use it from your agent
+
+```json
+{
+  "mcpServers": {
+    "smgrep": {
+      "command": "smgrep",
+      "args": ["mcp", "--toolset", "cli", "--root", "."]
+    }
+  }
+}
+```
+
+`--toolset cli` exposes **1 tool** (`cli`) on the warm daemon with zero QuickJS or LSP schema cost. Pass `--with-lsp` (or `--toolset cli-hybrid`) to add lean `execute` (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`); omit `--toolset` only for the legacy 3-tool `hybrid` surface (`search`, `grep`, `execute`).
+
+| Agent       | Copy [`skills/smgrep/`](skills/smgrep/SKILL.md) to                       |
+| :---------- | :----------------------------------------------------------------------- |
+| Claude Code | `.claude/skills/smgrep/` (or `python3 scripts/package-skill.py`)         |
+| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally) |
+
+## Architecture
+
+![Five-layer view of SMGrep from terminal app and AI agent bridge down to batching limits, local search engine, and shared safety rules](docs/images/architecture.svg)
+
+_Main dependencies only — `smgrep-cli` and `smgrep-mcp` also call `smgrep-engine` and `smgrep-core` directly._
+
+| Concern               | How                                                                           | Decision                                                                                                                     |
+| :-------------------- | :---------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| Instant follow-ups    | Background daemon stays warm on `127.0.0.1:4444` (private token, auto-idles)  | [`discovery.rs`](crates/smgrep-engine/src/daemon/discovery.rs) avoids reloading embedding models on every query (~20 ms p50) |
+| Better code ranking   | Combines meaning (vectors) + exact words (BM25), downranks docs/data/tests    | [`reranker.rs`](crates/smgrep-engine/src/reranker.rs), [`search.rs`](crates/smgrep-engine/src/search.rs) need no reranker    |
+| Zero-AI exact search  | Runs `grep-searcher` directly while honoring `.gitignore` and `.smgrepignore` | [`main.rs`](crates/smgrep-cli/src/main.rs) handles literal/regex lookups without touching GPU or model memory                |
+| Lower token usage     | Returns pointers or full short functions (`<=150L`), never loose snippets     | [`cascade.rs`](crates/smgrep-sandbox/src/cascade.rs) cuts duplicate file reads and keeps answers compact                     |
+| Fewer agent calls     | Chains up to 8 read-only commands inside one `24 KB` response cap             | [`cli.rs`](crates/smgrep-sandbox/src/cli.rs), [`lib.rs`](crates/smgrep-core/src/lib.rs) prevent context flooding             |
+| Opt-in language tools | Talks directly to native LSP servers only when `--with-lsp` is passed         | [`native.rs`](crates/smgrep-engine/src/lsp/native.rs), [`lib.rs`](crates/smgrep-mcp/src/lib.rs) keep default MCP minimal     |
+
+---
+
+[How to use](docs/HOW_TO_USE.md) · [EDGE playbook](docs/EDGES.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARK.md) · [Capabilities](CAPABILITIES.md) · [Security](SECURITY.md)
+
+Apache-2.0, including the default models (`mxbai-xsmall`, `embeddinggemma-2-q8-768`). Optional legacy `--rerank` uses `jina-reranker-v2-base-multilingual` (CC-BY-NC-4.0, non-commercial).

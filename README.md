@@ -82,16 +82,16 @@ The model matters. Over 30 questions by meaning, the right file was in the first
 
 Main dependencies only. More in [Architecture](docs/ARCHITECTURE.md).
 
-| Concern       | How                                                                                | Decision                                                                            |
-| :------------ | :--------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
-| Output        | [Code of 5 files in the first answer](crates/smgrep-engine/src/brief.rs)           | Each extra round makes an agent send the whole conversation again, which costs more |
-| Ranking       | [Meaning and exact words, joined by rank](crates/smgrep-engine/src/search.rs)      | Each one misses cases the other finds, and their scores cannot be compared directly |
-| Several parts | [The 2 best files of each part go first](crates/smgrep-engine/src/brief.rs)        | One part of the question cannot push out another                                    |
-| Speed         | [A local background process](crates/smgrep-engine/src/daemon/server.rs)            | The model loads once, not on every search                                           |
-| Exact text    | [Search without index or model](crates/smgrep-engine/src/regex_search.rs)          | When you know the name, loading a model is a waste                                  |
-| Agents        | [MCP tools, with an optional sandbox](crates/smgrep-mcp/src/lib.rs)                | Small scripts can join several steps without access to your disk or network         |
-| Secrets       | [`.env` files are never indexed or read](crates/smgrep-engine/src/ignore_rules.rs) | Search results end up in an agent's conversation, so secrets must not get there     |
+| Concern       | How                                                                                | Decision                                                                             |
+| :------------ | :--------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------- |
+| Output        | [Code of 5 files in the first answer](crates/smgrep-engine/src/brief.rs)           | AST-aligned chunks by default (`minWin65 top-2` + `[anchor]`) cut extra agent rounds |
+| Ranking       | [Meaning + words + optional Qwen3 reranker](crates/smgrep-engine/src/search.rs)    | `Qwen3-Reranker-0.6B-Q8_0` auto-enables when cached (`--no-rerank` skips)            |
+| Several parts | [The 2 best files of each part go first](crates/smgrep-engine/src/brief.rs)        | One part of the question cannot push out another                                     |
+| Speed         | [A local background process](crates/smgrep-engine/src/daemon/server.rs)            | The model loads once, not on every search                                            |
+| Exact text    | [Search without index or model](crates/smgrep-engine/src/regex_search.rs)          | When you know the name, loading a model is a waste                                   |
+| Agents        | [MCP tools, with an optional sandbox](crates/smgrep-mcp/src/lib.rs)                | Small scripts can join several steps without access to your disk or network          |
+| Secrets       | [`.env` files are never indexed or read](crates/smgrep-engine/src/ignore_rules.rs) | Search results end up in an agent's conversation, so secrets must not get there      |
 
 ## License
 
-[Apache-2.0](LICENSE), including the default models. The optional legacy reranker is CC-BY-NC-4.0 (non-commercial). See also [Capabilities](CAPABILITIES.md) and [Security](SECURITY.md).
+[Apache-2.0](LICENSE), including the default embedders and optional `Qwen3-Reranker-0.6B-Q8_0` reranker. See also [Capabilities](CAPABILITIES.md) and [Security](SECURITY.md).

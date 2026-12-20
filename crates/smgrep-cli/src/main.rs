@@ -579,14 +579,18 @@ async fn search_brief(
     }
     refresh_index(backend).await?;
     let mut found = Vec::with_capacity(queries.len());
+    let base_opts = build_search_options(args);
     for text in queries {
         let mut searches = Vec::with_capacity(2);
         for mode in [SearchMode::Sem, SearchMode::Hybrid] {
             let opts = SearchOptions {
                 mode,
+                // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
+                // for lexical recall without invoking Qwen3 twice per description.
+                rerank: mode == SearchMode::Sem && base_opts.rerank,
                 content: true,
                 limit: HITS_PER_SEARCH,
-                ..build_search_options(args)
+                ..base_opts.clone()
             };
             searches.push(backend.search(&text, &opts).await?);
         }

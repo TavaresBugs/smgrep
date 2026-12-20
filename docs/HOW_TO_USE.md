@@ -37,6 +37,8 @@ smgrep "retry logic" --snippet 5                                  # locations wi
 - Quote each part of the question on its own, up to 4. Each part gets its best files near the top.
 - The index is updated before the search. A missing index is created only at the root of a Git repository; anywhere else, run `smgrep index` first.
 - Any flag that shapes the list (`-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank`, `--hybrid`, `--sem`, `--lex`) prints locations and takes one query.
+- Default indexing uses AST symbol-aligned chunks (`ChunkMode::Ast`), and the top-2 brief hits expand short spans to 65 lines with `[anchor start-end]` preserved. Set `SMGREP_CHUNK_MODE=lines65` to opt back into fixed 65-line windows.
+- If `qwen3-reranker-0.6b-q8_0.gguf` (`Apache-2.0`) is present in `~/.cache/smgrep/qwen3_reranker_0.6b_gguf/`, semantic/hybrid searches auto-enable it (`~+1.35 GiB` VRAM, single pass on the dense branch in default `brief`). Pass `--no-rerank` (or `SMGREP_NO_RERANK=1`) to skip, and if the model, `llama-server`, or CUDA is unavailable `smgrep` warns and falls back cleanly to stage-1 scores.
 - The order is a guess. Check that the code shown does what you asked, and not only calls it.
 
 ### Search exact text or regex (no index needed)
@@ -268,7 +270,9 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 ### Environment Variables Reference
 
 - `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
-- `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ` / `SMGREP_RERANKER_DIR`: local model / projector paths for air-gapped environments
+- `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ` / `SMGREP_RERANKER_PATH` / `SMGREP_RERANKER_DIR`: local model / projector / reranker paths for air-gapped environments
+- `SMGREP_CHUNK_MODE`: `ast` (default symbol-aligned chunking) or `lines65` (opt-out fixed 65-line windows)
+- `SMGREP_NO_RERANK`: set to `1`/`true`/`yes` to disable automatic `Qwen3-Reranker-0.6B-Q8_0` reranking even when cached (CLI flag: `--no-rerank`)
 - `SMGREP_PDFTOPPM_BIN` / `SMGREP_FFMPEG_BIN`: explicit Poppler `pdftoppm` (`[visual].enabled = true`) and `ffmpeg` (`[audio].enabled = true`) binary paths (empty disables PDF or audio indexing respectively)
 - `SMGREP_LLAMA_NGL`: optional GPU layer offload count passed to `llama-server` (`99` default; set `0` to offload all layers to CPU)
 - `SMGREP_VERIFY_GGUF_SHA256`: set to `1`/`true` to re-verify SHA-256 of cached GGUF weights on every startup (initial Hugging Face downloads always verify SHA-256)
@@ -299,7 +303,7 @@ smgrep doctor v1.2.1
     mxbai-xsmall:                present (hf-hub CPU fallback)
     nemotron-3.5-embed-q6-1024:  not cached (legacy GPU preset)
     qwen3-emb-0.6b-gguf:         not cached (optional legacy preset) (tokenizer.json: not cached)
-    jina-v2-fp16:                not cached (optional legacy --rerank only)
+    qwen3-reranker-0.6b-q8_0:    present (sha256 ok, auto-enabled, Apache-2.0, ~+1.35 GiB VRAM; --no-rerank to skip)
   lsp servers:
     ts       ~/.local/bin/typescript-language-server
     rust     ~/.cargo/bin/rust-analyzer
@@ -319,10 +323,11 @@ ready | model=embeddinggemma-2-q8-768 (768d) | files=54 | chunks=490 | index=5.9
 
 ## 8. Models & Licenses
 
-| Component                       | Model / Crate                                               | Footprint                           | Official Source                                                                                                                                                                                                            | License                                             |
-| :------------------------------ | :---------------------------------------------------------- | :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------- |
-| **Default CPU Embedder**        | `mxbai-embed-xsmall-v1` (384d)                              | ONNX INT8 (~23 MB), CPU RAM         | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1)                                                                                                                          | **Apache-2.0**                                      |
-| **Default GPU Embedder**        | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d)             | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2)                                                          | **Apache-2.0**                                      |
-| **Opt-In Multimodal Projector** | `EmbeddingGemma 2 mmproj` (`BF16`)                          | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF)                                                                                                                                      | **Apache-2.0**                                      |
-| **Legacy GPU / Reranker**       | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B` / `jina-reranker-v2` | Optional `--model` / `--rerank`     | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) · [Jina v2](https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual) | **OpenMDW-1.1** / **Apache-2.0** / **CC-BY-NC-4.0** |
-| **SMGrep Code**                 | All Rust workspace crates                                   | Source & binaries                   | [LICENSE](../LICENSE)                                                                                                                                                                                                      | **Apache-2.0**                                      |
+| Component                          | Model / Crate                                   | Footprint                           | Official Source                                                                                                                                                   | License                          |
+| :--------------------------------- | :---------------------------------------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------- |
+| **Default CPU Embedder**           | `mxbai-embed-xsmall-v1` (384d)                  | ONNX INT8 (~23 MB), CPU RAM         | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1)                                                                 | **Apache-2.0**                   |
+| **Default GPU Embedder**           | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0**                   |
+| **Opt-In Multimodal Projector**    | `EmbeddingGemma 2 mmproj` (`BF16`)              | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF)                                                                             | **Apache-2.0**                   |
+| **Optional Auto-Enabled Reranker** | `Qwen3-Reranker-0.6B-Q8_0`                      | GGUF (~610 MB), `~+1.35 GiB` VRAM   | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF](https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF)                                                           | **Apache-2.0**                   |
+| **Legacy GPU Embedders**           | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B`          | Optional `--model`                  | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF)                      | **OpenMDW-1.1** / **Apache-2.0** |
+| **SMGrep Code**                    | All Rust workspace crates                       | Source & binaries                   | [LICENSE](../LICENSE)                                                                                                                                             | **Apache-2.0**                   |

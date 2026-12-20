@@ -8,17 +8,17 @@ Reusable protocol for evaluating `smgrep` against real `/usr/bin/grep` on a publ
 
 ## 1. Frozen Parameters (fill before the first search)
 
-| Parameter | Value |
-| :--- | :--- |
-| Tool & commit | `smgrep 1.2.1 (<sha>, --release --locked --features cuda)` |
-| Repository & commit | `fastapi/fastapi@<full_sha>` (disposable clone only; MIT license) |
-| Declared ignore scope | `.smgrepignore`: `docs/`, `docs_src/` (non-library docs; declare explicitly if `tests/` is also excluded) |
-| Layer A (script, zero LLM) | `40` frozen queries (`10` exact + `20` semantic EN/PT + `10` multi-part = `30` non-exact) |
-| Layer B (real agent) | **`12` runs total: `6` Control (`grep`) + `6` Treatment (`smgrep`)** (`6` tasks × `2` arms × `1` rep; start with `2`-run pilot) |
-| Layer B reranker mode | **`Qwen3 ON`** (co-resident VRAM verified: `4,911–4,927 MiB` / `7,863 MiB`, `~2.9 GiB` free on RTX 3070 Laptop) |
-| Agent, model & effort | `<agent> / <model> / <effort>` |
-| Token / cost ceiling | `<ceiling>` (pause immediately if the 2-run pilot projection exceeds it) |
-| Random seed | Fixed (`42`) for alternating / shuffled run order |
+| Parameter                  | Value                                                                                                                           |
+| :------------------------- | :------------------------------------------------------------------------------------------------------------------------------ |
+| Tool & commit              | `smgrep 1.2.1 (<sha>, --release --locked --features cuda)`                                                                      |
+| Repository & commit        | `fastapi/fastapi@<full_sha>` (disposable clone only; MIT license)                                                               |
+| Declared ignore scope      | `.smgrepignore`: `docs/`, `docs_src/` (non-library docs; declare explicitly if `tests/` is also excluded)                       |
+| Layer A (script, zero LLM) | `40` frozen queries (`10` exact + `20` semantic EN/PT + `10` multi-part = `30` non-exact)                                       |
+| Layer B (real agent)       | **`12` runs total: `6` Control (`grep`) + `6` Treatment (`smgrep`)** (`6` tasks × `2` arms × `1` rep; start with `2`-run pilot) |
+| Layer B reranker mode      | **`Qwen3 ON`** (co-resident VRAM verified: `4,911–4,927 MiB` / `7,863 MiB`, `~2.9 GiB` free on RTX 3070 Laptop)                 |
+| Agent, model & effort      | `<agent> / <model> / <effort>`                                                                                                  |
+| Token / cost ceiling       | `<ceiling>` (pause immediately if the 2-run pilot projection exceeds it)                                                        |
+| Random seed                | Fixed (`42`) for alternating / shuffled run order                                                                               |
 
 ## 2. Hard Rules
 
@@ -41,11 +41,13 @@ Reusable protocol for evaluating `smgrep` against real `/usr/bin/grep` on a publ
 ## 4. Layer A — Isolated Script Benchmark (`0` LLM Tokens)
 
 ### Query set (`40` queries, frozen)
+
 - **`10` Exact** (constants, exception messages, config/header names) — **`smgrep -r -F`** vs `/usr/bin/grep -rc` (`grep_lean`) and `/usr/bin/grep -rn` (`grep_snippet`).
 - **`20` Semantic** (`10` EN + `10` PT, **zero code symbol names**) — **`smgrep --sem`**, **`--hybrid`**, and **`brief`** vs `grep_lean` and `grep_snippet`.
 - **`10` Multi-part / Cross-file** (`2` descriptions per query) — `smgrep "<part A>" "<part B>"` vs `grep_lean` across `2` patterns.
 
 ### Fair routing & metrics
+
 - **Exact text** → `/usr/bin/grep` (`-rn`/`-rc`) vs **`smgrep -r -F`** (optional `rg -F` reference). Never evaluate semantic search as the only `smgrep` arm on exact strings.
 - **Meaning** → `grep_lean`/`grep_snippet` (up to `2` patterns derived **only** from query words) vs `smgrep --sem`, `--hybrid`, `brief`.
 - **Separate locator vs window metrics:**
@@ -58,6 +60,7 @@ Reusable protocol for evaluating `smgrep` against real `/usr/bin/grep` on a publ
 - **Chunking arms:** compare **`Lines65`** vs **`AST v2`** (`SMGREP_CHUNK_MODE=ast`) with the **exact same `.smgrepignore`** and the **single** display-time helper **`minWin65`** (never stack a second boundary expander; mark `s3_expand_cut` as offline simulation only if included for reference).
 
 ### Safe 2-Phase GPU Protocol (mandatory for `Qwen3-Reranker-0.6B-Q8_0`)
+
 Never run the embedding daemon and the reranker `llama-server` concurrently during Layer A timing on an `8 GiB` laptop GPU:
 
 1. **Phase 1 (embedder only):** confirm `nvidia-smi` is healthy, run `smgrep --no-rerank --sem -m 20 -c --json` (and `--hybrid`; **`--no-rerank` is mandatory** because Qwen3 auto-enables when cached), save candidates to JSON, then run **`smgrep daemon stop`**.
@@ -68,11 +71,13 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 ## 5. Layer B — Real Agent Benchmark (`12` Runs: `6` Control + `6` Treatment)
 
 ### Task design (`6` tasks × `2` arms × `1` rep = `12` runs)
+
 - **`2` Exact tasks** (constants, error messages) — control uses `/usr/bin/grep`, treatment uses `smgrep -r`.
 - **`2` Semantic tasks** (`1` EN + `1` PT, `1–2` files) — control uses `/usr/bin/grep`, treatment uses `smgrep "<part>"` / `--sem`.
 - **`2` Cross-file / Large-symbol tasks** — measures whether fewer bytes and fewer round-trips pay off end-to-end.
 
 ### Isolation & execution rules
+
 - Pre-build `.smgrep/` in `repo_smgrep` **before** timing; apply the **exact same `.smgrepignore`** to both arms.
 - Keep **task prompts identical** across arms (never mention `smgrep` in the task prompt).
 - **Control arm (`6` runs):** strip `smgrep` from `PATH` (`PATH=/usr/local/bin:/usr/bin:/bin`), omit `smgrep` instructions, disclose any host-injected global rules (`<user_rules>`) in Limitations, and assert **`0` `smgrep` invocations** in every control transcript.
@@ -81,6 +86,7 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 - Shuffle/alternate run order with seed `42`, **1 run at a time**, fresh session per run. Check `nvidia-smi` before each batch.
 
 ### Recorded metrics & accuracy audit
+
 - **Primary:** `bytes_returned` (untruncated total chars across tool responses), `tool_calls`, and `smgrep_calls` (adoption check).
 - **Secondary:** `input_tokens`, `cache_read_tokens`, `output_tokens`, `total_tokens`, `wall_s`.
 - **Accuracy (mandatory):**
@@ -97,7 +103,8 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 - [ ] Assert `0` `smgrep` calls across **all `6` Layer B control transcripts**.
 - [ ] Confirm no lingering `llama-server` / `smgrep` daemon processes after reranker phase.
 
-**Report sections (always separate *measured* vs *interpretation*):**
+**Report sections (always separate _measured_ vs _interpretation_):**
+
 1. **Verdict** (`<= 3` sentences, applying Section 3).
 2. **Layer B table** (overall + per task: median bytes, round-trips, tokens, `evidence_verified`, adoption; bootstrap CI only if `>= 3` reps/task).
 3. **Layer A table** (Exact / Semantic EN / Semantic PT / Multi-part: `File R@1/R@5`, `AnchorHit@5`, `Span Hit@5`, `RF/WS` + gap direction, `MRR@5`, `B_until`/`B_top2`/`B_top5`, approx tokens, warm `p50`/`p95` ms).
@@ -116,6 +123,7 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 - **Real Rust binary verification (done):** `embeddinggemma-2-q8-768` + `Qwen3-Reranker-0.6B-Q8_0` co-reside inside the `8 GiB` RTX 3070 (`4,911–4,927 MiB` used, `2,936 MiB` free, `0` faults). Note: `brief` currently invokes the reranker twice per description (once for `--sem`, once for `--hybrid`); optimizing that is deferred.
 
 ### Checklist
+
 1. **Done (`TradeJournal@d3efd478`):** isolated `Lines65` vs `AST v2` + `Qwen3`, simulated `minWin65` (`top-2` vs `all-5`, `B_until`/`B_top2`/`B_top5`, `AnchorHit@5`).
 2. **Done (`fastapi/fastapi@48f3584d`, real Rust binary):** verified `AST v2` + `Qwen3` + `post_rerank_multiplier` + `minWin65 top-2` (`30/30` non-exact, `10/10` multi-part BothFiles@5).
 3. **Done (implementation):** `ChunkMode::Ast` default (`SMGREP_CHUNK_MODE=lines65` opt-out), `minWin65 top-2` + `[anchor]`, `Qwen3` auto-enable/fallback, `jina-v2` removed.

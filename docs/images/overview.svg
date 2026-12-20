@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="title desc" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif">
+<title id="title">How a search works</title>
+<desc id="desc">You or your agent describe the code, smgrep searches a local index by meaning and by words, and prints the code of the best files.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 9 5 1 9" fill="none" stroke="#A1A1AA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect x="0" y="0" width="1200" height="300" rx="28" fill="#090A0D"/>
+<rect x="40" y="46" width="290" height="208" rx="24" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<g transform="translate(185.0 120.0) scale(1.00)"><rect x="-62" y="-44" width="124" height="88" rx="12" fill="#1C1E24" stroke-width="2.5" stroke="#A1A1AA"/><path d="M-42-18l14 13-14 13M-16 12h30" fill="none" stroke="#22C55E" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="185.0" y="212" font-size="21" fill="#F4F4F5" font-weight="650" text-anchor="middle">You or your agent</text>
+<text x="185.0" y="235" font-size="14.5" fill="#A1A1AA" font-weight="400" text-anchor="middle">describes what the code does</text>
+<rect x="455" y="46" width="290" height="208" rx="24" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<g transform="translate(600.0 120.0) scale(1.00)"><g fill="#1C1E24" stroke-width="2.5" stroke="#3B82F6"><path d="M-42-35v70a42 11 0 0 0 84 0v-70"/><ellipse cy="-35" rx="42" ry="11"/><path d="M-42-12a42 11 0 0 0 84 0M-42 12a42 11 0 0 0 84 0" fill="none"/></g></g>
+<text x="600.0" y="212" font-size="21" fill="#F4F4F5" font-weight="650" text-anchor="middle">Local index</text>
+<text x="600.0" y="235" font-size="14.5" fill="#A1A1AA" font-weight="400" text-anchor="middle">by meaning and by words</text>
+<rect x="870" y="46" width="290" height="208" rx="24" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<g transform="translate(1015.0 120.0) scale(1.00)"><rect x="-65" y="-46" width="130" height="92" rx="12" fill="#1C1E24" stroke-width="2.5" stroke="#A1A1AA"/><circle cx="-50" cy="-33" r="3.5" fill="#22C55E"/><circle cx="-38" cy="-33" r="3.5" fill="#3B82F6"/><rect x="-42" y="-16" width="84" height="34" rx="8" fill="#2E3038"/><rect x="-28" y="-6" width="56" height="5" rx="2.5" fill="#F4F4F5"/><rect x="-20" y="5" width="40" height="5" rx="2.5" fill="#22C55E"/></g>
+<text x="1015.0" y="212" font-size="21" fill="#F4F4F5" font-weight="650" text-anchor="middle">The best code</text>
+<text x="1015.0" y="235" font-size="14.5" fill="#A1A1AA" font-weight="400" text-anchor="middle">5 files, 10 more listed</text>
+<path d="M342 150L443 150" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<text x="392.5" y="134.0" font-size="14" fill="#22C55E" font-weight="600" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">ask</text>
+<path d="M757 150L858 150" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<text x="807.5" y="134.0" font-size="14" fill="#22C55E" font-weight="600" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">rank</text>
+</svg>

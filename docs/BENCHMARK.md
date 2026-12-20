@@ -6,10 +6,10 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 > **What is in this file**
 >
-> | Section                                                                                  | What it measures                                                             | Reproducible by you?             |
-> | :--------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------- |
-> | [Retrieval quality on Whisper](#visual-summary)                                          | Does the right file come back? SMGrep vs. `rg`, `ck`, `mgrep`, `104` queries | **Yes**, public repo, one script |
-> | [Agentic Benchmarks (Pending Experiment 5)](#agentic-benchmarks-pending-controlled-runs) | End-to-end token cost & wall time in coding-agent runs                       | Private held-out repo; pending   |
+> | Section                                         | What it measures                                                             | Reproducible by you?             |
+> | :---------------------------------------------- | :--------------------------------------------------------------------------- | :------------------------------- |
+> | [Retrieval quality on Whisper](#visual-summary) | Does the right file come back? SMGrep vs. `rg`, `ck`, `mgrep`, `104` queries | **Yes**, public repo, one script |
+> | [Agentic Benchmarks](#agentic-benchmarks)       | Tokens, time and complete answers in coding-agent runs                       | No, private code; results only   |
 
 ---
 
@@ -141,10 +141,56 @@ Controlled comparison on `openai/whisper` (`86098128c0b4f24f0e2aa2994de830614b47
 
 ---
 
-## Agentic Benchmarks (Pending Controlled Runs)
+## Agentic Benchmarks
 
-Prior exploratory single-run and mixed-toolset experiments have been removed from this document so surface design choices are anchored only by controlled multi-run measurements. The next pre-registered evaluation will test held-out tasks sequentially across three isolated arms (`>= 5` runs per arm, identical prompts/grading, randomized order):
+Does an agent spend fewer tokens with SMGrep than with plain `grep`? Each run below is a fresh read-only session of one agent (Codex CLI) that has to answer a question about a codebase. Tokens are the ones the agent reported, and an answer counts as complete when it names every required file. Both arms always had the same task and the same shell.
 
-1. **Raw Native:** shell (`rg`/`find`) + native `read_file`
-2. **Pure Search (`mgrep`-style) + Free `read_file`:** `smgrep` returning file paths (`-o`) / compact pointers (`--no-inline`) + `outline` + native `read_file`
-3. **Search + Bounded AST Symbols:** `<=150L` cascade auto-inline + multi-file complete AST symbol reads (`symbol path:sym1,sym2`) without full-file dumps
+> **These runs cannot be repeated by third parties.** The code is private, so only the results are published. No name, description or question is included.
+
+### Result by version
+
+| What was tested                                         | Runs | Tokens vs. `grep` | 95% interval     | Complete answers, `grep` → SMGrep | Verdict              |
+| :------------------------------------------------------ | ---: | ----------------: | :--------------- | :-------------------------------- | :------------------- |
+| List of locations + workflow skill (before this change) |   60 |          **+29%** | +10% to +59%     | 28/30 → 30/30                     | Costs more           |
+| First version that prints code, use optional            |   20 |             −0.9% | −25.7% to +31.3% | 9/10 → 10/10                      | No difference shown  |
+| First version that prints code, use required            |   10 |            −53.0% | −66.2% to −37.6% | 20/20 → 7/10                      | Rejected: less right |
+| **Current default output, use required**                |   20 |        **−38.5%** | −53.1% to −21.0% | 10/10 → 10/10                     | **Passed**           |
+
+The rule was fixed before the last test: at least 20% fewer tokens, the whole interval below zero, and no loss of complete answers. In the third row the `grep` side reuses earlier runs instead of runs made at the same time.
+
+### Current default output, in detail
+
+10 new tasks, written before the code, one run per task and arm, with the arms alternated:
+
+| Measure                                  |  `grep` |  SMGrep | Difference |
+| :--------------------------------------- | ------: | ------: | ---------: |
+| Total tokens                             | 690,301 | 424,649 |     −38.5% |
+| Tokens outside the cache + answer tokens | 200,869 | 105,257 |       −48% |
+| Commands per run                         |     2.5 |     1.9 |       −24% |
+| Average time per run                     |  14.7 s |  15.1 s |    no gain |
+| Cheaper tasks                            | 1 of 10 | 9 of 10 |            |
+
+The median task used 25.7% fewer tokens. Leaving out any single task keeps the total between −32.5% and −41.1%.
+
+### Why the first flow cost more
+
+Every extra round sends the whole conversation again. The old flow returned locations, so the agent searched, then opened files, then searched again: 3.4 rounds per run against 2.2 with `grep`. Those rounds cost more than the code it avoided reading. Printing the code in the first answer removes them.
+
+### Which model finds the file
+
+30 questions by meaning, where the right file had to be in the first 5 results:
+
+| Model and mode                           | Right file in top 5 |
+| :--------------------------------------- | ------------------: |
+| CPU default (`mxbai-xsmall`), hybrid     |                 20% |
+| GPU (`embeddinggemma-2-q8-768`), hybrid  |                 60% |
+| GPU (`embeddinggemma-2-q8-768`), `--sem` |                 77% |
+
+This is far below the Whisper table above, which uses a small corpus. On a larger codebase, use the GPU model.
+
+### Limits
+
+- The agent runs used a prototype script with the same method and the GPU model, not the Rust code in this repository. Without an agent, both printed the same 5 code files for 44 of 44 questions, so the search itself is equal.
+- The agent was told to start with SMGrep. With optional use, it ran the first version in only 4 of 10 runs.
+- The last two tests used one agent model (`gpt-5.6-luna`, low effort), and the final one had one run per task. 10 of 10 on both sides does not prove equal accuracy.
+- Time did not improve.

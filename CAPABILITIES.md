@@ -29,6 +29,7 @@ _(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 
+- `smgrep "<part>" ["<part>" ...]` (same as `search`): updates the index, joins up to 4 descriptions and prints the code of the 5 best files plus one line for each of the next 10 (`brief.rs`). `-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank`, `--hybrid`, `--sem` or `--lex` print the plain list of locations and take one query.
 - `init` (generates `.smgrepignore` + `.smgrep.toml`), `trust` (`--status | --revoke | --list`), `index`, `clean`, `doctor [--json]`, `daemon`, `cli "<batch>"` (cascade-enabled batch runner matching MCP `cli`), `mcp [--toolset hybrid|cli|cli-hybrid] [--with-lsp] [--read-only] [--no-verify]`, plus CLI mirrors (`files`, `regex`, `outline`, `read`, `read-symbol`/`symbol`, `status`, `search`, `diff`, `recent`, `repo-map`, `verify`).
 
 ## 3. Internal Engine Modules (Not Exposed as Tools)

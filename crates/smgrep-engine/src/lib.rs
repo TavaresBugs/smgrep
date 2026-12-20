@@ -5,6 +5,7 @@
 //! - Secure surgical reads (`read`) and cross-platform `FileWatcher` (`watch`)
 
 pub mod audio;
+pub mod brief;
 pub mod chunker;
 pub mod daemon;
 pub mod embedder;

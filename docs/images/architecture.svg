@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 612" width="1200" height="612" role="img" aria-labelledby="title desc" font-family="'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif">
+<title id="title">SMGrep components</title>
+<desc id="desc">The command line and the MCP server both use the engine, which keeps the index on your disk and runs the model on your machine. Main dependencies only.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1 9 5 1 9" fill="none" stroke="#A1A1AA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect x="0" y="0" width="1200" height="612" rx="28" fill="#090A0D"/>
+<rect x="40" y="30" width="1120" height="178" rx="28" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<text x="68" y="73" font-size="19" fill="#F4F4F5" font-weight="650" text-anchor="start">Ways in</text>
+<rect x="80" y="92" width="300" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="96" y="108" width="22" height="5" rx="2.5" fill="#22C55E"/>
+<text x="96" y="136" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">smgrep-cli</text>
+<text x="96" y="156" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">terminal commands</text>
+<text x="96" y="172" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">prints the code</text>
+<rect x="450" y="92" width="300" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="466" y="108" width="22" height="5" rx="2.5" fill="#22C55E"/>
+<text x="466" y="136" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">smgrep-mcp</text>
+<text x="466" y="156" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">tools for agents</text>
+<text x="466" y="172" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">over stdio</text>
+<rect x="820" y="92" width="300" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="836" y="108" width="22" height="5" rx="2.5" fill="#22C55E"/>
+<text x="836" y="136" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">smgrep-sandbox</text>
+<text x="836" y="156" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">batches, small scripts</text>
+<text x="836" y="172" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">no files, no network</text>
+<path d="M388 140L442 140" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M758 140L812 140" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<rect x="40" y="270" width="1120" height="178" rx="28" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<text x="68" y="313" font-size="19" fill="#F4F4F5" font-weight="650" text-anchor="start">smgrep-engine</text>
+<rect x="80" y="332" width="245" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="96" y="348" width="22" height="5" rx="2.5" fill="#3B82F6"/>
+<text x="96" y="376" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">daemon</text>
+<text x="96" y="396" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">keeps the model</text>
+<text x="96" y="412" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">loaded in memory</text>
+<rect x="345" y="332" width="245" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="361" y="348" width="22" height="5" rx="2.5" fill="#3B82F6"/>
+<text x="361" y="376" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">search</text>
+<text x="361" y="396" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">meaning + words</text>
+<text x="361" y="412" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">joined by rank</text>
+<rect x="610" y="332" width="245" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="626" y="348" width="22" height="5" rx="2.5" fill="#3B82F6"/>
+<text x="626" y="376" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">brief</text>
+<text x="626" y="396" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">picks the code</text>
+<text x="626" y="412" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">to print</text>
+<rect x="875" y="332" width="245" height="96" rx="16" fill="#1C1E24" stroke="#2E3038" stroke-width="1.5"/>
+<rect x="891" y="348" width="22" height="5" rx="2.5" fill="#3B82F6"/>
+<text x="891" y="376" font-size="16.5" fill="#F4F4F5" font-weight="650" text-anchor="start">outline, regex</text>
+<text x="891" y="396" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">exact text and</text>
+<text x="891" y="412" font-size="12.5" fill="#A1A1AA" font-weight="400" text-anchor="start">whole symbols</text>
+<path d="M230 212L230 264" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M600 212L600 264" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M970 212L970 264" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<rect x="40" y="510" width="540" height="72" rx="28" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<text x="68" y="553" font-size="19" fill="#F4F4F5" font-weight="650" text-anchor="start">.smgrep/</text>
+<text x="552" y="553" font-size="14" fill="#A1A1AA" font-weight="400" text-anchor="end">vectors and words, on your disk</text>
+<rect x="620" y="510" width="540" height="72" rx="28" fill="#111216" stroke="#2E3038" stroke-width="1.5"/>
+<text x="648" y="553" font-size="19" fill="#F4F4F5" font-weight="650" text-anchor="start">Local model</text>
+<text x="1132" y="553" font-size="14" fill="#A1A1AA" font-weight="400" text-anchor="end">CPU by default, GPU optional</text>
+<path d="M310 452L310 504" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+<path d="M890 452L890 504" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow)"/>
+</svg>

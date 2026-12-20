@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 262" width="760" height="262" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
+<title id="title">The full code of one function, read by its name</title>
+<rect x=".75" y=".75" width="758.5" height="260.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
+<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/>
+<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep symbol crates/smgrep-engine/src/brief.rs:clip</tspan></text>
+<text x="28" y="93" xml:space="preserve"><tspan fill="#6CB0FF">crates/smgrep-engine/src/brief.rs:165-169 [function clip]</tspan></text>
+<text x="28" y="120" xml:space="preserve"><tspan fill="#7D828A">165 |</tspan><tspan fill="#F0F3F6"> fn clip(text: &amp;str, max_chars: usize) -&gt; &amp;str {</tspan></text>
+<text x="28" y="147" xml:space="preserve"><tspan fill="#7D828A">166 |</tspan><tspan fill="#F0F3F6">     text.char_indices()</tspan></text>
+<text x="28" y="174" xml:space="preserve"><tspan fill="#7D828A">167 |</tspan><tspan fill="#F0F3F6">         .nth(max_chars)</tspan></text>
+<text x="28" y="201" xml:space="preserve"><tspan fill="#7D828A">168 |</tspan><tspan fill="#F0F3F6">         .map_or(text, |(end, _)| &amp;text[..end])</tspan></text>
+<text x="28" y="228" xml:space="preserve"><tspan fill="#7D828A">169 |</tspan><tspan fill="#F0F3F6"> }</tspan></text>
+</svg>

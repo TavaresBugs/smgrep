@@ -24,6 +24,7 @@ use smgrep_engine::daemon::{
 };
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+use smgrep_engine::reranker::is_qwen_reranker_available;
 use smgrep_engine::store::{IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME};
 use smgrep_engine::trust::{
     list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
@@ -44,9 +45,12 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// [Optional/legacy] Enable local ONNX cross-encoder reranking (jina-reranker-v2-base-multilingual FP16, CC-BY-NC-4.0); unnecessary with default EmbeddingGemma 2 GPU 1-shot
-    #[arg(long)]
+    /// Enable Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking explicitly (auto-enabled when model is cached)
+    #[arg(long, conflicts_with = "no_rerank")]
     rerank: bool,
+    /// Disable automatic Qwen3-Reranker-0.6B-Q8_0 reranking even if the model is cached
+    #[arg(long, env = "SMGREP_NO_RERANK")]
+    no_rerank: bool,
     /// Number of RRF candidates passed to the neural reranker
     #[arg(long, default_value_t = 40)]
     rerank_top: usize,
@@ -426,7 +430,7 @@ enum DaemonAction {
         /// Global idle shutdown timeout in seconds (0 = disabled; default: 1800)
         #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_SECS)]
         idle_secs: u64,
-        /// [Legacy] Idle timeout before unloading NeuralReranker when --rerank is used (default: 300)
+        /// Idle timeout before unloading Qwen3-Reranker-0.6B-Q8_0 when loaded (default: 300)
         #[arg(long, default_value_t = DEFAULT_RERANKER_IDLE_SECS)]
         reranker_idle_secs: u64,
         /// Idle timeout before closing inactive workspace watchers (default: 600)
@@ -490,10 +494,17 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     } else {
         SearchMode::Hybrid
     };
+    let rerank = if mode == SearchMode::Lex || args.no_rerank {
+        false
+    } else if args.rerank {
+        true
+    } else {
+        is_qwen_reranker_available()
+    };
     SearchOptions {
         path: PathFilter::from_vec(args.path.clone()),
         mode,
-        rerank: args.rerank,
+        rerank,
         rerank_top: args.rerank_top,
         content: args.content,
         per_file: args.per_file.unwrap_or(0),
@@ -1311,6 +1322,11 @@ mod tests {
         assert_eq!(direct.query, ["database connection"]);
         assert_eq!(direct.search.limit, Some(5));
         assert!(direct.search.rerank);
+        assert!(!direct.search.no_rerank);
+
+        let no_rr = Cli::try_parse_from(["smgrep", "--no-rerank", "database connection"]).unwrap();
+        assert!(no_rr.search.no_rerank);
+        assert!(!build_search_options(&no_rr.search).rerank);
         assert_eq!(direct.search.snippet, Some(5));
         assert_eq!(direct.search.path, vec!["src/"]);
 

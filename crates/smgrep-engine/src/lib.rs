@@ -34,7 +34,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use embedder::{create_embedder, Embedder, LexOnlyEmbedder};
 use models::DEFAULT_MODEL_ID;
-use reranker::{NeuralReranker, Reranker};
+use reranker::{QwenLlamaReranker, Reranker};
 use smgrep_core::{
     CleanReport, CodeEngine, FileEntry, FilesOptions, IndexStatus, RegexMatch, RegexOptions,
     SearchHit, SearchMode, SearchOptions, SymbolOutline,
@@ -150,7 +150,8 @@ impl LocalEngine {
         index_workspace(&self.root, embedder, opts)
     }
 
-    /// Runs hybrid search using the model recorded in the workspace manifest and lazy reranker (only loads when `opts.rerank`).
+    /// Runs hybrid search using the model recorded in the workspace manifest and lazy Qwen3 reranker
+    /// (falling back cleanly to stage-1 scores if model/GPU/llama-server is unavailable).
     pub fn search_sync(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchHit>> {
         let index_dir = self.root.join(INDEX_DIR_NAME);
         let manifest = IndexManifest::load(&index_dir)?;
@@ -163,9 +164,18 @@ impl LocalEngine {
         } else {
             create_embedder(&model_id)?
         };
-        if opts.rerank {
-            let mut rr = NeuralReranker::new()?;
-            search::hybrid_search(&self.root, query, opts, emb.as_mut(), Some(&mut rr))
+        if opts.rerank && opts.mode != SearchMode::Lex {
+            match QwenLlamaReranker::new() {
+                Ok(mut rr) => {
+                    search::hybrid_search(&self.root, query, opts, emb.as_mut(), Some(&mut rr))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Qwen3 reranker unavailable ({err}); falling back without rerank"
+                    );
+                    search::hybrid_search(&self.root, query, opts, emb.as_mut(), None)
+                }
+            }
         } else {
             search::hybrid_search(&self.root, query, opts, emb.as_mut(), None)
         }

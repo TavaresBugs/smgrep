@@ -17,8 +17,8 @@ pub use llama_server::{
     resolve_nemotron_mmproj_path, LlamaServerCapabilities, LlamaServerEmbedder, MmprojCacheStatus,
     QWEN3_GGUF_SHA256,
 };
+pub(crate) use llama_server::{http_request_json, read_stderr_tail};
 pub use mock::MockEmbedder;
-pub(crate) use onnx::build_ort_session_with_ep;
 pub use onnx::{FastEmbedProvider, MixedbreadOnnxEmbedder};
 
 use crate::models::{resolve_model_spec, ModelProvider};

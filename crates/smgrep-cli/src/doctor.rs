@@ -15,6 +15,10 @@ use smgrep_engine::models::{
     NEMOTRON_Q6_K_SHA256, NEMOTRON_TOKENIZER_SHA256,
 };
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
+use smgrep_engine::reranker::{
+    is_qwen_reranker_disabled, qwen_reranker_sha256_ok, resolve_qwen_reranker_path,
+    QWEN3_RERANKER_CACHE_DIR, QWEN3_RERANKER_FILENAME,
+};
 use smgrep_engine::trust::workspace_trust_status;
 use smgrep_engine::visual::detect_pdftoppm_bin;
 use std::path::{Path, PathBuf};
@@ -180,9 +184,11 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
     let qwen_tok_ok = cache_root
         .join("qwen3_embedding_0.6b_gguf/tokenizer.json")
         .is_file();
-    let jina_ok = cache_root
-        .join("jina_reranker_v2_fp16/model_fp16.onnx")
-        .is_file();
+    let qwen_rr_path = resolve_qwen_reranker_path();
+    let qwen_rr_present = qwen_rr_path.is_some();
+    let qwen_rr_sha_ok = qwen_rr_path.as_deref().is_some_and(qwen_reranker_sha256_ok);
+    let qwen_rr_disabled = is_qwen_reranker_disabled();
+    let qwen_rr_auto = qwen_rr_present && !qwen_rr_disabled;
     let mxbai_ok = hf_hub_cache
         .join("models--mixedbread-ai--mxbai-embed-xsmall-v1")
         .exists();
@@ -247,7 +253,9 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
                 "nemotronTokenizerSha256Ok": nemotron_tok_sha_ok,
                 "nemotronMmproj": nemotron_mmproj_json,
                 "qwen3Emb06bGguf": qwen_ok && qwen_tok_ok,
-                "jinaV2Fp16": jina_ok,
+                "qwen3Reranker06bGguf": qwen_rr_present,
+                "qwen3RerankerSha256Ok": qwen_rr_sha_ok,
+                "qwen3RerankerAutoEnabled": qwen_rr_auto,
                 "mxbaiXsmall": mxbai_ok
             },
             "pdftoppm": pdftoppm_bin,
@@ -349,11 +357,23 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
     );
     println!(
         "    {:<28} {}",
-        "jina-v2-fp16:",
-        if jina_ok {
-            "present (optional legacy --rerank, CC-BY-NC-4.0)"
+        "qwen3-reranker-0.6b-q8_0:",
+        if qwen_rr_present {
+            let sha = if qwen_rr_sha_ok {
+                "sha256 ok"
+            } else {
+                "sha256 mismatch"
+            };
+            let mode = if qwen_rr_disabled {
+                "auto-disabled via SMGREP_NO_RERANK"
+            } else {
+                "auto-enabled, Apache-2.0, ~+1.35 GiB VRAM; --no-rerank to skip"
+            };
+            format!("present ({sha}, {mode})")
         } else {
-            "not cached (optional legacy --rerank only)"
+            format!(
+                "not cached (optional Apache-2.0 reranker; place in ~/.cache/smgrep/{QWEN3_RERANKER_CACHE_DIR}/{QWEN3_RERANKER_FILENAME})"
+            )
         }
     );
     println!("  lsp servers:");

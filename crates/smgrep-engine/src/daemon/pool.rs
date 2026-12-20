@@ -1,8 +1,8 @@
-//! Shared ONNX/GGUF embedder and legacy reranker pool with idle eviction.
+//! Shared ONNX/GGUF embedder and Qwen3 reranker pool with idle eviction.
 
 use crate::embedder::{create_embedder, Embedder};
 use crate::models::resolve_model_spec;
-use crate::reranker::{NeuralReranker, Reranker};
+use crate::reranker::{QwenLlamaReranker, Reranker};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,7 @@ impl ModelPool {
         let embedder_factory: EmbedderFactory =
             Arc::new(|model_id: &str| create_embedder(model_id));
         let reranker_factory: RerankerFactory = Arc::new(|| {
-            let r = NeuralReranker::new()?;
+            let r = QwenLlamaReranker::new()?;
             Ok(Box::new(r) as Box<dyn Reranker>)
         });
         Self::with_factories(embedder_factory, reranker_factory)
@@ -132,7 +132,7 @@ impl ModelPool {
         self.reranker.try_lock().is_ok_and(|guard| guard.is_some())
     }
 
-    /// Runs rerank, lazily loading `NeuralReranker` on demand and updating `last_used`.
+    /// Runs rerank, lazily loading `QwenLlamaReranker` on demand and updating `last_used`.
     pub async fn rerank_docs(&self, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
         let mut guard = self.reranker.lock().await;
         if guard.is_none() {
@@ -156,7 +156,7 @@ impl ModelPool {
         if let Some(ref entry) = *guard {
             if entry.last_used.elapsed() >= idle_limit {
                 *guard = None;
-                tracing::info!("NeuralReranker unloaded due to inactivity");
+                tracing::info!("QwenLlamaReranker unloaded due to inactivity");
                 return true;
             }
         }

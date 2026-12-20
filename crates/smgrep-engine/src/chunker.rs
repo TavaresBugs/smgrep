@@ -24,16 +24,16 @@ pub const AST_MIN_STANDALONE_LINES: usize = 10;
 /// Maximum line span for emitting a single unsplit symbol chunk in `ChunkMode::Ast`.
 pub const AST_MAX_SYMBOL_LINES: usize = 150;
 
-/// Chunking strategy (`Lines65` default vs opt-in `Ast` symbol-aligned chunking).
+/// Chunking strategy (`Ast` symbol-aligned default vs opt-out `Lines65` windowing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChunkMode {
-    #[default]
     Lines65,
+    #[default]
     Ast,
 }
 
 impl ChunkMode {
-    /// Reads `SMGREP_CHUNK_MODE` (`"ast"` / `"symbol"` enables `Ast`; default is `Lines65`).
+    /// Reads `SMGREP_CHUNK_MODE` (`"lines65"` / `"lines"` opts back into `Lines65`; default is `Ast`).
     pub fn from_env() -> Self {
         match std::env::var("SMGREP_CHUNK_MODE")
             .ok()
@@ -42,8 +42,8 @@ impl ChunkMode {
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("ast" | "symbol") => Self::Ast,
-            _ => Self::Lines65,
+            Some("lines65" | "lines") => Self::Lines65,
+            _ => Self::Ast,
         }
     }
 }
@@ -86,14 +86,14 @@ impl Default for ChunkerConfig {
             max_lines: DEFAULT_MAX_CHUNK_LINES,
             overlap_lines: DEFAULT_OVERLAP_LINES,
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
-            mode: ChunkMode::Lines65,
+            mode: ChunkMode::Ast,
         }
     }
 }
 
-/// Splits a file into coherent ~65-line chunks (default `ChunkMode::Lines65`) or
-/// AST symbol-aligned chunks (`ChunkMode::Ast`: standalone `10..=150L` symbols,
-/// micro definitions grouped, oversized symbols split with parent symbol metadata).
+/// Splits a file into AST symbol-aligned chunks (default `ChunkMode::Ast`: standalone `10..=150L`
+/// symbols, micro definitions grouped, oversized symbols split with parent symbol metadata) or
+/// coherent ~65-line windows (`ChunkMode::Lines65` via `SMGREP_CHUNK_MODE=lines65`).
 pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> Vec<CodeChunk> {
     if source.trim().is_empty() {
         return Vec::new();

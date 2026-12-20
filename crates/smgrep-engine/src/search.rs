@@ -149,6 +149,16 @@ fn collect_hybrid_candidates(
     Ok(candidates)
 }
 
+fn stage1_fallback(candidates: Vec<(CodeChunk, f32)>) -> Vec<(CodeChunk, f32, f32)> {
+    let raw_rrf: Vec<f32> = candidates.iter().map(|(_, s)| *s).collect();
+    let z_rrf = z_normalize(&raw_rrf);
+    candidates
+        .into_iter()
+        .zip(z_rrf)
+        .map(|((ch, s), z)| (ch, s, calibrate_stage1_rrf_pct(z)))
+        .collect()
+}
+
 fn rerank_and_calibrate(
     candidates: Vec<(CodeChunk, f32)>,
     query: &str,
@@ -158,17 +168,12 @@ fn rerank_and_calibrate(
     reranker: Option<&mut dyn Reranker>,
 ) -> Result<Vec<(CodeChunk, f32, f32)>> {
     if !opts.rerank {
-        let raw_rrf: Vec<f32> = candidates.iter().map(|(_, s)| *s).collect();
-        let z_rrf = z_normalize(&raw_rrf);
-        return Ok(candidates
-            .into_iter()
-            .zip(z_rrf)
-            .map(|((ch, s), z)| (ch, s, calibrate_stage1_rrf_pct(z)))
-            .collect());
+        return Ok(stage1_fallback(candidates));
     }
 
     let Some(rr) = reranker else {
-        bail!("--rerank requested, but no Reranker was provided");
+        tracing::warn!("rerank requested, but no reranker backend is available; falling back to stage-1 scores");
+        return Ok(stage1_fallback(candidates));
     };
     let mut rr_per_file: HashMap<String, usize> = HashMap::new();
     let mut slice: Vec<(CodeChunk, f32)> = Vec::with_capacity(rerank_top);
@@ -188,7 +193,13 @@ fn rerank_and_calibrate(
         .map(|(ch, _)| format_reranker_doc(ch))
         .collect();
     let rrf_scores: Vec<f32> = slice.iter().map(|(_, s)| *s).collect();
-    let rerank_raw = rr.rerank(query, &docs)?;
+    let rerank_raw = match rr.rerank(query, &docs) {
+        Ok(scores) => scores,
+        Err(err) => {
+            tracing::warn!("reranker failed ({err}); falling back to stage-1 scores");
+            return Ok(stage1_fallback(candidates));
+        }
+    };
     let calibrated = fuse_and_calibrate_rerank(&rerank_raw, &rrf_scores);
 
     let mut ranked: Vec<(CodeChunk, f32, f32)> = calibrated
@@ -420,7 +431,7 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
     head.contains("#[cfg(test)]") || head.contains("#[test]") || head.contains("fn test_")
 }
 
-/// Formats a chunk with `File: {rel_path}\n{body}` header for the `jina-reranker-v2` cross-encoder.
+/// Formats a chunk with `File: {rel_path}\n{body}` header for the `Qwen3-Reranker-0.6B-Q8_0` cross-encoder.
 pub fn format_reranker_doc(ch: &CodeChunk) -> String {
     let body = truncate_utf8(&ch.content, 4096);
     format!("File: {}\n{}", ch.path, body)

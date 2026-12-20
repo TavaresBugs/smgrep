@@ -3,8 +3,6 @@
 //!
 //! Pure functions over ranked hits: no model, index or daemon access here.
 
-use crate::language::Language;
-use crate::outline::extract_outline_from_str;
 use smgrep_core::{
     format_search_hit_header, format_visual_hit_header, path_search_tier,
     resolve_workspace_path_checked, SearchHit,
@@ -34,8 +32,10 @@ const RRF_K: f32 = 8.0;
 /// does not bury cross-language PT->EN hits when no reranker is active.
 const SEM_SEARCH_WEIGHT: f32 = 1.6;
 const HYBRID_SEARCH_WEIGHT: f32 = 1.0;
-/// Maximum symbol span expanded at display time when a chunk cuts across an AST boundary.
-const AST_EXPAND_MAX_LINES: usize = 150;
+/// Minimum displayed window (in lines) for top-ranked hits (provisional default, pending 2nd-repo validation).
+pub const MIN_WINDOW_LINES: usize = 65;
+/// Only the top-N displayed code hits receive `minWin65` expansion to bound fixed payload (`B_top5`).
+pub const MIN_WINDOW_TOP_N: usize = 2;
 const MAX_LINE_CHARS: usize = 200;
 const MAX_SIGNATURE_CHARS: usize = 110;
 
@@ -185,8 +185,12 @@ fn clip(text: &str, max_chars: usize) -> &str {
         .map_or(text, |(end, _)| &text[..end])
 }
 
-/// The part of a hit to print: all of it when short, else its `EXCERPT_LINES` lines with the most query words.
-fn excerpt(hit: &SearchHit, stems: &HashSet<String>) -> Option<(usize, usize, String)> {
+/// The part of a hit to print: all of it when short, else its `max_lines` lines with the most query words.
+fn excerpt(
+    hit: &SearchHit,
+    stems: &HashSet<String>,
+    max_lines: usize,
+) -> Option<(usize, usize, String)> {
     let lines: Vec<&str> = hit.content.as_deref()?.lines().collect();
     let skipped = lines.iter().take_while(|l| is_preamble(l)).count();
     // Nothing but preamble, such as a file of constants in comments: show it as it is.
@@ -195,7 +199,7 @@ fn excerpt(hit: &SearchHit, stems: &HashSet<String>) -> Option<(usize, usize, St
     if body.is_empty() {
         return None;
     }
-    let len = body.len().min(EXCERPT_LINES);
+    let len = body.len().min(max_lines);
     let scores: Vec<usize> = body
         .iter()
         .map(|line| {
@@ -274,36 +278,59 @@ fn one_line(hit: &SearchHit) -> String {
     }
 }
 
-/// Expands a hit whose range cuts across an enclosing AST symbol boundary (up to `AST_EXPAND_MAX_LINES`),
-/// mirroring `s3_expand_cut` without requiring re-indexing.
-fn expand_hit_ast(root: &Path, hit: &SearchHit) -> Option<SearchHit> {
+/// Computes a forward-biased minimum display window (`min_lines`) clamped to `1..=file_len`.
+///
+/// Provisional default (`25%` up / `75%` down, shifting overflow to the opposite side when clamped);
+/// exact ratio is pending out-of-sample 2nd-repo validation.
+pub fn compute_min_window(
+    lo: usize,
+    hi: usize,
+    file_len: usize,
+    min_lines: usize,
+) -> (usize, usize) {
+    if file_len == 0 {
+        let s = lo.max(1);
+        return (s, hi.max(s));
+    }
+    let orig_lo = lo.clamp(1, file_len);
+    let orig_hi = hi.clamp(orig_lo, file_len);
+    let cur = orig_hi - orig_lo + 1;
+    if cur >= min_lines {
+        return (orig_lo, orig_hi);
+    }
+    if file_len <= min_lines {
+        return (1, file_len);
+    }
+    let need = min_lines - cur;
+    let up = need / 4;
+    let mut dn = need - up;
+    let mut new_lo = if orig_lo > up {
+        orig_lo - up
+    } else {
+        dn += up - (orig_lo - 1);
+        1
+    };
+    let mut new_hi = orig_hi.saturating_add(dn);
+    if new_hi > file_len {
+        let overflow = new_hi - file_len;
+        new_lo = new_lo.saturating_sub(overflow).max(1);
+        new_hi = file_len;
+    }
+    (new_lo, new_hi)
+}
+
+/// Expands a short hit up to `MIN_WINDOW_LINES` using `compute_min_window` and returns
+/// `(expanded_hit, orig_start_line, orig_end_line)` so the original match anchor can be preserved.
+fn expand_min_window(root: &Path, hit: &SearchHit) -> Option<(SearchHit, usize, usize)> {
     let abs = resolve_workspace_path_checked(root, &hit.path).ok()?;
     let source = std::fs::read_to_string(&abs).ok()?;
     let lines: Vec<&str> = source.lines().collect();
     if lines.is_empty() {
         return None;
     }
-    let lang = Language::from_path(&abs);
-    if lang == Language::Markdown {
-        return None;
-    }
-    let symbols = extract_outline_from_str(lang, &source).ok()?;
     let orig_lo = hit.start_line.clamp(1, lines.len());
     let orig_hi = hit.end_line.clamp(orig_lo, lines.len());
-    let (mut new_lo, mut new_hi) = (orig_lo, orig_hi);
-    for sym in symbols {
-        let s = sym.start_line.clamp(1, lines.len());
-        let e = sym.end_line.clamp(s, lines.len());
-        if e - s + 1 > AST_EXPAND_MAX_LINES {
-            continue;
-        }
-        if s < new_lo && new_lo <= e && new_hi.max(e) - s < AST_EXPAND_MAX_LINES {
-            new_lo = s;
-        }
-        if s <= new_hi && new_hi < e && e - new_lo.min(s) < AST_EXPAND_MAX_LINES {
-            new_hi = e;
-        }
-    }
+    let (new_lo, new_hi) = compute_min_window(orig_lo, orig_hi, lines.len(), MIN_WINDOW_LINES);
     if new_lo == orig_lo && new_hi == orig_hi {
         return None;
     }
@@ -311,7 +338,7 @@ fn expand_hit_ast(root: &Path, hit: &SearchHit) -> Option<SearchHit> {
     expanded.start_line = new_lo;
     expanded.end_line = new_hi;
     expanded.content = Some(lines[new_lo - 1..new_hi].join("\n"));
-    Some(expanded)
+    Some((expanded, orig_lo, orig_hi))
 }
 
 /// Renders the merged hits. Hits need `content`; those without it (images, audio) are only listed.
@@ -319,8 +346,8 @@ pub fn render_brief(descriptions: &[DescriptionHits]) -> String {
     render_brief_inner(None, descriptions)
 }
 
-/// Renders the merged hits, expanding cut code chunks to enclosing AST symbol boundaries (`<=150L`)
-/// when `root` is provided.
+/// Renders the merged hits, expanding only the top-`MIN_WINDOW_TOP_N` short hits to `MIN_WINDOW_LINES`
+/// (provisional forward-biased default) and preserving the original match anchor when `root` is provided.
 pub fn render_brief_with_root(root: &Path, descriptions: &[DescriptionHits]) -> String {
     render_brief_inner(Some(root), descriptions)
 }
@@ -347,12 +374,21 @@ fn render_brief_inner(root: Option<&Path>, descriptions: &[DescriptionHits]) -> 
             continue;
         }
         if shown < CODE_FILES {
-            let expanded = root.and_then(|r| expand_hit_ast(r, hit));
-            let active = expanded.as_ref().unwrap_or(hit);
-            if let Some((start, end, text)) = excerpt(active, &stems) {
+            let expanded = if shown < MIN_WINDOW_TOP_N {
+                root.and_then(|r| expand_min_window(r, hit))
+            } else {
+                None
+            };
+            let (active, anchor, max_lines) = match expanded.as_ref() {
+                Some((exp, orig_lo, orig_hi)) => {
+                    (exp, Some((*orig_lo, *orig_hi)), MIN_WINDOW_LINES)
+                }
+                None => (hit, None, EXCERPT_LINES),
+            };
+            if let Some((start, end, text)) = excerpt(active, &stems, max_lines) {
                 let size = text.chars().count();
                 if used + size <= MAX_CODE_CHARS {
-                    let header = format_search_hit_header(
+                    let mut header = format_search_hit_header(
                         &active.path,
                         start,
                         end,
@@ -360,6 +396,9 @@ fn render_brief_inner(root: Option<&Path>, descriptions: &[DescriptionHits]) -> 
                         active.score,
                         active.match_pct,
                     );
+                    if let Some((orig_lo, orig_hi)) = anchor {
+                        let _ = write!(header, " [anchor {orig_lo}-{orig_hi}]");
+                    }
                     let _ = writeln!(code, "{header}\n{text}");
                     shown += 1;
                     used += size;
@@ -478,7 +517,7 @@ mod tests {
         lines[90] = "    retry_request(answered);".into();
         let found = hit("src/a.rs", 10, &lines.join("\n"));
         let stems = word_stems(&[asked("where are requests retried", vec![])]);
-        let (start, end, text) = excerpt(&found, &stems).unwrap();
+        let (start, end, text) = excerpt(&found, &stems, EXCERPT_LINES).unwrap();
         assert_eq!(end - start + 1, EXCERPT_LINES);
         assert!(
             text.contains("100 |     retry_request(answered);"),
@@ -530,26 +569,77 @@ mod tests {
     }
 
     #[test]
-    fn expand_hit_ast_completes_cut_symbol_boundary() {
-        let dir = std::env::temp_dir().join(format!("smgrep-brief-exp-{}", std::process::id()));
+    fn compute_min_window_handles_all_clamp_edges() {
+        // Middle: forward-biased (need=55 => up=13, down=42)
+        assert_eq!(compute_min_window(50, 59, 200, 65), (37, 101));
+        // Clamped at top: overflow shifted downward
+        assert_eq!(compute_min_window(1, 10, 200, 65), (1, 65));
+        assert_eq!(compute_min_window(5, 14, 200, 65), (1, 65));
+        // Clamped at bottom: overflow shifted upward
+        assert_eq!(compute_min_window(195, 200, 200, 65), (136, 200));
+        assert_eq!(compute_min_window(185, 194, 200, 65), (136, 200));
+        // File shorter than target window
+        assert_eq!(compute_min_window(10, 20, 40, 65), (1, 40));
+        // Already >= min_lines: unchanged
+        assert_eq!(compute_min_window(10, 80, 200, 65), (10, 80));
+        // Zero start line and empty file
+        assert_eq!(compute_min_window(0, 0, 200, 65), (1, 65));
+        assert_eq!(compute_min_window(0, 0, 0, 65), (1, 1));
+    }
+
+    #[test]
+    fn render_brief_with_root_expands_only_top_two_and_marks_anchor() {
+        let dir = std::env::temp_dir().join(format!("smgrep-brief-mw65-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let src = (1..=30)
-            .map(|i| match i {
-                1..=4 => format!("// header {i}"),
-                5 => "pub fn alpha(x: i32) -> i32 {".into(),
-                6..=24 => format!("    let v{i} = x + {i};"),
-                25 => "    v24\n}".into(),
-                _ => format!("// tail {i}"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(dir.join("demo.rs"), &src).unwrap();
-        let mut cut = hit("demo.rs", 1, "slice");
-        cut.end_line = 12;
-        let expanded = expand_hit_ast(&dir, &cut).expect("should expand cut fn alpha");
-        assert_eq!(expanded.start_line, 1);
-        assert_eq!(expanded.end_line, 26);
+        let make_src = |tag: &str| {
+            (1..=120)
+                .map(|i| format!("let {tag}_{i} = {i};"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        std::fs::write(dir.join("a.rs"), make_src("a")).unwrap();
+        std::fs::write(dir.join("b.rs"), make_src("b")).unwrap();
+        std::fs::write(dir.join("c.rs"), make_src("c")).unwrap();
+
+        let make_hit = |name: &str, lo: usize, hi: usize| SearchHit {
+            path: name.into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: None,
+            kind: None,
+            signature: None,
+            score: 0.1,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(
+                (lo..=hi)
+                    .map(|i| format!("let x_{i} = {i};"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+        let out = render_brief_with_root(
+            &dir,
+            &[asked(
+                "x",
+                vec![vec![
+                    make_hit("a.rs", 1, 10),
+                    make_hit("b.rs", 115, 120),
+                    make_hit("c.rs", 10, 19),
+                ]],
+            )],
+        );
+        assert!(
+            out.contains("./a.rs:1-65 (65L) (90.0%) [anchor 1-10]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("./b.rs:56-120 (65L) (90.0%) [anchor 115-120]"),
+            "{out}"
+        );
+        assert!(out.contains("./c.rs:10-19 (10L) (90.0%)\n"), "{out}");
+        assert!(!out.contains("[anchor 10-19]"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

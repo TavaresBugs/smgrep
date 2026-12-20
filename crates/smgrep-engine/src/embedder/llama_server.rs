@@ -765,7 +765,7 @@ pub struct LlamaServerCapabilities {
     pub mmproj: bool,
 }
 
-fn read_stderr_tail(path: &Path, max_lines: usize) -> String {
+pub(crate) fn read_stderr_tail(path: &Path, max_lines: usize) -> String {
     let Ok(bytes) = std::fs::read(path) else {
         return String::new();
     };
@@ -1259,7 +1259,7 @@ fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Re
     Ok(())
 }
 
-fn http_request_json(
+pub(crate) fn http_request_json(
     port: u16,
     method: &str,
     path: &str,

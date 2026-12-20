@@ -1,33 +1,36 @@
-//! Hybrid RRF (Reciprocal Rank Fusion), local ONNX FP16 cross-encoder reranker
-//! (`jinaai/jina-reranker-v2-base-multilingual` via direct `ort` with CUDA EP / CPU fallback),
-//! and contrastive `% match` calibration.
+//! Hybrid RRF (Reciprocal Rank Fusion), local `Qwen3-Reranker-0.6B-Q8_0` (`Apache-2.0`)
+//! cross-encoder reranker via managed `llama-server --reranking --pooling rank`,
+//! and score calibration with graceful Stage-1 fallback when GPU/model is unavailable.
 
-use crate::embedder::{build_ort_session_with_ep, file_sha256_hex};
+use crate::embedder::{
+    file_sha256_hex, http_request_json, read_stderr_tail, resolve_llama_server_embed_bin,
+    smgrep_cache_root,
+};
 use anyhow::{anyhow, bail, Context, Result};
-use hf_hub::api::sync::ApiBuilder;
-use hf_hub::{Repo, RepoType};
-use ort::session::Session;
-use ort::value::Value;
+use serde_json::json;
 use std::collections::HashMap;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use tokenizers::Tokenizer;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_RRF_K: f32 = 60.0;
 pub const RERANK_WEIGHT: f32 = 1.0;
 pub const RRF_WEIGHT: f32 = 0.0;
 
-/// Contrastive calibration parameters for `jina-reranker-v2` (raw logits).
-pub const CALIBRATION_SIGMOID_A: f32 = 1.677;
-pub const CALIBRATION_SIGMOID_B: f32 = 1.766;
+/// Calibration parameters for `Qwen3-Reranker-0.6B-Q8_0` scores returned by `llama-server /v1/rerank`.
+pub const CALIBRATION_SIGMOID_A: f32 = 1.0;
+pub const CALIBRATION_SIGMOID_B: f32 = 0.0;
 pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
 
-const JINA_RERANK_REPO: &str = "jinaai/jina-reranker-v2-base-multilingual";
-const JINA_CACHE_DIR: &str = "jina_reranker_v2_fp16";
-pub const JINA_FP16_SHA256: &str =
-    "4ad94bcc1d7313ec5f76e18de8ffa7469e3f34b76810b8fd7206619b9cde1bc4";
-const RERANK_BATCH_SIZE: usize = 8;
-const MAX_LEN_CUDA: usize = 512;
-const MAX_LEN_CPU: usize = 256;
+pub const QWEN3_RERANKER_CACHE_DIR: &str = "qwen3_reranker_0.6b_gguf";
+pub const QWEN3_RERANKER_FILENAME: &str = "qwen3-reranker-0.6b-q8_0.gguf";
+pub const QWEN3_RERANKER_SHA256: &str =
+    "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48";
+const RERANK_BATCH_SIZE: usize = 10;
+const RERANK_MAX_DOC_CHARS: usize = 1500;
+const RERANK_STARTUP_TIMEOUT_SECS: u64 = 30;
+const RERANK_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct FusedCandidate {
@@ -35,7 +38,7 @@ pub struct FusedCandidate {
     pub rrf_score: f32,
 }
 
-/// Combina listas ordenadas de busca vetorial e BM25 usando Reciprocal Rank Fusion.
+/// Combines ranked vector and BM25 lists using Reciprocal Rank Fusion.
 pub fn rrf_fusion(
     vector_hits: &[(u32, f32)],
     bm25_hits: &[(u32, f32)],
@@ -72,19 +75,19 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-30.0, 30.0)).exp())
 }
 
-/// Maps raw `jina-reranker-v2` logit to calibrated `% match` (`0.0..=100.0`).
+/// Maps raw reranker logit to `%` (`0.0..=100.0`).
 pub fn calibrate_match_pct(raw_logit: f32) -> f32 {
     let pct = 100.0 * sigmoid(CALIBRATION_SIGMOID_A * raw_logit + CALIBRATION_SIGMOID_B);
     (pct * 100.0).round() / 100.0
 }
 
-/// Converts `z_rrf` (1-shot mode without reranker) into a realistic `% match` (`0.0..=100.0`).
+/// Converts `z_rrf` (1-shot mode without reranker) into a realistic `%` (`0.0..=100.0`).
 pub fn calibrate_stage1_rrf_pct(z_rrf: f32) -> f32 {
     let pct = 100.0 * sigmoid(1.25 * z_rrf - 0.45);
     (pct * 100.0).round() / 100.0
 }
 
-/// Normaliza um slice de scores via z-score por query.
+/// Z-score normalizes a slice of scores per query.
 pub fn z_normalize(values: &[f32]) -> Vec<f32> {
     if values.is_empty() {
         return Vec::new();
@@ -107,8 +110,7 @@ pub fn z_normalize(values: &[f32]) -> Vec<f32> {
     }
 }
 
-/// Pure contrastive calibration for `jina-reranker-v2` (`p = sigmoid(1.677 * logit + 1.766)`),
-/// preserving RRF only as a tie-breaker on nearly identical logits (`< 1e-4`).
+/// Calibrates reranker scores, preserving RRF only as a tie-breaker.
 /// Returns `(orig_idx, calibrated_prob, match_pct)` sorted descending.
 pub fn fuse_and_calibrate_rerank(
     rerank_scores: &[(usize, f32)],
@@ -155,269 +157,250 @@ pub trait Reranker: Send + Sync {
     fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>>;
 }
 
-/// Default local ONNX neural reranker (`jinaai/jina-reranker-v2-base-multilingual` FP16) via `ort`.
-/// Uses CUDA EP automatically when built with `--features cuda` (max_len=512), falling back to CPU (max_len=256).
-pub struct NeuralReranker {
-    session: Session,
-    tokenizer: Tokenizer,
-    requires_token_type_ids: bool,
-    pad_token_id: i64,
-    max_length: usize,
+/// Returns `true` when `SMGREP_NO_RERANK` explicitly disables automatic reranking.
+pub fn is_qwen_reranker_disabled() -> bool {
+    std::env::var("SMGREP_NO_RERANK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-impl NeuralReranker {
+/// Resolves `qwen3-reranker-0.6b-q8_0.gguf` from env overrides or `~/.cache/smgrep/qwen3_reranker_0.6b_gguf/`.
+pub fn resolve_qwen_reranker_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("SMGREP_RERANKER_PATH") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(dir) = std::env::var("SMGREP_RERANKER_DIR") {
+        let p = PathBuf::from(dir.trim()).join(QWEN3_RERANKER_FILENAME);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let cache = smgrep_cache_root()?
+        .join(QWEN3_RERANKER_CACHE_DIR)
+        .join(QWEN3_RERANKER_FILENAME);
+    cache.is_file().then_some(cache)
+}
+
+/// Returns `true` when automatic Qwen3 reranking is allowed and the GGUF model file is present.
+pub fn is_qwen_reranker_available() -> bool {
+    !is_qwen_reranker_disabled() && resolve_qwen_reranker_path().is_some()
+}
+
+/// Verifies the SHA-256 of the downloaded `Qwen3-Reranker-0.6B-Q8_0` GGUF file.
+pub fn qwen_reranker_sha256_ok(path: &Path) -> bool {
+    file_sha256_hex(path)
+        .map(|h| h == QWEN3_RERANKER_SHA256)
+        .unwrap_or(false)
+}
+
+fn truncate_doc(doc: &str, max_chars: usize) -> &str {
+    doc.char_indices()
+        .nth(max_chars)
+        .map_or(doc, |(end, _)| &doc[..end])
+}
+
+/// Managed `llama-server --reranking --pooling rank` backend for `Qwen3-Reranker-0.6B-Q8_0` (`Apache-2.0`).
+pub struct QwenLlamaReranker {
+    port: u16,
+    child: Child,
+}
+
+impl Drop for QwenLlamaReranker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl QwenLlamaReranker {
+    /// Starts a managed `llama-server` reranker process, failing cleanly if the model, binary, or GPU is unavailable.
     pub fn new() -> Result<Self> {
-        let (model_path, tokenizer_path) = resolve_reranker_files()?;
-        let (session, using_cuda) = build_ort_session_with_ep(&model_path)?;
-        let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+        if is_qwen_reranker_disabled() {
+            bail!("Qwen3 reranker disabled via SMGREP_NO_RERANK");
+        }
+        let model_path = resolve_qwen_reranker_path().ok_or_else(|| {
             anyhow!(
-                "Failed to load reranker tokenizer at {}: {e}",
-                tokenizer_path.display()
+                "Qwen3-Reranker-0.6B-Q8_0 model not found (~/.cache/smgrep/{QWEN3_RERANKER_CACHE_DIR}/{QWEN3_RERANKER_FILENAME})"
             )
         })?;
-        let requires_token_type_ids = session
-            .inputs()
-            .iter()
-            .any(|input| input.name() == "token_type_ids");
-        let pad_token_id = tokenizer
-            .token_to_id("<pad>")
-            .or_else(|| tokenizer.token_to_id("[PAD]"))
-            .unwrap_or(1) as i64;
-        let max_length = if using_cuda {
-            MAX_LEN_CUDA
-        } else {
-            MAX_LEN_CPU
-        };
-
-        Ok(Self {
-            session,
-            tokenizer,
-            requires_token_type_ids,
-            pad_token_id,
-            max_length,
-        })
+        let bin = resolve_llama_server_embed_bin()
+            .context("llama-server binary not found for Qwen3-Reranker-0.6B-Q8_0")?;
+        Self::spawn(&bin, &model_path)
     }
 
-    fn score_batch(&mut self, query: &str, docs: &[String]) -> Result<Vec<f32>> {
-        let mut encodings = Vec::with_capacity(docs.len());
-        for doc in docs {
-            let enc = self
-                .tokenizer
-                .encode((query, doc.as_str()), true)
-                .map_err(|e| anyhow!("Failed to tokenize reranker pair: {e}"))?;
-            encodings.push(enc);
+    fn spawn(bin: &str, model_path: &Path) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .context("Failed to allocate free 127.0.0.1:0 port for llama-server reranker")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+
+        let mut stderr_temp = tempfile::NamedTempFile::new().ok();
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "-m",
+            &model_path.display().to_string(),
+            "--reranking",
+            "--pooling",
+            "rank",
+            "--embedding",
+            "-c",
+            "4096",
+            "-b",
+            "2048",
+            "-ub",
+            "2048",
+            "-fa",
+            "on",
+            "-ngl",
+            "99",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+
+        if let Some(ref mut f) = stderr_temp {
+            if let Ok(dup) = f.reopen() {
+                cmd.stderr(Stdio::from(dup));
+            } else {
+                cmd.stderr(Stdio::null());
+            }
+        } else {
+            cmd.stderr(Stdio::null());
         }
 
-        let seq_len = encodings
-            .iter()
-            .map(tokenizers::Encoding::len)
-            .max()
-            .unwrap_or(1)
-            .min(self.max_length)
-            .max(1);
+        if let Some(parent) = Path::new(bin).parent() {
+            if !parent.as_os_str().is_empty() {
+                let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                let joined = if prev.is_empty() {
+                    parent.display().to_string()
+                } else {
+                    format!("{}:{prev}", parent.display())
+                };
+                cmd.env("LD_LIBRARY_PATH", joined);
+            }
+        }
 
-        let batch = encodings.len();
-        let mut input_ids = vec![self.pad_token_id; batch * seq_len];
-        let mut attention_mask = vec![0i64; batch * seq_len];
-        let mut token_types = if self.requires_token_type_ids {
-            Some(vec![0i64; batch * seq_len])
-        } else {
-            None
-        };
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn llama-server reranker ({bin})"))?;
 
-        for (row, enc) in encodings.iter().enumerate() {
-            let ids = enc.get_ids();
-            let mask = enc.get_attention_mask();
-            let types = enc.get_type_ids();
-            let take = ids.len().min(seq_len);
-            let offset = row * seq_len;
-            for col in 0..take {
-                input_ids[offset + col] = ids[col] as i64;
-                attention_mask[offset + col] = mask[col] as i64;
-                if let Some(ref mut tt) = token_types {
-                    tt[offset + col] = types.get(col).copied().unwrap_or(0) as i64;
+        let deadline = Instant::now() + Duration::from_secs(RERANK_STARTUP_TIMEOUT_SECS);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = stderr_temp
+                    .as_ref()
+                    .map(|f| read_stderr_tail(f.path(), 8))
+                    .unwrap_or_default();
+                if tail.is_empty() {
+                    bail!("llama-server reranker exited prematurely with status {status}");
+                }
+                bail!("llama-server reranker exited prematurely with status {status}: {tail}");
+            }
+            if let Ok((code, body)) =
+                http_request_json(port, "GET", "/health", None, Duration::from_secs(2))
+            {
+                if code == 200
+                    && body
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s == "ok")
+                {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = stderr_temp
+                .as_ref()
+                .map(|f| read_stderr_tail(f.path(), 8))
+                .unwrap_or_default();
+            bail!("llama-server reranker timed out waiting for /health: {tail}");
+        }
+
+        if let Some(ref f) = stderr_temp {
+            if let Ok(log) = std::fs::read_to_string(f.path()) {
+                if log.contains("failed to initialize CUDA") {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("llama-server reranker could not initialize CUDA; falling back without rerank");
                 }
             }
         }
 
-        let ids_val = Value::from_array(([batch, seq_len], input_ids))
-            .map_err(|e| anyhow!("Failed to build reranker input_ids tensor: {e}"))?;
-        let mask_val = Value::from_array(([batch, seq_len], attention_mask))
-            .map_err(|e| anyhow!("Failed to build reranker attention_mask tensor: {e}"))?;
+        Ok(Self { port, child })
+    }
 
-        let outputs = if let Some(tt_vec) = token_types {
-            let tt_val = Value::from_array(([batch, seq_len], tt_vec))
-                .map_err(|e| anyhow!("Failed to build reranker token_type_ids tensor: {e}"))?;
-            self.session
-                .run(ort::inputs![
-                    "input_ids" => ids_val,
-                    "attention_mask" => mask_val,
-                    "token_type_ids" => tt_val
-                ])
-                .map_err(|e| anyhow!("Reranker ONNX inference failed: {e}"))?
-        } else {
-            self.session
-                .run(ort::inputs![
-                    "input_ids" => ids_val,
-                    "attention_mask" => mask_val
-                ])
-                .map_err(|e| anyhow!("Reranker ONNX inference failed: {e}"))?
-        };
-
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Failed to extract reranker logits: {e}"))?;
-
-        let cols = if shape.len() >= 2 {
-            shape[shape.len() - 1] as usize
-        } else {
-            1
-        };
-
-        let mut logits = Vec::with_capacity(batch);
-        for row in 0..batch {
-            let raw = if cols >= 2 {
-                data[row * cols + (cols - 1)]
-            } else {
-                data[row]
-            };
-            logits.push(if raw.is_finite() { raw } else { -30.0 });
+    fn score_batch(&mut self, query: &str, docs: &[&str]) -> Result<Vec<(usize, f32)>> {
+        let payload = json!({
+            "query": query,
+            "documents": docs,
+        });
+        let (code, body) = http_request_json(
+            self.port,
+            "POST",
+            "/v1/rerank",
+            Some(&payload),
+            Duration::from_secs(RERANK_REQUEST_TIMEOUT_SECS),
+        )?;
+        if code != 200 {
+            bail!("llama-server /v1/rerank returned HTTP {code}: {body}");
         }
-        Ok(logits)
+        let results = body
+            .get("results")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("Missing 'results' array in /v1/rerank response"))?;
+        let mut out = Vec::with_capacity(results.len());
+        for item in results {
+            let idx = item
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow!("Missing 'index' in /v1/rerank result"))?
+                as usize;
+            let raw = item
+                .get("relevance_score")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(-30.0) as f32;
+            out.push((idx, if raw.is_finite() { raw } else { -30.0 }));
+        }
+        Ok(out)
     }
 }
 
-fn resolve_reranker_files() -> Result<(PathBuf, PathBuf)> {
-    // 1. Explicit directory via `SMGREP_RERANKER_DIR`
-    if let Ok(dir) = std::env::var("SMGREP_RERANKER_DIR") {
-        let dir_p = PathBuf::from(dir.trim());
-        if let Some(pair) = find_model_and_tokenizer(&dir_p) {
-            return Ok(pair);
-        }
-    }
-
-    // 2. Materialized local cache `~/.cache/smgrep/jina_reranker_v2_fp16/`
-    if let Ok(home) = std::env::var("HOME") {
-        let cache_dir = PathBuf::from(&home)
-            .join(".cache")
-            .join("smgrep")
-            .join(JINA_CACHE_DIR);
-        if let Some(pair) = find_model_and_tokenizer(&cache_dir) {
-            return Ok(pair);
-        }
-    }
-
-    // 3. Fallback via hf-hub (`jinaai/jina-reranker-v2-base-multilingual`) with local materialization
-    let api = ApiBuilder::new()
-        .with_progress(false)
-        .build()
-        .context("Failed to initialize hf-hub client for reranker")?;
-    let repo = api.repo(Repo::new(JINA_RERANK_REPO.to_string(), RepoType::Model));
-    let model_path = match repo.get("onnx/model_fp16.onnx") {
-        Ok(p) => {
-            let sha = file_sha256_hex(&p)?;
-            if sha != JINA_FP16_SHA256 {
-                bail!(
-                    "Invalid SHA256 for onnx/model_fp16.onnx ({JINA_RERANK_REPO}): expected {JINA_FP16_SHA256}, got {sha}"
-                );
-            }
-            p
-        }
-        Err(_) => repo.get("onnx/model.onnx").with_context(|| {
-            format!(
-                "Failed to fetch reranker ONNX model ({JINA_RERANK_REPO}). Set SMGREP_RERANKER_DIR or place model_fp16.onnx + tokenizer.json + config.json in ~/.cache/smgrep/{JINA_CACHE_DIR}/"
-            )
-        })?,
-    };
-    let tokenizer_path = repo
-        .get("tokenizer.json")
-        .with_context(|| format!("Failed to download tokenizer.json from {JINA_RERANK_REPO}"))?;
-    let config_path = repo.get("config.json").ok();
-
-    if let Ok(home) = std::env::var("HOME") {
-        let cache_dir = PathBuf::from(home)
-            .join(".cache")
-            .join("smgrep")
-            .join(JINA_CACHE_DIR);
-        if let Some(pair) = materialize_reranker_dir(
-            &cache_dir,
-            &model_path,
-            &tokenizer_path,
-            config_path.as_deref(),
-        ) {
-            return Ok(pair);
-        }
-    }
-
-    Ok((model_path, tokenizer_path))
-}
-
-fn materialize_reranker_dir(
-    cache_dir: &Path,
-    model_src: &Path,
-    tok_src: &Path,
-    cfg_src: Option<&Path>,
-) -> Option<(PathBuf, PathBuf)> {
-    std::fs::create_dir_all(cache_dir).ok()?;
-    let model_dst = cache_dir.join("model_fp16.onnx");
-    let tok_dst = cache_dir.join("tokenizer.json");
-    if !model_dst.is_file() {
-        std::fs::copy(model_src, &model_dst).ok()?;
-    }
-    if !tok_dst.is_file() {
-        std::fs::copy(tok_src, &tok_dst).ok()?;
-    }
-    if let Some(cfg) = cfg_src {
-        let cfg_dst = cache_dir.join("config.json");
-        if !cfg_dst.is_file() {
-            let _ = std::fs::copy(cfg, &cfg_dst);
-        }
-    }
-    Some((model_dst, tok_dst))
-}
-
-fn find_model_and_tokenizer(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let tok = dir.join("tokenizer.json");
-    if !tok.is_file() {
-        return None;
-    }
-    for name in [
-        "model_fp16.onnx",
-        "model.onnx",
-        "model_quantized.onnx",
-        "model_int8.onnx",
-    ] {
-        let m = dir.join(name);
-        if m.is_file() {
-            return Some((m, tok));
-        }
-    }
-    None
-}
-
-impl Reranker for NeuralReranker {
+impl Reranker for QwenLlamaReranker {
     fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-
         let mut results = Vec::with_capacity(documents.len());
-        for (chunk_idx, batch_docs) in documents.chunks(RERANK_BATCH_SIZE).enumerate() {
-            let base_idx = chunk_idx * RERANK_BATCH_SIZE;
-            let logits = self.score_batch(query, batch_docs)?;
-            for (offset, logit) in logits.into_iter().enumerate() {
-                results.push((base_idx + offset, logit));
+        for (chunk_idx, batch) in documents.chunks(RERANK_BATCH_SIZE).enumerate() {
+            let base = chunk_idx * RERANK_BATCH_SIZE;
+            let trimmed: Vec<&str> = batch
+                .iter()
+                .map(|d| truncate_doc(d, RERANK_MAX_DOC_CHARS))
+                .collect();
+            for (local_idx, score) in self.score_batch(query, &trimmed)? {
+                results.push((base + local_idx, score));
             }
         }
-
-        results.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok(results)
     }
 }
+
+/// Type alias preserving compatibility for callers referring to `NeuralReranker`.
+pub type NeuralReranker = QwenLlamaReranker;
 
 /// Deterministic lexical-overlap reranker for offline tests (no model download).
 #[derive(Debug, Default)]
@@ -461,50 +444,31 @@ mod tests {
 
     #[test]
     fn contrastive_calibration_separates_hits_from_noise() {
-        let rerank = vec![(0, 0.25), (1, -0.218), (2, -1.769), (3, -2.9)];
+        let rerank = vec![(0, 3.0), (1, 1.0), (2, -1.0), (3, -3.5)];
         let rrf = vec![0.09, 0.06, 0.03, 0.02];
         let calibrated = fuse_and_calibrate_rerank(&rerank, &rrf);
 
         assert_eq!(calibrated.len(), 4);
         assert_eq!(calibrated[0].0, 0);
-        assert!(
-            calibrated[0].2 > 80.0,
-            "Top hit should be >80%, got {}",
-            calibrated[0].2
-        );
-        assert!(
-            calibrated[1].2 > 75.0,
-            "Median jina-v2 positive (-0.218) should be ~80%, got {}",
-            calibrated[1].2
-        );
-        assert!(
-            calibrated[2].2 < 30.0,
-            "Median jina-v2 negative (-1.769) should be ~23%, got {}",
-            calibrated[2].2
-        );
-        assert!(
-            calibrated[3].2 < 10.0,
-            "Strong noise should be <10%, got {}",
-            calibrated[3].2
-        );
+        assert!(calibrated[0].2 > 90.0, "got {}", calibrated[0].2);
+        assert!(calibrated[1].2 > 70.0, "got {}", calibrated[1].2);
+        assert!(calibrated[2].2 < 30.0, "got {}", calibrated[2].2);
+        assert!(calibrated[3].2 < 5.0, "got {}", calibrated[3].2);
         for w in calibrated.windows(2) {
             assert!(w[0].2 >= w[1].2);
         }
     }
 
     #[test]
-    fn calibrate_match_pct_matches_jina_fp16_formula() {
-        // logit = -0.218 => sigmoid(1.677 * -0.218 + 1.766) * 100 ≈ 80.22%
-        let pos = calibrate_match_pct(-0.218);
-        assert!((pos - 80.22).abs() < 0.2, "pos={pos}");
-        // logit = -1.769 => sigmoid(1.677 * -1.769 + 1.766) * 100 ≈ 23.14%
-        let neg = calibrate_match_pct(-1.769);
-        assert!((neg - 23.14).abs() < 0.2, "neg={neg}");
+    fn truncate_doc_respects_utf8_boundaries() {
+        let s = "áéíóú".repeat(10);
+        let t = truncate_doc(&s, 7);
+        assert_eq!(t.chars().count(), 7);
+        assert_eq!(truncate_doc("abc", 10), "abc");
     }
 
     #[test]
     fn sort_is_total_order_even_on_clustered_and_saturated_logits() {
-        // Ensures clustered or saturated logits never break sort transitivity
         let mut rerank = Vec::new();
         let mut rrf = Vec::new();
         for i in 0..40 {
@@ -514,5 +478,60 @@ mod tests {
         }
         let res = fuse_and_calibrate_rerank(&rerank, &rrf);
         assert_eq!(res.len(), 40);
+    }
+
+    #[test]
+    fn qwen_reranker_new_fails_cleanly_when_model_missing() {
+        let prev_path = std::env::var("SMGREP_RERANKER_PATH").ok();
+        let prev_dir = std::env::var("SMGREP_RERANKER_DIR").ok();
+        let prev_no = std::env::var("SMGREP_NO_RERANK").ok();
+        let prev_home = std::env::var("HOME").ok();
+
+        let tmp = std::env::temp_dir().join(format!("smgrep-no-rr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::env::remove_var("SMGREP_RERANKER_PATH");
+        std::env::remove_var("SMGREP_NO_RERANK");
+        std::env::set_var("SMGREP_RERANKER_DIR", &tmp);
+        std::env::set_var("HOME", &tmp);
+
+        assert!(!is_qwen_reranker_available());
+        let err = QwenLlamaReranker::new()
+            .err()
+            .expect("missing model must err cleanly");
+        assert!(
+            err.to_string().contains("not found"),
+            "unexpected err: {err}"
+        );
+
+        std::env::set_var("SMGREP_NO_RERANK", "1");
+        assert!(is_qwen_reranker_disabled());
+        let err_dis = QwenLlamaReranker::new()
+            .err()
+            .expect("disabled must err cleanly");
+        assert!(
+            err_dis.to_string().contains("SMGREP_NO_RERANK"),
+            "unexpected err: {err_dis}"
+        );
+
+        // Restore env
+        match prev_path {
+            Some(v) => std::env::set_var("SMGREP_RERANKER_PATH", v),
+            None => std::env::remove_var("SMGREP_RERANKER_PATH"),
+        }
+        match prev_dir {
+            Some(v) => std::env::set_var("SMGREP_RERANKER_DIR", v),
+            None => std::env::remove_var("SMGREP_RERANKER_DIR"),
+        }
+        match prev_no {
+            Some(v) => std::env::set_var("SMGREP_NO_RERANK", v),
+            None => std::env::remove_var("SMGREP_NO_RERANK"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

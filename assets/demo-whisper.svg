@@ -1,27 +1,18 @@
-<svg width="968" height="162" viewBox="0 0 968 162" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Verbatim SMGrep CLI output showing Portuguese semantic query hitting English Python code in openai/whisper">
-  <rect x="1" y="1" width="966" height="160" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>
+<svg width="920" height="202" viewBox="0 0 920 202" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SMGrep CLI output showing a Portuguese semantic query returning ranked Python files with line counts and percentage scores in openai/whisper">
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="918" height="200" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
 
-  <!-- Window controls -->
-  <circle cx="28" cy="24" r="5.5" fill="#FF5F56"/>
-  <circle cx="46" cy="24" r="5.5" fill="#FFBD2E"/>
-  <circle cx="64" cy="24" r="5.5" fill="#27C93F"/>
-  <text x="940" y="28" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#71717A">GPU preset · openai/whisper · local offline</text>
+<circle cx="26" cy="24" r="5" fill="#FF5F56"/>
+<circle cx="44" cy="24" r="5" fill="#FFBD2E"/>
+<circle cx="62" cy="24" r="5" fill="#27C93F"/>
+<text x="894.0" y="28.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="400" fill="#A1A1AA">GPU Preset · openai/whisper · Local Offline</text>
+<line x1="20" y1="44" x2="900" y2="44" stroke="#27272A" stroke-width="1"/>
 
-  <!-- Verbatim cross-language semantic search output on openai/whisper -->
-  <text x="28" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
-    <tspan fill="#22C55E" font-weight="700">$</tspan><tspan fill="#F4F4F5" dx="8">smgrep -m 3 "juntar pontuacao separada antes ou depois da palavra"</tspan>
-  </text>
+<text x="24.0" y="72.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep -m 3 &quot;juntar pontuacao separada antes ou depois da palavra&quot;</tspan></text>
 
-  <text x="28" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
-    <tspan fill="#60A5FA">./whisper/timing.py:252-307</tspan>
-    <tspan fill="#71717A"> (95.7% match)</tspan>
-  </text>
-  <text x="28" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
-    <tspan fill="#60A5FA">./whisper/tokenizer.py:277-330</tspan>
-    <tspan fill="#71717A"> (95.3% match)</tspan>
-  </text>
-  <text x="28" y="134" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">
-    <tspan fill="#60A5FA">./whisper/utils.py:61-122</tspan>
-    <tspan fill="#71717A"> (94.5% match)</tspan>
-  </text>
+<text x="24.0" y="106.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" xml:space="preserve"><tspan fill="#64D2FF" font-weight="400">./whisper/timing.py:252-307 </tspan><tspan fill="#6E6E73" font-weight="400">(56L) (95.7%)</tspan></text>
+<text x="24.0" y="132.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" xml:space="preserve"><tspan fill="#64D2FF" font-weight="400">./whisper/tokenizer.py:277-330 </tspan><tspan fill="#6E6E73" font-weight="400">(54L) (95.3%)</tspan></text>
+<text x="24.0" y="158.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" xml:space="preserve"><tspan fill="#64D2FF" font-weight="400">./whisper/utils.py:61-122 </tspan><tspan fill="#6E6E73" font-weight="400">(62L) (94.5%)</tspan></text>
+
+<text x="24.0" y="185.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#6E6E73">AST symbol tags omitted (re-formatted from saved openai/whisper benchmark run without local checkout)</text>
 </svg>

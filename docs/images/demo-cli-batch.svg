@@ -1,0 +1,22 @@
+<svg width="920" height="366" viewBox="0 0 920 366" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Verbatim smgrep cli batch output chaining semantic search with line count and symbol name and regex with automatic 6-line function inlining">
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="918" height="364" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+
+<circle cx="26" cy="24" r="5" fill="#FF5F56"/>
+<circle cx="44" cy="24" r="5" fill="#FFBD2E"/>
+<circle cx="62" cy="24" r="5" fill="#27C93F"/>
+<text x="894.0" y="28.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="400" fill="#A1A1AA">SMGrep CLI · Batch &amp;&amp; · Inline &lt;=150L</text>
+<line x1="20" y1="44" x2="900" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="24.0" y="68.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep cli &#x27;search -m 1 --no-inline &quot;impedir que caminho escape do workspace&quot; &amp;&amp; \</tspan></text>
+<text x="24.0" y="88.6" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#F5F5F7" font-weight="500">    regex &quot;is_container_symbol_kind&quot; crates/smgrep-sandbox/src/cascade.rs -m 1&#x27;</tspan></text>
+<text x="24.0" y="122.6" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="600">[1/2] search -m 1 --no-inline &quot;impedir que caminho escape do workspace&quot;</tspan></text>
+<text x="24.0" y="143.2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#64D2FF" font-weight="400">./crates/smgrep-core/src/lib.rs:885-947 </tspan><tspan fill="#6E6E73" font-weight="400">(63L) </tspan><tspan fill="#30D158" font-weight="400">[resolve_workspace_path_checked] </tspan><tspan fill="#6E6E73" font-weight="400">(97.6%)</tspan></text>
+<text x="24.0" y="177.2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="600">[2/2] regex &quot;is_container_symbol_kind&quot; crates/smgrep-sandbox/src/cascade.rs -m 1</tspan></text>
+<text x="24.0" y="197.8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#64D2FF" font-weight="400">./crates/smgrep-sandbox/src/cascade.rs:371-376 </tspan><tspan fill="#6E6E73" font-weight="400">(6L) </tspan><tspan fill="#30D158" font-weight="400">[function is_container_symbol_kind]</tspan></text>
+<text x="24.0" y="218.4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#F5F5F7" font-weight="400">371 | fn is_container_symbol_kind(kind: &amp;str) -&gt; bool {</tspan></text>
+<text x="24.0" y="239.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="400">372 |     matches!(</tspan></text>
+<text x="24.0" y="259.6" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="400">373 |         kind,</tspan></text>
+<text x="24.0" y="280.2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="400">374 |         &quot;class&quot; | &quot;impl&quot; | &quot;mod&quot; | &quot;module&quot; | &quot;trait&quot; | &quot;namespace&quot;</tspan></text>
+<text x="24.0" y="300.8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="400">375 |     )</tspan></text>
+<text x="24.0" y="321.4" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.4" xml:space="preserve"><tspan fill="#A1A1AA" font-weight="400">376 | }</tspan></text>
+</svg>

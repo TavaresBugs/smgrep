@@ -3,11 +3,15 @@
 //!
 //! Pure functions over ranked hits: no model, index or daemon access here.
 
+use crate::language::Language;
+use crate::outline::extract_outline_from_str;
 use smgrep_core::{
-    format_search_hit_header, format_visual_hit_header, path_search_tier, SearchHit,
+    format_search_hit_header, format_visual_hit_header, path_search_tier,
+    resolve_workspace_path_checked, SearchHit,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::path::Path;
 
 /// Descriptions used from one command; the rest are ignored with a warning.
 pub const MAX_DESCRIPTIONS: usize = 4;
@@ -26,6 +30,12 @@ pub const MAX_CODE_CHARS: usize = 16_000;
 const LEADS_PER_DESCRIPTION: usize = 2;
 /// Smaller than the usual 60: with lists this short, the first ranks should count for more.
 const RRF_K: f32 = 8.0;
+/// Dense semantic search (`searches[0]`) is weighted above hybrid (`searches[1]`) so BM25 noise
+/// does not bury cross-language PT->EN hits when no reranker is active.
+const SEM_SEARCH_WEIGHT: f32 = 1.6;
+const HYBRID_SEARCH_WEIGHT: f32 = 1.0;
+/// Maximum symbol span expanded at display time when a chunk cuts across an AST boundary.
+const AST_EXPAND_MAX_LINES: usize = 150;
 const MAX_LINE_CHARS: usize = 200;
 const MAX_SIGNATURE_CHARS: usize = 110;
 
@@ -82,10 +92,15 @@ pub fn merge_hits(descriptions: &[DescriptionHits]) -> Vec<&SearchHit> {
     let mut leads: HashSet<&str> = HashSet::new();
     for description in descriptions {
         let mut own: HashMap<HitKey, f32> = HashMap::new();
-        for search in &description.searches {
+        for (search_idx, search) in description.searches.iter().enumerate() {
+            let weight = if search_idx == 0 {
+                SEM_SEARCH_WEIGHT
+            } else {
+                HYBRID_SEARCH_WEIGHT
+            };
             for (rank, hit) in search.iter().enumerate() {
                 let key = (hit.path.as_str(), hit.start_line, hit.end_line);
-                let score = 1.0 / ((RRF_K + rank as f32) * path_penalty(&hit.path));
+                let score = weight / ((RRF_K + rank as f32) * path_penalty(&hit.path));
                 hits.entry(key).or_insert(hit);
                 *own.entry(key).or_insert(0.0) += score;
                 *total.entry(key).or_insert(0.0) += score;
@@ -259,8 +274,58 @@ fn one_line(hit: &SearchHit) -> String {
     }
 }
 
+/// Expands a hit whose range cuts across an enclosing AST symbol boundary (up to `AST_EXPAND_MAX_LINES`),
+/// mirroring `s3_expand_cut` without requiring re-indexing.
+fn expand_hit_ast(root: &Path, hit: &SearchHit) -> Option<SearchHit> {
+    let abs = resolve_workspace_path_checked(root, &hit.path).ok()?;
+    let source = std::fs::read_to_string(&abs).ok()?;
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let lang = Language::from_path(&abs);
+    if lang == Language::Markdown {
+        return None;
+    }
+    let symbols = extract_outline_from_str(lang, &source).ok()?;
+    let orig_lo = hit.start_line.clamp(1, lines.len());
+    let orig_hi = hit.end_line.clamp(orig_lo, lines.len());
+    let (mut new_lo, mut new_hi) = (orig_lo, orig_hi);
+    for sym in symbols {
+        let s = sym.start_line.clamp(1, lines.len());
+        let e = sym.end_line.clamp(s, lines.len());
+        if e - s + 1 > AST_EXPAND_MAX_LINES {
+            continue;
+        }
+        if s < new_lo && new_lo <= e && new_hi.max(e) - s < AST_EXPAND_MAX_LINES {
+            new_lo = s;
+        }
+        if s <= new_hi && new_hi < e && e - new_lo.min(s) < AST_EXPAND_MAX_LINES {
+            new_hi = e;
+        }
+    }
+    if new_lo == orig_lo && new_hi == orig_hi {
+        return None;
+    }
+    let mut expanded = hit.clone();
+    expanded.start_line = new_lo;
+    expanded.end_line = new_hi;
+    expanded.content = Some(lines[new_lo - 1..new_hi].join("\n"));
+    Some(expanded)
+}
+
 /// Renders the merged hits. Hits need `content`; those without it (images, audio) are only listed.
 pub fn render_brief(descriptions: &[DescriptionHits]) -> String {
+    render_brief_inner(None, descriptions)
+}
+
+/// Renders the merged hits, expanding cut code chunks to enclosing AST symbol boundaries (`<=150L`)
+/// when `root` is provided.
+pub fn render_brief_with_root(root: &Path, descriptions: &[DescriptionHits]) -> String {
+    render_brief_inner(Some(root), descriptions)
+}
+
+fn render_brief_inner(root: Option<&Path>, descriptions: &[DescriptionHits]) -> String {
     let merged = merge_hits(descriptions);
     if merged.is_empty() {
         return "No results. Try other words, or `smgrep -r` with a name or literal text.\n".into();
@@ -282,16 +347,18 @@ pub fn render_brief(descriptions: &[DescriptionHits]) -> String {
             continue;
         }
         if shown < CODE_FILES {
-            if let Some((start, end, text)) = excerpt(hit, &stems) {
+            let expanded = root.and_then(|r| expand_hit_ast(r, hit));
+            let active = expanded.as_ref().unwrap_or(hit);
+            if let Some((start, end, text)) = excerpt(active, &stems) {
                 let size = text.chars().count();
                 if used + size <= MAX_CODE_CHARS {
                     let header = format_search_hit_header(
-                        &hit.path,
+                        &active.path,
                         start,
                         end,
-                        hit.symbol.as_deref(),
-                        hit.score,
-                        hit.match_pct,
+                        active.symbol.as_deref(),
+                        active.score,
+                        active.match_pct,
                     );
                     let _ = writeln!(code, "{header}\n{text}");
                     shown += 1;
@@ -460,5 +527,29 @@ mod tests {
         assert!(out.contains("./assets/flow.png [visual 800x600] (90.0%)"));
         assert!(!out.contains("```"));
         assert!(render_brief(&[asked("x", vec![vec![]])]).contains("smgrep -r"));
+    }
+
+    #[test]
+    fn expand_hit_ast_completes_cut_symbol_boundary() {
+        let dir = std::env::temp_dir().join(format!("smgrep-brief-exp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = (1..=30)
+            .map(|i| match i {
+                1..=4 => format!("// header {i}"),
+                5 => "pub fn alpha(x: i32) -> i32 {".into(),
+                6..=24 => format!("    let v{i} = x + {i};"),
+                25 => "    v24\n}".into(),
+                _ => format!("// tail {i}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("demo.rs"), &src).unwrap();
+        let mut cut = hit("demo.rs", 1, "slice");
+        cut.end_line = 12;
+        let expanded = expand_hit_ast(&dir, &cut).expect("should expand cut fn alpha");
+        assert_eq!(expanded.start_line, 1);
+        assert_eq!(expanded.end_line, 26);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

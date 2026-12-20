@@ -14,7 +14,9 @@ use smgrep_core::{
     GitRecentOptions, IndexStatus, PathFilter, ReadSymbolResult, RegexOptions, SearchHit,
     SearchMode, SearchOptions, SymbolOutline,
 };
-use smgrep_engine::brief::{render_brief, DescriptionHits, HITS_PER_SEARCH, MAX_DESCRIPTIONS};
+use smgrep_engine::brief::{
+    render_brief_with_root, DescriptionHits, HITS_PER_SEARCH, MAX_DESCRIPTIONS,
+};
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
@@ -579,7 +581,7 @@ async fn search_brief(
         }
         found.push(DescriptionHits { text, searches });
     }
-    Ok(render_brief(&found))
+    Ok(render_brief_with_root(backend.root(), &found))
 }
 
 fn init_tracing() {

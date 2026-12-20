@@ -116,11 +116,8 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         .filter(|s| !(s.kind == "impl" && has_methods))
         .collect();
 
-    if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
-        return chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg);
-    }
-
     // Whole file fits in 1 coherent chunk (<= 100 lines and <= character cap).
+    // Applied before `ChunkMode::Ast` so short files keep doc-comments attached to their implementation.
     if n <= max_lines && source.len() <= max_chars {
         let content = lines.join("\n");
         if content.trim().is_empty() {
@@ -136,6 +133,10 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
             signature: meta.signature,
             content,
         }];
+    }
+
+    if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
+        return chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg);
     }
 
     chunk_lines_range(rel_path, &lines, &symbols, lang, 0, n, cfg, None)
@@ -682,5 +683,33 @@ mod tests {
             huge_slices.len() >= 2,
             "expected huge_fn split into >=2 slices"
         );
+    }
+
+    #[test]
+    fn ast_mode_keeps_short_file_with_doc_comment_as_single_chunk() {
+        let src = "\
+/**
+ * Encrypts broker credentials with AES-256-GCM before persisting to disk.
+ */
+import { createCipheriv } from 'node:crypto';
+
+export function encryptSecret(value: string): string {
+  const cipher = createCipheriv('aes-256-gcm', Buffer.alloc(32), Buffer.alloc(12));
+  return cipher.update(value, 'utf8', 'hex') + cipher.final('hex');
+}
+
+export function decryptSecret(payload: string): string {
+  return payload.trim();
+}
+";
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("src/crypto.ts", src, cfg);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].start_line, 1);
+        assert_eq!(chunks[0].end_line, src.lines().count());
+        assert!(chunks[0].content.contains("encryptSecret"));
     }
 }

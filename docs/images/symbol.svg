@@ -1,12 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 262" width="760" height="262" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
-<title id="title">The full code of one function, read by its name</title>
-<rect x=".75" y=".75" width="758.5" height="260.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
-<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/>
-<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep symbol crates/smgrep-engine/src/brief.rs:clip</tspan></text>
-<text x="28" y="93" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/brief.rs:168-172 (5L) [function clip]</tspan></text>
-<text x="28" y="120" xml:space="preserve"><tspan fill="#7D828A">168 |</tspan><tspan fill="#F0F3F6"> fn clip(text: &amp;str, max_chars: usize) -&gt; &amp;str {</tspan></text>
-<text x="28" y="147" xml:space="preserve"><tspan fill="#7D828A">169 |</tspan><tspan fill="#F0F3F6">     text.char_indices()</tspan></text>
-<text x="28" y="174" xml:space="preserve"><tspan fill="#7D828A">170 |</tspan><tspan fill="#F0F3F6">         .nth(max_chars)</tspan></text>
-<text x="28" y="201" xml:space="preserve"><tspan fill="#7D828A">171 |</tspan><tspan fill="#F0F3F6">         .map_or(text, |(end, _)| &amp;text[..end])</tspan></text>
-<text x="28" y="228" xml:space="preserve"><tspan fill="#7D828A">172 |</tspan><tspan fill="#F0F3F6"> }</tspan></text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 294" width="760" height="294" role="img" aria-labelledby="title">
+<title id="title">Full AST symbol body with compact header, line count, and numbered lines</title>
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="758" height="292" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<circle cx="26" cy="24" r="5.5" fill="#FF5F56"/>
+<circle cx="44" cy="24" r="5.5" fill="#FFBD2E"/>
+<circle cx="62" cy="24" r="5.5" fill="#27C93F"/>
+<text x="734" y="28" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" fill="#A1A1AA">Complete Symbol · &lt;=150L Cap</text>
+<line x1="20" y1="44" x2="740" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="26" y="76" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep symbol crates/smgrep-engine/src/brief.rs:clip</tspan></text>
+<text x="26" y="108" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#64D2FF">./crates/smgrep-engine/src/brief.rs:168-172</tspan><tspan fill="#6E6E73"> (5L) </tspan><tspan fill="#30D158">[function clip]</tspan></text>
+<text x="26" y="135" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">168 |</tspan><tspan fill="#F5F5F7"> fn clip(text: &amp;str, max_chars: usize) -&gt; &amp;str {</tspan></text>
+<text x="26" y="162" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">169 |</tspan><tspan fill="#A1A1AA">     text.char_indices()</tspan></text>
+<text x="26" y="189" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">170 |</tspan><tspan fill="#A1A1AA">         .nth(max_chars)</tspan></text>
+<text x="26" y="216" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">171 |</tspan><tspan fill="#A1A1AA">         .map_or(text, |(end, _)| &amp;text[..end])</tspan></text>
+<text x="26" y="243" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">172 |</tspan><tspan fill="#A1A1AA"> }</tspan></text>
 </svg>

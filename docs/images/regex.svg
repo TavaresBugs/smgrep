@@ -1,8 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 154" width="760" height="154" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
-<title id="title">An exact text search with the function around each match</title>
-<rect x=".75" y=".75" width="758.5" height="152.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
-<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/><text x="724" y="23" font-size="14" fill="#7D828A" text-anchor="end">this repository</text>
-<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep -r &quot;fn clip&quot; --path crates/smgrep-engine/src</tspan></text>
-<text x="28" y="93" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/brief.rs:168 (5L) [function clip]</tspan></text>
-<text x="28" y="120" xml:space="preserve"><tspan fill="#F0F3F6">  fn clip(text: &amp;str, max_chars: usize) -&gt; &amp;str {</tspan></text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 294" width="760" height="294" role="img" aria-labelledby="title">
+<title id="title">Deterministic regex search with compact path, line count, and enclosing symbol header</title>
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="758" height="292" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<circle cx="26" cy="24" r="5.5" fill="#FF5F56"/>
+<circle cx="44" cy="24" r="5.5" fill="#FFBD2E"/>
+<circle cx="62" cy="24" r="5.5" fill="#27C93F"/>
+<text x="734" y="28" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" fill="#A1A1AA">Zero Embeddings · Regex</text>
+<line x1="20" y1="44" x2="740" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="26" y="76" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep -r &quot;fn clip&quot; --path crates/smgrep-engine/src</tspan></text>
+<text x="26" y="108" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#64D2FF">./crates/smgrep-engine/src/brief.rs:168</tspan><tspan fill="#6E6E73"> (5L) </tspan><tspan fill="#30D158">[function clip]</tspan></text>
+<text x="26" y="135" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" fill="#F5F5F7" xml:space="preserve">  fn clip(text: &amp;str, max_chars: usize) -&gt; &amp;str {</text>
 </svg>

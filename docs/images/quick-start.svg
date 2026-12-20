@@ -1,9 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 193" width="1200" height="193" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="17">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 196" width="1200" height="196" role="img" aria-labelledby="title">
 <title id="title">Commands that install smgrep, index a project and run the first search</title>
-<rect x=".75" y=".75" width="1198.5" height="191.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
-<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/>
-<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">cargo install --locked --git https://github.com/TavaresBugs/smgrep smgrep-cli</tspan></text>
-<text x="28" y="97" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">cd your-project</tspan></text>
-<text x="28" y="128" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep index</tspan></text>
-<text x="28" y="159" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep &quot;where do we validate file paths&quot;</tspan></text>
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="1198" height="194" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<circle cx="28" cy="24" r="6" fill="#FF5F56"/>
+<circle cx="48" cy="24" r="6" fill="#FFBD2E"/>
+<circle cx="68" cy="24" r="6" fill="#27C93F"/>
+<text x="1172" y="29" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.5" fill="#A1A1AA">Quick Start · CPU Default</text>
+<line x1="22" y1="44" x2="1178" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="28" y="80" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="16.5" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> cargo install --locked --git https://github.com/TavaresBugs/smgrep smgrep-cli</tspan></text>
+<text x="28" y="110" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="16.5" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> cd your-project</tspan></text>
+<text x="28" y="140" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="16.5" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep index</tspan></text>
+<text x="28" y="170" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="16.5" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep &quot;where do we validate file paths&quot;</tspan></text>
 </svg>

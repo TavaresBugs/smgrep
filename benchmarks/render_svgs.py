@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import re
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -188,144 +189,150 @@ def render_console_svg(data: dict[str, Any], out_path: Path, sample_id: str = "q
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def fmt_lat_compact(ms: float) -> str:
+    if ms >= 1000.0:
+        return f"{round_half_up(ms / 1000.0, 2)} s"
+    return fmt_ms(ms)
+
+
 def render_chart_svg(data: dict[str, Any], out_path: Path) -> None:
     results: dict[str, Any] = data.get("results", {})
     meta = data.get("benchmark", {})
     hw = meta.get("hardware", {})
-    commit = str(meta.get("commit", ""))[:7]
-    gpu_name = hw.get("gpu_name", "GPU")
+    gpu_name = str(hw.get("gpu_name", "GPU")).replace("NVIDIA GeForce ", "").replace(" GPU", "")
+    query_count = int(meta.get("total_queries", 104))
 
-    # Hero chart rows (legacy --rerank kept in docs/BENCHMARK.md full table)
-    order = [
-        ("rg", "rg -F (exact only)", "local", "#71717A"),
-        ("smgrep-regex", "smgrep -r -F (exact only)", "local", "#A1A1AA"),
-        ("smgrep-lex", "smgrep --lex (BM25)", "local", "#38BDF8"),
-        ("smgrep-cpu", "smgrep 1-shot (CPU)", "local", "#3B82F6"),
-        ("smgrep-gpu", "smgrep 1-shot (GPU · 768d)", "local", "#10B981"),
-        ("ck-hybrid", "ck --hybrid (CPU)", "local", "#FB923C"),
-        ("mgrep-1shot", "mgrep (Cloud API)", "cloud", "#60A5FA"),
+    def get_vram_delta(key: str) -> str:
+        idx = results.get(key, {}).get("index", {})
+        idle = idx.get("vram_idle_mb")
+        peak = idx.get("vram_peak_query_mb") or idx.get("vram_peak_index_mb")
+        if isinstance(idle, int) and isinstance(peak, int) and peak > idle:
+            return f"Offline · +{peak - idle} MiB VRAM"
+        return "Offline · GPU"
+
+    specs = [
+        ("smgrep-gpu", "SMGrep (GPU)", get_vram_delta("smgrep-gpu"), "#30D158", "#30D158", "#6EE7B7", 1.0, "600", "#F5F5F7", False),
+        ("smgrep-cpu", "SMGrep (CPU)", "Offline · CPU Only", "#D4D4D8", "#F5F5F7", "#6E6E73", 1.0, "600", "#F5F5F7", False),
+        ("smgrep-lex", "SMGrep (Words Only)", "Offline · No AI Model", "#8E8E93", "#A1A1AA", "#6E6E73", 1.0, "500", "#E5E5EA", False),
+        ("ck-hybrid", "ck", "Offline · CPU Only", "#636366", "#A1A1AA", "#6E6E73", 1.0, "500", "#A1A1AA", False),
+        ("rg", "ripgrep", "Offline · Exact Text Only", "#52525B", "#A1A1AA", "#6E6E73", 1.0, "500", "#A1A1AA", False),
+        ("mgrep-1shot", "mgrep", "Cloud API · Requires Auth", "#0A84FF", "#93C5FD", "#60A5FA", 0.85, "500", "#A1A1AA", True),
     ]
-    rows_data = []
-    for key, label, dep, color in order:
-        if key in results:
-            rows_data.append((key, label, dep, color, results[key]))
+    rows_data = [spec for spec in specs if spec[0] in results]
+
+    gpu_data = results.get("smgrep-gpu", {})
+    cloud_data = results.get("mgrep-1shot", {})
+    gpu_sem = round_half_up(float(gpu_data.get("metrics", {}).get("semantic_only", {}).get("r_at_5", 0.0)), 0)
+    gpu_p50 = float(gpu_data.get("latency_ms", {}).get("p50", 0.0))
+    cloud_p50 = float(cloud_data.get("latency_ms", {}).get("p50", 0.0))
+    speedup = f"~{round_half_up(cloud_p50 / gpu_p50, 0)}x" if gpu_p50 > 0 and cloud_p50 > 0 else "n/a"
 
     w = 1020
-    header_h = 64
-    row_h = 36
-    footer_h = 50
-    body_h = len(rows_data) * row_h + 44
-    h = header_h + body_h + footer_h
-
-    left_label_x = 20
-    left_bar_x = 220
-    left_bar_max_w = 160
-
-    right_bar_x = 456
-    right_bar_max_w = 178
-
-    mrr_x = 890
-    res_x = 1000
-
-    max_p50 = max((t["latency_ms"]["p50"] for _, _, _, _, t in rows_data), default=100.0)
-    max_lat_sqrt = (max_p50 ** 0.5) or 1.0
+    h = 486
+    bar_x1 = 290
+    bar_w1 = 250
+    bar_x2 = 668
+    bar_w2 = 236
+    log_lo = math.log10(5.0)
+    log_hi = math.log10(2000.0)
 
     lines: list[str] = [
-        f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Speed, Semantic Recall@5, MRR@5, and Footprint benchmark comparison across local and cloud tools on openai/whisper">',
-        f'  <rect x="1" y="1" width="{w - 2}" height="{h - 2}" rx="14" fill="#0D0E12" stroke="#27272A" stroke-width="1.5"/>',
-        f'  <text x="20" y="28" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F4F4F5">Benchmark Summary: <tspan fill="#10B981">100% Local</tspan> vs. <tspan fill="#60A5FA">Cloud</tspan> on openai/whisper@{html.escape(commit)} (104 queries)</text>',
-        f'  <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">Hardware: {html.escape(str(gpu_name))} | 80 natural-language queries (40 EN + 40 PT) + 24 exact symbol queries</text>',
-        f'  <text x="{left_bar_x}" y="{header_h + 18}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#E4E4E7">Query p50 (ms, lower is faster)</text>',
-        f'  <text x="{right_bar_x}" y="{header_h + 18}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#E4E4E7">Semantic R@5 — 80 PT+EN (%)</text>',
-        f'  <text x="{mrr_x}" y="{header_h + 18}" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#E4E4E7">MRR@5</text>',
-        f'  <text x="{res_x}" y="{header_h + 18}" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#E4E4E7">Footprint</text>',
-        f'  <line x1="20" y1="{header_h + 26}" x2="{w - 20}" y2="{header_h + 26}" stroke="#27272A" stroke-width="1"/>',
+        f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Minimal benchmark comparing SMGrep GPU, SMGrep CPU, SMGrep Words Only, ck, ripgrep, and mgrep Cloud on {query_count} openai/whisper queries: accuracy by meaning and search time on a log scale">',
+        '<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>',
+        f'<rect x="1" y="1" width="{w - 2}" height="{h - 2}" rx="16" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>',
+        '<text x="36" y="34" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E6E73" letter-spacing="1.2">BENCHMARK</text>',
+        '<text x="36" y="59" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#F5F5F7" letter-spacing="-0.3">Fast, Accurate, and Completely Local.</text>',
+        f'<text x="984" y="58" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" fill="#6E6E73">openai/whisper · {query_count} Queries</text>',
+        '<rect x="36" y="80" width="948" height="68" rx="12" fill="#111114" stroke="#1F1F24" stroke-width="1"/>',
+        '<line x1="352" y1="96" x2="352" y2="132" stroke="#27272A" stroke-width="1"/>',
+        '<line x1="668" y1="96" x2="668" y2="132" stroke="#27272A" stroke-width="1"/>',
+        f'<text x="64" y="114" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#30D158" letter-spacing="-0.5">{gpu_sem}%</text>',
+        '<text x="64" y="133" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">Right File Found (GPU)</text>',
+        f'<text x="380" y="114" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#F5F5F7" letter-spacing="-0.5">{fmt_ms(gpu_p50)}</text>',
+        '<text x="380" y="133" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">Typical Search Time (GPU)</text>',
+        f'<text x="696" y="114" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#F5F5F7" letter-spacing="-0.5">{speedup}</text>',
+        '<text x="696" y="133" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" fill="#A1A1AA">Faster Than Cloud API</text>',
+        '<text x="36" y="182" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#A1A1AA">Tool</text>',
+        '<text x="290" y="182" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#A1A1AA">Found by Meaning <tspan fill="#6E6E73" font-weight="400"> · 80 EN/PT Queries</tspan></text>',
+        '<text x="668" y="182" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#A1A1AA">Search Time <tspan fill="#6E6E73" font-weight="400"> · Lower Is Better (Log Scale)</tspan></text>',
+        '<line x1="36" y1="194" x2="984" y2="194" stroke="#1F1F24" stroke-width="1"/>',
     ]
 
-    first_cloud_drawn = False
-    y0 = header_h + 45
-    for idx, (key, label, dep, color, tdata) in enumerate(rows_data):
-        ry = y0 + idx * row_h
-        if dep == "cloud" and not first_cloud_drawn:
-            first_cloud_drawn = True
-            sep_y = ry - 14
-            lines.append(
-                f'  <line x1="20" y1="{sep_y}" x2="{w - 20}" y2="{sep_y}" stroke="#3F3F46" stroke-dasharray="4 4" stroke-width="1"/>'
-            )
-
-        is_hero = key == "smgrep-gpu"
-        if is_hero:
-            lines.append(
-                f'  <rect x="12" y="{ry - 14}" width="{w - 24}" height="29" rx="6" fill="#10B981" fill-opacity="0.10" stroke="#10B981" stroke-opacity="0.45" stroke-width="1"/>'
-            )
-
+    for idx, (key, label, sublabel, bar_color, val_color, sub_color, opacity, weight, name_color, is_cloud) in enumerate(rows_data):
+        y = 219 + idx * 40
+        tdata = results[key]
         p50 = float(tdata["latency_ms"]["p50"])
         sem_r5 = float(tdata["metrics"]["semantic_only"]["r_at_5"])
-        pt_r5 = float(tdata["metrics"]["semantic_pt"]["r_at_5"])
-        en_r5 = float(tdata["metrics"]["semantic_en"]["r_at_5"])
         exact_r5 = float(tdata["metrics"]["D_exact"]["r_at_5"])
-        mrr_all = float(tdata["metrics"]["all"]["mrr_at_5"])
-        footprint = compute_vram_label(key, tdata)
 
-        lat_w = max(4.0, ((p50 ** 0.5) / max_lat_sqrt) * left_bar_max_w)
-        rec_w = max(2.0, (sem_r5 / 100.0) * right_bar_max_w)
-
-        lbl_color = "#6EE7B7" if is_hero else "#E4E4E7"
-        lbl_weight = ' font-weight="700"' if is_hero else ""
-        lines.append(
-            f'  <text x="{left_label_x}" y="{ry + 5}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2"{lbl_weight} fill="{lbl_color}">{html.escape(label)}</text>'
-        )
-        lines.append(
-            f'  <rect x="{left_bar_x}" y="{ry - 7}" width="{left_bar_max_w}" height="15" rx="3" fill="#18181B"/>'
-        )
-        lines.append(
-            f'  <rect x="{left_bar_x}" y="{ry - 7}" width="{lat_w:.1f}" height="15" rx="3" fill="{color}"/>'
-        )
-        lines.append(
-            f'  <text x="{left_bar_x + left_bar_max_w + 8}" y="{ry + 4.5}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="{lbl_color}">{fmt_ms(p50)}</text>'
-        )
+        if key == "smgrep-gpu":
+            lines.append(
+                f'<rect x="24" y="{y - 16}" width="972" height="38" rx="9" fill="#30D158" fill-opacity="0.06"/>'
+            )
+        if is_cloud:
+            lines.append(
+                f'<line x1="36" y1="{y - 16}" x2="984" y2="{y - 16}" stroke="#27272A" stroke-width="1"/>'
+            )
 
         lines.append(
-            f'  <rect x="{right_bar_x}" y="{ry - 7}" width="{right_bar_max_w}" height="15" rx="3" fill="#18181B"/>'
+            f'<text x="36" y="{y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="{weight}" fill="{name_color}">{html.escape(label)}</text>'
         )
-        lines.append(
-            f'  <rect x="{right_bar_x}" y="{ry - 7}" width="{rec_w:.1f}" height="15" rx="3" fill="{color}"/>'
-        )
-        if key in ("rg", "smgrep-regex"):
-            rec_label = f"{round_half_up(sem_r5, 1)}% sem ({round_half_up(exact_r5, 0)}% exact)"
+        if is_cloud:
+            lines.append(f'<circle cx="39" cy="{y + 12.5}" r="2.5" fill="#0A84FF"/>')
+            lines.append(
+                f'<text x="47" y="{y + 16}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="{sub_color}">{html.escape(sublabel)}</text>'
+            )
         else:
-            rec_label = f"{round_half_up(sem_r5, 1)}% (EN {round_half_up(en_r5, 0)}% / PT {round_half_up(pt_r5, 0)}%)"
+            lines.append(
+                f'<text x="36" y="{y + 16}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="{sub_color}">{html.escape(sublabel)}</text>'
+            )
+
+        lines.append(f'<rect x="{bar_x1}" y="{y}" width="{bar_w1}" height="8" rx="4" fill="#1C1C20"/>')
+        if key == "rg":
+            lines.append(
+                f'<rect x="{bar_x1}" y="{y}" width="3" height="8" rx="1.5" fill="{bar_color}"/>'
+            )
+            lines.append(
+                f'<text x="554" y="{y + 8}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="600" fill="{val_color}">0% <tspan fill="#6E6E73" font-size="9.8" font-weight="400">({round_half_up(exact_r5, 0)}% Exact)</tspan></text>'
+            )
+        else:
+            w1 = max(3.0, (sem_r5 / 100.0) * bar_w1)
+            sem_txt = f"{round_half_up(sem_r5, 0)}%" if sem_r5 == 100.0 else f"{round_half_up(sem_r5, 1)}%"
+            lines.append(
+                f'<rect x="{bar_x1}" y="{y}" width="{w1:.1f}" height="8" rx="4" fill="{bar_color}" fill-opacity="{opacity:g}"/>'
+            )
+            lines.append(
+                f'<text x="554" y="{y + 8}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="{val_color}">{sem_txt}</text>'
+            )
+
+        w2 = max(3.0, ((math.log10(max(p50, 5.0)) - log_lo) / (log_hi - log_lo)) * bar_w2)
+        lines.append(f'<rect x="{bar_x2}" y="{y}" width="{bar_w2}" height="8" rx="4" fill="#1C1C20"/>')
         lines.append(
-            f'  <text x="{right_bar_x + right_bar_max_w + 8}" y="{ry + 4.5}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="{lbl_color}">{html.escape(rec_label)}</text>'
+            f'<rect x="{bar_x2}" y="{y}" width="{w2:.1f}" height="8" rx="4" fill="{bar_color}" fill-opacity="{opacity:g}"/>'
         )
         lines.append(
-            f'  <text x="{mrr_x}" y="{ry + 4.5}" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8"{lbl_weight} fill="{lbl_color}">{round_half_up(mrr_all, 3)}</text>'
-        )
-        fp_color = "#6EE7B7" if is_hero else "#A1A1AA"
-        lines.append(
-            f'  <text x="{res_x}" y="{ry + 4.5}" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.3" fill="{fp_color}">{html.escape(footprint)}</text>'
+            f'<text x="918" y="{y + 8}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="{val_color}">{fmt_lat_compact(p50)}</text>'
         )
 
     idx_bits = []
-    for k, short in [
-        ("smgrep-gpu", "smgrep GPU"),
-        ("smgrep-cpu", "smgrep CPU"),
-        ("ck-hybrid", "ck"),
-        ("mgrep-1shot", "mgrep cloud"),
+    for k, short, digits in [
+        ("smgrep-cpu", "CPU", 1),
+        ("smgrep-gpu", "GPU", 1),
+        ("mgrep-1shot", "mgrep", 0),
+        ("ck-hybrid", "ck", 0),
     ]:
-        if k in results:
-            sec = results[k].get("index", {}).get("index_sec")
-            if sec is not None:
-                idx_bits.append(f"{short}: {round_half_up(float(sec), 1)}s")
-    footer_1 = "Full Index / Sync Time -> " + "  |  ".join(idx_bits)
+        sec = results.get(k, {}).get("index", {}).get("index_sec")
+        if sec is not None:
+            idx_bits.append(f"{short} {round_half_up(float(sec), digits)}s")
+    gpu_chunks = results.get("smgrep-gpu", {}).get("index", {}).get("total_chunks", 155)
+    footer_left = f"Index: {' · '.join(idx_bits)}  ·  Skips *.tiktoken ({gpu_chunks} vs. 1,981 Chunks)"
+
+    lines.append('<line x1="36" y1="450" x2="984" y2="450" stroke="#1F1F24" stroke-width="1"/>')
     lines.append(
-        f'  <line x1="20" y1="{h - 42}" x2="{w - 20}" y2="{h - 42}" stroke="#27272A" stroke-width="1"/>'
+        f'<text x="36" y="470" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.0" fill="#6E6E73">{html.escape(footer_left)}</text>'
     )
     lines.append(
-        f'  <text x="20" y="{h - 24}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#A1A1AA">{html.escape(footer_1)}</text>'
-    )
-    lines.append(
-        f'  <text x="20" y="{h - 9}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" fill="#71717A">Latency bars use sqrt scale. Dashed line separates local tools from cloud APIs. Default smgrep noise guard skips *.tiktoken (155 vs. 1,981 raw chunks). Legacy --rerank is in docs/BENCHMARK.md.</text>'
+        f'<text x="984" y="470" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.0" fill="#6E6E73">{html.escape(gpu_name)} · docs/BENCHMARK.md</text>'
     )
     lines.append("</svg>")
     out_path.parent.mkdir(parents=True, exist_ok=True)

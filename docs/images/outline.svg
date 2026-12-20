@@ -1,13 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 289" width="760" height="289" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
-<title id="title">The symbols of a file with their line ranges</title>
-<rect x=".75" y=".75" width="758.5" height="287.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
-<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/><text x="724" y="23" font-size="14" fill="#7D828A" text-anchor="end">output shortened</text>
-<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep outline crates/smgrep-engine/src/daemon/pool.rs</tspan></text>
-<text x="28" y="93" xml:space="preserve"><tspan fill="#7D828A">crates/smgrep-engine/src/daemon/pool.rs (18 symbols)</tspan></text>
-<text x="28" y="120" xml:space="preserve"><tspan fill="#7D828A">  18-21 |</tspan><tspan fill="#F0F3F6"> struct LoadedReranker</tspan></text>
-<text x="28" y="147" xml:space="preserve"><tspan fill="#7D828A">  23-26 |</tspan><tspan fill="#F0F3F6"> struct LoadedEmbedder</tspan></text>
-<text x="28" y="174" xml:space="preserve"><tspan fill="#7D828A">  28-34 |</tspan><tspan fill="#F0F3F6"> pub struct ModelPool</tspan></text>
-<text x="28" y="201" xml:space="preserve"><tspan fill="#7D828A"> 36-201 |</tspan><tspan fill="#F0F3F6"> impl ModelPool</tspan></text>
-<text x="28" y="228" xml:space="preserve"><tspan fill="#7D828A">  37-45 |</tspan><tspan fill="#F0F3F6"> pub fn new_default() -&gt; Self</tspan></text>
-<text x="28" y="255" xml:space="preserve"><tspan fill="#7D828A">      ...</tspan></text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 294" width="760" height="294" role="img" aria-labelledby="title">
+<title id="title">AST symbol outline listing names and line ranges without loading function bodies</title>
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="758" height="292" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<circle cx="26" cy="24" r="5.5" fill="#FF5F56"/>
+<circle cx="44" cy="24" r="5.5" fill="#FFBD2E"/>
+<circle cx="62" cy="24" r="5.5" fill="#27C93F"/>
+<text x="734" y="28" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" fill="#A1A1AA">AST Outline · Output Shortened</text>
+<line x1="20" y1="44" x2="740" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="26" y="76" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep outline crates/smgrep-engine/src/daemon/pool.rs</tspan></text>
+<text x="26" y="108" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#64D2FF">crates/smgrep-engine/src/daemon/pool.rs</tspan><tspan fill="#6E6E73"> (18 symbols)</tspan></text>
+<text x="26" y="135" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">  18-21 |</tspan><tspan fill="#F5F5F7"> struct LoadedReranker</tspan></text>
+<text x="26" y="162" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">  23-26 |</tspan><tspan fill="#F5F5F7"> struct LoadedEmbedder</tspan></text>
+<text x="26" y="189" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">  28-34 |</tspan><tspan fill="#F5F5F7"> pub struct ModelPool</tspan></text>
+<text x="26" y="216" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73"> 36-201 |</tspan><tspan fill="#F5F5F7"> impl ModelPool</tspan></text>
+<text x="26" y="243" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#6E6E73">  37-45 |</tspan><tspan fill="#F5F5F7"> pub fn new_default() -&gt; Self</tspan></text>
+<text x="26" y="270" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" fill="#6E6E73" xml:space="preserve">      ...</text>
 </svg>

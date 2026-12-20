@@ -1,10 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 208" width="760" height="208" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
-<title id="title">A search by meaning that prints only file paths</title>
-<rect x=".75" y=".75" width="758.5" height="206.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
-<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/>
-<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep -o &quot;reject a path outside the project&quot; -m 4</tspan></text>
-<text x="28" y="93" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-core/src/lib.rs</tspan></text>
-<text x="28" y="120" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/suggest.rs</tspan></text>
-<text x="28" y="147" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/lsp/mod.rs</tspan></text>
-<text x="28" y="174" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/lsp/resolve.rs</tspan></text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 294" width="760" height="294" role="img" aria-labelledby="title">
+<title id="title">Semantic search returning only deduplicated file paths</title>
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="758" height="292" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<circle cx="26" cy="24" r="5.5" fill="#FF5F56"/>
+<circle cx="44" cy="24" r="5.5" fill="#FFBD2E"/>
+<circle cx="62" cy="24" r="5.5" fill="#27C93F"/>
+<text x="734" y="28" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="12" fill="#A1A1AA">Paths Only · This Repository</text>
+<line x1="20" y1="44" x2="740" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="26" y="76" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep -o &quot;reject a path outside the project&quot; -m 4</tspan></text>
+<text x="26" y="108" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" fill="#64D2FF" xml:space="preserve">./crates/smgrep-core/src/lib.rs</text>
+<text x="26" y="135" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" fill="#64D2FF" xml:space="preserve">./crates/smgrep-engine/src/suggest.rs</text>
+<text x="26" y="162" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" fill="#64D2FF" xml:space="preserve">./crates/smgrep-engine/src/lsp/mod.rs</text>
+<text x="26" y="189" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.8" fill="#64D2FF" xml:space="preserve">./crates/smgrep-engine/src/lsp/resolve.rs</text>
 </svg>

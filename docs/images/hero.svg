@@ -1,26 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 634" width="1200" height="634" role="img" aria-labelledby="title">
 <title id="title">smgrep gets two descriptions and prints the numbered code that does each one</title>
-<rect x=".75" y=".75" width="1198.5" height="678.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
-<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/><text x="1164" y="23" font-size="14" fill="#7D828A" text-anchor="end">this repository, GPU model, output shortened</text>
-<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep &quot;reject a path outside the project&quot; &quot;split a long file into chunks&quot;</tspan></text>
-<text x="28" y="95" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/chunker.rs:87-136 (50L) [chunk_file_content] (96.4%)</tspan></text>
-<text x="28" y="124" xml:space="preserve"><tspan fill="#7D828A"> 94 | </tspan><tspan fill="#F0F3F6">/// Splits a file into coherent ~65-line chunks (default `ChunkMode::Lines65`) or</tspan></text>
-<text x="28" y="153" xml:space="preserve"><tspan fill="#7D828A"> 95 | </tspan><tspan fill="#F0F3F6">/// AST symbol-aligned chunks (`ChunkMode::Ast`: standalone `10..=150L` symbols,</tspan></text>
-<text x="28" y="182" xml:space="preserve"><tspan fill="#7D828A"> 96 | </tspan><tspan fill="#F0F3F6">/// micro definitions grouped, oversized symbols split with parent symbol metadata).</tspan></text>
-<text x="28" y="211" xml:space="preserve"><tspan fill="#7D828A"> 97 | </tspan><tspan fill="#F0F3F6">pub fn chunk_file_content(rel_path: &amp;str, source: &amp;str, cfg: ChunkerConfig) -&gt; Vec&lt;CodeChunk&gt; {</tspan></text>
-<text x="28" y="240" xml:space="preserve"><tspan fill="#7D828A">      ...</tspan></text>
-<text x="28" y="269" xml:space="preserve"><tspan fill="#F0F3F6"></tspan></text>
-<text x="28" y="298" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-core/src/lib.rs:917-966 (50L) [resolve_workspace_path_checked] (95.6%)</tspan></text>
-<text x="28" y="327" xml:space="preserve"><tspan fill="#7D828A">922 | </tspan><tspan fill="#F0F3F6">/// Resolves a relative path inside the workspace through the single canonical validator:</tspan></text>
-<text x="28" y="356" xml:space="preserve"><tspan fill="#7D828A">923 | </tspan><tspan fill="#F0F3F6">/// 1. Pure lexical check before any syscall (closes existence oracle);</tspan></text>
-<text x="28" y="385" xml:space="preserve"><tspan fill="#7D828A">924 | </tspan><tspan fill="#F0F3F6">/// 2. Symlink checks on every ancestor component and the target (external or broken symlinks</tspan></text>
-<text x="28" y="414" xml:space="preserve"><tspan fill="#7D828A">925 | </tspan><tspan fill="#F0F3F6">///    return the exact same `WorkspacePathError::Escape`);</tspan></text>
-<text x="28" y="443" xml:space="preserve"><tspan fill="#7D828A">926 | </tspan><tspan fill="#F0F3F6">/// 3. Returns `WorkspacePathError::NotFound` only when the file does not exist inside the workspace.</tspan></text>
-<text x="28" y="472" xml:space="preserve"><tspan fill="#7D828A">927 | </tspan><tspan fill="#F0F3F6">pub fn resolve_workspace_path_checked(</tspan></text>
-<text x="28" y="501" xml:space="preserve"><tspan fill="#7D828A">928 | </tspan><tspan fill="#F0F3F6">    workspace_root: &amp;Path,</tspan></text>
-<text x="28" y="530" xml:space="preserve"><tspan fill="#7D828A">929 | </tspan><tspan fill="#F0F3F6">    raw: &amp;str,</tspan></text>
-<text x="28" y="559" xml:space="preserve"><tspan fill="#7D828A">930 | </tspan><tspan fill="#F0F3F6">) -&gt; std::result::Result&lt;PathBuf, WorkspacePathError&gt; {</tspan></text>
-<text x="28" y="588" xml:space="preserve"><tspan fill="#7D828A">      ...</tspan></text>
-<text x="28" y="617" xml:space="preserve"><tspan fill="#F0F3F6"></tspan></text>
-<text x="28" y="646" xml:space="preserve"><tspan fill="#7D828A"># 3 more files with code, then 10 more paths</tspan></text>
+<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>
+<rect x="1" y="1" width="1198" height="632" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<circle cx="28" cy="24" r="6" fill="#FF5F56"/>
+<circle cx="48" cy="24" r="6" fill="#FFBD2E"/>
+<circle cx="68" cy="24" r="6" fill="#27C93F"/>
+<text x="1172" y="29" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="13.5" fill="#A1A1AA">This Repository · GPU Model · Output Shortened</text>
+<line x1="22" y1="44" x2="1178" y2="44" stroke="#27272A" stroke-width="1"/>
+<text x="28" y="78" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#30D158" font-weight="700">$</tspan><tspan fill="#F5F5F7" font-weight="500"> smgrep &quot;reject a path outside the project&quot; &quot;split a long file into chunks&quot;</tspan></text>
+<text x="28" y="114" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#64D2FF">./crates/smgrep-engine/src/chunker.rs:87-136</tspan><tspan fill="#6E6E73"> (50L) </tspan><tspan fill="#30D158">[chunk_file_content]</tspan><tspan fill="#6E6E73"> (96.4%)</tspan></text>
+<text x="28" y="141" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73"> 94 | </tspan><tspan fill="#A1A1AA">/// Splits a file into coherent ~65-line chunks (default `ChunkMode::Lines65`) or</tspan></text>
+<text x="28" y="168" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73"> 95 | </tspan><tspan fill="#A1A1AA">/// AST symbol-aligned chunks (`ChunkMode::Ast`: standalone `10..=150L` symbols,</tspan></text>
+<text x="28" y="195" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73"> 96 | </tspan><tspan fill="#A1A1AA">/// micro definitions grouped, oversized symbols split with parent symbol metadata).</tspan></text>
+<text x="28" y="222" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73"> 97 | </tspan><tspan fill="#F5F5F7">pub fn chunk_file_content(rel_path: &amp;str, source: &amp;str, cfg: ChunkerConfig) -&gt; Vec&lt;CodeChunk&gt; {</tspan></text>
+<text x="28" y="249" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" fill="#6E6E73" xml:space="preserve">      ...</text>
+<text x="28" y="286" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#64D2FF">./crates/smgrep-core/src/lib.rs:917-966</tspan><tspan fill="#6E6E73"> (50L) </tspan><tspan fill="#30D158">[resolve_workspace_path_checked]</tspan><tspan fill="#6E6E73"> (95.6%)</tspan></text>
+<text x="28" y="313" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">922 | </tspan><tspan fill="#A1A1AA">/// Resolves a relative path inside the workspace through the single canonical validator:</tspan></text>
+<text x="28" y="340" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">923 | </tspan><tspan fill="#A1A1AA">/// 1. Pure lexical check before any syscall (closes existence oracle);</tspan></text>
+<text x="28" y="367" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">924 | </tspan><tspan fill="#A1A1AA">/// 2. Symlink checks on every ancestor component and the target (external or broken symlinks</tspan></text>
+<text x="28" y="394" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">925 | </tspan><tspan fill="#A1A1AA">///    return the exact same `WorkspacePathError::Escape`);</tspan></text>
+<text x="28" y="421" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">926 | </tspan><tspan fill="#A1A1AA">/// 3. Returns `WorkspacePathError::NotFound` only when the file does not exist inside the workspace.</tspan></text>
+<text x="28" y="448" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">927 | </tspan><tspan fill="#F5F5F7">pub fn resolve_workspace_path_checked(</tspan></text>
+<text x="28" y="475" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">928 | </tspan><tspan fill="#A1A1AA">    workspace_root: &amp;Path,</tspan></text>
+<text x="28" y="502" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">929 | </tspan><tspan fill="#A1A1AA">    raw: &amp;str,</tspan></text>
+<text x="28" y="529" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" xml:space="preserve"><tspan fill="#6E6E73">930 | </tspan><tspan fill="#F5F5F7">) -&gt; std::result::Result&lt;PathBuf, WorkspacePathError&gt; {</tspan></text>
+<text x="28" y="556" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" fill="#6E6E73" xml:space="preserve">      ...</text>
+<text x="28" y="598" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" font-size="15.2" fill="#6E6E73" xml:space="preserve"># 3 more files with code, then 10 more paths</text>
 </svg>

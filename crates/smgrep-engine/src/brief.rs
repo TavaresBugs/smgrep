@@ -4,8 +4,7 @@
 //! Pure functions over ranked hits: no model, index or daemon access here.
 
 use smgrep_core::{
-    fence_lang_from_path, format_search_hit_header, format_visual_hit_header, path_search_tier,
-    SearchHit,
+    format_search_hit_header, format_visual_hit_header, path_search_tier, SearchHit,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -294,8 +293,7 @@ pub fn render_brief(descriptions: &[DescriptionHits]) -> String {
                         hit.score,
                         hit.match_pct,
                     );
-                    let lang = fence_lang_from_path(&hit.path);
-                    let _ = writeln!(code, "{header}\n```{lang}\n{text}```\n");
+                    let _ = writeln!(code, "{header}\n{text}");
                     shown += 1;
                     used += size;
                     continue;
@@ -434,8 +432,9 @@ mod tests {
             })
             .collect();
         let out = render_brief(&[asked("x", vec![found])]);
-        assert_eq!(out.matches("```rs\n").count(), CODE_FILES);
-        assert!(out.contains("./src/f00.rs:1-2 (2L) (90.0%)\n```rs\n"));
+        assert_eq!(out.matches(") (90.0%)\n").count(), CODE_FILES);
+        assert!(out.contains("./src/f00.rs:1-2 (2L) (90.0%)\n1 | pub fn f0() {"));
+        assert!(!out.contains("```"));
         assert!(
             out.contains("# More candidates, code not shown\n./src/f05.rs:1-2 (2L)  pub fn f5() {")
         );
@@ -447,7 +446,7 @@ mod tests {
             .map(|i| hit(&format!("src/w{i}.rs"), 1, &wide))
             .collect();
         let out = render_brief(&[asked("x", vec![wide])]);
-        assert_eq!(out.matches("```rs\n").count(), 1);
+        assert_eq!(out.matches(") (90.0%)\n").count(), 1);
         assert!(out.matches('é').count() <= MAX_CODE_CHARS);
     }
 

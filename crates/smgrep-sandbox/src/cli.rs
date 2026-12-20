@@ -800,7 +800,7 @@ pub(crate) async fn run_cli_batch(runner: &SandboxRunner, opts: DirectCliOpts) -
             Ok(rendered) => {
                 any_ok = true;
                 remaining_budget = remaining_budget.saturating_sub(rendered.len());
-                sections.push((format!("=== [{}/{n}] {label} ===", idx + 1), rendered));
+                sections.push((format!("[{}/{n}] {label}", idx + 1), rendered));
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -812,7 +812,7 @@ pub(crate) async fn run_cli_batch(runner: &SandboxRunner, opts: DirectCliOpts) -
                 }
                 let note = format!("[error] {msg}");
                 remaining_budget = remaining_budget.saturating_sub(note.len());
-                sections.push((format!("=== [{}/{n}] {label} ===", idx + 1), note));
+                sections.push((format!("[{}/{n}] {label}", idx + 1), note));
             }
         }
     }

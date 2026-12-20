@@ -68,7 +68,7 @@ struct SearchArgs {
     /// Filter results by relative path prefix (repeatable on semantic search; supports !prefix exclusion)
     #[arg(long)]
     path: Vec<String>,
-    /// Emit compact JSON array output (default: ./path:start-end (XX.X% match), ./path [visual ...], or ./path [MM:SS-MM:SS, audio])
+    /// Emit compact JSON array output (default: ./path:start-end (NL) [sym] (XX.X%), ./path [visual ...], or ./path [MM:SS-MM:SS, audio])
     #[arg(long, conflicts_with = "jsonl")]
     json: bool,
     /// Emit streaming JSONL (one JSON object per line)

@@ -30,6 +30,27 @@ pub(crate) fn write_jsonl<W: std::io::Write, T: serde::Serialize>(
     Ok(())
 }
 
+fn format_regex_header(m: &smgrep_core::RegexMatch) -> String {
+    let prefix = if m.path.starts_with("./") { "" } else { "./" };
+    let kind = m
+        .symbol_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sym = m.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let len_tag = m
+        .symbol_range
+        .filter(|[rs, re]| *rs > 0 && *re >= *rs)
+        .map(|[rs, re]| format!(" ({}L)", re.saturating_sub(rs) + 1))
+        .unwrap_or_default();
+    let sym_tag = match (kind, sym) {
+        (Some(k), Some(s)) => format!(" [{k} {s}]"),
+        (None, Some(s)) => format!(" [{s}]"),
+        _ => String::new(),
+    };
+    format!("{prefix}{}:{}{len_tag}{sym_tag}", m.path, m.line)
+}
+
 pub(crate) fn render_regex_to<W: std::io::Write>(
     w: &mut W,
     matches: &[smgrep_core::RegexMatch],
@@ -49,34 +70,21 @@ pub(crate) fn render_regex_to<W: std::io::Write>(
         let has_context = matches
             .iter()
             .any(|m| !m.before.is_empty() || !m.after.is_empty());
-        let mut last_path: Option<&str> = None;
-        let mut last_tag: Option<String> = None;
         for (idx, m) in matches.iter().enumerate() {
             if has_context && idx > 0 {
                 writeln!(w, "--")?;
             }
-            if last_path != Some(m.path.as_str()) {
-                last_path = Some(&m.path);
-                last_tag = None;
-            }
-            for ctx in &m.before {
-                writeln!(w, "./{}-{}- {}", m.path, ctx.line, ctx.text)?;
-            }
-            let tag = smgrep_core::format_match_symbol_tag(
-                m.symbol.as_deref(),
-                m.symbol_kind.as_deref(),
-                m.symbol_range,
-            );
-            let suffix = match tag {
-                Some(ref t) if last_tag.as_deref() != Some(t.as_str()) => {
-                    last_tag = Some(t.clone());
-                    format!("  {t}")
+            writeln!(w, "{}", format_regex_header(m))?;
+            if has_context {
+                for ctx in &m.before {
+                    writeln!(w, "  {} | {}", ctx.line, ctx.text)?;
                 }
-                _ => String::new(),
-            };
-            writeln!(w, "./{}:{}: {}{suffix}", m.path, m.line, m.text)?;
-            for ctx in &m.after {
-                writeln!(w, "./{}-{}- {}", m.path, ctx.line, ctx.text)?;
+                writeln!(w, "  {} | {}", m.line, m.text)?;
+                for ctx in &m.after {
+                    writeln!(w, "  {} | {}", ctx.line, ctx.text)?;
+                }
+            } else {
+                writeln!(w, "  {}", m.text)?;
             }
         }
     }
@@ -281,9 +289,11 @@ pub(crate) fn render_read_symbol_outputs(
         } else {
             String::new()
         };
+        let prefix = if res.path.starts_with("./") { "" } else { "./" };
+        let lines = res.end.saturating_sub(res.start) + 1;
         let numbered = smgrep_core::format_numbered_lines(&res.content, res.start);
         println!(
-            "{}:{}-{} [{} {}]{suffix}\n{numbered}",
+            "{prefix}{}:{}-{} ({lines}L) [{} {}]{suffix}\n{numbered}",
             res.path, res.start, res.end, res.kind, res.symbol
         );
     }
@@ -435,16 +445,28 @@ pub(crate) fn render_search_hits_to<W: std::io::Write>(
             } else {
                 format!("./{}", h.path)
             };
+            let len_tag = if h.start_line > 0 && h.end_line >= h.start_line {
+                format!(" ({}L)", h.end_line.saturating_sub(h.start_line) + 1)
+            } else {
+                String::new()
+            };
+            let sym_tag = h
+                .symbol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
             if let Some(pct) = h.match_pct {
                 writeln!(
                     w,
-                    "{display_path}:{}-{} ({pct:.1}% match)",
+                    "{display_path}:{}-{}{len_tag}{sym_tag} ({pct:.1}%)",
                     h.start_line, h.end_line
                 )?;
             } else {
                 writeln!(
                     w,
-                    "{display_path}:{}-{} ({:.3})",
+                    "{display_path}:{}-{}{len_tag}{sym_tag} ({:.3})",
                     h.start_line, h.end_line, h.score
                 )?;
             }
@@ -576,9 +598,12 @@ mod tests {
         let mut rx_buf = Vec::new();
         render_regex_to(&mut rx_buf, &matches, false, false, false).unwrap();
         let rx_text = String::from_utf8(rx_buf).unwrap();
-        assert!(rx_text.contains("./src/lib.rs-9- // check"));
-        assert!(rx_text.contains("./src/lib.rs:10: let a = token;  [function verify L8-20]"));
-        assert!(rx_text.contains("\n--\n./src/lib.rs:12: return a;\n"));
+        assert!(rx_text.contains(
+            "./src/lib.rs:10 (13L) [function verify]\n  9 | // check\n  10 | let a = token;\n"
+        ));
+        assert!(
+            rx_text.contains("\n--\n./src/lib.rs:12 (13L) [function verify]\n  12 | return a;\n")
+        );
 
         let mut rx_files = Vec::new();
         render_regex_to(&mut rx_files, &matches, true, false, false).unwrap();
@@ -669,8 +694,8 @@ mod tests {
         let mut search_buf = Vec::new();
         render_search_hits_to(&mut search_buf, &hits, false, false, false).unwrap();
         let search_txt = String::from_utf8(search_buf).unwrap();
-        assert!(search_txt.contains("./assets/arch.png [visual 800x600] (92.4% match)"));
-        assert!(search_txt.contains("./src/lib.rs:4-6 (0.775)"));
+        assert!(search_txt.contains("./assets/arch.png [visual 800x600] (92.4%)"));
+        assert!(search_txt.contains("./src/lib.rs:4-6 (3L) [verify] (0.775)"));
         assert!(search_txt.contains("```rs\n4 | pub fn verify() {}\n```"));
 
         let mut files_buf = Vec::new();

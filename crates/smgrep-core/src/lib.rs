@@ -507,7 +507,7 @@ pub fn format_visual_hit_header(
         format!("./{path}")
     };
     let score_label = if let Some(pct) = match_pct {
-        format!("{pct:.1}% match")
+        format!("{pct:.1}%")
     } else {
         format!("{score:.3}")
     };
@@ -1093,10 +1093,7 @@ mod tests {
             Some(89.1),
         )
         .unwrap();
-        assert_eq!(
-            out,
-            "./calls/reuniao.mp3 [00:30-01:00, audio] (89.1% match)"
-        );
+        assert_eq!(out, "./calls/reuniao.mp3 [00:30-01:00, audio] (89.1%)");
     }
 
     #[test]

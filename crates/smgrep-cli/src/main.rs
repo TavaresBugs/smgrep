@@ -14,6 +14,7 @@ use smgrep_core::{
     GitRecentOptions, IndexStatus, PathFilter, ReadSymbolResult, RegexOptions, SearchHit,
     SearchMode, SearchOptions, SymbolOutline,
 };
+use smgrep_engine::brief::{render_brief, DescriptionHits, HITS_PER_SEARCH, MAX_DESCRIPTIONS};
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
@@ -21,7 +22,7 @@ use smgrep_engine::daemon::{
 };
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
-use smgrep_engine::store::{IndexOptions, IndexReport};
+use smgrep_engine::store::{IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME};
 use smgrep_engine::trust::{
     list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
 };
@@ -128,9 +129,9 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// Direct semantic search query (or regex pattern when combined with -r/--regex)
+    /// What the code does, in your own words; quote each part of the question on its own (up to 4). Prints the code of the best files. With -r/--regex: one pattern
     #[arg(value_name = "QUERY")]
-    query: Option<String>,
+    query: Vec<String>,
 
     /// Enable built-in deterministic regex search (shortcut for `smgrep regex`)
     #[arg(short = 'r', long = "regex")]
@@ -263,9 +264,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 1-shot hybrid semantic search (BM25 + vectors + RRF) with optional --snippet and legacy --rerank
+    /// Semantic search, same as `smgrep "<query>"`: prints code by default; -o, -m, -c, --snippet, --json or a mode flag print locations
     Search {
-        query: String,
+        /// What the code does; quote each part of the question on its own (up to 4)
+        #[arg(required = true)]
+        query: Vec<String>,
         #[command(flatten)]
         args: SearchArgs,
     },
@@ -499,6 +502,86 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     }
 }
 
+/// Whether to print code (the default) instead of one location per hit. Any flag that shapes the
+/// list of hits keeps the plain list, so scripts and `--json` consumers see no change.
+fn wants_brief(args: &SearchArgs) -> bool {
+    let plain_list = args.hybrid
+        || args.sem
+        || args.lex
+        || args.rerank
+        || args.strict
+        || args.files_only
+        || args.content
+        || args.json
+        || args.jsonl
+        || args.snippet.is_some()
+        || args.per_file.is_some()
+        || args.limit.is_some();
+    !plain_list
+}
+
+fn single_query(mut queries: Vec<String>, hint: &str) -> Result<String> {
+    if queries.len() > 1 {
+        anyhow::bail!("{} queries given, but {hint}", queries.len());
+    }
+    queries
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("a query is required"))
+}
+
+/// Brings the index up to date before a search. A missing one is only created at the root of a Git
+/// repository, so a search in a home or sub directory never starts indexing it.
+async fn refresh_index(backend: &CliBackend) -> Result<()> {
+    let root = backend.root();
+    let index_dir = root.join(INDEX_DIR_NAME);
+    if IndexManifest::load(&index_dir)?.is_some() {
+        if let Err(err) = backend.index(None, &IndexOptions::default()).await {
+            eprintln!("warning: searching the index as it is; update failed: {err:#}");
+        }
+        return Ok(());
+    }
+    if !root.join(".git").exists() {
+        // The search itself reports the missing index and how to create it.
+        return Ok(());
+    }
+    eprintln!("No index yet: building it once (the first use also downloads the model)...");
+    let report = backend.index(None, &IndexOptions::default()).await?;
+    let ignore = index_dir.join(".gitignore");
+    if !ignore.exists() {
+        // Nobody asked for these files, so they must not show up in `git status`.
+        let _ = std::fs::write(&ignore, "*\n");
+    }
+    eprintln!("Indexed files: {}.", report.total_files);
+    Ok(())
+}
+
+async fn search_brief(
+    backend: &CliBackend,
+    mut queries: Vec<String>,
+    args: &SearchArgs,
+) -> Result<String> {
+    if queries.len() > MAX_DESCRIPTIONS {
+        eprintln!("warning: using the first {MAX_DESCRIPTIONS} descriptions");
+        queries.truncate(MAX_DESCRIPTIONS);
+    }
+    refresh_index(backend).await?;
+    let mut found = Vec::with_capacity(queries.len());
+    for text in queries {
+        let mut searches = Vec::with_capacity(2);
+        for mode in [SearchMode::Sem, SearchMode::Hybrid] {
+            let opts = SearchOptions {
+                mode,
+                content: true,
+                limit: HITS_PER_SEARCH,
+                ..build_search_options(args)
+            };
+            searches.push(backend.search(&text, &opts).await?);
+        }
+        found.push(DescriptionHits { text, searches });
+    }
+    Ok(render_brief(&found))
+}
+
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -608,6 +691,12 @@ enum CliBackend {
 }
 
 impl CliBackend {
+    fn root(&self) -> &Path {
+        match self {
+            Self::Local { canon_root, .. } | Self::Daemon { canon_root, .. } => canon_root,
+        }
+    }
+
     async fn connect(root_arg: &Path, runtime_dir: &Path, no_daemon: bool) -> Result<Self> {
         if no_daemon {
             return Ok(Self::Local {
@@ -982,7 +1071,14 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
             let st = backend.status().await?;
             render_status_output(&st, json)?;
         }
+        Commands::Search { query, args } if wants_brief(&args) => {
+            print!("{}", search_brief(backend, query, &args).await?);
+        }
         Commands::Search { query, args } => {
+            let query = single_query(
+                query,
+                "the output flags take one; drop them to search several parts at once",
+            )?;
             let opts = build_search_options(&args);
             let hits = backend.search(&query, &opts).await?;
             render_search_hits(&hits, args.files_only, args.json, args.jsonl)?;
@@ -1070,7 +1166,13 @@ fn main() -> Result<()> {
     let command = match cli.command {
         Some(cmd) => cmd,
         None => match cli.query {
-            Some(query) if cli.regex_mode => {
+            query if query.is_empty() => {
+                Cli::command().print_help()?;
+                println!();
+                return Ok(());
+            }
+            query if cli.regex_mode => {
+                let query = single_query(query, "-r takes one pattern; use --path for paths")?;
                 let mut opts = build_regex_options(
                     cli.search.path,
                     Vec::new(),
@@ -1080,15 +1182,10 @@ fn main() -> Result<()> {
                 opts.files_with_matches |= cli.search.files_only;
                 return run_regex_sync(&cli.root, query, opts, cli.search.json, cli.search.jsonl);
             }
-            Some(query) => Commands::Search {
+            query => Commands::Search {
                 query,
                 args: cli.search,
             },
-            None => {
-                Cli::command().print_help()?;
-                println!();
-                return Ok(());
-            }
         },
     };
 
@@ -1209,7 +1306,7 @@ mod tests {
         ])
         .unwrap();
         assert!(direct.command.is_none());
-        assert_eq!(direct.query.as_deref(), Some("database connection"));
+        assert_eq!(direct.query, ["database connection"]);
         assert_eq!(direct.search.limit, Some(5));
         assert!(direct.search.rerank);
         assert_eq!(direct.search.snippet, Some(5));
@@ -1233,7 +1330,7 @@ mod tests {
         assert!(rx_direct.rx.case_insensitive);
         assert_eq!(rx_direct.rx.glob.as_deref(), Some("*.rs"));
         assert_eq!(rx_direct.search.limit, Some(5));
-        assert_eq!(rx_direct.query.as_deref(), Some("hygiene_multiplier"));
+        assert_eq!(rx_direct.query, ["hygiene_multiplier"]);
 
         let rx_ctx = Cli::try_parse_from([
             "smgrep",
@@ -1281,7 +1378,7 @@ mod tests {
                 .unwrap();
         match sub.command.unwrap() {
             Commands::Search { query, args } => {
-                assert_eq!(query, "backoff policy");
+                assert_eq!(query, ["backoff policy"]);
                 assert_eq!(args.limit, Some(3));
                 assert!(args.strict);
             }
@@ -1293,7 +1390,7 @@ mod tests {
             Some(Commands::Index { ref model, .. }) => assert!(model.is_none()),
             _ => panic!("expected Commands::Index"),
         }
-        assert!(idx.query.is_none());
+        assert!(idx.query.is_empty());
 
         let doc = Cli::try_parse_from(["smgrep", "doctor"]).unwrap();
         assert!(matches!(doc.command, Some(Commands::Doctor { .. })));
@@ -1398,6 +1495,60 @@ mod tests {
         };
         let json_str = serde_json::to_string(&report).unwrap();
         assert!(json_str.contains("\"warnings\":[\"visual warning\"]"));
+    }
+
+    #[test]
+    fn several_descriptions_print_code_unless_a_flag_shapes_the_list() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("smgrep").chain(args.iter().copied())).unwrap()
+        };
+        let two = parse(&["retry a request", "give up", "--path", "src/"]);
+        assert!(two.command.is_none());
+        assert_eq!(two.query, ["retry a request", "give up"]);
+        assert!(wants_brief(&two.search));
+        match parse(&["search", "status", "index"]).command {
+            Some(Commands::Search { query, .. }) => assert_eq!(query, ["status", "index"]),
+            _ => panic!("expected Commands::Search"),
+        }
+
+        for flags in [
+            &["-o"][..],
+            &["-c"],
+            &["-m", "5"],
+            &["--snippet", "5"],
+            &["--per-file", "2"],
+            &["--strict"],
+            &["--sem"],
+            &["--lex"],
+            &["--hybrid"],
+            &["--rerank"],
+            &["--json"],
+            &["--jsonl"],
+        ] {
+            let args: Vec<&str> = flags.iter().copied().chain(["retry"]).collect();
+            assert!(!wants_brief(&parse(&args).search), "{flags:?}");
+        }
+        assert!(single_query(vec!["a".into(), "b".into()], "one only").is_err());
+        assert_eq!(single_query(vec!["a".into()], "one only").unwrap(), "a");
+    }
+
+    #[test]
+    fn missing_index_is_not_created_outside_a_git_root() {
+        let dir = std::env::temp_dir().join(format!("smgrep-no-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend = CliBackend::connect(&dir, &dir.join("rt"), true)
+                .await
+                .unwrap();
+            refresh_index(&backend).await.unwrap();
+        });
+        assert!(!dir.join(INDEX_DIR_NAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

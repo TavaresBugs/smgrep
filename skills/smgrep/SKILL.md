@@ -25,6 +25,10 @@ symbol src/auth.ts verifyToken AuthError
 symbol src/auth.ts:verifyToken,AuthError src/errors.ts:formatErr
 ```
 
+### Shell: `smgrep "<part>" "<another part>"`
+
+Outside `cli`, plain `smgrep` with quoted descriptions (up to 4, one per part of the question, English works best) prints the code of the 5 best files and lists 10 more, so one call often replaces a search plus several reads. Ranking is a guess: if the code shown only calls or mentions what you need, open the listed candidate that does it. Use `smgrep -r "name"` when you already know the name.
+
 ## Rules
 
 - **Use `cli`** (or `smgrep cli` in shell-only hosts) for `search`, `regex`/`-r`, `outline`, `files`, and `symbol` (chains up to `8` subcommands via `&&`; respects `24 KB` default or `SMGREP_MAX_OUTPUT_BYTES`). For unfamiliar repos or after compaction, `smgrep repo-map` is available in the shell. Default 3-tool `--toolset hybrid` also exposes `search`, `grep`, `smg.repoMap`, `smg.outline`, `smg.read`, and `smg.status` in `execute`.

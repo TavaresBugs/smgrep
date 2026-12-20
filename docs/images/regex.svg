@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 154" width="760" height="154" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
+<title id="title">An exact text search with the function around each match</title>
+<rect x=".75" y=".75" width="758.5" height="152.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
+<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/><text x="724" y="23" font-size="14" fill="#7D828A" text-anchor="end">this repository</text>
+<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep -r &quot;fn clip&quot; --path crates/smgrep-engine/src</tspan></text>
+<text x="28" y="93" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/brief.rs:168 (5L) [function clip]</tspan></text>
+<text x="28" y="120" xml:space="preserve"><tspan fill="#F0F3F6">  fn clip(text: &amp;str, max_chars: usize) -&gt; &amp;str {</tspan></text>
+</svg>

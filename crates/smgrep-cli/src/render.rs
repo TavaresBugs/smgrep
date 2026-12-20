@@ -440,36 +440,15 @@ pub(crate) fn render_search_hits_to<W: std::io::Write>(
                 writeln!(w, "{visual_header}")?;
                 continue;
             }
-            let display_path = if h.path.starts_with("./") {
-                h.path.clone()
-            } else {
-                format!("./{}", h.path)
-            };
-            let len_tag = if h.start_line > 0 && h.end_line >= h.start_line {
-                format!(" ({}L)", h.end_line.saturating_sub(h.start_line) + 1)
-            } else {
-                String::new()
-            };
-            let sym_tag = h
-                .symbol
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" [{s}]"))
-                .unwrap_or_default();
-            if let Some(pct) = h.match_pct {
-                writeln!(
-                    w,
-                    "{display_path}:{}-{}{len_tag}{sym_tag} ({pct:.1}%)",
-                    h.start_line, h.end_line
-                )?;
-            } else {
-                writeln!(
-                    w,
-                    "{display_path}:{}-{}{len_tag}{sym_tag} ({:.3})",
-                    h.start_line, h.end_line, h.score
-                )?;
-            }
+            let header = smgrep_core::format_search_hit_header(
+                &h.path,
+                h.start_line,
+                h.end_line,
+                h.symbol.as_deref(),
+                h.score,
+                h.match_pct,
+            );
+            writeln!(w, "{header}")?;
             if let Some(snip) = &h.snippet {
                 writeln!(w, "{snip}")?;
             }

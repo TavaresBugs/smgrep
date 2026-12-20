@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 289" width="760" height="289" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
+<title id="title">The symbols of a file with their line ranges</title>
+<rect x=".75" y=".75" width="758.5" height="287.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
+<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/><text x="724" y="23" font-size="14" fill="#7D828A" text-anchor="end">output shortened</text>
+<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep outline crates/smgrep-engine/src/daemon/pool.rs</tspan></text>
+<text x="28" y="93" xml:space="preserve"><tspan fill="#7D828A">crates/smgrep-engine/src/daemon/pool.rs (18 symbols)</tspan></text>
+<text x="28" y="120" xml:space="preserve"><tspan fill="#7D828A">  18-21 |</tspan><tspan fill="#F0F3F6"> struct LoadedReranker</tspan></text>
+<text x="28" y="147" xml:space="preserve"><tspan fill="#7D828A">  23-26 |</tspan><tspan fill="#F0F3F6"> struct LoadedEmbedder</tspan></text>
+<text x="28" y="174" xml:space="preserve"><tspan fill="#7D828A">  28-34 |</tspan><tspan fill="#F0F3F6"> pub struct ModelPool</tspan></text>
+<text x="28" y="201" xml:space="preserve"><tspan fill="#7D828A"> 36-201 |</tspan><tspan fill="#F0F3F6"> impl ModelPool</tspan></text>
+<text x="28" y="228" xml:space="preserve"><tspan fill="#7D828A">  37-45 |</tspan><tspan fill="#F0F3F6"> pub fn new_default() -&gt; Self</tspan></text>
+<text x="28" y="255" xml:space="preserve"><tspan fill="#7D828A">      ...</tspan></text>
+</svg>

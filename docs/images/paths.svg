@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 208" width="760" height="208" role="img" aria-labelledby="title" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15">
+<title id="title">A search by meaning that prints only file paths</title>
+<rect x=".75" y=".75" width="758.5" height="206.5" rx="12" fill="#0D0E12" stroke="#2A2D33" stroke-width="1.5"/>
+<circle cx="28" cy="18" r="7" fill="#FF5F57"/><circle cx="51" cy="18" r="7" fill="#FEBC2E"/><circle cx="74" cy="18" r="7" fill="#28C840"/>
+<text x="28" y="66" xml:space="preserve"><tspan fill="#28C840" font-weight="700">$ </tspan><tspan fill="#F0F3F6">smgrep -o &quot;reject a path outside the project&quot; -m 4</tspan></text>
+<text x="28" y="93" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-core/src/lib.rs</tspan></text>
+<text x="28" y="120" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/suggest.rs</tspan></text>
+<text x="28" y="147" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/lsp/mod.rs</tspan></text>
+<text x="28" y="174" xml:space="preserve"><tspan fill="#6CB0FF">./crates/smgrep-engine/src/lsp/resolve.rs</tspan></text>
+</svg>

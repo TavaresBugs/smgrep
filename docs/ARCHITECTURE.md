@@ -14,7 +14,7 @@ The Rust workspace is organized into five crates:
    - Modular embedders (`embedder/`: `llama_server.rs`, `onnx.rs`, `mock.rs`) and direct native LSP subsystem (`lsp/`: `resolve.rs`, `native.rs`, `workspace_edit.rs`, `serena_bridge.rs`).
 3. **`smgrep-sandbox`**: isolated `rquickjs` JavaScript runtime (`js_runtime.rs`, 32 MB memory cap, 15 s JS CPU limit, 24 KB default rendered output cap, zero `fs`/`net`/`process` access), read-only `cli` batch locator (`cli.rs`) with decoupled Cascade Auto-Inline (`<=150L`, `cascade.rs`), compact text rendering (`render.rs`), and `smg.*` execution.
 4. **`smgrep-mcp`**: `stdio` MCP server (`rmcp`) exposing either the default 3-tool surface — declarative read-only `search` and `grep` (bypassing QuickJS) plus Code Mode `execute` (9 `smg.*` helpers) — or `--toolset cli-hybrid` (2-tool warm-daemon `cli` batch locator + lean `execute` strictly for LSP/edits), along with `skill://smgrep/SKILL.md` and `skill://smgrep/cli-hybrid.md` resources.
-5. **`smgrep-cli`**: `smgrep` binary (`main.rs` unified `CliBackend`, `render.rs`, `doctor.rs`) providing direct semantic/hybrid/lexical search (`smgrep "<query>"`, `--hybrid` / `--sem` / `--lex`, `--jsonl`), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B` and multi-path targets), workspace scaffolding (`init`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`, `read-symbol`, `repo-map`, `verify`), `doctor`, `daemon`, `diff`, `recent`, and `mcp [--toolset hybrid|cli-hybrid]`.
+5. **`smgrep-cli`**: `smgrep` binary (`main.rs` unified `CliBackend`, `render.rs`, `doctor.rs`) providing direct semantic/hybrid/lexical search (`smgrep "<part>" ["<part>" ...]` prints code; `-o` / `-m` / `-c` / `--hybrid` / `--sem` / `--lex` / `--jsonl` print locations), built-in regex mode (`smgrep -r "<pattern>"` with `-w`/`-F`/`-l`/`-C`/`-A`/`-B` and multi-path targets), workspace scaffolding (`init`), index lifecycle (`index`, `status`, `clean`), skim-first inspection (`files`, `regex`, `outline`, `read`, `read-symbol`, `repo-map`, `verify`), `doctor`, `daemon`, `diff`, `recent`, and `mcp [--toolset hybrid|cli-hybrid]`.
 
 ## 2. Retrieval Pipeline
 
@@ -24,9 +24,14 @@ The Rust workspace is organized into five crates:
    - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by multimodal RRF balancing (`visual_rrf_mult = 1.95` when opt-in visual/audio chunks lack a BM25 hit) and hygiene multipliers (`.md` `0.55` unless scoped to docs; data/notebook files `.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb` `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
    - Default 1-shot `% match` calibration maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to other candidates in the same query); legacy `--rerank` maps raw cross-encoder logits via `CALIBRATION_SIGMOID_A = 1.677` and `CALIBRATION_SIGMOID_B = 1.766`.
    - Opt-in visual (`[visual]`) and audio (`[audio]`) indexing spawn `llama-server --mmproj` (`mmproj-BF16.gguf` for `EmbeddingGemma 2`, `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` for `Nemotron-3.5` visual-only) strictly during multimodal embedding and immediately unload it afterward so the resting search daemon remains in lightweight text mode (`0` lingering `--mmproj` processes).
-2. **Legacy Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
+2. **Shell output with code (`smgrep "<part>" ["<part>" ...]`, `brief.rs`)**:
+   - Updates the index first. A missing index is only created at the root of a Git repository, so a search from a home folder never starts indexing it.
+   - Runs the dense and the hybrid search for each description (up to 4, 40 hits each), joins all lists by rank (RRF, `k = 8`), and pushes down docs and data (`2.5`) and tests (`1.6`). The 2 best files of each description come first, so one part of a question cannot crowd out another.
+   - Prints one hit per file: numbered code for 5 files (up to 50 lines each, 16,000 characters in total) and one line for each of the next 10.
+   - `-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank` or a mode flag selects the plain list of locations. MCP tools and `smgrep cli` do not use this output.
+3. **Legacy Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
    - Retained solely as an opt-in legacy flag (`jinaai/jina-reranker-v2-base-multilingual` FP16 ONNX) for workflows that explicitly pass `--rerank`; unnecessary under the default `EmbeddingGemma 2` GPU pipeline.
-3. **Anchor Snippets (`--snippet N`)**:
+4. **Anchor Snippets (`--snippet N`)**:
    - Selects a sensitive anchor line by identifier/lexical overlap (skipping isolated braces) and renders a centered `N`-line window.
 
 ## 3. Security & Direct Native LSP

@@ -490,6 +490,38 @@ pub struct SearchHit {
     pub content: Option<String>,
 }
 
+/// Formats a compact header for a code/text search hit:
+/// `./path:start-end (NL) [sym] (XX.X%)` (or `(0.xxx)` when `match_pct` is absent).
+pub fn format_search_hit_header(
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+    symbol: Option<&str>,
+    score: f32,
+    match_pct: Option<f32>,
+) -> String {
+    let display_path = if path.starts_with("./") {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    };
+    let len_tag = if start_line > 0 && end_line >= start_line {
+        format!(" ({}L)", end_line.saturating_sub(start_line) + 1)
+    } else {
+        String::new()
+    };
+    let sym_tag = symbol
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" [{s}]"))
+        .unwrap_or_default();
+    if let Some(pct) = match_pct {
+        format!("{display_path}:{start_line}-{end_line}{len_tag}{sym_tag} ({pct:.1}%)")
+    } else {
+        format!("{display_path}:{start_line}-{end_line}{len_tag}{sym_tag} ({score:.3})")
+    }
+}
+
 /// Formats visual (`visual:image` / `visual:pdf_page`) or audio (`audio:clip`) hits without emitting binary snippets.
 /// Returns `None` for normal text/code hits.
 pub fn format_visual_hit_header(

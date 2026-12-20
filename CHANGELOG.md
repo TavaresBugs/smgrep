@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Changed default output: `smgrep "<description>"` prints code.** It now takes up to 4 quoted descriptions, updates the index first, and prints the numbered code of the 5 best files plus one line for each of the next 10. **If a script reads the old list of locations, add `-m 10`, `-o` or `--json`**: those flags, and `-c`, `--snippet`, `--per-file`, `--strict`, `--rerank`, `--hybrid`, `--sem` and `--lex`, work as before. MCP tools and `smgrep cli` are unchanged. A missing index is created only at the root of a Git repository.
+- **Agent benchmark**: the prototype of the new output used 38.5% fewer tokens than `grep` in 10 agent tasks (95% interval −53.1% to −21.0%, complete answers 10/10 on both sides), while the previous flow had used 29% more. Method and limits in `docs/BENCHMARK.md`.
+- **Docs**: shorter, visual README; agent, GPU and upgrade instructions moved to `docs/HOW_TO_USE.md`.
 - **Sweet-spot MCP surface (3 tools + 9 boosted `smg.*`)**: `search` and `grep` are declarative tools (no JS wrapper), and `execute` keeps Code Mode with `repoMap`, `outline`, `read`, `status`, `refs`, `def` (+hover), `diag`, `rename` and `edit`. Server instructions and an `anthropic/alwaysLoad` hint help clients surface the tools; legacy helpers stay available through the CLI.
 - **Workspace trust and restricted modes**: `smgrep trust` gates `.smgrep.toml` `[verify]` commands, custom `[lsp.*]` servers and repo-local LSP binaries; writes to `.smgrep.toml`, `.smgrepignore`, `node_modules/`, `.venv/` and `venv/` are blocked; `smgrep mcp --read-only` blocks `edit`/`rename` and `--no-verify` blocks verification.
 - **Stale daemon replacement**: clients compare a `binary_fingerprint` and cleanly replace a daemon started by an older binary; `smgrep daemon status` and `doctor` read daemon state without removing it.

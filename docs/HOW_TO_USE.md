@@ -18,9 +18,61 @@ smgrep trust
 # 3. Build 1-shot semantic + BM25 index (respecting built-in noise guard + .smgrepignore)
 smgrep index
 
-# 4. Run 1-shot multilingual semantic search (no --rerank needed) or inspect 1,500-token AST map
-smgrep "validate workspace path traversal" -m 5
+# 4. Ask what the code does: prints the code of the best files. Or inspect a 1,500-token AST map
+smgrep "validate workspace path traversal"
 smgrep repo-map
+```
+
+### Search by meaning
+
+```bash
+smgrep "retry a failed request" "give up after too many tries"   # code of the 5 best files + 10 more paths
+smgrep "retry logic" --path src/                                  # only under src/
+smgrep "retry logic" -m 5                                         # locations only, top 5
+smgrep -o "retry logic"                                           # unique file paths only
+smgrep -c "retry logic" -m 4                                      # locations with the matched code
+smgrep "retry logic" --snippet 5                                  # locations with a 5-line preview
+```
+
+- Quote each part of the question on its own, up to 4. Each part gets its best files near the top.
+- The index is updated before the search. A missing index is created only at the root of a Git repository; anywhere else, run `smgrep index` first.
+- Any flag that shapes the list (`-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank`, `--hybrid`, `--sem`, `--lex`) prints locations and takes one query.
+- The order is a guess. Check that the code shown does what you asked, and not only calls it.
+
+### Search exact text or regex (no index needed)
+
+```bash
+smgrep -r "TODO|FIXME" --glob "*.rs"
+smgrep -r -o "verifyToken"                 # unique file paths only
+smgrep -r -F "parse_config(" -C 2          # literal text, 2 lines of context
+```
+
+### Read symbols without opening whole files
+
+```bash
+smgrep outline src/main.rs                           # symbols and line bounds in a file
+smgrep symbol src/auth.ts:verifyToken src/db.ts:open # complete symbols across files (<=150 lines each)
+```
+
+### Limits
+
+- The CPU model finds the right file less often than the GPU model, mostly on larger codebases and in languages other than English ([results](BENCHMARK.md#which-model-finds-the-file)).
+- Images, PDFs and audio are skipped unless you [enable them](#6-opt-in-multimodal-search-visual-imagespdfs--audio-recordings).
+- Very large monorepos need a bigger index limit (`SMGREP_LMDB_MAP_MB`).
+
+### GPU setup
+
+Needs an NVIDIA GPU and a CUDA build of [`llama-server`](https://github.com/ggml-org/llama.cpp) (`b12969` or newer) in your `PATH`. Uses about 550 MiB of VRAM.
+
+```bash
+smgrep doctor                                              # checks llama-server and the models
+smgrep index --model embeddinggemma-2-q8-768 --switch-model
+```
+
+The release binary can already run this model. To make it the default, build with `--features cuda`:
+
+```bash
+cargo install --locked --force --git https://github.com/TavaresBugs/smgrep smgrep-cli --features cuda
 ```
 
 ### Selecting Embedding Presets
@@ -149,6 +201,36 @@ const [st, syms, body] = await Promise.all([
 ]);
 return { st, syms, body };
 ```
+
+### Teach your agent when to use it
+
+Agents reach for `grep` by habit. In our tests, an agent with the tool available but optional used it in only 4 of 10 runs, so say it in the instructions file your agent reads (`AGENTS.md` or `CLAUDE.md`):
+
+```markdown
+## Code search
+
+- To find code by what it does, start with `smgrep "<part of the question>" "<another part>"` (up to 4, in English). It prints the code of the best files.
+- Check that the code shown does the job and not only calls it. If not, open the listed candidate that does.
+- When you already know the name or the text, use `smgrep -r "name"`.
+```
+
+For MCP, add this instead:
+
+```markdown
+## Code search
+
+- `--toolset cli` (1 tool: `cli`): batch `search` (`-o` / `-c` / `--no-inline`), `regex` (`-o`), `outline`, and complete AST `symbol path:sym1,sym2`; read larger spans via native `read_file`.
+- Add `--with-lsp` (or `--toolset cli-hybrid`) if you also want `execute` (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`).
+```
+
+The [workflow skill](../skills/smgrep/SKILL.md) (with [troubleshooting](../skills/smgrep/references/workflows.md) and [`cli-hybrid` routing](../skills/smgrep/references/cli-hybrid.md)) covers both. Reading it costs the agent tokens, so the lines above are enough for plain shell use:
+
+| Agent       | Copy `skills/smgrep/` to                                                      |
+| :---------- | :---------------------------------------------------------------------------- |
+| Claude Code | `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
+| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally)      |
+
+A single-file mirror is in [`configs/antigravity.skill.md`](../configs/antigravity.skill.md).
 
 ## 6. Opt-In Multimodal Search (`[visual]` Images/PDFs & `[audio]` Recordings)
 

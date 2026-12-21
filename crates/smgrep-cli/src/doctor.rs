@@ -16,8 +16,8 @@ use smgrep_engine::models::{
 };
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
 use smgrep_engine::reranker::{
-    is_qwen_reranker_disabled, qwen_reranker_sha256_ok, resolve_qwen_reranker_path,
-    QWEN3_RERANKER_CACHE_DIR, QWEN3_RERANKER_FILENAME,
+    is_qwen_reranker_disabled, is_rerank_env_enabled, qwen_reranker_sha256_ok,
+    resolve_qwen_reranker_path, QWEN3_RERANKER_CACHE_DIR, QWEN3_RERANKER_FILENAME,
 };
 use smgrep_engine::trust::workspace_trust_status;
 use smgrep_engine::visual::detect_pdftoppm_bin;
@@ -188,7 +188,8 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
     let qwen_rr_present = qwen_rr_path.is_some();
     let qwen_rr_sha_ok = qwen_rr_path.as_deref().is_some_and(qwen_reranker_sha256_ok);
     let qwen_rr_disabled = is_qwen_reranker_disabled();
-    let qwen_rr_auto = qwen_rr_present && !qwen_rr_disabled;
+    let qwen_rr_env_enabled = is_rerank_env_enabled();
+    let qwen_rr_auto = false;
     let mxbai_ok = hf_hub_cache
         .join("models--mixedbread-ai--mxbai-embed-xsmall-v1")
         .exists();
@@ -365,9 +366,11 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
                 "sha256 mismatch"
             };
             let mode = if qwen_rr_disabled {
-                "auto-disabled via SMGREP_NO_RERANK"
+                "opt-in disabled via SMGREP_NO_RERANK"
+            } else if qwen_rr_env_enabled {
+                "opt-in enabled via env (SMGREP_RERANK/SMGREP_FUNNEL_RERANK), Apache-2.0, ~+1.35 GiB VRAM"
             } else {
-                "auto-enabled, Apache-2.0, ~+1.35 GiB VRAM; --no-rerank to skip"
+                "opt-in (default off; use --rerank or SMGREP_RERANK=1), Apache-2.0, ~+1.35 GiB VRAM"
             };
             format!("present ({sha}, {mode})")
         } else {

@@ -24,7 +24,7 @@ use smgrep_engine::daemon::{
 };
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
-use smgrep_engine::reranker::is_qwen_reranker_available;
+use smgrep_engine::reranker::is_rerank_env_enabled;
 use smgrep_engine::store::{IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME};
 use smgrep_engine::trust::{
     list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
@@ -45,11 +45,11 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// Enable Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking explicitly (auto-enabled when model is cached)
+    /// Enable Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking (opt-in; also via SMGREP_RERANK=1)
     #[arg(long, conflicts_with = "no_rerank")]
     rerank: bool,
-    /// Disable automatic Qwen3-Reranker-0.6B-Q8_0 reranking even if the model is cached
-    #[arg(long, env = "SMGREP_NO_RERANK")]
+    /// Disable Qwen3-Reranker-0.6B-Q8_0 reranking (kept for backwards compatibility; now default off)
+    #[arg(long)]
     no_rerank: bool,
     /// Number of RRF candidates passed to the neural reranker
     #[arg(long, default_value_t = 40)]
@@ -486,6 +486,21 @@ fn build_regex_options(
     }
 }
 
+fn resolve_rerank_flag(
+    mode: SearchMode,
+    cli_rerank: bool,
+    cli_no_rerank: bool,
+    env_enabled: bool,
+) -> bool {
+    if mode == SearchMode::Lex || cli_no_rerank {
+        false
+    } else if cli_rerank {
+        true
+    } else {
+        env_enabled
+    }
+}
+
 fn build_search_options(args: &SearchArgs) -> SearchOptions {
     let mode = if args.lex {
         SearchMode::Lex
@@ -494,13 +509,7 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     } else {
         SearchMode::Hybrid
     };
-    let rerank = if mode == SearchMode::Lex || args.no_rerank {
-        false
-    } else if args.rerank {
-        true
-    } else {
-        is_qwen_reranker_available()
-    };
+    let rerank = resolve_rerank_flag(mode, args.rerank, args.no_rerank, is_rerank_env_enabled());
     SearchOptions {
         path: PathFilter::from_vec(args.path.clone()),
         mode,
@@ -1331,6 +1340,16 @@ mod tests {
         let no_rr = Cli::try_parse_from(["smgrep", "--no-rerank", "database connection"]).unwrap();
         assert!(no_rr.search.no_rerank);
         assert!(!build_search_options(&no_rr.search).rerank);
+        assert!(!resolve_rerank_flag(
+            SearchMode::Hybrid,
+            false,
+            false,
+            false
+        ));
+        assert!(resolve_rerank_flag(SearchMode::Hybrid, false, false, true));
+        assert!(resolve_rerank_flag(SearchMode::Hybrid, true, false, false));
+        assert!(!resolve_rerank_flag(SearchMode::Hybrid, false, true, true));
+        assert!(!resolve_rerank_flag(SearchMode::Lex, true, false, true));
         assert_eq!(direct.search.snippet, Some(5));
         assert_eq!(direct.search.path, vec!["src/"]);
 

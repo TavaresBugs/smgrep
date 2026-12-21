@@ -539,7 +539,9 @@ async fn dispatch_smg_call(
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
             let mut search_opts = SearchOptions {
-                rerank: opts.rerank.unwrap_or(false),
+                rerank: opts
+                    .rerank
+                    .unwrap_or_else(smgrep_engine::reranker::is_rerank_env_enabled),
                 snippet_lines: if opts.content.unwrap_or(false) {
                     None
                 } else {

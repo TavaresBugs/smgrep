@@ -19,8 +19,12 @@ pub const HITS_PER_SEARCH: usize = 40;
 pub const CODE_FILES: usize = 5;
 /// Files listed in one line after those.
 pub const LISTED_FILES: usize = 10;
-/// Longest excerpt of one file, in lines.
+/// Longest excerpt of one file (standalone fallback / test constant), in lines.
 pub const EXCERPT_LINES: usize = 50;
+/// Default line cap for displayed code blocks 3..5 (variant C: meets avg_chars and mcf bounds).
+pub const TAIL_EXCERPT_LINES: usize = 30;
+/// Full chunk line cap for the top `MIN_WINDOW_TOP_N` displayed code blocks.
+pub const TOP_FULL_EXCERPT_LINES: usize = 150;
 /// Total characters of code printed.
 pub const MAX_CODE_CHARS: usize = 16_000;
 
@@ -55,6 +59,8 @@ not only call or mention it. If not, open the candidate that does, or search the
 struct BriefMergeConfig {
     max_chunks_per_file: usize,
     keep_top1_anchor: bool,
+    code_files: usize,
+    tail_excerpt_lines: usize,
 }
 
 impl Default for BriefMergeConfig {
@@ -62,6 +68,8 @@ impl Default for BriefMergeConfig {
         Self {
             max_chunks_per_file: 2,
             keep_top1_anchor: false,
+            code_files: CODE_FILES,
+            tail_excerpt_lines: TAIL_EXCERPT_LINES,
         }
     }
 }
@@ -70,6 +78,18 @@ fn parse_max_chunks_per_file(val: Option<&str>) -> usize {
     val.and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 2))
         .unwrap_or(2)
+}
+
+fn parse_code_files(val: Option<&str>) -> usize {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, CODE_FILES))
+        .unwrap_or(CODE_FILES)
+}
+
+fn parse_tail_excerpt_lines(val: Option<&str>) -> usize {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(10, TOP_FULL_EXCERPT_LINES))
+        .unwrap_or(TAIL_EXCERPT_LINES)
 }
 
 fn parse_keep_top1_anchor(val: Option<&str>) -> bool {
@@ -83,9 +103,13 @@ impl BriefMergeConfig {
     fn from_env() -> Self {
         let max_chunks = std::env::var("SMGREP_BRIEF_MAX_CHUNKS_PER_FILE").ok();
         let keep_anchor = std::env::var("SMGREP_BRIEF_KEEP_TOP1_ANCHOR").ok();
+        let code_files = std::env::var("SMGREP_BRIEF_CODE_FILES").ok();
+        let tail_lines = std::env::var("SMGREP_BRIEF_TAIL_EXCERPT_LINES").ok();
         Self {
             max_chunks_per_file: parse_max_chunks_per_file(max_chunks.as_deref()),
             keep_top1_anchor: parse_keep_top1_anchor(keep_anchor.as_deref()),
+            code_files: parse_code_files(code_files.as_deref()),
+            tail_excerpt_lines: parse_tail_excerpt_lines(tail_lines.as_deref()),
         }
     }
 
@@ -264,7 +288,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         .count();
     let min_distinct = distinct_code_avail
         .min(MIN_DISTINCT_CODE_FILES)
-        .min(CODE_FILES);
+        .min(cfg.code_files);
 
     // Best displaced top-1 anchor (Rank #1 in sem or hybrid) per file when flag is enabled.
     let mut displaced_anchor: HashMap<&str, (HitKey, f32, &SearchHit)> = HashMap::new();
@@ -295,7 +319,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
 
         if is_visual_hit(hit) {
             if seen_files.insert(path) {
-                if code_slots < CODE_FILES {
+                if code_slots < cfg.code_files {
                     entries.push(PlannedEntry::Visual(hit));
                 }
             }
@@ -311,7 +335,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             if hit.content.is_none() {
                 continue;
             }
-            if code_slots + reserved_anchors.len() >= CODE_FILES {
+            if code_slots + reserved_anchors.len() >= cfg.code_files {
                 continue;
             }
             let idx = entries.len();
@@ -331,9 +355,9 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
                     file_has_second.insert(path);
                 } else {
                     let used_after = code_slots + reserved_anchors.len() + 1;
-                    let slots_left_after = CODE_FILES.saturating_sub(used_after);
+                    let slots_left_after = cfg.code_files.saturating_sub(used_after);
                     let distinct_needed = min_distinct.saturating_sub(distinct_code_files);
-                    if used_after <= CODE_FILES && slots_left_after >= distinct_needed {
+                    if used_after <= cfg.code_files && slots_left_after >= distinct_needed {
                         reserved_anchors.push((a_key, a_score, a_hit));
                         reserved_anchor_keys.insert(a_key);
                         file_has_second.insert(path);
@@ -368,7 +392,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         }
 
         let is_adjacent = chunk_gap(p_hit, hit) <= ADJACENT_MERGE_MAX_GAP;
-        let slots_open = code_slots + reserved_anchors.len() < CODE_FILES;
+        let slots_open = code_slots + reserved_anchors.len() < cfg.code_files;
 
         if is_adjacent {
             // Adjacent fusion consumes 0 extra slots: admit if ahead of remaining code slots
@@ -388,7 +412,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             continue;
         }
         let used_after = code_slots + reserved_anchors.len() + 1;
-        let slots_left_after = CODE_FILES.saturating_sub(used_after);
+        let slots_left_after = cfg.code_files.saturating_sub(used_after);
         let distinct_needed = min_distinct.saturating_sub(distinct_code_files);
         if slots_left_after < distinct_needed {
             continue;
@@ -412,7 +436,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
     // Flush any remaining reserved disjoint top-1 anchors that had lower RRF than later files
     // (e.g. hybrid #1 when sem weight pushed 3-4 other files ahead of 0.125).
     for (_, _, a_hit) in reserved_anchors {
-        if code_slots < CODE_FILES {
+        if code_slots < cfg.code_files {
             entries.push(PlannedEntry::Single(a_hit));
             code_slots += 1;
         }
@@ -532,50 +556,141 @@ fn clip(text: &str, max_chars: usize) -> &str {
 }
 
 /// The part of a hit to print: all of it when short, else its `max_lines` lines with the most query words.
+#[cfg(test)]
 fn excerpt(
     hit: &SearchHit,
     stems: &HashSet<String>,
     max_lines: usize,
 ) -> Option<(usize, usize, String)> {
+    let (start, end, text, _) = excerpt_with_budget(hit, stems, max_lines, false, MAX_CODE_CHARS)?;
+    Some((start, end, text))
+}
+
+fn format_omitted_note(omitted: usize, budget: bool) -> String {
+    let noun = if omitted == 1 { "line" } else { "lines" };
+    if budget {
+        format!("... ({omitted} {noun} omitted — budget)\n")
+    } else {
+        format!("... ({omitted} {noun} omitted)\n")
+    }
+}
+
+/// Renders an excerpt with optional preamble preservation (`keep_preamble`) and end-truncation
+/// when the rendered body exceeds `max_chars` (preserving at least the leading line whenever
+/// `max_chars > 0`, and appending an omitted-line marker).
+fn excerpt_with_budget(
+    hit: &SearchHit,
+    stems: &HashSet<String>,
+    max_lines: usize,
+    keep_preamble: bool,
+    max_chars: usize,
+) -> Option<(usize, usize, String, usize)> {
     let lines: Vec<&str> = hit.content.as_deref()?.lines().collect();
-    let skipped = lines.iter().take_while(|l| is_preamble(l)).count();
-    // Nothing but preamble, such as a file of constants in comments: show it as it is.
-    let first = if skipped == lines.len() { 0 } else { skipped };
+    let first = if keep_preamble {
+        0
+    } else {
+        let skipped = lines.iter().take_while(|l| is_preamble(l)).count();
+        // Nothing but preamble, such as a file of constants in comments: show it as it is.
+        if skipped == lines.len() {
+            0
+        } else {
+            skipped
+        }
+    };
     let body = &lines[first..];
     if body.is_empty() {
         return None;
     }
     let len = body.len().min(max_lines);
-    let scores: Vec<usize> = body
-        .iter()
-        .map(|line| {
-            let lower = line.to_lowercase();
-            stems.iter().filter(|s| lower.contains(s.as_str())).count()
-        })
-        .collect();
-    let mut sum: usize = scores[..len].iter().sum();
-    let (mut best, mut best_sum) = (0, sum);
-    for start in 1..=body.len() - len {
-        sum = sum + scores[start + len - 1] - scores[start - 1];
-        if sum > best_sum {
-            (best, best_sum) = (start, sum);
+    let best = if keep_preamble {
+        0
+    } else {
+        let scores: Vec<usize> = body
+            .iter()
+            .map(|line| {
+                let lower = line.to_lowercase();
+                stems.iter().filter(|s| lower.contains(s.as_str())).count()
+            })
+            .collect();
+        let mut sum: usize = scores[..len].iter().sum();
+        let (mut best, mut best_sum) = (0, sum);
+        for start in 1..=body.len() - len {
+            sum = sum + scores[start + len - 1] - scores[start - 1];
+            if sum > best_sum {
+                (best, best_sum) = (start, sum);
+            }
         }
-    }
+        best
+    };
     let start_line = hit.start_line.max(1) + first + best;
-    let end_line = start_line + len - 1;
-    let max_width = end_line.to_string().len();
-    let mut text = String::new();
+    let slice_end_line = start_line + len - 1;
+    let max_width = slice_end_line.to_string().len();
+
+    let mut formatted: Vec<(usize, String)> = Vec::with_capacity(len);
     for (offset, line) in body[best..best + len].iter().enumerate() {
         if !line.trim().is_empty() {
+            let mut rendered = String::new();
             let _ = writeln!(
-                text,
+                rendered,
                 "{:>max_width$} | {}",
                 start_line + offset,
                 clip(line.trim_end(), MAX_LINE_CHARS)
             );
+            formatted.push((start_line + offset, rendered));
         }
     }
-    Some((start_line, end_line, text))
+    if formatted.is_empty() {
+        return None;
+    }
+
+    let full_chars: usize = formatted.iter().map(|(_, s)| s.chars().count()).sum();
+    let cap_omitted = if keep_preamble {
+        body.len().saturating_sub(first + best + len)
+    } else {
+        0
+    };
+
+    if full_chars <= max_chars {
+        let mut text = String::with_capacity(full_chars + 48);
+        for (_, s) in &formatted {
+            text.push_str(s);
+        }
+        if cap_omitted > 0 {
+            let note = format_omitted_note(cap_omitted, false);
+            text.push_str(&note);
+        }
+        return Some((start_line, slice_end_line, text, full_chars));
+    }
+
+    if max_chars == 0 {
+        return None;
+    }
+
+    // Budget exceeded: truncate from the end while keeping the prefix intact.
+    let mut kept = 0usize;
+    let mut acc_chars = 0usize;
+    for (_, s) in &formatted {
+        let c = s.chars().count();
+        if acc_chars + c > max_chars {
+            break;
+        }
+        acc_chars += c;
+        kept += 1;
+    }
+    if kept == 0 {
+        return None;
+    }
+    let last_line = formatted[kept - 1].0;
+    let budget_omitted = slice_end_line.saturating_sub(last_line) + cap_omitted;
+    let mut text = String::with_capacity(acc_chars + 48);
+    for (_, s) in &formatted[..kept] {
+        text.push_str(s);
+    }
+    if budget_omitted > 0 {
+        let note = format_omitted_note(budget_omitted, true);
+        text.push_str(&note);
+    }
+    Some((start_line, last_line, text, acc_chars))
 }
 
 fn one_line(hit: &SearchHit) -> String {
@@ -692,39 +807,34 @@ fn expand_min_window(root: &Path, hit: &SearchHit) -> Option<(SearchHit, usize, 
 /// line numbers otherwise. When `v0_window` is provided, guarantees the merged span is a superset
 /// of `v0_window` (clamping only the extension beyond `v0_window` if needed to stay within
 /// `FUSED_EXCERPT_LINES`).
+/// Returns `(fused_hit, extra_omitted_lines)`.
 fn fuse_adjacent_hits(
     root: Option<&Path>,
     primary: &SearchHit,
     secondary: &SearchHit,
     v0_window: Option<(usize, usize)>,
-) -> SearchHit {
+) -> (SearchHit, usize) {
     let (p_lo, p_hi) = hit_bounds(primary);
     let (s_lo, s_hi) = hit_bounds(secondary);
     let mut merged_lo = p_lo.min(s_lo);
     let mut merged_hi = p_hi.max(s_hi);
+    let mut pre_omitted = 0usize;
 
     if let Some((v0_lo, v0_hi)) = v0_window {
         merged_lo = merged_lo.min(v0_lo);
         merged_hi = merged_hi.max(v0_hi);
+        let full_len = merged_hi.saturating_sub(merged_lo) + 1;
         let v0_len = v0_hi.saturating_sub(v0_lo) + 1;
-        if merged_hi.saturating_sub(merged_lo) + 1 > FUSED_EXCERPT_LINES
-            && v0_len <= FUSED_EXCERPT_LINES
-        {
+        if full_len > FUSED_EXCERPT_LINES && v0_len <= FUSED_EXCERPT_LINES && merged_lo < v0_lo {
             let extra = FUSED_EXCERPT_LINES - v0_len;
             let want_up = v0_lo.saturating_sub(merged_lo);
             let want_dn = merged_hi.saturating_sub(v0_hi);
-            let (take_up, take_dn) = if want_up == 0 {
-                (0, want_dn.min(extra))
-            } else if want_dn == 0 {
-                (want_up.min(extra), 0)
-            } else {
-                let up = want_up.min(extra / 2);
-                let dn = want_dn.min(extra - up);
-                let up = want_up.min(extra - dn);
-                (up, dn)
-            };
-            merged_lo = v0_lo.saturating_sub(take_up);
-            merged_hi = v0_hi.saturating_add(take_dn);
+            let up = want_up.min(extra / 2);
+            let dn = want_dn.min(extra - up);
+            let up = want_up.min(extra - dn);
+            merged_lo = v0_lo.saturating_sub(up);
+            merged_hi = v0_hi.saturating_add(dn);
+            pre_omitted = full_len.saturating_sub(merged_hi.saturating_sub(merged_lo) + 1);
         }
     }
 
@@ -743,7 +853,7 @@ fn fuse_adjacent_hits(
                     fused.start_line = lo;
                     fused.end_line = hi;
                     fused.content = Some(lines[lo - 1..hi].join("\n"));
-                    return fused;
+                    return (fused, pre_omitted);
                 }
             }
         }
@@ -756,7 +866,7 @@ fn fuse_adjacent_hits(
     };
     let (Some(first_src), Some(second_src)) = (first.content.as_deref(), second.content.as_deref())
     else {
-        return fused;
+        return (fused, pre_omitted);
     };
     let first_lo = first.start_line.max(1);
     let second_lo = second.start_line.max(1);
@@ -766,7 +876,7 @@ fn fuse_adjacent_hits(
         fused.start_line = second_lo;
         fused.end_line = second.end_line.max(second_lo);
         fused.content = Some(second_src.to_string());
-        return fused;
+        return (fused, pre_omitted);
     }
     let first_actual_hi = first_lo + first_lines.len().saturating_sub(1);
     let mut combined: Vec<&str> = first_lines;
@@ -783,7 +893,7 @@ fn fuse_adjacent_hits(
     fused.start_line = first_lo;
     fused.end_line = first_lo + combined.len().saturating_sub(1);
     fused.content = Some(combined.join("\n"));
-    fused
+    (fused, pre_omitted)
 }
 
 /// Renders the merged hits. Hits need `content`; those without it (images, audio) are only listed.
@@ -804,21 +914,23 @@ fn try_render_code_hit(
     shown: usize,
     used: usize,
     base_max_lines: usize,
+    is_fused: bool,
 ) -> Option<(usize, usize, String, usize)> {
-    let expanded = if shown < MIN_WINDOW_TOP_N {
+    let is_top_block = shown < MIN_WINDOW_TOP_N;
+    let expanded = if is_top_block && !is_fused {
         root.and_then(|r| expand_min_window(r, hit))
     } else {
         None
     };
     let (active, anchor, max_lines) = match expanded.as_ref() {
-        Some((exp, orig_lo, orig_hi)) => (exp, Some((*orig_lo, *orig_hi)), MIN_WINDOW_LINES),
+        Some((exp, orig_lo, orig_hi)) => (exp, Some((*orig_lo, *orig_hi)), TOP_FULL_EXCERPT_LINES),
+        None if is_fused => (hit, None, FUSED_EXCERPT_LINES),
+        None if is_top_block => (hit, None, TOP_FULL_EXCERPT_LINES),
         None => (hit, None, base_max_lines),
     };
-    let (start, end, text) = excerpt(active, stems, max_lines)?;
-    let size = text.chars().count();
-    if used + size > MAX_CODE_CHARS {
-        return None;
-    }
+    let remaining = MAX_CODE_CHARS.saturating_sub(used);
+    let (start, end, text, size) =
+        excerpt_with_budget(active, stems, max_lines, is_top_block, remaining)?;
     let mut header = format_search_hit_header(
         &active.path,
         start,
@@ -848,7 +960,7 @@ fn render_brief_inner(
         let stems = word_stems(descriptions);
         let (mut code, mut listed) = (String::new(), String::new());
         let (mut shown, mut used) = (0, 0);
-        for hit in merged.into_iter().take(CODE_FILES + LISTED_FILES) {
+        for hit in merged.into_iter().take(cfg.code_files + LISTED_FILES) {
             if let Some(header) = format_visual_hit_header(
                 &hit.path,
                 hit.start_line,
@@ -861,10 +973,16 @@ fn render_brief_inner(
                 let _ = writeln!(listed, "{header}");
                 continue;
             }
-            if shown < CODE_FILES {
-                if let Some((_, _, block, size)) =
-                    try_render_code_hit(root, hit, &stems, shown, used, EXCERPT_LINES)
-                {
+            if shown < cfg.code_files {
+                if let Some((_, _, block, size)) = try_render_code_hit(
+                    root,
+                    hit,
+                    &stems,
+                    shown,
+                    used,
+                    cfg.tail_excerpt_lines,
+                    false,
+                ) {
                     code.push_str(&block);
                     shown += 1;
                     used += size;
@@ -915,10 +1033,16 @@ fn render_brief_inner(
                 if already_covered {
                     continue;
                 }
-                if shown < CODE_FILES {
-                    if let Some((start, end, block, size)) =
-                        try_render_code_hit(root, hit, &stems, shown, used, EXCERPT_LINES)
-                    {
+                if shown < cfg.code_files {
+                    if let Some((start, end, block, size)) = try_render_code_hit(
+                        root,
+                        hit,
+                        &stems,
+                        shown,
+                        used,
+                        cfg.tail_excerpt_lines,
+                        false,
+                    ) {
                         code.push_str(&block);
                         printed_ranges
                             .entry(hit.path.as_str())
@@ -935,13 +1059,36 @@ fn render_brief_inner(
                 }
             }
             PlannedEntry::Fused { primary, secondary } => {
-                if shown < CODE_FILES {
-                    let v0_rendered =
-                        try_render_code_hit(root, primary, &stems, shown, used, EXCERPT_LINES);
+                if shown < cfg.code_files {
+                    let v0_rendered = try_render_code_hit(
+                        root,
+                        primary,
+                        &stems,
+                        shown,
+                        used,
+                        cfg.tail_excerpt_lines,
+                        false,
+                    );
                     let v0_window = v0_rendered.as_ref().map(|&(s, e, _, _)| (s, e));
-                    let fused = fuse_adjacent_hits(root, primary, secondary, v0_window);
-                    let fused_rendered =
-                        try_render_code_hit(root, &fused, &stems, shown, used, FUSED_EXCERPT_LINES);
+                    let (fused, pre_omitted) =
+                        fuse_adjacent_hits(root, primary, secondary, v0_window);
+                    let fused_rendered = try_render_code_hit(
+                        root,
+                        &fused,
+                        &stems,
+                        shown,
+                        used,
+                        FUSED_EXCERPT_LINES,
+                        true,
+                    )
+                    .map(|(s, e, mut blk, sz)| {
+                        if pre_omitted > 0 && !blk.contains("omitted") {
+                            let note = format_omitted_note(pre_omitted, false);
+                            let trimmed = blk.trim_end_matches('\n');
+                            blk = format!("{trimmed}\n{note}\n");
+                        }
+                        (s, e, blk, sz)
+                    });
                     let rendered = match (fused_rendered, v0_rendered) {
                         (Some(f), Some(v0)) if f.0 <= v0.0 && f.1 >= v0.1 => Some(f),
                         (_, Some(v0)) => Some(v0),
@@ -983,10 +1130,16 @@ fn render_brief_inner(
             }
             continue;
         }
-        if shown < CODE_FILES {
-            if let Some((start, end, block, size)) =
-                try_render_code_hit(root, hit, &stems, shown, used, EXCERPT_LINES)
-            {
+        if shown < cfg.code_files {
+            if let Some((start, end, block, size)) = try_render_code_hit(
+                root,
+                hit,
+                &stems,
+                shown,
+                used,
+                cfg.tail_excerpt_lines,
+                false,
+            ) {
                 code.push_str(&block);
                 printed_ranges
                     .entry(hit.path.as_str())
@@ -1059,6 +1212,7 @@ mod tests {
             BriefMergeConfig {
                 max_chunks_per_file: 1,
                 keep_top1_anchor: false,
+                ..BriefMergeConfig::default()
             },
         );
         assert_eq!(paths(&v0), ["src/b.rs", "src/a.rs", "src/c.rs"]);
@@ -1183,8 +1337,14 @@ mod tests {
             .map(|i| hit(&format!("src/w{i}.rs"), 1, &wide))
             .collect();
         let out = render_brief(&[asked("x", vec![wide])]);
-        assert_eq!(out.matches(") (90.0%)\n").count(), 1);
-        assert!(out.matches('é').count() <= MAX_CODE_CHARS);
+        let code_section = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        // Block 0 fits fully (~10k chars); block 1 is end-truncated instead of dropped to listed-only.
+        assert!(code_section.matches(") (90.0%)\n").count() >= 2, "{out}");
+        assert!(code_section.contains("omitted — budget)"), "{out}");
+        assert!(code_section.matches('é').count() <= MAX_CODE_CHARS);
     }
 
     #[test]
@@ -1328,6 +1488,7 @@ mod tests {
         let v0_cfg = BriefMergeConfig {
             max_chunks_per_file: 1,
             keep_top1_anchor: false,
+            ..BriefMergeConfig::default()
         };
         let v0_merged = merge_hits_with_config(&found, v0_cfg);
         assert_eq!(
@@ -1354,6 +1515,7 @@ mod tests {
         let anchor_only_cfg = BriefMergeConfig {
             max_chunks_per_file: 1,
             keep_top1_anchor: true,
+            ..BriefMergeConfig::default()
         };
         let anchor_out = render_brief_inner(None, &found, anchor_only_cfg);
         assert!(
@@ -1366,6 +1528,7 @@ mod tests {
         let v2_cfg = BriefMergeConfig {
             max_chunks_per_file: 2,
             keep_top1_anchor: true,
+            ..BriefMergeConfig::default()
         };
         let v2_out = render_brief_inner(None, &found, v2_cfg);
         assert!(v2_out.contains("183 | class AudioEncoder:"), "{v2_out}");
@@ -1445,6 +1608,7 @@ mod tests {
         let v1_cfg = BriefMergeConfig {
             max_chunks_per_file: 2,
             keep_top1_anchor: false,
+            ..BriefMergeConfig::default()
         };
 
         // Adjacent (gap=15): fuses into ONE continuous block including real gap line 28 from disk,
@@ -1517,6 +1681,7 @@ mod tests {
         let v2_cfg = BriefMergeConfig {
             max_chunks_per_file: 2,
             keep_top1_anchor: true,
+            ..BriefMergeConfig::default()
         };
         let wide_block = vec!["é".repeat(500); EXCERPT_LINES].join("\n");
         let found = [asked(
@@ -1534,7 +1699,8 @@ mod tests {
             .split("# More candidates, code not shown")
             .next()
             .unwrap();
-        assert_eq!(code_section.matches(") (90.0%)\n").count(), 1);
+        assert!(code_section.matches(") (90.0%)\n").count() >= 2, "{out}");
+        assert!(code_section.contains("omitted — budget)"), "{out}");
         assert!(code_section.matches('é').count() <= MAX_CODE_CHARS);
 
         // Also test fused adjacent wide blocks: total printed code chars must stay <= MAX_CODE_CHARS.
@@ -1568,6 +1734,7 @@ mod tests {
         let v1_cfg = BriefMergeConfig {
             max_chunks_per_file: 2,
             keep_top1_anchor: false,
+            ..BriefMergeConfig::default()
         };
         let found = [asked(
             "x",
@@ -1635,6 +1802,7 @@ mod tests {
             BriefMergeConfig {
                 max_chunks_per_file: 1,
                 keep_top1_anchor: false,
+                ..BriefMergeConfig::default()
             },
         );
         let v1_out = render_brief_inner(Some(&dir), &found, BriefMergeConfig::default());
@@ -1666,5 +1834,187 @@ mod tests {
         assert!(v1_out.contains("145 | let line_145 = 145;"), "{v1_out}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_two_blocks_show_full_chunk_up_to_150_lines_and_keep_doc_comments() {
+        let make_doc_chunk = |n: usize| -> String {
+            let mut lines = vec![
+                "/// Doc comment explaining invariant.".to_string(),
+                "#[inline]".to_string(),
+                "pub fn sample() {".to_string(),
+            ];
+            for i in 4..n {
+                lines.push(format!("    let step_{i} = {i};"));
+            }
+            lines.push("}".to_string());
+            lines.join("\n")
+        };
+
+        // Verify 64, 65, 126, and 151 lines in top-2 slots (plus doc comment preservation).
+        for (len, expect_start, expect_end, expect_omitted) in [
+            (64, 1, 64, None),
+            (65, 1, 65, None),
+            (126, 1, 126, None),
+            (151, 1, 150, Some("... (1 line omitted)")),
+        ] {
+            let src = make_doc_chunk(len);
+            let out = render_brief_inner(
+                None,
+                &[asked("step_120", vec![vec![hit("src/mod.rs", 1, &src)]])],
+                BriefMergeConfig::default(),
+            );
+            assert!(
+                out.contains(&format!("./src/mod.rs:{expect_start}-{expect_end}")),
+                "len={len}:\n{out}"
+            );
+            assert!(
+                out.contains("1 | /// Doc comment explaining invariant."),
+                "len={len} lost doc comment:\n{out}"
+            );
+            assert!(
+                out.contains("2 | #[inline]"),
+                "len={len} lost attribute:\n{out}"
+            );
+            match expect_omitted {
+                Some(note) => assert!(out.contains(note), "len={len} missing '{note}':\n{out}"),
+                None => assert!(
+                    !out.contains("omitted"),
+                    "len={len} unexpectedly omitted:\n{out}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn budget_overflow_truncates_tail_with_omitted_note_and_never_drops_to_listed_only() {
+        let make_wide = |lines: usize, fill: char| {
+            (1..=lines)
+                .map(|i| format!("let v_{i:03} = '{}';", fill.to_string().repeat(180)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let found = [asked(
+            "x",
+            vec![vec![
+                hit("src/first.rs", 1, &make_wide(60, 'a')),
+                hit("src/second.rs", 1, &make_wide(60, 'b')),
+                hit("src/third.rs", 1, &make_wide(10, 'c')),
+            ]],
+        )];
+        let out = render_brief_inner(None, &found, BriefMergeConfig::default());
+        let code_section = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        assert!(code_section.contains("./src/first.rs:1-60"), "{out}");
+        assert!(
+            code_section.contains("./src/second.rs:1-"),
+            "second block must remain in code section, not listed-only:\n{out}"
+        );
+        assert!(
+            code_section.contains("omitted — budget)"),
+            "truncated block must indicate omitted lines:\n{out}"
+        );
+        assert!(
+            !out.contains("# More candidates, code not shown\n./src/second.rs:"),
+            "second block must not become listed-only:\n{out}"
+        );
+    }
+
+    #[test]
+    fn fused_top_block_keeps_preamble_respects_115_line_cap_and_handles_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("smgrep-brief-fused-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines = vec![
+            "/// Header doc comment for fused primary.".to_string(),
+            "#[allow(dead_code)]".to_string(),
+        ];
+        for i in 3..=160 {
+            lines.push(format!("let f_{i:03} = {i};"));
+        }
+        std::fs::write(dir.join("f.rs"), lines.join("\n")).unwrap();
+        let mk = |lo: usize, hi: usize| SearchHit {
+            path: "f.rs".into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: None,
+            kind: None,
+            signature: None,
+            score: 0.1,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[lo - 1..hi].join("\n")),
+        };
+        // Primary 1..=60 + adjacent secondary 66..=130 (gap=5) => merged 1..=130 (> FUSED_EXCERPT_LINES=115).
+        let out = render_brief_inner(
+            Some(&dir),
+            &[asked("f_125", vec![vec![mk(1, 60), mk(66, 130)]])],
+            BriefMergeConfig::default(),
+        );
+        assert!(out.contains("./f.rs:1-115 (115L)"), "{out}");
+        assert!(
+            out.contains("1 | /// Header doc comment for fused primary."),
+            "{out}"
+        );
+        assert!(out.contains("... (15 lines omitted)"), "{out}");
+
+        // Budget overflow on fused block still truncates the tail with omitted marker.
+        let wide_lines: Vec<String> = (1..=60)
+            .map(|i| format!("/// line {i} {}", "z".repeat(180)))
+            .collect();
+        let wide_dir =
+            std::env::temp_dir().join(format!("smgrep-brief-fused-bud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wide_dir);
+        std::fs::create_dir_all(&wide_dir).unwrap();
+        std::fs::write(wide_dir.join("w.rs"), wide_lines.join("\n")).unwrap();
+        let mk_w = |lo: usize, hi: usize| SearchHit {
+            path: "w.rs".into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: None,
+            kind: None,
+            signature: None,
+            score: 0.1,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(wide_lines[lo - 1..hi].join("\n")),
+        };
+        let out_b = render_brief_inner(
+            Some(&wide_dir),
+            &[asked(
+                "x",
+                vec![vec![
+                    mk_w(1, 45),
+                    mk_w(48, 60),
+                    hit("other.rs", 1, &wide_lines.join("\n")),
+                ]],
+            )],
+            BriefMergeConfig::default(),
+        );
+        assert!(out_b.contains("omitted — budget)"), "{out_b}");
+        assert!(out_b.contains("1 | /// line 1 "), "{out_b}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&wide_dir);
+    }
+
+    #[test]
+    fn code_files_and_tail_excerpt_env_parsers_work() {
+        assert_eq!(parse_code_files(None), CODE_FILES);
+        assert_eq!(parse_code_files(Some("4")), 4);
+        assert_eq!(parse_code_files(Some("0")), 1);
+        assert_eq!(parse_code_files(Some("99")), CODE_FILES);
+
+        assert_eq!(parse_tail_excerpt_lines(None), TAIL_EXCERPT_LINES);
+        assert_eq!(parse_tail_excerpt_lines(Some("50")), 50);
+        assert_eq!(parse_tail_excerpt_lines(Some("30")), 30);
+        assert_eq!(parse_tail_excerpt_lines(Some("3")), 10);
+        assert_eq!(
+            parse_tail_excerpt_lines(Some("999")),
+            TOP_FULL_EXCERPT_LINES
+        );
     }
 }

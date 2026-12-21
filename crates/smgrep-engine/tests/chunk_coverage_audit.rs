@@ -589,6 +589,8 @@ struct QueryFunnelTrace {
     missing_critical_files: usize,
     stage4_printed_lines: usize,
     stage4_brief_chars: usize,
+    stage4_budget_truncated_blocks: usize,
+    stage4_cap_omitted_blocks: usize,
     latency_ms: f64,
     stage4_printed_files: Vec<String>,
     stage4_printed_spans: Vec<String>,
@@ -1062,6 +1064,12 @@ fn audit_end_to_end_loss_funnel() {
         let q_latency_ms = q_started.elapsed().as_secs_f64() * 1000.0;
         latencies_ms.push(q_latency_ms);
         let brief_chars = brief_out.chars().count();
+        let code_only = brief_out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap_or(&brief_out);
+        let budget_truncated_blocks = code_only.matches("omitted — budget)").count();
+        let cap_omitted_blocks = code_only.matches(" omitted)").count();
         total_brief_chars += brief_chars;
         let (printed_lines, printed_files, printed_spans, printed_line_count) =
             parse_brief_printed_lines(&brief_out);
@@ -1286,6 +1294,8 @@ fn audit_end_to_end_loss_funnel() {
             missing_critical_files,
             stage4_printed_lines: printed_line_count,
             stage4_brief_chars: brief_chars,
+            stage4_budget_truncated_blocks: budget_truncated_blocks,
+            stage4_cap_omitted_blocks: cap_omitted_blocks,
             latency_ms: (q_latency_ms * 100.0).round() / 100.0,
             stage4_printed_files: printed_files,
             stage4_printed_spans: printed_spans,

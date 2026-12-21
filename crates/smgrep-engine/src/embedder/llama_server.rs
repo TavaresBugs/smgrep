@@ -860,7 +860,7 @@ pub fn resolve_llama_server_embed_bin() -> Result<String> {
         }
     }
     bail!(
-        "`llama-server` binary not found for GPU GGUF embeddings (set SMGREP_LLAMA_SERVER or install under ~/.cache/smgrep/bin/)"
+        "`llama-server` binary not found for GGUF embeddings (CPU or GPU). Install llama.cpp (e.g. a prebuilt release binary) into ~/.cache/smgrep/bin/, add it to PATH, or set SMGREP_LLAMA_SERVER=/path/to/llama-server."
     )
 }
 

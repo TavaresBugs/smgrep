@@ -601,7 +601,9 @@ pub fn format_match_symbol_tag(
 
 /// Returns `true` if a lowercased relative workspace path points to tests or specs.
 pub fn is_test_rel_path(lower_path: &str) -> bool {
-    lower_path.starts_with("tests/")
+    lower_path == "tests.rs"
+        || lower_path.ends_with("/tests.rs")
+        || lower_path.starts_with("tests/")
         || lower_path.starts_with("test/")
         || lower_path.starts_with("e2e/")
         || lower_path.contains("/tests/")
@@ -1333,8 +1335,16 @@ mod tests {
             "Dockerfile",
             "Makefile",
             "src/main.rs",
+            "contests.rs",
+            "src/contests.rs",
         ] {
             assert_eq!(path_search_tier(p), 0, "expected tier 0 for {p}");
         }
+        assert!(is_test_rel_path("tests.rs"));
+        assert!(is_test_rel_path("crates/engine/src/lsp/tests.rs"));
+        assert!(!is_test_rel_path("contests.rs"));
+        assert!(!is_test_rel_path("src/contests.rs"));
+        assert!(!is_test_rel_path("src/my_tests.rs"));
+        assert_eq!(path_search_tier("crates/engine/src/lsp/tests.rs"), 1);
     }
 }

@@ -96,8 +96,8 @@ impl SandboxBackend for MockBackend {
     async fn status(&self, _root: &Path) -> Result<IndexStatus> {
         Ok(IndexStatus {
             ready: true,
-            model: "mxbai-xsmall".into(),
-            dimensions: 384,
+            model: "embeddinggemma-2-q8-768".into(),
+            dimensions: 768,
             indexed_files: 37,
             indexed_chunks: 468,
             index_size_bytes: 2_306_867,
@@ -307,7 +307,7 @@ async fn top_level_await_promise_all_and_flat_smg_contract() {
         .unwrap();
 
     assert!(out.contains(
-        "## st\nready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
+        "## st\nready | model=embeddinggemma-2-q8-768 (768d) | files=37 | chunks=468 | index=2.2MB"
     ));
     assert!(out.contains("## hits (1)\nsrc/read.rs:10-25 (16L) [function read_lines] (0.912)"));
     assert!(out.contains("## rx (1)\nsrc/lib.rs (1 match)\n```rs\n42 | matched foo"));

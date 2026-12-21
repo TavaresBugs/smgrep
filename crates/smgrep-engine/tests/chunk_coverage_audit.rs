@@ -74,7 +74,7 @@ struct ModeAudit {
     oversized_chunk_examples: Vec<String>,
     // Truncation pressure across models
     chunks_truncated_reranker_1500: usize,
-    chunks_truncated_embed_512t: usize, // ~1536 chars (mxbai-xsmall / nemotron 512t)
+    chunks_truncated_embed_512t: usize,  // ~1536 chars (512t)
     chunks_truncated_embed_2048t: usize, // ~6144 chars (embeddinggemma-2 2048t)
     // Non-container symbol integrity (Code vs Markdown strictly separated)
     code_symbols_total: usize,

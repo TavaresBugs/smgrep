@@ -33,7 +33,7 @@ async fn patch_matching_reindex_and_autocorrect_suggestions() {
     client
         .index(&IndexRequest {
             root: ws.clone(),
-            model: Some("mxbai-xsmall".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })
@@ -430,7 +430,7 @@ pub fn standalone() -> i32 {
     client
         .index(&IndexRequest {
             root: ws.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })

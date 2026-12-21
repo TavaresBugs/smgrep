@@ -504,7 +504,7 @@ fn incremental_add_edit_delete_preserves_chunk_id_alignment_and_ranking() {
     .unwrap();
 
     let engine = LocalEngine::new(dir.path()).unwrap();
-    let mut emb = MockEmbedder::new("mxbai-xsmall", 64);
+    let mut emb = MockEmbedder::new("embeddinggemma-2-q8-768", 64);
 
     let r1 = engine
         .index_with_embedder(&mut emb, &IndexOptions::default())

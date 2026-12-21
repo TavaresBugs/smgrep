@@ -1,6 +1,5 @@
 //! Local embedding providers:
 //! - `LlamaServerEmbedder` (`embeddinggemma-2-q8-768`, `nemotron-3.5-embed-q6-1024`, `qwen3-emb-0.6b-gguf`)
-//! - `MixedbreadOnnxEmbedder` (`mxbai-xsmall`, via `ort` + `tokenizers` + `hf-hub`)
 //! - `FastEmbedProvider` (`bge-small`, `nomic-v1.5`, `jina-code`, `minilm`, `bge-small-q`)
 //! - `MockEmbedder` deterministic hasher for offline tests
 
@@ -19,7 +18,7 @@ pub use llama_server::{
 };
 pub(crate) use llama_server::{http_request_json, read_stderr_tail};
 pub use mock::MockEmbedder;
-pub use onnx::{FastEmbedProvider, MixedbreadOnnxEmbedder};
+pub use onnx::FastEmbedProvider;
 
 use crate::models::{resolve_model_spec, ModelProvider};
 use anyhow::{bail, Result};
@@ -114,7 +113,6 @@ pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
     let spec = resolve_model_spec(model_id)?;
     match spec.provider {
         ModelProvider::LlamaServerGguf => Ok(Box::new(LlamaServerEmbedder::new(spec)?)),
-        ModelProvider::MixedbreadOnnx => Ok(Box::new(MixedbreadOnnxEmbedder::new(spec)?)),
         ModelProvider::FastEmbed => Ok(Box::new(FastEmbedProvider::new(spec)?)),
     }
 }

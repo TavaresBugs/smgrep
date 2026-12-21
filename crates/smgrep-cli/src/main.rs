@@ -45,7 +45,7 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// Enable Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking (opt-in; also via SMGREP_RERANK=1)
+    /// Enable optional Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking (opt-in via --rerank or SMGREP_RERANK=1; no consistent gain over EmbeddingGemma-2 + V1)
     #[arg(long, conflicts_with = "no_rerank")]
     rerank: bool,
     /// Disable Qwen3-Reranker-0.6B-Q8_0 reranking (kept for backwards compatibility; now default off)
@@ -245,7 +245,7 @@ enum Commands {
     },
     /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Embedding preset (reuses existing index model by default, or embeddinggemma-2-q8-768 on CUDA / mxbai-xsmall on CPU)
+        /// Embedding preset (reuses existing index model by default, or embeddinggemma-2-q8-768)
         #[arg(long)]
         model: Option<String>,
         /// Force full reindex ignoring incremental cache

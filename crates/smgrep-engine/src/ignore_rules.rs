@@ -26,6 +26,7 @@ pub const DEFAULT_IGNORED_LOCKFILES: &[&str] = &[
 /// generated caches never pollute code search, AST maps, or file watchers.
 pub const DEFAULT_NOISE_DIRS: &[&str] = &[
     "node_modules",
+    "vendor",
     "target",
     ".next",
     ".nuxt",
@@ -396,5 +397,45 @@ mod tests {
             })
             .collect();
         assert_eq!(files, vec!["src/app.ts"]);
+    }
+
+    #[test]
+    fn walker_and_watcher_ignore_root_and_nested_vendor_dirs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("vendor")).unwrap();
+        fs::create_dir_all(root.join("packages/vela/vendor/locales")).unwrap();
+        fs::write(root.join("src/index.ts"), "export const ok = true;").unwrap();
+        fs::write(root.join("vendor/lib.js"), "function v() {}").unwrap();
+        fs::write(
+            root.join("packages/vela/vendor/locales/pt-BR.js"),
+            "export default {};",
+        )
+        .unwrap();
+
+        let files: Vec<String> = build_walker(root, root)
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .map(|e| {
+                e.path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(files, vec!["src/index.ts"]);
+        assert!(is_ignored_by_watcher(
+            root,
+            &root.join("packages/vela/vendor/locales/pt-BR.js"),
+            None
+        ));
+        assert!(!is_ignored_by_watcher(
+            root,
+            &root.join("src/index.ts"),
+            None
+        ));
     }
 }

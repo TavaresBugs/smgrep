@@ -1091,6 +1091,27 @@ mod tests {
                 "i18n/messages.properties"
             ]
         );
+
+        let extra = [asked(
+            "x",
+            vec![vec![
+                hit("LICENSE", 1, "MIT License"),
+                hit("MANIFEST.in", 1, "include README.md"),
+                hit("pyproject.toml", 1, "[project]"),
+                hit("setup.cfg", 1, "[flake8]"),
+                hit("pytest.ini", 1, "[pytest]"),
+                hit("src/core.py", 1, "def run(): pass"),
+            ]],
+        )];
+        let ordered = paths(&merge_hits(&extra));
+        assert_eq!(ordered[0], "src/core.py");
+        assert!((path_penalty("pyproject.toml") - 1.6).abs() < 1e-6);
+        assert!((path_penalty("setup.cfg") - 1.6).abs() < 1e-6);
+        assert!((path_penalty("pytest.ini") - 1.6).abs() < 1e-6);
+        assert!((path_penalty("LICENSE") - 2.5).abs() < 1e-6);
+        assert!((path_penalty("MANIFEST.in") - 2.5).abs() < 1e-6);
+        assert!((path_penalty("Dockerfile") - 1.0).abs() < 1e-6);
+        assert!((path_penalty("Makefile") - 1.0).abs() < 1e-6);
     }
 
     #[test]

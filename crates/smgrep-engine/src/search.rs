@@ -371,6 +371,11 @@ pub fn hygiene_multiplier(
         return 0.55;
     }
 
+    let is_boilerplate = smgrep_core::is_boilerplate_rel_path(&lower_path);
+    if is_boilerplate && !explicit_docs_scope && !explicit_data_scope {
+        return 0.45;
+    }
+
     let is_data = smgrep_core::is_data_rel_path(&lower_path);
     if is_data && !explicit_data_scope {
         return 0.45;
@@ -844,6 +849,31 @@ mod tests {
         assert!(
             (post_rerank_multiplier(&e2e_spec, "e2e spec import", false, false) - 1.0).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn hygiene_multiplier_penalizes_boilerplate_and_keeps_configs_and_build_files() {
+        let q = "audio decoding loop";
+        for path in ["LICENSE", "LICENSE.txt", "COPYING", "NOTICE", "MANIFEST.in"] {
+            let ch = dummy_chunk(path, "block", 1, 20, None, "text");
+            assert!(
+                (hygiene_multiplier(&ch, q, false, false) - 0.45).abs() < 1e-6,
+                "expected 0.45 for {path}"
+            );
+        }
+        for path in [
+            "pyproject.toml",
+            "setup.cfg",
+            "pytest.ini",
+            "Dockerfile",
+            "Makefile",
+        ] {
+            let ch = dummy_chunk(path, "block", 1, 20, None, "key = value");
+            assert!(
+                (hygiene_multiplier(&ch, q, false, false) - 1.0).abs() < 1e-6,
+                "expected 1.0 (not hidden) for {path}"
+            );
+        }
     }
 
     #[test]

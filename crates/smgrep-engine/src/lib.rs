@@ -191,6 +191,75 @@ impl LocalEngine {
     ) -> Result<Vec<SearchHit>> {
         search::hybrid_search(&self.root, query, opts, embedder, reranker)
     }
+
+    /// Runs the paired `Sem` + `Hybrid` brief searches while embedding and scanning vectors once.
+    pub fn search_brief_pair_sync(
+        &self,
+        query: &str,
+        sem_opts: &SearchOptions,
+        hybrid_opts: &SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        let index_dir = self.root.join(INDEX_DIR_NAME);
+        let manifest = IndexManifest::load(&index_dir)?;
+        let (model_id, _) = manifest
+            .as_ref()
+            .map(|m| (m.model_id.clone(), m.dimensions))
+            .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
+        let mut emb = create_embedder(&model_id)?;
+        if sem_opts.rerank {
+            match QwenLlamaReranker::new() {
+                Ok(mut rr) => search::hybrid_search_pair_with_backends(
+                    &self.root,
+                    query,
+                    sem_opts,
+                    hybrid_opts,
+                    emb.as_mut(),
+                    Some(&mut rr),
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        "Qwen3 reranker unavailable ({err}); falling back without rerank"
+                    );
+                    search::hybrid_search_pair_with_backends(
+                        &self.root,
+                        query,
+                        sem_opts,
+                        hybrid_opts,
+                        emb.as_mut(),
+                        None,
+                    )
+                }
+            }
+        } else {
+            search::hybrid_search_pair_with_backends(
+                &self.root,
+                query,
+                sem_opts,
+                hybrid_opts,
+                emb.as_mut(),
+                None,
+            )
+        }
+    }
+
+    /// Runs the paired `Sem` + `Hybrid` brief searches with injected warm backends.
+    pub fn search_brief_pair_with_backends(
+        &self,
+        query: &str,
+        sem_opts: &SearchOptions,
+        hybrid_opts: &SearchOptions,
+        embedder: &mut dyn Embedder,
+        reranker: Option<&mut dyn Reranker>,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        search::hybrid_search_pair_with_backends(
+            &self.root,
+            query,
+            sem_opts,
+            hybrid_opts,
+            embedder,
+            reranker,
+        )
+    }
 }
 
 #[async_trait]

@@ -9,7 +9,8 @@ use super::protocol::{
     FilesRequest, GitDiffRequest, GitRecentRequest, IndexRequest, LspDefRequest, LspDiagRequest,
     LspEditRequest, LspHoverRequest, LspHoverResponse, LspRefsRequest, LspRenameRequest,
     OutlineRequest, PatchRequest, ReadRequest, ReadResponse, ReadSymbolRequest, RegexRequest,
-    RepoMapRequest, SearchRequest, ShutdownResponse, StatusRequest, VerifyRequest,
+    RepoMapRequest, SearchPairRequest, SearchPairResponse, SearchRequest, ShutdownResponse,
+    StatusRequest, VerifyRequest,
 };
 use crate::embedder::LexOnlyEmbedder;
 use crate::files::list_files;
@@ -23,7 +24,7 @@ use crate::regex_search::regex_search;
 use crate::repo_config::{RepoConfig, CONFIG_FILENAME};
 use crate::repo_map::{build_repo_map, RepoMapResult};
 use crate::reranker::Reranker;
-use crate::search::hybrid_search;
+use crate::search::{hybrid_search, hybrid_search_pair_with_backends};
 use crate::store::{
     clean_workspace_index, count_stale_files, index_status, index_workspace,
     resolve_index_model_id, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
@@ -696,6 +697,69 @@ async fn handle_search(
     Ok((headers, Json(hits)))
 }
 
+async fn handle_search_pair(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<SearchPairRequest>,
+) -> std::result::Result<(HeaderMap, Json<SearchPairResponse>), ApiError> {
+    state.touch_global();
+    let ws = state
+        .get_or_register_workspace(&req.root, true)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let _read_guard = ws.index_lock.read().await;
+    let index_dir = ws.root.join(INDEX_DIR_NAME);
+    let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
+    let mut headers = HeaderMap::new();
+    if let Some(ref m) = manifest {
+        if ws.should_check_stale(Duration::from_secs(30)) {
+            let stale = count_stale_files(&ws.root, m).unwrap_or(0);
+            if stale > 0 {
+                if let Ok(val) = HeaderValue::from_str(&stale.to_string()) {
+                    headers.insert("x-smgrep-stale-files", val);
+                }
+                state.maybe_spawn_background_catchup(&ws);
+            }
+        }
+    }
+    let (model_id, _dimensions) = manifest
+        .as_ref()
+        .map(|m| (m.model_id.clone(), m.dimensions))
+        .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
+
+    let mut adapter = PoolRerankerAdapter {
+        pool: Arc::clone(&state.models),
+    };
+    let rr_opt: Option<&mut dyn Reranker> = if req.sem_opts.rerank {
+        Some(&mut adapter)
+    } else {
+        None
+    };
+    let emb_arc = state
+        .models
+        .get_or_load_embedder(&model_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut emb_guard = emb_arc.lock().await;
+    let (sem_hits, hybrid_hits) = hybrid_search_pair_with_backends(
+        &ws.root,
+        &req.query,
+        &req.sem_opts,
+        &req.hybrid_opts,
+        emb_guard.as_mut(),
+        rr_opt,
+    )
+    .map_err(ApiError::internal)?;
+
+    Ok((
+        headers,
+        Json(SearchPairResponse {
+            sem_hits,
+            hybrid_hits,
+        }),
+    ))
+}
+
 async fn handle_lsp_refs(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<LspRefsRequest>,
@@ -1135,6 +1199,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         .route("/v1/regex", post(handle_regex))
         .route("/v1/files", post(handle_files))
         .route("/v1/search", post(handle_search))
+        .route("/v1/search-pair", post(handle_search_pair))
         .route("/v1/outline", post(handle_outline))
         .route("/v1/read", post(handle_read))
         .route("/v1/read-symbol", post(handle_read_symbol))

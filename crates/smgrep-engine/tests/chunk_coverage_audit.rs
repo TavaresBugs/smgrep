@@ -1028,17 +1028,15 @@ fn audit_end_to_end_loss_funnel() {
                 limit: HITS_PER_SEARCH,
                 ..SearchOptions::default()
             };
-            let s_hits = engine
-                .search_with_backends(
+            let (s_hits, h_hits) = engine
+                .search_brief_pair_with_backends(
                     &text,
                     &sem_opts,
+                    &hyb_opts,
                     embedder.as_mut(),
                     reranker.as_mut().map(|r| r as &mut dyn Reranker),
                 )
-                .unwrap_or_else(|e| panic!("sem search failed for {}: {e}", q.id));
-            let h_hits = engine
-                .search_with_backends(&text, &hyb_opts, embedder.as_mut(), None)
-                .unwrap_or_else(|e| panic!("hybrid search failed for {}: {e}", q.id));
+                .unwrap_or_else(|e| panic!("paired search failed for {}: {e}", q.id));
 
             // Stage 3: replicate exact `search.rs:178-193` 2-chunks-per-file cap on dense candidates
             let mut per_file_cnt: HashMap<String, usize> = HashMap::new();

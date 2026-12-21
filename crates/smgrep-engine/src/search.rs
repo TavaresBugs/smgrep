@@ -91,6 +91,46 @@ fn resolve_search_scope(store: &HybridStore, opts: &SearchOptions) -> Result<Opt
     }))
 }
 
+fn build_candidates_from_hits(
+    store: &HybridStore,
+    query: &str,
+    scope: &SearchScope,
+    mode: SearchMode,
+    vector_hits: &[(u32, f32)],
+    bm25_hits: &[(u32, f32)],
+    bm25_hit_ids: &HashSet<u32>,
+    pre_filter_cap: usize,
+) -> Result<Vec<(CodeChunk, f32)>> {
+    let fused = rrf_fusion(vector_hits, bm25_hits, DEFAULT_RRF_K);
+    if fused.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates: Vec<(CodeChunk, f32)> = Vec::new();
+    for cand in fused {
+        let Some(chunk) = store.get_chunk(cand.chunk_id)? else {
+            continue;
+        };
+        let sym_mult = symbol_match_multiplier(query, &chunk);
+        let micro_mult = micro_chunk_multiplier(&chunk, sym_mult >= 1.75);
+        let hygiene = hygiene_multiplier(
+            &chunk,
+            query,
+            scope.explicit_docs_scope,
+            scope.explicit_data_scope,
+        );
+        let visual_rrf_mult =
+            visual_rrf_multiplier(&chunk, bm25_hit_ids.contains(&cand.chunk_id), mode);
+        let adjusted = cand.rrf_score * visual_rrf_mult * hygiene * sym_mult * micro_mult;
+        candidates.push((chunk, adjusted));
+        if candidates.len() >= pre_filter_cap {
+            break;
+        }
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(candidates)
+}
+
 fn collect_hybrid_candidates(
     store: &HybridStore,
     query: &str,
@@ -119,34 +159,16 @@ fn collect_hybrid_candidates(
     } else {
         Vec::new()
     };
-    let fused = rrf_fusion(&vector_hits, &bm25_hits, DEFAULT_RRF_K);
-    if fused.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut candidates: Vec<(CodeChunk, f32)> = Vec::new();
-    for cand in fused {
-        let Some(chunk) = store.get_chunk(cand.chunk_id)? else {
-            continue;
-        };
-        let sym_mult = symbol_match_multiplier(query, &chunk);
-        let micro_mult = micro_chunk_multiplier(&chunk, sym_mult >= 1.75);
-        let hygiene = hygiene_multiplier(
-            &chunk,
-            query,
-            scope.explicit_docs_scope,
-            scope.explicit_data_scope,
-        );
-        let visual_rrf_mult =
-            visual_rrf_multiplier(&chunk, bm25_hit_ids.contains(&cand.chunk_id), opts.mode);
-        let adjusted = cand.rrf_score * visual_rrf_mult * hygiene * sym_mult * micro_mult;
-        candidates.push((chunk, adjusted));
-        if candidates.len() >= pre_filter_cap {
-            break;
-        }
-    }
-    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(candidates)
+    build_candidates_from_hits(
+        store,
+        query,
+        scope,
+        opts.mode,
+        &vector_hits,
+        &bm25_hits,
+        &bm25_hit_ids,
+        pre_filter_cap,
+    )
 }
 
 fn stage1_fallback(candidates: Vec<(CodeChunk, f32)>) -> Vec<(CodeChunk, f32, f32)> {
@@ -303,17 +325,7 @@ fn materialize_search_hits(
     hits
 }
 
-/// Runs hybrid search (`vector` + `BM25` via RRF `k = 60`), applying pre-Top-40
-/// docs/data/tests hygiene penalties, optional ONNX FP16 cross-encoder reranking,
-/// post-rerank calibration, `per_file`/`--strict`/`limit`, and centered `--snippet N`.
-pub fn hybrid_search(
-    workspace_root: &Path,
-    query: &str,
-    opts: &SearchOptions,
-    embedder: &mut dyn Embedder,
-    reranker: Option<&mut dyn Reranker>,
-) -> Result<Vec<SearchHit>> {
-    let store = open_validated_store(workspace_root, embedder)?;
+fn search_limits(opts: &SearchOptions) -> (usize, usize, usize, usize, usize) {
     let limit = if opts.limit == 0 { 8 } else { opts.limit };
     let per_file = if opts.per_file == 0 {
         if limit <= 8 {
@@ -331,6 +343,21 @@ pub fn hybrid_search(
     };
     let retrieve_k = (limit * 6).max(rerank_top * 4).max(150);
     let pre_filter_cap = retrieve_k.max(250);
+    (limit, per_file, rerank_top, retrieve_k, pre_filter_cap)
+}
+
+/// Runs hybrid search (`vector` + `BM25` via RRF `k = 60`), applying pre-Top-40
+/// docs/data/tests hygiene penalties, optional cross-encoder reranking,
+/// post-rerank calibration, `per_file`/`--strict`/`limit`, and centered `--snippet N`.
+pub fn hybrid_search(
+    workspace_root: &Path,
+    query: &str,
+    opts: &SearchOptions,
+    embedder: &mut dyn Embedder,
+    reranker: Option<&mut dyn Reranker>,
+) -> Result<Vec<SearchHit>> {
+    let store = open_validated_store(workspace_root, embedder)?;
+    let (limit, per_file, rerank_top, retrieve_k, pre_filter_cap) = search_limits(opts);
 
     let Some(scope) = resolve_search_scope(&store, opts)? else {
         return Ok(Vec::new());
@@ -351,6 +378,154 @@ pub fn hybrid_search(
     Ok(materialize_search_hits(
         ranked, query, opts, limit, per_file,
     ))
+}
+
+/// Runs the paired `Sem` + `Hybrid` searches used by `search_brief` while computing the
+/// query embedding and dense vector scan **once** per description (using `max(retrieve_k)`
+/// and slicing per pass for exact ranking/score equivalence).
+pub fn hybrid_search_pair_with_backends(
+    workspace_root: &Path,
+    query: &str,
+    sem_opts: &SearchOptions,
+    hybrid_opts: &SearchOptions,
+    embedder: &mut dyn Embedder,
+    reranker: Option<&mut dyn Reranker>,
+) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+    if query.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let store = open_validated_store(workspace_root, embedder)?;
+    let (sem_limit, sem_per_file, sem_rerank_top, sem_retrieve_k, sem_cap) =
+        search_limits(sem_opts);
+    let (hyb_limit, hyb_per_file, hyb_rerank_top, hyb_retrieve_k, hyb_cap) =
+        search_limits(hybrid_opts);
+
+    let Some(sem_scope) = resolve_search_scope(&store, sem_opts)? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let same_filter = sem_opts.path == hybrid_opts.path;
+    let hyb_scope_opt = if same_filter {
+        None
+    } else {
+        resolve_search_scope(&store, hybrid_opts)?
+    };
+    let hyb_scope = if same_filter {
+        &sem_scope
+    } else if let Some(ref s) = hyb_scope_opt {
+        s
+    } else {
+        // Hybrid scope is empty; still compute the dense `Sem` pass cleanly.
+        let query_vec = embedder.embed_query(query)?;
+        let sem_vec = store.vector_search_filtered(
+            &query_vec,
+            sem_retrieve_k,
+            sem_scope.allowed_ids.as_ref(),
+        )?;
+        let sem_cands = build_candidates_from_hits(
+            &store,
+            query,
+            &sem_scope,
+            SearchMode::Sem,
+            &sem_vec,
+            &[],
+            &HashSet::new(),
+            sem_cap,
+        )?;
+        let sem_hits = if sem_cands.is_empty() {
+            Vec::new()
+        } else {
+            let ranked = rerank_and_calibrate(
+                sem_cands,
+                query,
+                &sem_scope,
+                sem_opts,
+                sem_rerank_top,
+                reranker,
+            )?;
+            materialize_search_hits(ranked, query, sem_opts, sem_limit, sem_per_file)
+        };
+        return Ok((sem_hits, Vec::new()));
+    };
+
+    let query_vec = embedder.embed_query(query)?;
+    let max_retrieve_k = sem_retrieve_k.max(hyb_retrieve_k);
+    let (sem_vec_owned, hyb_vec_owned);
+    let (sem_vec, hyb_vec): (&[(u32, f32)], &[(u32, f32)]) = if same_filter {
+        sem_vec_owned = store.vector_search_filtered(
+            &query_vec,
+            max_retrieve_k,
+            sem_scope.allowed_ids.as_ref(),
+        )?;
+        let s_end = sem_retrieve_k.min(sem_vec_owned.len());
+        let h_end = hyb_retrieve_k.min(sem_vec_owned.len());
+        (&sem_vec_owned[..s_end], &sem_vec_owned[..h_end])
+    } else {
+        sem_vec_owned = store.vector_search_filtered(
+            &query_vec,
+            sem_retrieve_k,
+            sem_scope.allowed_ids.as_ref(),
+        )?;
+        hyb_vec_owned = store.vector_search_filtered(
+            &query_vec,
+            hyb_retrieve_k,
+            hyb_scope.allowed_ids.as_ref(),
+        )?;
+        (&sem_vec_owned, &hyb_vec_owned)
+    };
+
+    let empty_ids = HashSet::new();
+    let sem_cands = build_candidates_from_hits(
+        &store,
+        query,
+        &sem_scope,
+        SearchMode::Sem,
+        sem_vec,
+        &[],
+        &empty_ids,
+        sem_cap,
+    )?;
+    let sem_hits = if sem_cands.is_empty() {
+        Vec::new()
+    } else {
+        let ranked = rerank_and_calibrate(
+            sem_cands,
+            query,
+            &sem_scope,
+            sem_opts,
+            sem_rerank_top,
+            reranker,
+        )?;
+        materialize_search_hits(ranked, query, sem_opts, sem_limit, sem_per_file)
+    };
+
+    let bm25_hits =
+        store.bm25_search_filtered(query, hyb_retrieve_k, hyb_scope.allowed_ids.as_ref())?;
+    let bm25_hit_ids: HashSet<u32> = bm25_hits.iter().map(|&(id, _)| id).collect();
+    let hyb_cands = build_candidates_from_hits(
+        &store,
+        query,
+        hyb_scope,
+        SearchMode::Hybrid,
+        hyb_vec,
+        &bm25_hits,
+        &bm25_hit_ids,
+        hyb_cap,
+    )?;
+    let hyb_hits = if hyb_cands.is_empty() {
+        Vec::new()
+    } else {
+        let ranked = rerank_and_calibrate(
+            hyb_cands,
+            query,
+            hyb_scope,
+            hybrid_opts,
+            hyb_rerank_top,
+            None,
+        )?;
+        materialize_search_hits(ranked, query, hybrid_opts, hyb_limit, hyb_per_file)
+    };
+
+    Ok((sem_hits, hyb_hits))
 }
 
 /// Unified hygiene (pre-Top-40 and post-rerank) preventing docs (`.md`), data files,
@@ -1011,5 +1186,137 @@ mod tests {
         assert!((hygiene_multiplier(&nb, "punctuation", false, false) - 0.45).abs() < 1e-6);
         assert!((hygiene_multiplier(&nb, "notebook", false, true) - 1.0).abs() < 1e-6);
         assert!((hygiene_multiplier(&src, "punctuation", false, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hybrid_search_pair_matches_separate_calls_and_embeds_once() {
+        use crate::store::{index_workspace, IndexOptions};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingEmbedder {
+            dims: usize,
+            query_calls: Arc<AtomicUsize>,
+        }
+        impl CountingEmbedder {
+            fn vec_for(&self, text: &str) -> Vec<f32> {
+                let mut v = vec![0.0f32; self.dims];
+                for tok in text
+                    .to_ascii_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| !t.is_empty())
+                {
+                    let mut h = 2166136261u32;
+                    for b in tok.bytes() {
+                        h ^= b as u32;
+                        h = h.wrapping_mul(16777619);
+                    }
+                    v[(h as usize) % self.dims] += 1.0;
+                }
+                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm > 0.0 {
+                    for x in &mut v {
+                        *x /= norm;
+                    }
+                } else {
+                    v[0] = 1.0;
+                }
+                v
+            }
+        }
+        impl Embedder for CountingEmbedder {
+            fn model_id(&self) -> &str {
+                "counting-test"
+            }
+            fn dimensions(&self) -> usize {
+                self.dims
+            }
+            fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|t| self.vec_for(t)).collect())
+            }
+            fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
+                self.query_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.vec_for(query))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/auth.rs"),
+            "pub fn verify_session_token(tok: &str) -> bool { !tok.is_empty() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/cache.rs"),
+            "pub fn evict_expired_entries(now: u64) -> usize { now as usize }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/retry.rs"),
+            "pub fn retry_request_with_backoff(attempt: u32) -> u32 { attempt * 2 }\n",
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut emb = CountingEmbedder {
+            dims: 32,
+            query_calls: Arc::clone(&calls),
+        };
+        index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+        let sem_opts = SearchOptions {
+            mode: SearchMode::Sem,
+            content: true,
+            limit: 10,
+            ..SearchOptions::default()
+        };
+        let hyb_opts = SearchOptions {
+            mode: SearchMode::Hybrid,
+            content: true,
+            limit: 40,
+            ..SearchOptions::default()
+        };
+
+        calls.store(0, Ordering::Relaxed);
+        let sep_sem =
+            hybrid_search(root, "verify session token", &sem_opts, &mut emb, None).unwrap();
+        let sep_hyb =
+            hybrid_search(root, "verify session token", &hyb_opts, &mut emb, None).unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "separate calls embed twice"
+        );
+
+        calls.store(0, Ordering::Relaxed);
+        let (pair_sem, pair_hyb) = hybrid_search_pair_with_backends(
+            root,
+            "verify session token",
+            &sem_opts,
+            &hyb_opts,
+            &mut emb,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "paired search must embed exactly once"
+        );
+
+        let assert_eq_hits = |a: &[SearchHit], b: &[SearchHit]| {
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x.path, y.path);
+                assert_eq!(x.start_line, y.start_line);
+                assert_eq!(x.end_line, y.end_line);
+                assert!((x.score - y.score).abs() < 1e-6);
+                assert_eq!(x.match_pct, y.match_pct);
+            }
+        };
+        assert_eq_hits(&sep_sem, &pair_sem);
+        assert_eq_hits(&sep_hyb, &pair_hyb);
     }
 }

@@ -135,7 +135,7 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// What the code does, in your own words; quote each part of the question on its own (up to 4). Prints the code of the best files. With -r/--regex: one pattern
+    /// What the code does, in your own words (up to 4 independent concepts; avoid paraphrasing one flow across descriptions). Prints the code of the best files. With -r/--regex: one pattern
     #[arg(value_name = "QUERY")]
     query: Vec<String>,
 
@@ -272,7 +272,7 @@ enum Commands {
     },
     /// Semantic search, same as `smgrep "<query>"`: prints code by default; -o, -m, -c, --snippet, --json or a mode flag print locations
     Search {
-        /// What the code does; quote each part of the question on its own (up to 4)
+        /// What the code does (up to 4 independent concepts; avoid paraphrasing one flow across descriptions)
         #[arg(required = true)]
         query: Vec<String>,
         #[command(flatten)]
@@ -590,20 +590,27 @@ async fn search_brief(
     let mut found = Vec::with_capacity(queries.len());
     let base_opts = build_search_options(args);
     for text in queries {
-        let mut searches = Vec::with_capacity(2);
-        for mode in [SearchMode::Sem, SearchMode::Hybrid] {
-            let opts = SearchOptions {
-                mode,
-                // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
-                // for lexical recall without invoking Qwen3 twice per description.
-                rerank: mode == SearchMode::Sem && base_opts.rerank,
-                content: true,
-                limit: HITS_PER_SEARCH,
-                ..base_opts.clone()
-            };
-            searches.push(backend.search(&text, &opts).await?);
-        }
-        found.push(DescriptionHits { text, searches });
+        let sem_opts = SearchOptions {
+            mode: SearchMode::Sem,
+            // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
+            // for lexical recall without invoking Qwen3 twice per description.
+            rerank: base_opts.rerank,
+            content: true,
+            limit: HITS_PER_SEARCH,
+            ..base_opts.clone()
+        };
+        let hyb_opts = SearchOptions {
+            mode: SearchMode::Hybrid,
+            rerank: false,
+            content: true,
+            limit: HITS_PER_SEARCH,
+            ..base_opts.clone()
+        };
+        let (sem_hits, hyb_hits) = backend.search_pair(&text, &sem_opts, &hyb_opts).await?;
+        found.push(DescriptionHits {
+            text,
+            searches: vec![sem_hits, hyb_hits],
+        });
     }
     Ok(render_brief_with_root(backend.root(), &found))
 }
@@ -854,6 +861,27 @@ impl CliBackend {
             }
             Self::Daemon { client, canon_root } => {
                 client.search(canon_root, query, opts.clone()).await
+            }
+        }
+    }
+
+    async fn search_pair(
+        &self,
+        query: &str,
+        sem_opts: &SearchOptions,
+        hybrid_opts: &SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        match self {
+            Self::Local { engine, .. } => {
+                if sem_opts.rerank {
+                    maybe_reexec_with_cuda_env();
+                }
+                engine.search_brief_pair_sync(query, sem_opts, hybrid_opts)
+            }
+            Self::Daemon { client, canon_root } => {
+                client
+                    .search_pair(canon_root, query, sem_opts.clone(), hybrid_opts.clone())
+                    .await
             }
         }
     }

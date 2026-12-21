@@ -102,6 +102,7 @@ pub const DEFAULT_NOISE_EXTENSIONS: &[&str] = &[
     "aar",
     "jar",
     "apk",
+    "har",
 ];
 
 /// Returns true if a directory or file entry is non-code noise (framework caches,
@@ -383,6 +384,7 @@ mod tests {
         fs::write(root.join("public/episodes.tsv"), "a\tb\n").unwrap();
         fs::write(root.join("public/channels.m3u"), "#EXTM3U\n").unwrap();
         fs::write(root.join("public/decoder.aar"), "PK\x03\x04").unwrap();
+        fs::write(root.join("public/capture.har"), "{\"log\":{}}").unwrap();
 
         let files: Vec<String> = build_walker(root, root)
             .build()

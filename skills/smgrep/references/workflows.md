@@ -25,7 +25,7 @@ Detailed recipes and edge cases for `execute` (`smg.*`). Keep `SKILL.md` for rou
   - Find exact identifiers with `grep({ pattern, context: 2 })`.
   - Inspect definitions/callers with `smg.outline(paths)`, `smg.read(p, sym)`, `smg.def` (+hover), and `smg.refs`.
 - **Model mismatch (`Model mismatch during search`):**
-  - `smg.status()` reports the index's `model` and `dims`. If the user switched between CPU (`mxbai-xsmall`) and GPU (`embeddinggemma-2-q8-768`) or changed Matryoshka dims, ask them to run `smgrep index --switch-model`.
+  - `smg.status()` reports the index's `model` and `dims`. If the user switched models (e.g., to or from `embeddinggemma-2-q8-768`) or changed Matryoshka dims, ask them to run `smgrep index --switch-model`.
 - **10-minute watcher unload & binary upgrades:** `smg.status()` reports `staleFiles` if files changed offline and triggers background catch-up automatically; `smgrep index` reuses the existing model automatically. After upgrading the `smgrep` binary, the next client call detects the updated `binary_fingerprint` and cleanly replaces any older background daemon; `smg.def` / `smg.hover` also retry cold LSP startup (`-32801` / `-32802`) automatically. Opt in to background native LSP startup via `[lsp] prewarm = true` in `.smgrep.toml` or `SMGREP_LSP_PREWARM=1`.
 
 ## 4. Media Hits (`[visual]` & `[audio]`)

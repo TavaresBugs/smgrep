@@ -3,6 +3,8 @@
 //!
 //! Pure functions over ranked hits: no model, index or daemon access here.
 
+use crate::language::Language;
+use crate::outline::extract_outline_from_str;
 use smgrep_core::{
     format_search_hit_header, format_visual_hit_header, path_search_tier,
     resolve_workspace_path_checked, SearchHit,
@@ -51,6 +53,8 @@ const SECOND_CHUNK_RRF_RATIO: f32 = 0.60;
 const MIN_DISTINCT_CODE_FILES: usize = 3;
 /// Upper bound on lines rendered for a single fused adjacent block (2 chunks + gap).
 const FUSED_EXCERPT_LINES: usize = EXCERPT_LINES * 2 + ADJACENT_MERGE_MAX_GAP;
+/// Maximum unshown non-container functions listed per shown file in `# Other functions in shown files`.
+const MAX_OTHER_FUNCTIONS_PER_FILE: usize = 30;
 
 const CHECK_NOTE: &str = "Check: ranking is a guess. For each part of the question, the code above must do it itself, \
 not only call or mention it. If not, open the candidate that does, or search the name being called.";
@@ -318,10 +322,8 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         let path = key.0;
 
         if is_visual_hit(hit) {
-            if seen_files.insert(path) {
-                if code_slots < cfg.code_files {
-                    entries.push(PlannedEntry::Visual(hit));
-                }
+            if seen_files.insert(path) && code_slots < cfg.code_files {
+                entries.push(PlannedEntry::Visual(hit));
             }
             continue;
         }
@@ -566,13 +568,97 @@ fn excerpt(
     Some((start, end, text))
 }
 
-fn format_omitted_note(omitted: usize, budget: bool) -> String {
+fn format_omitted_note(
+    omitted: usize,
+    budget: bool,
+    path: &str,
+    from_line: usize,
+    to_line: usize,
+) -> String {
     let noun = if omitted == 1 { "line" } else { "lines" };
-    if budget {
-        format!("... ({omitted} {noun} omitted — budget)\n")
+    let display_path = if path.starts_with("./") {
+        path.to_string()
     } else {
-        format!("... ({omitted} {noun} omitted)\n")
+        format!("./{path}")
+    };
+    let range = if to_line > from_line {
+        format!("{from_line}-{to_line}")
+    } else {
+        format!("{from_line}")
+    };
+    if budget {
+        format!("... ({omitted} {noun} omitted — budget) continua em {display_path}:{range}\n")
+    } else {
+        format!("... ({omitted} {noun} omitted — continua em {display_path}:{range})\n")
     }
+}
+
+fn is_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class" | "impl" | "mod" | "module" | "trait" | "namespace"
+    )
+}
+
+fn covered_fraction(lo: usize, hi: usize, printed: &[(usize, usize)]) -> f64 {
+    if hi < lo {
+        return 0.0;
+    }
+    let total = hi - lo + 1;
+    let mut cov = 0usize;
+    for ln in lo..=hi {
+        if printed.iter().any(|&(a, b)| ln >= a && ln <= b) {
+            cov += 1;
+        }
+    }
+    cov as f64 / total as f64
+}
+
+fn format_other_functions_section(
+    root: &Path,
+    file_order: &[&str],
+    printed_ranges: &HashMap<&str, Vec<(usize, usize)>>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    for &rel in file_order {
+        let Ok(abs) = resolve_workspace_path_checked(root, rel) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(abs) else {
+            continue;
+        };
+        let lang = Language::from_path(Path::new(rel));
+        if lang == Language::Markdown || lang == Language::Unknown {
+            continue;
+        }
+        let Ok(syms) = extract_outline_from_str(lang, &text) else {
+            continue;
+        };
+        let ranges = printed_ranges.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+        let mut others: Vec<_> = syms
+            .into_iter()
+            .filter(|s| !is_container_kind(&s.kind) && s.end_line >= s.start_line)
+            .filter(|s| covered_fraction(s.start_line, s.end_line, ranges) < 0.50)
+            .collect();
+        others.sort_by_key(|s| (s.start_line, s.end_line));
+        if others.is_empty() {
+            continue;
+        }
+        let omitted = others.len().saturating_sub(MAX_OTHER_FUNCTIONS_PER_FILE);
+        others.truncate(MAX_OTHER_FUNCTIONS_PER_FILE);
+        let mut block = format!("{rel}:\n");
+        for s in others {
+            let _ = writeln!(block, "  {}  {}-{}", s.name, s.start_line, s.end_line);
+        }
+        if omitted > 0 {
+            let _ = writeln!(block, "  ... ({omitted} more)");
+        }
+        sections.push(block);
+    }
+    if sections.is_empty() {
+        return String::new();
+    }
+    format!("# Other functions in shown files\n{}", sections.join(""))
 }
 
 /// Renders an excerpt with optional preamble preservation (`keep_preamble`) and end-truncation
@@ -647,7 +733,7 @@ fn excerpt_with_budget(
     let cap_omitted = if keep_preamble {
         body.len().saturating_sub(first + best + len)
     } else {
-        0
+        body.len().saturating_sub(best + len)
     };
 
     if full_chars <= max_chars {
@@ -656,7 +742,13 @@ fn excerpt_with_budget(
             text.push_str(s);
         }
         if cap_omitted > 0 {
-            let note = format_omitted_note(cap_omitted, false);
+            let note = format_omitted_note(
+                cap_omitted,
+                false,
+                &hit.path,
+                slice_end_line + 1,
+                slice_end_line + cap_omitted,
+            );
             text.push_str(&note);
         }
         return Some((start_line, slice_end_line, text, full_chars));
@@ -687,7 +779,13 @@ fn excerpt_with_budget(
         text.push_str(s);
     }
     if budget_omitted > 0 {
-        let note = format_omitted_note(budget_omitted, true);
+        let note = format_omitted_note(
+            budget_omitted,
+            true,
+            &hit.path,
+            last_line + 1,
+            last_line + budget_omitted,
+        );
         text.push_str(&note);
     }
     Some((start_line, last_line, text, acc_chars))
@@ -960,6 +1058,8 @@ fn render_brief_inner(
         let stems = word_stems(descriptions);
         let (mut code, mut listed) = (String::new(), String::new());
         let (mut shown, mut used) = (0, 0);
+        let mut file_order: Vec<&str> = Vec::new();
+        let mut printed_ranges: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
         for hit in merged.into_iter().take(cfg.code_files + LISTED_FILES) {
             if let Some(header) = format_visual_hit_header(
                 &hit.path,
@@ -974,7 +1074,7 @@ fn render_brief_inner(
                 continue;
             }
             if shown < cfg.code_files {
-                if let Some((_, _, block, size)) = try_render_code_hit(
+                if let Some((start, end, block, size)) = try_render_code_hit(
                     root,
                     hit,
                     &stems,
@@ -984,6 +1084,13 @@ fn render_brief_inner(
                     false,
                 ) {
                     code.push_str(&block);
+                    if !file_order.contains(&hit.path.as_str()) {
+                        file_order.push(hit.path.as_str());
+                    }
+                    printed_ranges
+                        .entry(hit.path.as_str())
+                        .or_default()
+                        .push((start, end));
                     shown += 1;
                     used += size;
                     continue;
@@ -993,6 +1100,12 @@ fn render_brief_inner(
         }
         if !listed.is_empty() {
             let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
+        }
+        if let Some(r) = root {
+            let others = format_other_functions_section(r, &file_order, &printed_ranges);
+            if !others.is_empty() {
+                let _ = writeln!(code, "{others}");
+            }
         }
         let _ = writeln!(code, "{CHECK_NOTE}");
         return code;
@@ -1005,6 +1118,7 @@ fn render_brief_inner(
     let stems = word_stems(descriptions);
     let (mut code, mut listed) = (String::new(), String::new());
     let (mut shown, mut used, mut listed_count) = (0usize, 0usize, 0usize);
+    let mut shown_file_order: Vec<&str> = Vec::new();
     let mut printed_ranges: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
 
     for entry in plan.entries {
@@ -1044,6 +1158,9 @@ fn render_brief_inner(
                         false,
                     ) {
                         code.push_str(&block);
+                        if !shown_file_order.contains(&hit.path.as_str()) {
+                            shown_file_order.push(hit.path.as_str());
+                        }
                         printed_ranges
                             .entry(hit.path.as_str())
                             .or_default()
@@ -1083,7 +1200,13 @@ fn render_brief_inner(
                     )
                     .map(|(s, e, mut blk, sz)| {
                         if pre_omitted > 0 && !blk.contains("omitted") {
-                            let note = format_omitted_note(pre_omitted, false);
+                            let note = format_omitted_note(
+                                pre_omitted,
+                                false,
+                                &fused.path,
+                                e + 1,
+                                e + pre_omitted,
+                            );
                             let trimmed = blk.trim_end_matches('\n');
                             blk = format!("{trimmed}\n{note}\n");
                         }
@@ -1097,6 +1220,9 @@ fn render_brief_inner(
                     };
                     if let Some((start, end, block, size)) = rendered {
                         code.push_str(&block);
+                        if !shown_file_order.contains(&primary.path.as_str()) {
+                            shown_file_order.push(primary.path.as_str());
+                        }
                         printed_ranges
                             .entry(primary.path.as_str())
                             .or_default()
@@ -1141,6 +1267,9 @@ fn render_brief_inner(
                 false,
             ) {
                 code.push_str(&block);
+                if !shown_file_order.contains(&hit.path.as_str()) {
+                    shown_file_order.push(hit.path.as_str());
+                }
                 printed_ranges
                     .entry(hit.path.as_str())
                     .or_default()
@@ -1160,6 +1289,12 @@ fn render_brief_inner(
 
     if !listed.is_empty() {
         let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
+    }
+    if let Some(r) = root {
+        let others = format_other_functions_section(r, &shown_file_order, &printed_ranges);
+        if !others.is_empty() {
+            let _ = writeln!(code, "{others}");
+        }
     }
     let _ = writeln!(code, "{CHECK_NOTE}");
     code
@@ -1856,7 +1991,12 @@ mod tests {
             (64, 1, 64, None),
             (65, 1, 65, None),
             (126, 1, 126, None),
-            (151, 1, 150, Some("... (1 line omitted)")),
+            (
+                151,
+                1,
+                150,
+                Some("... (1 line omitted — continua em ./src/mod.rs:151)"),
+            ),
         ] {
             let src = make_doc_chunk(len);
             let out = render_brief_inner(
@@ -1959,7 +2099,10 @@ mod tests {
             out.contains("1 | /// Header doc comment for fused primary."),
             "{out}"
         );
-        assert!(out.contains("... (15 lines omitted)"), "{out}");
+        assert!(
+            out.contains("... (15 lines omitted — continua em ./f.rs:116-130)"),
+            "{out}"
+        );
 
         // Budget overflow on fused block still truncates the tail with omitted marker.
         let wide_lines: Vec<String> = (1..=60)
@@ -1994,11 +2137,61 @@ mod tests {
             )],
             BriefMergeConfig::default(),
         );
-        assert!(out_b.contains("omitted — budget)"), "{out_b}");
+        assert!(
+            out_b.contains("omitted — budget) continua em ./other.rs:"),
+            "{out_b}"
+        );
         assert!(out_b.contains("1 | /// line 1 "), "{out_b}");
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&wide_dir);
+    }
+
+    #[test]
+    fn other_functions_section_lists_unshown_capped_at_30_without_shrinking_code() {
+        let dir =
+            std::env::temp_dir().join(format!("smgrep-brief-other-fns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut src = String::from("pub fn shown_fn() {\n");
+        for i in 0..70 {
+            src.push_str(&format!("    let x_{i} = {i};\n"));
+        }
+        src.push_str("}\n\n");
+        for i in 1..=35 {
+            src.push_str(&format!(
+                "pub fn helper_{i:02}() {{\n    let v = {i};\n}}\n\n"
+            ));
+        }
+        std::fs::write(dir.join("lib.rs"), &src).unwrap();
+
+        let shown_body: String = src.lines().take(72).collect::<Vec<_>>().join("\n");
+        let h = SearchHit {
+            path: "lib.rs".into(),
+            start_line: 1,
+            end_line: 72,
+            symbol: Some("shown_fn".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(shown_body),
+        };
+        let out = render_brief_with_root(&dir, &[asked("shown_fn", vec![vec![h]])]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(out.contains("1 | pub fn shown_fn() {"), "{out}");
+        assert!(
+            out.contains("# Other functions in shown files\nlib.rs:\n"),
+            "{out}"
+        );
+        assert!(!out.contains("  shown_fn  "), "{out}");
+        assert!(out.contains("  helper_01  "), "{out}");
+        assert!(out.contains("  helper_30  "), "{out}");
+        assert!(!out.contains("  helper_31  "), "{out}");
+        assert!(out.contains("  ... (5 more)"), "{out}");
+        assert!(out.trim_end().ends_with(CHECK_NOTE), "{out}");
     }
 
     #[test]

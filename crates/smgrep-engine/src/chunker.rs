@@ -898,7 +898,7 @@ export function decryptSecret(payload: string): string {
         assert!(
             chunks
                 .iter()
-                .all(|c| c.end_line.saturating_sub(c.start_line) + 1 <= AST_MAX_SYMBOL_LINES),
+                .all(|c| c.end_line.saturating_sub(c.start_line) < AST_MAX_SYMBOL_LINES),
             "found chunk > {AST_MAX_SYMBOL_LINES}L"
         );
         assert!(chunks

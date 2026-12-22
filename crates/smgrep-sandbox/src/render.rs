@@ -13,17 +13,44 @@ pub(crate) fn measure_compact_output_bytes(value: &Value) -> usize {
 
 /// Renders a QuickJS script value plus optional logs as compact text,
 /// enforcing the `max_bytes` guardrail **after** rendering.
+///
+/// Any `warn:` log lines (e.g. truncation warnings from `smg.outline`, `smg.refs`, `smg.diag`)
+/// are placed **before** the rendered result so tail truncation past `max_bytes` never drops them.
 pub fn render_compact_output(value: &Value, logs: &[String], max_bytes: usize) -> String {
-    let mut out = render_value(value);
-
-    if !logs.is_empty() {
-        if !out.is_empty() && out != "(empty)" {
-            out.push_str("\n\n");
+    let mut warns: Vec<&str> = Vec::new();
+    let mut other_logs: Vec<&str> = Vec::new();
+    for line in logs {
+        if line.starts_with("warn:") {
+            warns.push(line.as_str());
         } else {
-            out.clear();
+            other_logs.push(line.as_str());
+        }
+    }
+
+    let body = render_value(value);
+    let mut out = String::new();
+
+    if !warns.is_empty() {
+        out.push_str(&warns.join("\n"));
+    }
+
+    if !body.is_empty() && body != "(empty)" {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&body);
+    }
+
+    if !other_logs.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
         }
         out.push_str("## logs\n");
-        out.push_str(&logs.join("\n"));
+        out.push_str(&other_logs.join("\n"));
+    }
+
+    if out.is_empty() {
+        out.push_str("(empty)");
     }
 
     enforce_byte_budget(out, max_bytes)
@@ -1054,6 +1081,30 @@ mod tests {
         let out = render_compact_output(&Value::Array(huge), &[], 512);
         assert!(out.len() <= 512);
         assert!(out.contains("[truncated:"));
+    }
+
+    #[test]
+    fn warn_logs_appear_before_result_and_survive_24kb_truncation() {
+        let big_body = Value::String("x".repeat(30 * 1024));
+        let logs = vec![
+            "step 1 ok".to_string(),
+            "warn: smg.diag processed first 25 of 28 paths (3 skipped)".to_string(),
+            "warn: smg.diag reached limit 25".to_string(),
+        ];
+        let out = render_compact_output(&big_body, &logs, smgrep_core::DEFAULT_MAX_OUTPUT_BYTES);
+        assert!(out.len() <= smgrep_core::DEFAULT_MAX_OUTPUT_BYTES);
+        assert!(out.contains("[truncated:"));
+        assert!(
+            out.starts_with(
+                "warn: smg.diag processed first 25 of 28 paths (3 skipped)\nwarn: smg.diag reached limit 25\n\n"
+            ),
+            "warnings must precede result: {:?}",
+            &out[..out.len().min(160)]
+        );
+        assert!(
+            !out.contains("## logs\nstep 1 ok"),
+            "trailing non-warn logs should be truncated with the tail past 24 KB"
+        );
     }
 
     #[test]

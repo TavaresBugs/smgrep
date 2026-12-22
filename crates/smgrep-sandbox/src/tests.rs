@@ -1866,6 +1866,30 @@ async fn codemode_truncation_warnings_fire_for_read_refs_diag_and_outline() {
         outline_out.contains("warn: smg.outline processed first 25 of 28 paths (3 skipped)"),
         "outline_out={outline_out}"
     );
+    assert!(
+        outline_out.starts_with("warn: smg.outline processed first 25 of 28 paths (3 skipped)\n\n"),
+        "outline warning must precede result: {outline_out}"
+    );
+
+    // 6. Warnings survive tail truncation when the script output exceeds 24 KB.
+    let huge_refs_out = runner
+        .execute(r#"const r = await smg.refs("src/a.rs", "foo"); return { refs: r, pad: "x".repeat(30000) };"#)
+        .await
+        .unwrap();
+    assert!(
+        huge_refs_out.len() <= smgrep_core::DEFAULT_MAX_OUTPUT_BYTES,
+        "expected <= 24 KB, got {}",
+        huge_refs_out.len()
+    );
+    assert!(
+        huge_refs_out.contains("[truncated:"),
+        "expected truncation notice"
+    );
+    assert!(
+        huge_refs_out.starts_with("warn: smg.refs reached limit 25 for src/a.rs:foo"),
+        "warning must appear before truncated >24KB result: {:?}",
+        &huge_refs_out[..huge_refs_out.len().min(160)]
+    );
 }
 
 #[tokio::test]

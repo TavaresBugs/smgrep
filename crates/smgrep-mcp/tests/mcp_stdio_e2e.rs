@@ -285,6 +285,11 @@ async fn mcp_hybrid_initialize_schema_and_resources_e2e() {
         smgrep_mcp::EXECUTE_TOOL_DESCRIPTION
     );
     let desc_text = exec_tool["description"].as_str().unwrap();
+    assert!(
+        desc_text
+            .contains("For plain search use `search` or `grep`; use this tool to chain steps."),
+        "execute description missing routing sentence: {desc_text}"
+    );
     assert!(desc_text.contains("type O={root?:string};"));
     assert!(desc_text.contains("outline(paths:string|string[],o?:O)"));
     assert!(desc_text.contains("read(p:string,target?:number|string"));
@@ -292,7 +297,7 @@ async fn mcp_hybrid_initialize_schema_and_resources_e2e() {
     assert!(desc_text.contains("edit(p:string,target:string|{oldText:string;newText:string"));
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_schema_bytes <= 5000,
+        tools_schema_bytes < 5000,
         "tools/list schema too large: {tools_schema_bytes} bytes ({list_resp})"
     );
 

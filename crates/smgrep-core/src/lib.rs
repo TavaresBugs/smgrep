@@ -6,8 +6,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-/// Default byte cap on serialized Code Mode responses (~6,000 tokens).
+/// Default byte cap on serialized Code Mode responses and symbol reads (~6,000 tokens).
+///
+/// This is an `smgrep` payload guard — **not** an MCP protocol limit — designed to protect
+/// agent context windows from runaway responses. Override with `SMGREP_MAX_OUTPUT_BYTES`.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 24_576;
+
+/// Returns the active output byte cap from `SMGREP_MAX_OUTPUT_BYTES` or [`DEFAULT_MAX_OUTPUT_BYTES`].
+pub fn max_output_bytes_from_env() -> usize {
+    std::env::var("SMGREP_MAX_OUTPUT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
+}
 
 /// Metadata written to the multi-repo daemon auto-discovery file (`daemon.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -815,7 +827,10 @@ pub struct SymbolOutline {
     pub signature: Option<String>,
 }
 
-/// Result of surgical symbol read (`smg.readSymbol`), capped at `max_lines` (default 150).
+/// Result of surgical AST symbol read (`smg.read(path, sym)` / `smgrep symbol`).
+///
+/// Has no artificial 150-line cap when `max_lines` is `None`; payload size is guarded by
+/// `SMGREP_MAX_OUTPUT_BYTES` (default [`DEFAULT_MAX_OUTPUT_BYTES`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadSymbolResult {

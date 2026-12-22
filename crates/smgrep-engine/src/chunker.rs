@@ -17,11 +17,16 @@ pub const DEFAULT_TARGET_CHUNK_LINES: usize = 65;
 pub const DEFAULT_MAX_CHUNK_LINES: usize = 100;
 /// Overlapping lines between consecutive chunks of long files.
 pub const DEFAULT_OVERLAP_LINES: usize = 10;
-/// Safety character cap per chunk (prevents overflow on long minified lines).
+/// Safety character cap per chunk (prevents overflow on long minified lines and stays near the
+/// physical 2048-token window of `embeddinggemma-2` to avoid silent truncation and vector dilution).
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 8000;
 /// Minimum line span for emitting a standalone symbol chunk in `ChunkMode::Ast`.
 pub const AST_MIN_STANDALONE_LINES: usize = 10;
 /// Maximum line span for emitting a single unsplit symbol chunk in `ChunkMode::Ast`.
+///
+/// Exists due to the embedder's physical context limit (2048 tokens in `embeddinggemma-2`) and to
+/// prevent vector dilution on very large functions. Larger symbols are split in the index while
+/// remaining readable in full via `read_symbol` / `smgrep symbol`.
 pub const AST_MAX_SYMBOL_LINES: usize = 150;
 
 /// Chunking strategy (`Ast` symbol-aligned default vs opt-out `Lines65` windowing).

@@ -285,7 +285,17 @@ pub(crate) fn render_read_symbol_outputs(
             println!();
         }
         let suffix = if res.truncated {
-            format!(" (truncated, total {} lines)", res.total_lines)
+            let sym_end = res.start.saturating_add(res.total_lines.saturating_sub(1));
+            let next_line = res.end.saturating_add(1);
+            let resume = if next_line <= sym_end {
+                format!("; continua em {next_line}-{sym_end}")
+            } else {
+                String::new()
+            };
+            format!(
+                " (truncated at line {}, total {} lines{resume})",
+                res.end, res.total_lines
+            )
         } else {
             String::new()
         };

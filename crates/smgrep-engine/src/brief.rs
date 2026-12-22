@@ -7,7 +7,7 @@ use crate::language::Language;
 use crate::outline::extract_outline_from_str;
 use smgrep_core::{
     format_search_hit_header, format_visual_hit_header, path_search_tier,
-    resolve_workspace_path_checked, SearchHit,
+    resolve_workspace_path_checked, SearchHit, SymbolOutline,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -26,8 +26,14 @@ pub const EXCERPT_LINES: usize = 50;
 /// Default line cap for displayed code blocks 3..5 (variant C: meets avg_chars and mcf bounds).
 pub const TAIL_EXCERPT_LINES: usize = 30;
 /// Full chunk line cap for the top `MIN_WINDOW_TOP_N` displayed code blocks.
+///
+/// Search-layer display budget (distinct from the embedder chunk limit in `chunker.rs`): keeps
+/// the best hits readable without letting one oversized symbol crowd out the remaining top-5 files.
 pub const TOP_FULL_EXCERPT_LINES: usize = 150;
-/// Total characters of code printed.
+/// Total characters of code printed across the brief output.
+///
+/// Protects top-5 candidate diversity and keeps shell search results compact for agent context
+/// windows. Use `smgrep symbol` / `read_symbol` to read a full oversized symbol without this cap.
 pub const MAX_CODE_CHARS: usize = 16_000;
 
 /// Files each description puts in front, so one part of a question cannot crowd out another.
@@ -614,29 +620,173 @@ fn covered_fraction(lo: usize, hi: usize, printed: &[(usize, usize)]) -> f64 {
     cov as f64 / total as f64
 }
 
+/// Per-file Tree-sitter outline cache shared across header annotation and
+/// `# Other functions in shown files` so each shown file is parsed at most once.
+#[derive(Default)]
+struct OutlineCache {
+    entries: HashMap<String, Option<Vec<SymbolOutline>>>,
+}
+
+impl OutlineCache {
+    fn get(&mut self, root: &Path, rel: &str) -> Option<&[SymbolOutline]> {
+        if !self.entries.contains_key(rel) {
+            let parsed = (|| {
+                let lang = Language::from_path(Path::new(rel));
+                if lang == Language::Markdown || lang == Language::Unknown {
+                    return None;
+                }
+                let abs = resolve_workspace_path_checked(root, rel).ok()?;
+                let text = std::fs::read_to_string(abs).ok()?;
+                extract_outline_from_str(lang, &text).ok()
+            })();
+            self.entries.insert(rel.to_string(), parsed);
+        }
+        self.entries.get(rel).and_then(|opt| opt.as_deref())
+    }
+}
+
+/// Returns the most specific non-container AST symbol covering `start..=end`.
+///
+/// Filters out containers (`class`, `impl`, `mod`, `module`, `trait`, `namespace`) so a short
+/// method inside a large container never produces a false truncation warning. Prefers the
+/// smallest symbol that fully contains `start..=end`; otherwise falls back to the best
+/// overlapping symbol only when it covers more than half of the displayed block (e.g. a chunk
+/// with leading doc comments attached before the symbol signature).
+fn most_specific_enclosing_symbol(
+    syms: &[SymbolOutline],
+    start: usize,
+    end: usize,
+) -> Option<&SymbolOutline> {
+    let mut best_containing: Option<&SymbolOutline> = None;
+    for s in syms {
+        if is_container_kind(&s.kind) || s.end_line < s.start_line {
+            continue;
+        }
+        if s.start_line <= start && s.end_line >= end {
+            let span = s.end_line.saturating_sub(s.start_line);
+            let better =
+                best_containing.is_none_or(|b| span < b.end_line.saturating_sub(b.start_line));
+            if better {
+                best_containing = Some(s);
+            }
+        }
+    }
+    if best_containing.is_some() {
+        return best_containing;
+    }
+
+    let block_len = end.saturating_sub(start) + 1;
+    syms.iter()
+        .filter(|s| !is_container_kind(&s.kind) && s.end_line >= s.start_line)
+        .filter(|s| s.start_line <= end && s.end_line >= start)
+        .filter_map(|s| {
+            let ov_lo = s.start_line.max(start);
+            let ov_hi = s.end_line.min(end);
+            let overlap = ov_hi.saturating_sub(ov_lo) + 1;
+            // Require strict majority overlap so a block spanning two small functions doesn't
+            // falsely blame either function.
+            if overlap * 2 > block_len {
+                let span = s.end_line.saturating_sub(s.start_line) + 1;
+                Some((s, overlap, span))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|&(_, overlap, span)| (overlap, std::cmp::Reverse(span)))
+        .map(|(s, _, _)| s)
+}
+
+#[derive(Debug, Clone)]
+struct PartialSymbolInfo {
+    name: String,
+    sym_start: usize,
+    sym_end: usize,
+}
+
+impl PartialSymbolInfo {
+    fn total_lines(&self) -> usize {
+        self.sym_end.saturating_sub(self.sym_start) + 1
+    }
+
+    fn format_annotation(&self, shown_start: usize, shown_end: usize) -> String {
+        format!(
+            " [símbolo completo: {} linhas {}-{} ({}L; mostradas {shown_start}-{shown_end})]",
+            self.name,
+            self.sym_start,
+            self.sym_end,
+            self.total_lines()
+        )
+    }
+}
+
+fn find_partial_symbol_for_block(
+    root: Option<&Path>,
+    cache: &mut OutlineCache,
+    path: &str,
+    start: usize,
+    end: usize,
+) -> Option<PartialSymbolInfo> {
+    let r = root?;
+    let syms = cache.get(r, path)?;
+    let sym = most_specific_enclosing_symbol(syms, start, end)?;
+    if sym.name.trim().is_empty() {
+        return None;
+    }
+    let shown_lo = start.max(sym.start_line);
+    let shown_hi = end.min(sym.end_line);
+    if shown_lo > sym.start_line || shown_hi < sym.end_line {
+        Some(PartialSymbolInfo {
+            name: sym.name.clone(),
+            sym_start: sym.start_line,
+            sym_end: sym.end_line,
+        })
+    } else {
+        None
+    }
+}
+
+struct RenderedBlock {
+    header: String,
+    body: String,
+    extra_ranges: Vec<(usize, usize)>,
+}
+
+impl RenderedBlock {
+    fn into_string(self) -> String {
+        if self.extra_ranges.is_empty() {
+            format!("{}\n{}", self.header, self.body)
+        } else {
+            let extras = self
+                .extra_ranges
+                .iter()
+                .map(|&(s, e)| {
+                    if e > s {
+                        format!("{s}-{e}")
+                    } else {
+                        format!("{s}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} [match extra: {extras}]\n{}", self.header, self.body)
+        }
+    }
+}
+
 fn format_other_functions_section(
     root: &Path,
     file_order: &[&str],
     printed_ranges: &HashMap<&str, Vec<(usize, usize)>>,
+    outline_cache: &mut OutlineCache,
 ) -> String {
     let mut sections: Vec<String> = Vec::new();
     for &rel in file_order {
-        let Ok(abs) = resolve_workspace_path_checked(root, rel) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(abs) else {
-            continue;
-        };
-        let lang = Language::from_path(Path::new(rel));
-        if lang == Language::Markdown || lang == Language::Unknown {
-            continue;
-        }
-        let Ok(syms) = extract_outline_from_str(lang, &text) else {
+        let Some(syms) = outline_cache.get(root, rel) else {
             continue;
         };
         let ranges = printed_ranges.get(rel).map(Vec::as_slice).unwrap_or(&[]);
         let mut others: Vec<_> = syms
-            .into_iter()
+            .iter()
             .filter(|s| !is_container_kind(&s.kind) && s.end_line >= s.start_line)
             .filter(|s| covered_fraction(s.start_line, s.end_line, ranges) < 0.50)
             .collect();
@@ -1013,7 +1163,7 @@ fn try_render_code_hit(
     used: usize,
     base_max_lines: usize,
     is_fused: bool,
-) -> Option<(usize, usize, String, usize)> {
+) -> Option<(usize, usize, String, String, usize)> {
     let is_top_block = shown < MIN_WINDOW_TOP_N;
     let expanded = if is_top_block && !is_fused {
         root.and_then(|r| expand_min_window(r, hit))
@@ -1040,8 +1190,7 @@ fn try_render_code_hit(
     if let Some((orig_lo, orig_hi)) = anchor {
         let _ = write!(header, " [anchor {orig_lo}-{orig_hi}]");
     }
-    let block = format!("{header}\n{text}\n");
-    Some((start, end, block, size))
+    Some((start, end, header, format!("{text}\n"), size))
 }
 
 fn render_brief_inner(
@@ -1049,6 +1198,7 @@ fn render_brief_inner(
     descriptions: &[DescriptionHits],
     cfg: BriefMergeConfig,
 ) -> String {
+    let mut outline_cache = OutlineCache::default();
     if cfg.is_single_per_file() {
         let merged = merge_hits_with_config(descriptions, cfg);
         if merged.is_empty() {
@@ -1074,7 +1224,7 @@ fn render_brief_inner(
                 continue;
             }
             if shown < cfg.code_files {
-                if let Some((start, end, block, size)) = try_render_code_hit(
+                if let Some((start, end, mut header, body, size)) = try_render_code_hit(
                     root,
                     hit,
                     &stems,
@@ -1083,7 +1233,16 @@ fn render_brief_inner(
                     cfg.tail_excerpt_lines,
                     false,
                 ) {
-                    code.push_str(&block);
+                    if let Some(partial) = find_partial_symbol_for_block(
+                        root,
+                        &mut outline_cache,
+                        &hit.path,
+                        start,
+                        end,
+                    ) {
+                        header.push_str(&partial.format_annotation(start, end));
+                    }
+                    let _ = write!(code, "{header}\n{body}");
                     if !file_order.contains(&hit.path.as_str()) {
                         file_order.push(hit.path.as_str());
                     }
@@ -1102,7 +1261,8 @@ fn render_brief_inner(
             let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
         }
         if let Some(r) = root {
-            let others = format_other_functions_section(r, &file_order, &printed_ranges);
+            let others =
+                format_other_functions_section(r, &file_order, &printed_ranges, &mut outline_cache);
             if !others.is_empty() {
                 let _ = writeln!(code, "{others}");
             }
@@ -1116,7 +1276,9 @@ fn render_brief_inner(
         return "No results. Try other words, or `smgrep -r` with a name or literal text.\n".into();
     }
     let stems = word_stems(descriptions);
-    let (mut code, mut listed) = (String::new(), String::new());
+    let mut blocks: Vec<RenderedBlock> = Vec::new();
+    let mut partial_sliced_blocks: Vec<(&str, usize, usize, usize)> = Vec::new();
+    let mut listed = String::new();
     let (mut shown, mut used, mut listed_count) = (0usize, 0usize, 0usize);
     let mut shown_file_order: Vec<&str> = Vec::new();
     let mut printed_ranges: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
@@ -1147,8 +1309,33 @@ fn render_brief_inner(
                 if already_covered {
                     continue;
                 }
+                // Anti-peso-morto: do not emit a 2nd code block for another chunk inside an
+                // already-shown partial >150L symbol; record the extra match lines in the 1st header.
+                let dup_block_idx = partial_sliced_blocks
+                    .iter()
+                    .find(|&&(p, sym_lo, sym_hi, _)| {
+                        p == hit.path.as_str() && sym_lo <= h_lo && h_hi <= sym_hi
+                    })
+                    .map(|&(_, _, _, idx)| idx)
+                    .or_else(|| {
+                        let r = root?;
+                        let syms = outline_cache.get(r, &hit.path)?;
+                        let sym = most_specific_enclosing_symbol(syms, h_lo, h_hi)?;
+                        partial_sliced_blocks
+                            .iter()
+                            .find(|&&(p, sym_lo, sym_hi, _)| {
+                                p == hit.path.as_str()
+                                    && sym_lo == sym.start_line
+                                    && sym_hi == sym.end_line
+                            })
+                            .map(|&(_, _, _, idx)| idx)
+                    });
+                if let Some(idx) = dup_block_idx {
+                    blocks[idx].extra_ranges.push((h_lo, h_hi));
+                    continue;
+                }
                 if shown < cfg.code_files {
-                    if let Some((start, end, block, size)) = try_render_code_hit(
+                    if let Some((start, end, mut header, body, size)) = try_render_code_hit(
                         root,
                         hit,
                         &stems,
@@ -1157,7 +1344,29 @@ fn render_brief_inner(
                         cfg.tail_excerpt_lines,
                         false,
                     ) {
-                        code.push_str(&block);
+                        let block_idx = blocks.len();
+                        if let Some(partial) = find_partial_symbol_for_block(
+                            root,
+                            &mut outline_cache,
+                            &hit.path,
+                            start,
+                            end,
+                        ) {
+                            header.push_str(&partial.format_annotation(start, end));
+                            if partial.total_lines() > TOP_FULL_EXCERPT_LINES {
+                                partial_sliced_blocks.push((
+                                    hit.path.as_str(),
+                                    partial.sym_start,
+                                    partial.sym_end,
+                                    block_idx,
+                                ));
+                            }
+                        }
+                        blocks.push(RenderedBlock {
+                            header,
+                            body,
+                            extra_ranges: Vec::new(),
+                        });
                         if !shown_file_order.contains(&hit.path.as_str()) {
                             shown_file_order.push(hit.path.as_str());
                         }
@@ -1186,7 +1395,7 @@ fn render_brief_inner(
                         cfg.tail_excerpt_lines,
                         false,
                     );
-                    let v0_window = v0_rendered.as_ref().map(|&(s, e, _, _)| (s, e));
+                    let v0_window = v0_rendered.as_ref().map(|&(s, e, _, _, _)| (s, e));
                     let (fused, pre_omitted) =
                         fuse_adjacent_hits(root, primary, secondary, v0_window);
                     let fused_rendered = try_render_code_hit(
@@ -1198,8 +1407,8 @@ fn render_brief_inner(
                         FUSED_EXCERPT_LINES,
                         true,
                     )
-                    .map(|(s, e, mut blk, sz)| {
-                        if pre_omitted > 0 && !blk.contains("omitted") {
+                    .map(|(s, e, hdr, mut body, sz)| {
+                        if pre_omitted > 0 && !body.contains("omitted") {
                             let note = format_omitted_note(
                                 pre_omitted,
                                 false,
@@ -1207,10 +1416,10 @@ fn render_brief_inner(
                                 e + 1,
                                 e + pre_omitted,
                             );
-                            let trimmed = blk.trim_end_matches('\n');
-                            blk = format!("{trimmed}\n{note}\n");
+                            let trimmed = body.trim_end_matches('\n');
+                            body = format!("{trimmed}\n{note}\n");
                         }
-                        (s, e, blk, sz)
+                        (s, e, hdr, body, sz)
                     });
                     let rendered = match (fused_rendered, v0_rendered) {
                         (Some(f), Some(v0)) if f.0 <= v0.0 && f.1 >= v0.1 => Some(f),
@@ -1218,8 +1427,30 @@ fn render_brief_inner(
                         (Some(f), None) => Some(f),
                         (None, None) => None,
                     };
-                    if let Some((start, end, block, size)) = rendered {
-                        code.push_str(&block);
+                    if let Some((start, end, mut header, body, size)) = rendered {
+                        let block_idx = blocks.len();
+                        if let Some(partial) = find_partial_symbol_for_block(
+                            root,
+                            &mut outline_cache,
+                            &primary.path,
+                            start,
+                            end,
+                        ) {
+                            header.push_str(&partial.format_annotation(start, end));
+                            if partial.total_lines() > TOP_FULL_EXCERPT_LINES {
+                                partial_sliced_blocks.push((
+                                    primary.path.as_str(),
+                                    partial.sym_start,
+                                    partial.sym_end,
+                                    block_idx,
+                                ));
+                            }
+                        }
+                        blocks.push(RenderedBlock {
+                            header,
+                            body,
+                            extra_ranges: Vec::new(),
+                        });
                         if !shown_file_order.contains(&primary.path.as_str()) {
                             shown_file_order.push(primary.path.as_str());
                         }
@@ -1257,7 +1488,7 @@ fn render_brief_inner(
             continue;
         }
         if shown < cfg.code_files {
-            if let Some((start, end, block, size)) = try_render_code_hit(
+            if let Some((start, end, mut header, body, size)) = try_render_code_hit(
                 root,
                 hit,
                 &stems,
@@ -1266,7 +1497,25 @@ fn render_brief_inner(
                 cfg.tail_excerpt_lines,
                 false,
             ) {
-                code.push_str(&block);
+                let block_idx = blocks.len();
+                if let Some(partial) =
+                    find_partial_symbol_for_block(root, &mut outline_cache, &hit.path, start, end)
+                {
+                    header.push_str(&partial.format_annotation(start, end));
+                    if partial.total_lines() > TOP_FULL_EXCERPT_LINES {
+                        partial_sliced_blocks.push((
+                            hit.path.as_str(),
+                            partial.sym_start,
+                            partial.sym_end,
+                            block_idx,
+                        ));
+                    }
+                }
+                blocks.push(RenderedBlock {
+                    header,
+                    body,
+                    extra_ranges: Vec::new(),
+                });
                 if !shown_file_order.contains(&hit.path.as_str()) {
                     shown_file_order.push(hit.path.as_str());
                 }
@@ -1287,11 +1536,20 @@ fn render_brief_inner(
         }
     }
 
+    let mut code = String::new();
+    for block in blocks {
+        code.push_str(&block.into_string());
+    }
     if !listed.is_empty() {
         let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
     }
     if let Some(r) = root {
-        let others = format_other_functions_section(r, &shown_file_order, &printed_ranges);
+        let others = format_other_functions_section(
+            r,
+            &shown_file_order,
+            &printed_ranges,
+            &mut outline_cache,
+        );
         if !others.is_empty() {
             let _ = writeln!(code, "{others}");
         }
@@ -2209,5 +2467,219 @@ mod tests {
             parse_tail_excerpt_lines(Some("999")),
             TOP_FULL_EXCERPT_LINES
         );
+    }
+
+    fn make_1000_line_rs_file() -> (std::path::PathBuf, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-1000l-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines: Vec<String> = (1..120).map(|i| format!("// header line {i}")).collect();
+        lines.push("pub fn giant_fn() {".to_string()); // line 120
+        for i in 1..999 {
+            lines.push(format!("    let step_{i} = {i};")); // lines 121..=1118
+        }
+        lines.push("}".to_string()); // line 1119
+        assert_eq!(lines.len(), 1119);
+        std::fs::write(dir.join("giant.rs"), lines.join("\n")).unwrap();
+        (dir, lines)
+    }
+
+    fn hit_slice(path: &str, lines: &[String], lo: usize, hi: usize) -> SearchHit {
+        SearchHit {
+            path: path.into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some("giant_fn".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[lo - 1..hi].join("\n")),
+        }
+    }
+
+    #[test]
+    fn thousand_line_function_reports_same_ast_boundary_at_start_middle_and_end() {
+        let (dir, lines) = make_1000_line_rs_file();
+        for (lo, hi) in [(120, 219), (500, 599), (1020, 1119)] {
+            let h = hit_slice("giant.rs", &lines, lo, hi);
+            let out = render_brief_with_root(&dir, &[asked("giant_fn", vec![vec![h]])]);
+            let expected = format!(
+                "[símbolo completo: giant_fn linhas 120-1119 (1000L; mostradas {lo}-{hi})]"
+            );
+            assert!(
+                out.contains(&expected),
+                "range {lo}-{hi} missing '{expected}':\n{out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_80_line_function_emits_no_truncation_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-80l-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines: Vec<String> = (1..10).map(|i| format!("// pad {i}")).collect();
+        lines.push("pub fn complete_fn() {".to_string()); // line 10
+        for i in 1..79 {
+            lines.push(format!("    let v_{i} = {i};")); // lines 11..=88
+        }
+        lines.push("}".to_string()); // line 89
+        assert_eq!(lines.len(), 89);
+        std::fs::write(dir.join("ok.rs"), lines.join("\n")).unwrap();
+
+        let h = SearchHit {
+            path: "ok.rs".into(),
+            start_line: 10,
+            end_line: 89,
+            symbol: Some("complete_fn".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[9..89].join("\n")),
+        };
+        let out = render_brief_with_root(&dir, &[asked("complete_fn", vec![vec![h]])]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(out.contains("./ok.rs:10-89 (80L)"), "{out}");
+        assert!(
+            !out.contains("símbolo completo:"),
+            "complete 80L function must not emit truncation warning:\n{out}"
+        );
+    }
+
+    #[test]
+    fn short_method_inside_large_container_does_not_trigger_false_positive() {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-container-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines = vec!["pub struct Big;".to_string(), "impl Big {".to_string()];
+        // Pad ~750 lines inside the impl container before the target 40-line method.
+        for i in 0..75 {
+            lines.push(format!("    pub fn filler_{i}() {{"));
+            for j in 0..8 {
+                lines.push(format!("        let _f = {j};"));
+            }
+            lines.push("    }".to_string());
+        }
+        let m_start = lines.len() + 1;
+        lines.push("    pub fn target_method(&self) {".to_string());
+        for j in 1..39 {
+            lines.push(format!("        let _t_{j} = {j};"));
+        }
+        lines.push("    }".to_string());
+        let m_end = lines.len();
+        assert_eq!(m_end - m_start + 1, 40);
+        lines.push("}".to_string());
+        assert!(lines.len() >= 790);
+        std::fs::write(dir.join("big.rs"), lines.join("\n")).unwrap();
+
+        let h = SearchHit {
+            path: "big.rs".into(),
+            start_line: m_start,
+            end_line: m_end,
+            symbol: Some("target_method".into()),
+            kind: Some("method".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[m_start - 1..m_end].join("\n")),
+        };
+        let out = render_brief_with_root(&dir, &[asked("target_method", vec![vec![h]])]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !out.contains("símbolo completo:"),
+            "40L method inside large impl must not trigger container cut warning:\n{out}"
+        );
+    }
+
+    #[test]
+    fn two_hits_inside_same_1000_line_function_emit_only_one_code_block() {
+        let (dir, lines) = make_1000_line_rs_file();
+        let h1 = hit_slice("giant.rs", &lines, 120, 219);
+        let h2 = hit_slice("giant.rs", &lines, 500, 599);
+        let other = hit("other.rs", 1, "pub fn other() { let x = 1; }");
+        std::fs::write(dir.join("other.rs"), "pub fn other() { let x = 1; }\n").unwrap();
+
+        let out = render_brief_with_root(&dir, &[asked("giant_fn", vec![vec![h1, h2, other]])]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let code_section = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        assert_eq!(
+            code_section.matches("./giant.rs:").count(),
+            1,
+            "must emit only 1 code block for same >150L function:\n{code_section}"
+        );
+        assert!(
+            code_section.contains("[match extra: 500-599]"),
+            "must note extra match range in first block header:\n{code_section}"
+        );
+        assert!(
+            code_section.contains("./other.rs:"),
+            "other file must still be shown:\n{code_section}"
+        );
+    }
+
+    #[test]
+    fn thousand_line_function_top1_respects_max_code_chars_and_keeps_other_files() {
+        let (dir, lines) = make_1000_line_rs_file();
+        let h1 = hit_slice("giant.rs", &lines, 120, 269); // 150 lines
+        let mut search = vec![h1];
+        for idx in 2..=5 {
+            let name = format!("f{idx}.rs");
+            let body = format!("pub fn fn_{idx}() {{\n    let v = {idx};\n}}\n");
+            std::fs::write(dir.join(&name), &body).unwrap();
+            search.push(hit(&name, 1, body.trim_end()));
+        }
+        let out = render_brief_with_root(&dir, &[asked("giant_fn", vec![search])]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let code_section = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        let rendered_code_chars: usize = code_section
+            .lines()
+            .filter(|l| l.contains(" | "))
+            .map(|l| l.chars().count() + 1)
+            .sum();
+        assert!(
+            rendered_code_chars <= MAX_CODE_CHARS,
+            "rendered_code_chars={rendered_code_chars} exceeded MAX_CODE_CHARS={MAX_CODE_CHARS}"
+        );
+        for idx in 2..=5 {
+            assert!(
+                code_section.contains(&format!("./f{idx}.rs:")),
+                "expected file f{idx}.rs to remain visible:\n{code_section}"
+            );
+        }
     }
 }

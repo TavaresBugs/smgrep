@@ -100,6 +100,36 @@ fn is_container_kind(kind: &str) -> bool {
     )
 }
 
+fn most_specific_enclosing_symbol(
+    syms: &[SymbolOutline],
+    start: usize,
+    end: usize,
+) -> Option<&SymbolOutline> {
+    let mut best_containing: Option<&SymbolOutline> = None;
+    for s in syms {
+        if s.start_line <= start && s.end_line >= end {
+            let span = s.end_line.saturating_sub(s.start_line);
+            let better =
+                best_containing.is_none_or(|b| span < b.end_line.saturating_sub(b.start_line));
+            if better {
+                best_containing = Some(s);
+            }
+        }
+    }
+    if best_containing.is_some() {
+        return best_containing;
+    }
+    syms.iter()
+        .filter(|s| s.start_line <= end && s.end_line >= start)
+        .max_by_key(|s| {
+            let ov_lo = s.start_line.max(start);
+            let ov_hi = s.end_line.min(end);
+            let overlap = ov_hi.saturating_sub(ov_lo) + 1;
+            let span = s.end_line.saturating_sub(s.start_line) + 1;
+            (overlap, std::cmp::Reverse(span))
+        })
+}
+
 fn leading_doc_start_line(lines: &[&str], sym_start_line: usize) -> Option<usize> {
     if sym_start_line <= 1 || sym_start_line > lines.len() {
         return None;
@@ -560,6 +590,12 @@ struct StageSummary {
     min_distinct_files: usize,
     avg_printed_lines: f64,
     avg_brief_chars: f64,
+    brief_chars_p95: f64,
+    top5_hits_total: usize,
+    top5_hits_in_sliced_symbol: usize,
+    top5_hits_in_sliced_symbol_pct: f64,
+    duplicate_sliced_symbol_occurrences: usize,
+    duplicate_sliced_symbol_queries: usize,
     latency_ms_avg: f64,
     latency_ms_p50: f64,
     latency_ms_p95: f64,
@@ -942,6 +978,7 @@ fn audit_end_to_end_loss_funnel() {
     let chunk_cfg = ChunkerConfig::from_env();
     let mut chunks_by_file: HashMap<String, Vec<CodeChunk>> = HashMap::new();
     let mut non_blank_by_file: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut symbols_by_file: HashMap<String, Vec<SymbolOutline>> = HashMap::new();
     for (rel, content) in &disc.indexable {
         let norm = norm_query_path(rel);
         let non_blank: HashSet<usize> = content
@@ -950,6 +987,16 @@ fn audit_end_to_end_loss_funnel() {
             .filter_map(|(i, l)| (!l.trim().is_empty()).then_some(i + 1))
             .collect();
         let chunks = chunk_file_content(&norm, content, chunk_cfg);
+        let lang = Language::from_path(Path::new(&norm));
+        if lang != Language::Markdown && lang != Language::Unknown {
+            if let Ok(syms) = extract_outline_from_str(lang, content) {
+                let non_containers: Vec<SymbolOutline> = syms
+                    .into_iter()
+                    .filter(|s| !is_container_kind(&s.kind) && s.end_line >= s.start_line)
+                    .collect();
+                symbols_by_file.insert(norm.clone(), non_containers);
+            }
+        }
         non_blank_by_file.insert(norm.clone(), non_blank);
         chunks_by_file.insert(norm, chunks);
     }
@@ -978,6 +1025,7 @@ fn audit_end_to_end_loss_funnel() {
     let mut death_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_query: Vec<QueryFunnelTrace> = Vec::with_capacity(q_file.queries.len());
     let mut total_brief_chars = 0usize;
+    let mut brief_chars_samples: Vec<f64> = Vec::with_capacity(q_file.queries.len());
     let mut total_distinct_files = 0usize;
     let mut total_printed_lines = 0usize;
     let mut total_mean_span_cov = 0.0f64;
@@ -1071,8 +1119,45 @@ fn audit_end_to_end_loss_funnel() {
         let budget_truncated_blocks = code_only.matches("omitted — budget)").count();
         let cap_omitted_blocks = code_only.matches(" omitted)").count();
         total_brief_chars += brief_chars;
+        brief_chars_samples.push(brief_chars as f64);
         let (printed_lines, printed_files, printed_spans, printed_line_count) =
             parse_brief_printed_lines(&brief_out);
+        let mut sliced_counts_in_query: HashMap<(&str, usize, usize), usize> = HashMap::new();
+        for span_str in &printed_spans {
+            summary.top5_hits_total += 1;
+            let Some((file_part, range_part)) = span_str.rsplit_once(':') else {
+                continue;
+            };
+            let Some((s_str, e_str)) = range_part.split_once('-') else {
+                continue;
+            };
+            let (Ok(b_start), Ok(b_end)) = (s_str.parse::<usize>(), e_str.parse::<usize>()) else {
+                continue;
+            };
+            let Some(syms) = symbols_by_file.get(file_part) else {
+                continue;
+            };
+            let best_sym = most_specific_enclosing_symbol(syms, b_start, b_end);
+            if let Some(sym) = best_sym {
+                let sym_len = sym.end_line.saturating_sub(sym.start_line) + 1;
+                if sym_len > AST_MAX_SYMBOL_LINES {
+                    summary.top5_hits_in_sliced_symbol += 1;
+                    *sliced_counts_in_query
+                        .entry((file_part, sym.start_line, sym.end_line))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        let mut query_has_dup_sliced = false;
+        for &count in sliced_counts_in_query.values() {
+            if count >= 2 {
+                summary.duplicate_sliced_symbol_occurrences += count - 1;
+                query_has_dup_sliced = true;
+            }
+        }
+        if query_has_dup_sliced {
+            summary.duplicate_sliced_symbol_queries += 1;
+        }
         total_distinct_files += printed_files.len();
         summary.min_distinct_files = summary.min_distinct_files.min(printed_files.len());
         total_printed_lines += printed_line_count;
@@ -1308,6 +1393,11 @@ fn audit_end_to_end_loss_funnel() {
         summary.min_distinct_files = 0;
     } else {
         summary.avg_brief_chars = (total_brief_chars as f64) / (nq as f64);
+        brief_chars_samples.sort_by(f64::total_cmp);
+        summary.brief_chars_p95 = percentile_sorted(&brief_chars_samples, 95.0);
+        summary.top5_hits_in_sliced_symbol_pct =
+            (pct(summary.top5_hits_in_sliced_symbol, summary.top5_hits_total) * 100.0).round()
+                / 100.0;
         summary.avg_distinct_files =
             ((total_distinct_files as f64) / (nq as f64) * 100.0).round() / 100.0;
         summary.avg_printed_lines =
@@ -1375,16 +1465,27 @@ fn audit_end_to_end_loss_funnel() {
         pct(summary.stage4_all_spans_ge50_count, nq)
     );
     println!(
-        "Budget & Latency: files avg {:.2} (min {}) | lines avg {:.1} | chars avg {:.0} | non_code_top5: {} | vendor_top5: {} | latency avg/p50/p95: {:.1}/{:.1}/{:.1} ms",
+        "Budget & Latency: files avg {:.2} (min {}) | lines avg {:.1} | chars avg {:.0} (p95 {:.0}) | non_code_top5: {} | vendor_top5: {} | latency avg/p50/p95: {:.1}/{:.1}/{:.1} ms",
         summary.avg_distinct_files,
         summary.min_distinct_files,
         summary.avg_printed_lines,
         summary.avg_brief_chars,
+        summary.brief_chars_p95,
         summary.non_code_top5_queries,
         summary.vendor_top5_queries,
         summary.latency_ms_avg,
         summary.latency_ms_p50,
         summary.latency_ms_p95
+    );
+    println!(
+        "Sliced >{}L symbols in top-5: {}/{} ({:.2}%) | Duplicate chunks in same >{}L symbol: {} occurrences ({} queries)",
+        AST_MAX_SYMBOL_LINES,
+        summary.top5_hits_in_sliced_symbol,
+        summary.top5_hits_total,
+        summary.top5_hits_in_sliced_symbol_pct,
+        AST_MAX_SYMBOL_LINES,
+        summary.duplicate_sliced_symbol_occurrences,
+        summary.duplicate_sliced_symbol_queries
     );
     println!("\nDeath-stage breakdown:");
     for (stage, count) in &death_counts {

@@ -227,7 +227,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Read one or more complete symbols via AST outline (`<path>:<sym1,sym2>` or `<path> <sym1>...`; max 150 lines each)
+    /// Read one or more complete symbols via AST outline (`<path>:<sym1,sym2>` or `<path> <sym1>...`; no 150-line cap, byte-capped by `SMGREP_MAX_OUTPUT_BYTES`)
     #[command(visible_alias = "symbol")]
     ReadSymbol {
         /// Target `<path>:<sym1,sym2...>` pairs or `<path> <sym1> [<sym2>...]`
@@ -236,9 +236,9 @@ enum Commands {
         /// Start line hint when multiple overloaded symbols match
         #[arg(long)]
         start_line: Option<usize>,
-        /// Maximum lines returned per symbol body (hard cap: 150)
-        #[arg(long, default_value_t = 150)]
-        max_lines: usize,
+        /// Optional maximum lines returned per symbol body (omit for full symbol)
+        #[arg(long)]
+        max_lines: Option<usize>,
         /// Emit compact JSON output
         #[arg(long)]
         json: bool,
@@ -1095,11 +1095,7 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
             for (file, symbols) in grouped {
                 let hint = if symbols.len() == 1 { start_line } else { None };
                 for symbol in symbols {
-                    results.push(
-                        backend
-                            .read_symbol(&file, &symbol, hint, Some(max_lines))
-                            .await?,
-                    );
+                    results.push(backend.read_symbol(&file, &symbol, hint, max_lines).await?);
                 }
             }
             render_read_symbol_outputs(&results, json)?;
@@ -1534,6 +1530,25 @@ mod tests {
         let s_files = Cli::try_parse_from(["smgrep", "-o", "how auth works"]).unwrap();
         assert!(s_files.search.files_only);
         assert!(!s_files.regex_mode);
+
+        let sym_default = Cli::try_parse_from(["smgrep", "symbol", "src/a.ts:fnA"]).unwrap();
+        assert!(matches!(
+            sym_default.command,
+            Some(Commands::ReadSymbol {
+                max_lines: None,
+                ..
+            })
+        ));
+        let sym_explicit =
+            Cli::try_parse_from(["smgrep", "symbol", "src/a.ts:fnA", "--max-lines", "500"])
+                .unwrap();
+        assert!(matches!(
+            sym_explicit.command,
+            Some(Commands::ReadSymbol {
+                max_lines: Some(500),
+                ..
+            })
+        ));
 
         let r_capped = Cli::try_parse_from(["smgrep", "read", "src/a.ts", "1", "500"]).unwrap();
         assert!(matches!(

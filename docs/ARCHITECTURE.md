@@ -8,7 +8,7 @@ The Rust workspace is organized into five crates:
 2. **`smgrep-engine`**: local indexing and retrieval engine:
    - File walker and read guard with a built-in noise guard (skipping binary/media/PDF/audio/font/archive/DB assets, `*.tiktoken` BPE tables, minified bundles, and framework caches like `.next/`, `target/`, `node_modules/`), honoring `.gitignore` (root + nested), `.git/info/exclude`, global gitignore, `.smgrepignore` (plus legacy `.ckignore` / `.osgrepignore`), while unconditionally blocking `.git/**`, `.smgrep/**`, `.env*` secrets, and binary/visual/audio reads (`read.rs`).
    - Workspace setup & CLI/engine primitives (`init`, `outline`/`read-symbol` across 13 code languages incl. Kotlin + Markdown, `repo-map`, `verify`), opt-in visual indexing (`visual.rs`, images + Poppler `pdftoppm` PDF pages), and opt-in audio indexing (`audio.rs`, `ffmpeg` `16 kHz` mono WAV windows) reading optional `.smgrep.toml` configuration.
-   - Tree-sitter AST chunker grouping small adjacent declarations coherently (`min_lines = 30`, `target_lines = 65`, `max_lines = 100`, `overlap = 10`) and formatting chunks cleanly (`title: <rel_path> | text: ` for `EmbeddingGemma 2`, or `File: <rel_path>` for other presets).
+   - Tree-sitter AST chunker defaulting to `ChunkMode::Ast` (standalone symbols `10..=150L`, micro definitions grouped, oversized symbols split with parent metadata; `ChunkMode::Lines65` `min=30/target=65/max=100/overlap=10` opt-out via `SMGREP_CHUNK_MODE=lines65`), keeping chunks within `DEFAULT_MAX_CHUNK_CHARS = 8000` and formatting them cleanly (`title: <rel_path> | text: ` for `EmbeddingGemma 2`, or `File: <rel_path>` for other presets).
    - Vector index (`arroy` `f16` backed by `heed`/LMDB) + lexical BM25 (`tantivy` with `camelCase`/`snake_case` identifier splitting).
    - Multi-workspace local HTTP daemon (`daemon/`: `discovery.rs`, `protocol.rs`, `pool.rs`, `server.rs`, `client.rs`) protected by a `0600` bearer token file (`daemon.json`) and configurable idle shutdown timers.
    - Modular embedders (`embedder/`: `llama_server.rs`, `onnx.rs`, `mock.rs`) and direct native LSP subsystem (`lsp/`: `resolve.rs`, `native.rs`, `workspace_edit.rs`, `serena_bridge.rs`).
@@ -26,8 +26,18 @@ The Rust workspace is organized into five crates:
 2. **Shell output with code (`smgrep "<part>" ["<part>" ...]`, `brief.rs`)**:
    - Updates the index first. A missing index is only created at the root of a Git repository, so a search from a home folder never starts indexing it.
    - Runs the dense and the hybrid search for each description (up to 4, 40 hits each), joins all lists by rank (RRF, `k = 8`), and pushes down docs and data (`2.5`) and tests (`1.6`). The 2 best files of each description come first, so one part of a question cannot crowd out another.
-   - Prints one hit per file: numbered code for 5 files (up to 50 lines each, 16,000 characters in total) and one line for each of the next 10.
+   - Prints up to 5 code blocks (up to 2 chunks per file; top-2 blocks up to `150L`, blocks 3..5 up to `30L`, `MAX_CODE_CHARS = 16,000` total) and one line for each of the next 10 candidates. When a displayed block covers `<100%` of its most specific non-container AST symbol, its header reports the full AST boundary (`símbolo completo: <name> linhas X-Y (NL; mostradas a-b)`); a second chunk inside the same partial `>150L` symbol is suppressed (its line range is noted on the first block's header).
    - `-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank` or a mode flag selects the plain list of locations. MCP tools and `smgrep cli` do not use this output.
+
+### Layer Limits
+
+| Layer          | File                                  | Constants                                                                            | Why it exists                                                                               |
+| -------------- | ------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| Index chunking | `crates/smgrep-engine/src/chunker.rs` | `AST_MAX_SYMBOL_LINES = 150`, `DEFAULT_MAX_CHUNK_CHARS = 8000`                       | Physical embedder window (`2048` tokens in `embeddinggemma-2`) and avoiding vector dilution |
+| Search display | `crates/smgrep-engine/src/brief.rs`   | `TOP_FULL_EXCERPT_LINES = 150`, `TAIL_EXCERPT_LINES = 30`, `MAX_CODE_CHARS = 16_000` | Keeps top-5 candidate diversity and compact search output                                   |
+| Symbol reading | `crates/smgrep-engine/src/read.rs`    | No line cap (`max_lines: None` returns full symbol); `DEFAULT_MAX_OUTPUT_BYTES`      | Avoids silent symbol cuts; payload size is guarded in bytes                                 |
+| Payload guard  | `crates/smgrep-core/src/lib.rs`       | `DEFAULT_MAX_OUTPUT_BYTES = 24_576` (`SMGREP_MAX_OUTPUT_BYTES`)                      | `smgrep` payload guard (not an MCP protocol limit), configurable by env                     |
+
 3. **Legacy Optional Reranking (`--rerank` / `rerank: true`, CC-BY-NC-4.0)**:
    - Retained solely as an opt-in legacy flag (`jinaai/jina-reranker-v2-base-multilingual` FP16 ONNX) for workflows that explicitly pass `--rerank`; unnecessary under the default `EmbeddingGemma 2` GPU pipeline.
 4. **Anchor Snippets (`--snippet N`)**:

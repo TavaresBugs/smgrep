@@ -103,8 +103,11 @@ pub fn read_lines(
     Ok(selected.join("\n"))
 }
 
+/// Default line cap for raw line-range reads (`read` / `smg.read(path, start, end)`).
+///
+/// Does **not** cap AST symbol reads (`read_symbol` / `smgrep symbol`): symbol reading has no
+/// artificial line cap and relies on `SMGREP_MAX_OUTPUT_BYTES` for payload protection.
 pub const DEFAULT_READ_MAX_LINES: usize = 150;
-pub const DEFAULT_READ_SYMBOL_MAX_LINES: usize = DEFAULT_READ_MAX_LINES;
 
 /// Result of a bounded line-range read.
 #[derive(Debug, Clone)]
@@ -149,13 +152,43 @@ pub fn read_lines_bounded(
     })
 }
 
-/// Reads a single symbol's body via native Tree-sitter outline + bounded line slice (hard cap: 150 lines).
+/// Reads a single symbol's body via native Tree-sitter outline.
+///
+/// Has no artificial 150-line cap:
+/// - `max_lines: None` returns the full symbol (`start_line..=end_line`).
+/// - `max_lines: Some(n)` caps the slice to `n` lines without an upper clamp.
+///
+/// Payload size protection lives at the byte layer (`SMGREP_MAX_OUTPUT_BYTES` /
+/// [`smgrep_core::DEFAULT_MAX_OUTPUT_BYTES`]). When byte truncation occurs, `truncated` is `true`
+/// and `end` reports the exact last line included.
 pub fn read_symbol(
     workspace_root: &Path,
     path: &str,
     symbol: &str,
     start_line: Option<usize>,
     max_lines: Option<usize>,
+) -> Result<smgrep_core::ReadSymbolResult> {
+    read_symbol_with_max_bytes(
+        workspace_root,
+        path,
+        symbol,
+        start_line,
+        max_lines,
+        smgrep_core::max_output_bytes_from_env(),
+    )
+}
+
+/// Reads a single symbol's body with an explicit byte cap on `content`.
+///
+/// When either `max_lines` or `max_bytes` truncates the body, `truncated` is set to `true` and
+/// `end` reflects the exact 1-indexed line where the returned body stopped.
+pub fn read_symbol_with_max_bytes(
+    workspace_root: &Path,
+    path: &str,
+    symbol: &str,
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+    max_bytes: usize,
 ) -> Result<smgrep_core::ReadSymbolResult> {
     let resolved = resolve_workspace_path_with_suggestions(workspace_root, path)?;
     let canon_root = workspace_root.canonicalize()?;
@@ -178,24 +211,49 @@ pub fn read_symbol(
     let chosen =
         crate::outline::resolve_symbol_outline(&canon_root, &rel, &syms, symbol, start_line)?;
 
-    let cap = max_lines
-        .unwrap_or(DEFAULT_READ_SYMBOL_MAX_LINES)
-        .clamp(1, DEFAULT_READ_SYMBOL_MAX_LINES);
     let total_lines = chosen.end_line.saturating_sub(chosen.start_line) + 1;
-    let capped_end = chosen.end_line.min(chosen.start_line + cap - 1);
-    let truncated = capped_end < chosen.end_line;
+    let line_capped_end = match max_lines {
+        Some(n) => chosen
+            .end_line
+            .min(chosen.start_line.saturating_add(n.max(1) - 1)),
+        None => chosen.end_line,
+    };
 
     let all_lines: Vec<&str> = source.lines().collect();
     let s_idx = chosen.start_line.saturating_sub(1).min(all_lines.len());
-    let e_idx = capped_end.min(all_lines.len());
-    let content = all_lines[s_idx..e_idx].join("\n");
+    let e_idx = line_capped_end.min(all_lines.len());
+    let slice = &all_lines[s_idx..e_idx];
+
+    let mut used_bytes = 0usize;
+    let mut kept = 0usize;
+    let mut byte_truncated = false;
+    for line in slice {
+        let sep = usize::from(kept > 0);
+        let needed = sep + line.len();
+        if used_bytes + needed > max_bytes {
+            byte_truncated = true;
+            break;
+        }
+        used_bytes += needed;
+        kept += 1;
+    }
+
+    let (actual_end, content) = if kept == 0 {
+        // First line alone exceeds `max_bytes`: return empty slice anchored at `start_line`
+        // (or truncated warning via `truncated = true` and `end = start_line`).
+        (chosen.start_line, String::new())
+    } else {
+        (chosen.start_line + kept - 1, slice[..kept].join("\n"))
+    };
+    let line_truncated = line_capped_end < chosen.end_line;
+    let truncated = line_truncated || byte_truncated;
 
     Ok(smgrep_core::ReadSymbolResult {
         path: rel,
         symbol: chosen.name,
         kind: chosen.kind,
         start: chosen.start_line,
-        end: capped_end,
+        end: actual_end,
         total_lines,
         truncated,
         content,
@@ -208,7 +266,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn read_symbol_extracts_body_and_enforces_150_line_cap() {
+    fn read_symbol_returns_full_body_without_150_line_cap_and_honors_explicit_max_lines() {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("big.ts");
         let mut src = String::from("export function smallFn(a: number) {\n  return a + 1;\n}\n\nexport function hugeFn() {\n");
@@ -225,10 +283,56 @@ mod tests {
         assert!(!small.truncated);
         assert!(small.content.contains("return a + 1;"));
 
-        let huge = read_symbol(dir.path(), "big.ts", "hugeFn", None, Some(500)).unwrap();
-        assert_eq!(huge.symbol, "hugeFn");
-        assert!(huge.truncated);
-        assert_eq!(huge.end - huge.start + 1, DEFAULT_READ_SYMBOL_MAX_LINES);
+        let huge_full = read_symbol(dir.path(), "big.ts", "hugeFn", None, None).unwrap();
+        assert_eq!(huge_full.symbol, "hugeFn");
+        assert!(!huge_full.truncated);
+        assert_eq!(huge_full.total_lines, 183);
+        assert_eq!(huge_full.end - huge_full.start + 1, 183);
+        assert!(huge_full.content.contains("const v0 = 0;"));
+        assert!(huge_full.content.contains("const v179 = 179;"));
+
+        let huge_explicit = read_symbol(dir.path(), "big.ts", "hugeFn", None, Some(165)).unwrap();
+        assert!(huge_explicit.truncated);
+        assert_eq!(huge_explicit.end - huge_explicit.start + 1, 165);
+    }
+
+    #[test]
+    fn read_symbol_1000_line_function_full_and_byte_truncated() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("thousand.rs");
+        let mut lines: Vec<String> = (1..120).map(|i| format!("// pad {i}")).collect();
+        lines.push("pub fn giant_fn() {".to_string()); // line 120
+        for i in 1..999 {
+            lines.push(format!("    let x_{i} = {i};")); // lines 121..=1118
+        }
+        lines.push("}".to_string()); // line 1119
+        assert_eq!(lines.len(), 1119);
+        std::fs::write(&file, lines.join("\n")).unwrap();
+
+        let full = read_symbol(dir.path(), "thousand.rs", "giant_fn", None, None).unwrap();
+        assert_eq!(full.start, 120);
+        assert_eq!(full.end, 1119);
+        assert_eq!(full.total_lines, 1000);
+        assert!(!full.truncated);
+        assert!(full.content.starts_with("pub fn giant_fn() {"));
+        assert!(full.content.ends_with('}'));
+
+        let limited =
+            read_symbol_with_max_bytes(dir.path(), "thousand.rs", "giant_fn", None, None, 200)
+                .unwrap();
+        assert_eq!(limited.start, 120);
+        assert_eq!(limited.total_lines, 1000);
+        assert!(limited.truncated);
+        assert!(limited.end >= 120 && limited.end < 1119);
+        assert!(limited.content.len() <= 200);
+        let expected_lines = limited.end - limited.start + 1;
+        assert_eq!(limited.content.lines().count(), expected_lines);
+        assert!(limited
+            .content
+            .lines()
+            .last()
+            .unwrap()
+            .contains(&format!("x_{}", limited.end - 120)));
     }
 
     #[test]

@@ -11,7 +11,6 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use smgrep_core::{PathFilter, SearchMode, DEFAULT_MAX_OUTPUT_BYTES, WORKSPACE_ESCAPE_ERR};
-use smgrep_engine::read::DEFAULT_READ_MAX_LINES;
 
 pub const MAX_CLI_BATCH_CMDS: usize = 8;
 
@@ -573,9 +572,7 @@ fn parse_symbol_args(args: &[String], mut root: Option<String>) -> Result<Parsed
         match flag {
             "--root" => root = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
             "--max-lines" => {
-                max_lines = Some(
-                    next_flag_usize(flag, inline, args, &mut i)?.clamp(1, DEFAULT_READ_MAX_LINES),
-                );
+                max_lines = Some(next_flag_usize(flag, inline, args, &mut i)?.max(1));
             }
             unknown if unknown.starts_with('-') => {
                 bail!("cli symbol: unsupported option `{unknown}`");
@@ -727,11 +724,6 @@ async fn execute_parsed_cli_cmd(
             max_lines,
         } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
-            let cap = Some(
-                max_lines
-                    .unwrap_or(DEFAULT_READ_MAX_LINES)
-                    .clamp(1, DEFAULT_READ_MAX_LINES),
-            );
             let mut all_results = Vec::new();
             for (path, syms) in targets {
                 let mut part = execute_read_symbols(
@@ -740,7 +732,7 @@ async fn execute_parsed_cli_cmd(
                     &path,
                     &syms,
                     None,
-                    cap,
+                    max_lines,
                 )
                 .await?;
                 all_results.append(&mut part);
@@ -981,14 +973,22 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
         assert!(rsym_err.contains("Use `symbol path:sym1,sym2`"));
 
         let sym_cmds =
-            split_and_tokenize_cli("symbol src/a.ts:fnA,fnB src/b.ts:fnC --max-lines 90").unwrap();
+            split_and_tokenize_cli("symbol src/a.ts:fnA,fnB src/b.ts:fnC --max-lines 500").unwrap();
         assert!(matches!(
             parse_cli_tokens(&sym_cmds[0].1).unwrap(),
             ParsedCliCmd::Symbol {
                 targets,
-                max_lines: Some(90),
+                max_lines: Some(500),
                 ..
             } if targets.len() == 2
+        ));
+        let sym_default_cmds = split_and_tokenize_cli("symbol src/a.ts:fnA").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&sym_default_cmds[0].1).unwrap(),
+            ParsedCliCmd::Symbol {
+                max_lines: None,
+                ..
+            }
         ));
 
         let files_only_cmds = split_and_tokenize_cli("search -o \"auth flow\"").unwrap();

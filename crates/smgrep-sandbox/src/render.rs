@@ -288,7 +288,14 @@ fn format_read_symbol(map: &Map<String, Value>) -> String {
         .unwrap_or(false);
     let content = map.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let suffix = if truncated {
-        format!(" (truncated, total {total} lines)")
+        let sym_end = start.saturating_add(total.saturating_sub(1));
+        let next_line = end.saturating_add(1);
+        let resume = if next_line <= sym_end {
+            format!("; continua em {next_line}-{sym_end}")
+        } else {
+            String::new()
+        };
+        format!(" (truncated at line {end}, total {total} lines{resume})")
     } else {
         String::new()
     };
@@ -887,10 +894,11 @@ pub(crate) fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
         return text;
     }
     let orig_len = text.len();
-    let notice = format!(
+    let base_notice = format!(
         "\n\n[truncated: {orig_len} bytes > {max_bytes} bytes limit — narrow limit/path or read target lines directly via host read_file]"
     );
-    let keep_budget = max_bytes.saturating_sub(notice.len());
+    let reserve = base_notice.len() + 32;
+    let keep_budget = max_bytes.saturating_sub(reserve);
     let mut cut = keep_budget.min(text.len());
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
@@ -899,6 +907,26 @@ pub(crate) fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
     if let Some(nl) = text[..cut].rfind('\n') {
         if nl > cut / 2 {
             cut = nl;
+        }
+    }
+    let last_line_note = text[..cut]
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let (num, _) = line.split_once(" | ")?;
+            num.trim().parse::<usize>().ok()
+        })
+        .map(|ln| format!(" (stopped at line {ln})"))
+        .unwrap_or_default();
+    let notice = format!(
+        "\n\n[truncated{last_line_note}: {orig_len} bytes > {max_bytes} bytes limit — narrow limit/path or read target lines directly via host read_file]"
+    );
+    // If notice was shorter than reserved slack, we still strictly obey `max_bytes`.
+    if cut + notice.len() > max_bytes {
+        let tight = max_bytes.saturating_sub(notice.len());
+        cut = tight.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
         }
     }
     let mut truncated = text[..cut].to_string();
@@ -1282,5 +1310,35 @@ mod tests {
         ]);
         let ctx_out = render_compact_output(&ctx_matches, &[], 8192);
         assert!(ctx_out.contains("./src/a.rs:8-12 (5L) [function check]\n```rs\n 9 | // check token\n10 | let ok = verify();\n11 | return ok;\n```"));
+    }
+
+    #[test]
+    fn truncated_read_symbol_and_byte_budget_report_stopped_line() {
+        let sym = json!({
+            "path": "src/giant.rs",
+            "symbol": "giant_fn",
+            "kind": "function",
+            "start": 120,
+            "end": 519,
+            "totalLines": 1000,
+            "truncated": true,
+            "content": "120 | pub fn giant_fn() {\n519 |     let x = 399;"
+        });
+        let rendered = render_compact_output(&sym, &[], 8192);
+        assert!(
+            rendered.contains("truncated at line 519, total 1000 lines; continua em 520-1119"),
+            "{rendered}"
+        );
+
+        let numbered = (120..=220)
+            .map(|i| format!("{i} | let value_{i} = \"abcdefghijklmnopqrstuvwxyz\";"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = enforce_byte_budget(numbered, 400);
+        assert!(capped.len() <= 400, "len={} > 400", capped.len());
+        assert!(
+            capped.contains("truncated (stopped at line "),
+            "expected stopped line in notice: {capped}"
+        );
     }
 }

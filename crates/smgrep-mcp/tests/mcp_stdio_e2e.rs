@@ -564,7 +564,8 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
         .expect("smg declaration missing");
     let before = &desc[..start];
     assert!(
-        before.contains("read<=150L")
+        before.contains("read(lines)<=150L")
+            && before.contains("read(sym)=full")
             && before.contains("limit=25")
             && before.contains("outline/diag<=25 paths"),
         "EXECUTE_TOOL_DESCRIPTION must document limits before declare const smg:{{, got: {before}"

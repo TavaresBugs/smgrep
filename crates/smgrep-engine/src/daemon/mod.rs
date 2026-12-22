@@ -22,7 +22,8 @@ pub use protocol::{
     FilesRequest, GitDiffRequest, GitRecentRequest, IndexRequest, LspDefRequest, LspDiagRequest,
     LspEditRequest, LspHoverRequest, LspHoverResponse, LspRefsRequest, LspRenameRequest,
     OutlineRequest, PatchRequest, ReadRequest, ReadResponse, ReadSymbolRequest, RegexRequest,
-    RepoMapRequest, SearchRequest, ShutdownResponse, StatusRequest, VerifyRequest,
+    RepoMapRequest, SearchPairRequest, SearchPairResponse, SearchRequest, ShutdownResponse,
+    StatusRequest, VerifyRequest,
 };
 pub use server::{
     run_daemon_foreground, start_daemon, validate_daemon_bind_host, DaemonState, RunningDaemon,

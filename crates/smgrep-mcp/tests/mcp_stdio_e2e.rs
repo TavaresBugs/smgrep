@@ -145,7 +145,7 @@ impl TestMcpHarness {
         client
             .index(&IndexRequest {
                 root: ws.path().to_path_buf(),
-                model: Some("mxbai-xsmall".into()),
+                model: Some("embeddinggemma-2-q8-768".into()),
                 force: false,
                 switch_model: false,
             })

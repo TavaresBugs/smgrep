@@ -9,7 +9,8 @@ use super::protocol::{
     FilesRequest, GitDiffRequest, GitRecentRequest, IndexRequest, LspDefRequest, LspDiagRequest,
     LspEditRequest, LspHoverRequest, LspHoverResponse, LspRefsRequest, LspRenameRequest,
     OutlineRequest, PatchRequest, ReadRequest, ReadResponse, ReadSymbolRequest, RegexRequest,
-    RepoMapRequest, SearchRequest, ShutdownResponse, StatusRequest, VerifyRequest,
+    RepoMapRequest, SearchPairRequest, SearchPairResponse, SearchRequest, ShutdownResponse,
+    StatusRequest, VerifyRequest,
 };
 use crate::repo_map::{RepoMapOptions, RepoMapResult};
 use crate::store::IndexReport;
@@ -317,6 +318,27 @@ impl DaemonClient {
             },
         )
         .await
+    }
+
+    pub async fn search_pair(
+        &self,
+        root: &Path,
+        query: &str,
+        sem_opts: SearchOptions,
+        hybrid_opts: SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        let resp: SearchPairResponse = self
+            .post_json(
+                "/v1/search-pair",
+                &SearchPairRequest {
+                    root: root.to_path_buf(),
+                    query: query.to_string(),
+                    sem_opts,
+                    hybrid_opts,
+                },
+            )
+            .await?;
+        Ok((resp.sem_hits, resp.hybrid_hits))
     }
 
     pub async fn outline(&self, root: &Path, path: &str) -> Result<Vec<SymbolOutline>> {

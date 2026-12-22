@@ -51,6 +51,20 @@ pub struct SearchRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPairRequest {
+    pub root: PathBuf,
+    pub query: String,
+    pub sem_opts: SearchOptions,
+    pub hybrid_opts: SearchOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchPairResponse {
+    pub sem_hits: Vec<smgrep_core::SearchHit>,
+    pub hybrid_hits: Vec<smgrep_core::SearchHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineRequest {
     pub root: PathBuf,
     pub path: String,

@@ -1,6 +1,6 @@
 # How to Use & Adapt SMGrep to Any Repository
 
-SMGrep works out-of-the-box with zero configuration (defaulting to **`embeddinggemma-2-q8-768`** 1-shot hybrid search on CUDA builds, or `mxbai-xsmall` on CPU builds), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
+SMGrep works out-of-the-box with zero configuration (defaulting to **`embeddinggemma-2-q8-768`** 1-shot hybrid search on both CUDA and CPU builds), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
 
 ## 1. Quick Start (Any Repository)
 
@@ -81,7 +81,7 @@ cargo install --locked --force --git https://github.com/TavaresBugs/smgrep smgre
 
 - **Default GPU (`embeddinggemma-2-q8-768`, `--features cuda`):** 768d GGUF (`296 MB`, `8k` context, `Apache-2.0`), bidirectional mean pooling + Flash Attention (`-fa on`) + native `title: {path} | text: ` formatting (`~550 MiB` VRAM). Best multilingual accuracy and unified multimodal (`[visual]` + `[audio]`) support with zero reranker overhead.
 - **Compact GPU (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (~56% smaller Whisper index on disk).
-- **CPU Fallback (`mxbai-xsmall`):** default on non-CUDA builds (or pass `smgrep index --model mxbai-xsmall`), zero external services required.
+- **CPU Mode (`embeddinggemma-2-q8-768`):** uses the same default model via `llama-server` on CPU (`SMGREP_LLAMA_NGL=0` or non-CUDA builds).
 - **Legacy GPU (`nemotron-3.5-embed-q6-1024`, `qwen3-emb-0.6b-gguf`):** preserved for backward compatibility via `smgrep index --model <preset> --switch-model`. If you are upgrading an existing `v1.1.x` (`Nemotron-3.5`) or `v1.0.x` (`Qwen3-0.6B`) index to the new default `embeddinggemma-2-q8-768`, run `smgrep index --switch-model`.
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
@@ -300,7 +300,6 @@ smgrep doctor v1.2.1
     embeddinggemma-2-mmproj:     cached (sha256 ok, opt-in [visual]/[audio])
     pdftoppm (PDF visual):       ok (/usr/bin/pdftoppm)
     ffmpeg (audio opt-in):       ok (/usr/bin/ffmpeg)
-    mxbai-xsmall:                present (hf-hub CPU fallback)
     nemotron-3.5-embed-q6-1024:  not cached (legacy GPU preset)
     qwen3-emb-0.6b-gguf:         not cached (optional legacy preset) (tokenizer.json: not cached)
     qwen3-reranker-0.6b-q8_0:    present (sha256 ok, auto-enabled, Apache-2.0, ~+1.35 GiB VRAM; --no-rerank to skip)
@@ -325,8 +324,7 @@ ready | model=embeddinggemma-2-q8-768 (768d) | files=54 | chunks=490 | index=5.9
 
 | Component                          | Model / Crate                                   | Footprint                           | Official Source                                                                                                                                                   | License                          |
 | :--------------------------------- | :---------------------------------------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------- |
-| **Default CPU Embedder**           | `mxbai-embed-xsmall-v1` (384d)                  | ONNX INT8 (~23 MB), CPU RAM         | [mixedbread-ai/mxbai-embed-xsmall-v1](https://huggingface.co/mixedbread-ai/mxbai-embed-xsmall-v1)                                                                 | **Apache-2.0**                   |
-| **Default GPU Embedder**           | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0**                   |
+| **Default Embedder (GPU & CPU)**   | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0**                   |
 | **Opt-In Multimodal Projector**    | `EmbeddingGemma 2 mmproj` (`BF16`)              | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF)                                                                             | **Apache-2.0**                   |
 | **Optional Auto-Enabled Reranker** | `Qwen3-Reranker-0.6B-Q8_0`                      | GGUF (~610 MB), `~+1.35 GiB` VRAM   | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF](https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF)                                                           | **Apache-2.0**                   |
 | **Legacy GPU Embedders**           | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B`          | Optional `--model`                  | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF)                      | **OpenMDW-1.1** / **Apache-2.0** |

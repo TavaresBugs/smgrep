@@ -3,10 +3,7 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "cuda")]
 pub const DEFAULT_MODEL_ID: &str = "embeddinggemma-2-q8-768";
-#[cfg(not(feature = "cuda"))]
-pub const DEFAULT_MODEL_ID: &str = "mxbai-xsmall";
 
 pub const NEMOTRON_CACHE_DIR: &str = "nemotron_3.5_embed_gguf";
 pub const NEMOTRON_GGUF_REPO: &str = "maternion/Nemotron-3.5-Embed-1B-GGUF";
@@ -162,10 +159,8 @@ pub fn llama_gguf_config(model_id: &str) -> Option<LlamaGgufConfig> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProvider {
-    /// GGUF provider via managed `llama-server` child process (`--embedding --pooling last`).
+    /// GGUF provider via managed `llama-server` child process (`--embedding`).
     LlamaServerGguf,
-    /// Direct ONNX provider (`ort` + `tokenizers`) for `mixedbread-ai/mxbai-embed-xsmall-v1`.
-    MixedbreadOnnx,
     /// Provider via `fastembed::TextEmbedding`.
     FastEmbed,
 }
@@ -191,7 +186,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         max_tokens: 2048,
         query_prefix: "task: code retrieval | query: ",
         doc_prefix: "title: none | text: ",
-        description: "Default GPU preset: EmbeddingGemma 2 Q8_0 GGUF (768d, 8k ctx, mean pooling, Apache-2.0)",
+        description: "Default preset: EmbeddingGemma 2 Q8_0 GGUF (768d, 2048t / 8k ctx, mean pooling, Apache-2.0)",
     },
     ModelSpec {
         id: "embeddinggemma-2-q8-512",
@@ -242,16 +237,6 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         query_prefix: "Instruct: Given a code search query, retrieve relevant source code snippets\nQuery: ",
         doc_prefix: "",
         description: "Legacy GPU preset: Qwen3-Embedding-0.6B Q8_0 GGUF (1024d, Apache-2.0 via llama-server)",
-    },
-    ModelSpec {
-        id: "mxbai-xsmall",
-        hf_repo: "mixedbread-ai/mxbai-embed-xsmall-v1",
-        provider: ModelProvider::MixedbreadOnnx,
-        dimensions: 384,
-        max_tokens: 4096,
-        query_prefix: "Represent this sentence for searching relevant passages: ",
-        doc_prefix: "",
-        description: "Portable CPU preset (22.7M params, 384d, 4k context)",
     },
     ModelSpec {
         id: "bge-small",

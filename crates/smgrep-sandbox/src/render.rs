@@ -1012,11 +1012,11 @@ mod tests {
 
         // Status
         let status = json!({
-            "ready": true, "model": "mxbai-xsmall", "dims": 384, "files": 37, "chunks": 468, "sizeMb": 2.2
+            "ready": true, "model": "embeddinggemma-2-q8-768", "dims": 768, "files": 37, "chunks": 468, "sizeMb": 2.2
         });
         assert_eq!(
             render_compact_output(&status, &[], 8192),
-            "ready | model=mxbai-xsmall (384d) | files=37 | chunks=468 | index=2.2MB"
+            "ready | model=embeddinggemma-2-q8-768 (768d) | files=37 | chunks=468 | index=2.2MB"
         );
         let stale_status = json!({
             "ready": true, "model": "nemotron", "dims": 1024, "files": 10, "chunks": 40, "sizeMb": 1.0, "staleFiles": 3
@@ -1194,8 +1194,8 @@ mod tests {
             },
             "status": {
                 "ready": true,
-                "model": "mxbai-xsmall",
-                "dims": 384,
+                "model": "embeddinggemma-2-q8-768",
+                "dims": 768,
                 "files": 12,
                 "chunks": 48,
                 "sizeMb": 0.4
@@ -1203,7 +1203,7 @@ mod tests {
         });
         let grouped_hit = render_compact_output(&single_hit_group, &[], 8192);
         assert!(grouped_hit.contains("## best\n./src/auth.rs:10-22 (13L) [check_token] (88.0%)"));
-        assert!(grouped_hit.contains("## status\nready | model=mxbai-xsmall (384d)"));
+        assert!(grouped_hit.contains("## status\nready | model=embeddinggemma-2-q8-768 (768d)"));
     }
 
     #[test]

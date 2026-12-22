@@ -169,7 +169,7 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
         .iter()
         .any(|w| w.contains(".smgrepignore") && w.contains("*.webp")));
 
-    // 2. Embedder without visual support (`supports_visual() == false`, e.g. mxbai-xsmall)
+    // 2. Embedder without visual support (`supports_visual() == false`, e.g. bge-small)
     let dir2 = TempDir::new().unwrap();
     let root2 = dir2.path();
     fs::create_dir_all(root2.join("src")).unwrap();
@@ -182,13 +182,13 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
     write_png(&root2.join("assets/pic.png"), 256, 256);
     fs::write(root2.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
 
-    let mut cpu_emb = StubMediaEmbedder::new("mxbai-xsmall", 384);
+    let mut cpu_emb = StubMediaEmbedder::new("bge-small", 384);
     let rep2 = index_workspace(root2, &mut cpu_emb, &IndexOptions::default()).unwrap();
     assert_eq!(rep2.files_indexed, 1, "code file still indexed");
     assert!(rep2
         .warnings
         .iter()
-        .any(|w| w.contains("mxbai-xsmall") && w.contains("does not support multimodal visual")));
+        .any(|w| w.contains("bge-small") && w.contains("does not support multimodal visual")));
 
     // 3. Failing mmproj / embed_visual_items preserves freshly indexed code chunks cleanly
     let dir3 = TempDir::new().unwrap();

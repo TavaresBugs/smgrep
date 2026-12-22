@@ -44,7 +44,7 @@ async fn multi_workspace_single_model_and_isolation() {
     let rep_a = client
         .index(&IndexRequest {
             root: ws_a.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })
@@ -53,7 +53,7 @@ async fn multi_workspace_single_model_and_isolation() {
     let rep_b = client
         .index(&IndexRequest {
             root: ws_b.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })
@@ -64,7 +64,10 @@ async fn multi_workspace_single_model_and_isolation() {
 
     let health = client.health().await.unwrap();
     assert_eq!(health.embedder_loads_total, 1);
-    assert_eq!(health.loaded_embedders, vec!["mxbai-xsmall".to_string()]);
+    assert_eq!(
+        health.loaded_embedders,
+        vec!["embeddinggemma-2-q8-768".to_string()]
+    );
     assert_eq!(health.active_workspaces.len(), 2);
 
     let hits_a = client
@@ -154,7 +157,7 @@ async fn live_incremental_watch_indexes_new_file_automatically() {
     client
         .index(&IndexRequest {
             root: ws.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })
@@ -218,7 +221,7 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
     client
         .index(&IndexRequest {
             root: ws.path().to_path_buf(),
-            model: Some("mxbai-xsmall".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })

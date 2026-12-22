@@ -19,8 +19,7 @@ The Rust workspace is organized into five crates:
 ## 2. Retrieval Pipeline
 
 1. **Default 1-Shot Hybrid Retrieval**:
-   - **GPU preset (`embeddinggemma-2-q8-768`, `Apache-2.0`)**: `LlamaServerEmbedder` manages a local `llama-server` child process (`--embedding --pooling mean -fa on -ngl 99 -c 8192 -b 8192 -ub 2048 --parallel 4`) with `"task: code retrieval | query: "` / `"title: <rel_path> | text: "` formatting, token-length sorted packed micro-batches (`ubatch_size - 16` BOS/EOS headroom), full `768d` (plus `512d`/`256d` MRL + L2 renorm), and legacy `nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf` presets (`SMGREP_LLAMA_NGL` overrides GPU offload).
-   - **CPU preset (`mxbai-xsmall`, `Apache-2.0`)**: `MixedbreadOnnxEmbedder` via `ort` (384d).
+   - **Default preset (`embeddinggemma-2-q8-768`, `Apache-2.0`)**: `LlamaServerEmbedder` manages a local `llama-server` child process (`--embedding --pooling mean -fa on -ngl 99 -c 8192 -b 8192 -ub 2048 --parallel 4`, or CPU when `SMGREP_LLAMA_NGL=0` / without CUDA) with `"task: code retrieval | query: "` / `"title: <rel_path> | text: "` formatting, token-length sorted packed micro-batches (`ubatch_size - 16` BOS/EOS headroom), full `768d` (plus `512d`/`256d` MRL + L2 renorm), and legacy `nemotron-3.5-embed-q6-1024` / `qwen3-emb-0.6b-gguf` presets (`SMGREP_LLAMA_NGL` overrides GPU offload).
    - Weighted Reciprocal Rank Fusion (`k = 60`) combines dense cosine similarity and Tantivy BM25 scores, followed by multimodal RRF balancing (`visual_rrf_mult = 1.95` when opt-in visual/audio chunks lack a BM25 hit) and hygiene multipliers (`.md` `0.55` unless scoped to docs; data/notebook files `.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb` `0.45`; test files/blocks `0.45` unless query mentions tests; `per_file_candidates = 2`).
    - Default 1-shot `% match` calibration maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to other candidates in the same query); legacy `--rerank` maps raw cross-encoder logits via `CALIBRATION_SIGMOID_A = 1.677` and `CALIBRATION_SIGMOID_B = 1.766`.
    - Opt-in visual (`[visual]`) and audio (`[audio]`) indexing spawn `llama-server --mmproj` (`mmproj-BF16.gguf` for `EmbeddingGemma 2`, `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` for `Nemotron-3.5` visual-only) strictly during multimodal embedding and immediately unload it afterward so the resting search daemon remains in lightweight text mode (`0` lingering `--mmproj` processes).
@@ -50,7 +49,7 @@ flowchart LR
     direction TB
     SRC["Source files<br/>.gitignore · .smgrepignore"] --> AST["Tree-sitter AST<br/>symbol-aware chunks"]
     AST --> BM25[("Tantivy BM25<br/>camel / snake split")]
-    AST --> EMB["Embedder<br/>EmbeddingGemma 2 Q8_0 (GPU, 768d)<br/>or mxbai-xsmall (CPU, 384d)"]
+    AST --> EMB["Embedder<br/>EmbeddingGemma 2 Q8_0 (768d, GPU or CPU)"]
     MM["Opt-in Media (.smgrep.toml)<br/>[visual] pdftoppm · [audio] ffmpeg"] -.->|"on-demand mmproj-BF16<br/>(unloaded after index)"| EMB
     EMB --> VEC[("Arroy vectors<br/>shared space")]
   end

@@ -1800,8 +1800,8 @@ mod tests {
             "nemotron-3.5-embed-q6-1024"
         );
         assert_eq!(
-            resolve_index_model_id(root, Some("mxbai-xsmall"), false).unwrap(),
-            "mxbai-xsmall"
+            resolve_index_model_id(root, Some("bge-small"), false).unwrap(),
+            "bge-small"
         );
         assert_eq!(
             resolve_index_model_id(root, None, true).unwrap(),

@@ -124,22 +124,191 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
             return Vec::new();
         }
         let meta = pick_chunk_metadata(&symbols, lang, 1, n);
-        return vec![CodeChunk {
-            path: rel_path.to_string(),
-            start_line: 1,
-            end_line: n,
-            symbol: meta.symbol,
-            kind: meta.kind,
-            signature: meta.signature,
-            content,
-        }];
+        return enforce_chunk_caps(
+            vec![CodeChunk {
+                path: rel_path.to_string(),
+                start_line: 1,
+                end_line: n,
+                symbol: meta.symbol,
+                kind: meta.kind,
+                signature: meta.signature,
+                content,
+            }],
+            rel_path,
+            &lines,
+            &symbols,
+            lang,
+            cfg,
+            max_lines,
+        );
     }
 
-    if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
-        return chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg);
+    let (raw_chunks, line_cap) =
+        if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
+            (
+                chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg),
+                AST_MAX_SYMBOL_LINES.max(max_lines),
+            )
+        } else {
+            (
+                chunk_lines_range(rel_path, &lines, &symbols, lang, 0, n, cfg, None),
+                max_lines,
+            )
+        };
+
+    enforce_chunk_caps(raw_chunks, rel_path, &lines, &symbols, lang, cfg, line_cap)
+}
+
+/// Splits a single string into UTF-8-safe slices where each slice fits within `max_chars`
+/// both by Unicode scalar count and byte length (advancing at least one scalar to guarantee progress).
+fn split_utf8_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    let mut chars = 0usize;
+
+    for (idx, ch) in text.char_indices() {
+        let ch_bytes = ch.len_utf8();
+        if chars > 0 && (bytes + ch_bytes > limit || chars + 1 > limit) {
+            out.push(text[start..idx].to_string());
+            start = idx;
+            bytes = 0;
+            chars = 0;
+        }
+        bytes += ch_bytes;
+        chars += 1;
+    }
+    if start < text.len() {
+        out.push(text[start..].to_string());
+    }
+    out
+}
+
+/// Reusable final emission guard that enforces `line_cap` and `cfg.max_chunk_chars` on every chunk
+/// regardless of whether it came from AST symbol assembly, micro-buffer flushing, or line windowing.
+fn enforce_chunk_caps(
+    chunks: Vec<CodeChunk>,
+    rel_path: &str,
+    lines: &[&str],
+    symbols: &[SymbolOutline],
+    lang: Language,
+    cfg: ChunkerConfig,
+    line_cap: usize,
+) -> Vec<CodeChunk> {
+    let max_chars = cfg.max_chunk_chars.max(256);
+    let mut out = Vec::with_capacity(chunks.len());
+
+    for ch in chunks {
+        let span = ch.end_line.saturating_sub(ch.start_line) + 1;
+        let line_bounded = if span > line_cap {
+            let override_meta = ch.symbol.as_ref().map(|_| ChunkMeta {
+                symbol: ch.symbol.clone(),
+                kind: ch.kind.clone(),
+                signature: ch.signature.clone(),
+            });
+            chunk_lines_range(
+                rel_path,
+                lines,
+                symbols,
+                lang,
+                ch.start_line.saturating_sub(1),
+                ch.end_line.min(lines.len()),
+                cfg,
+                override_meta.as_ref(),
+            )
+        } else {
+            vec![ch]
+        };
+
+        for item in line_bounded {
+            if item.content.len() <= max_chars && item.content.chars().count() <= max_chars {
+                out.push(item);
+                continue;
+            }
+            push_char_bounded_chunk(&mut out, item, max_chars);
+        }
     }
 
-    chunk_lines_range(rel_path, &lines, &symbols, lang, 0, n, cfg, None)
+    out
+}
+
+fn push_char_bounded_chunk(out: &mut Vec<CodeChunk>, item: CodeChunk, max_chars: usize) {
+    let item_lines: Vec<&str> = item.content.split('\n').collect();
+    let mut buf: Vec<&str> = Vec::new();
+    let mut buf_start = item.start_line;
+    let mut buf_bytes = 0usize;
+    let mut buf_chars = 0usize;
+
+    let flush_buf =
+        |out: &mut Vec<CodeChunk>, buf: &mut Vec<&str>, start_line: usize, item: &CodeChunk| {
+            if buf.is_empty() {
+                return;
+            }
+            let end_line = start_line + buf.len() - 1;
+            let content = buf.join("\n");
+            buf.clear();
+            if content.trim().is_empty() {
+                return;
+            }
+            out.push(CodeChunk {
+                path: item.path.clone(),
+                start_line,
+                end_line,
+                symbol: item.symbol.clone(),
+                kind: item.kind.clone(),
+                signature: item.signature.clone(),
+                content,
+            });
+        };
+
+    for (offset, &line) in item_lines.iter().enumerate() {
+        let line_no = item.start_line + offset;
+        let line_bytes = line.len();
+        let line_chars = line.chars().count();
+
+        if line_bytes > max_chars || line_chars > max_chars {
+            flush_buf(out, &mut buf, buf_start, &item);
+            for slice in split_utf8_chunks(line, max_chars) {
+                if slice.trim().is_empty() {
+                    continue;
+                }
+                out.push(CodeChunk {
+                    path: item.path.clone(),
+                    start_line: line_no,
+                    end_line: line_no,
+                    symbol: item.symbol.clone(),
+                    kind: item.kind.clone(),
+                    signature: item.signature.clone(),
+                    content: slice,
+                });
+            }
+            buf_start = line_no + 1;
+            buf_bytes = 0;
+            buf_chars = 0;
+            continue;
+        }
+
+        let sep = usize::from(!buf.is_empty());
+        if !buf.is_empty()
+            && (buf_bytes + sep + line_bytes > max_chars
+                || buf_chars + sep + line_chars > max_chars)
+        {
+            flush_buf(out, &mut buf, buf_start, &item);
+            buf_start = line_no;
+            buf_bytes = 0;
+            buf_chars = 0;
+        }
+        if buf.is_empty() {
+            buf_start = line_no;
+        }
+        let sep_now = usize::from(!buf.is_empty());
+        buf.push(line);
+        buf_bytes += sep_now + line_bytes;
+        buf_chars += sep_now + line_chars;
+    }
+
+    flush_buf(out, &mut buf, buf_start, &item);
 }
 
 fn is_container_kind(kind: &str) -> bool {
@@ -711,5 +880,105 @@ export function decryptSecret(payload: string): string {
         assert_eq!(chunks[0].start_line, 1);
         assert_eq!(chunks[0].end_line, src.lines().count());
         assert!(chunks[0].content.contains("encryptSecret"));
+    }
+
+    #[test]
+    fn ast_mode_splits_non_symbol_gap_over_150_lines_with_full_coverage() {
+        let mut src = String::from("function head() {\n  return 1;\n}\n");
+        for i in 0..220 {
+            src.push_str(&format!("const row_{i} = {i};\n"));
+        }
+        src.push_str("function tail() {\n  return 2;\n}\n");
+
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("src/gap.ts", &src, cfg);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.end_line.saturating_sub(c.start_line) + 1 <= AST_MAX_SYMBOL_LINES),
+            "found chunk > {AST_MAX_SYMBOL_LINES}L"
+        );
+        assert!(chunks
+            .iter()
+            .all(|c| c.content.len() <= cfg.max_chunk_chars));
+
+        let mut covered = std::collections::HashSet::new();
+        for ch in &chunks {
+            for ln in ch.start_line..=ch.end_line {
+                covered.insert(ln);
+            }
+        }
+        for (idx, line) in src.lines().enumerate() {
+            if !line.trim().is_empty() {
+                assert!(covered.contains(&(idx + 1)), "uncovered line {}", idx + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn ast_mode_splits_block_and_single_multibyte_line_over_8000_chars() {
+        // (b) Multi-line block > 8000 chars with <= 150 lines
+        let mut block = String::from("export function anchor() {\n  return 0;\n}\n");
+        for i in 0..40 {
+            block.push_str(&format!("const s_{i} = '{}';\n", "a".repeat(250)));
+        }
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let block_chunks = chunk_file_content("src/wide_block.ts", &block, cfg);
+        assert!(block_chunks.len() >= 2);
+        for ch in &block_chunks {
+            assert!(
+                ch.content.len() <= cfg.max_chunk_chars
+                    && ch.content.chars().count() <= cfg.max_chunk_chars,
+                "chunk exceeded max_chunk_chars: bytes={} chars={}",
+                ch.content.len(),
+                ch.content.chars().count()
+            );
+        }
+        let mut block_cov = std::collections::HashSet::new();
+        for ch in &block_chunks {
+            for ln in ch.start_line..=ch.end_line {
+                block_cov.insert(ln);
+            }
+        }
+        for (idx, line) in block.lines().enumerate() {
+            if !line.trim().is_empty() {
+                assert!(
+                    block_cov.contains(&(idx + 1)),
+                    "uncovered block line {}",
+                    idx + 1
+                );
+            }
+        }
+
+        // (c) Single line > 8000 chars with multibyte UTF-8 characters (é = 2B, 🚀 = 4B)
+        let prefix = "export const blob = '";
+        let payload = "é🚀".repeat(2600); // 5200 chars, 15600 bytes
+        let single = format!("// header\n{prefix}{payload}';\n// footer\n");
+        let single_chunks = chunk_file_content("src/utf8_blob.ts", &single, cfg);
+        let line2_chunks: Vec<_> = single_chunks
+            .iter()
+            .filter(|c| c.start_line == 2 && c.end_line == 2)
+            .collect();
+        assert!(
+            line2_chunks.len() >= 2,
+            "expected oversized single line to split into >=2 UTF-8-safe chunks, got {}",
+            line2_chunks.len()
+        );
+        let reassembled: String = line2_chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(reassembled, format!("{prefix}{payload}';"));
+        for ch in &single_chunks {
+            assert!(
+                ch.content.len() <= cfg.max_chunk_chars
+                    && ch.content.chars().count() <= cfg.max_chunk_chars
+            );
+        }
+        assert!(single_chunks.iter().any(|c| c.start_line == 1));
+        assert!(single_chunks.iter().any(|c| c.end_line == 3));
     }
 }

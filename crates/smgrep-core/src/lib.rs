@@ -601,7 +601,9 @@ pub fn format_match_symbol_tag(
 
 /// Returns `true` if a lowercased relative workspace path points to tests or specs.
 pub fn is_test_rel_path(lower_path: &str) -> bool {
-    lower_path.starts_with("tests/")
+    lower_path == "tests.rs"
+        || lower_path.ends_with("/tests.rs")
+        || lower_path.starts_with("tests/")
         || lower_path.starts_with("test/")
         || lower_path.starts_with("e2e/")
         || lower_path.contains("/tests/")
@@ -621,8 +623,27 @@ pub fn is_data_rel_path(lower_path: &str) -> bool {
         || lower_path.ends_with(".ipynb")
 }
 
+/// Returns `true` if a lowercased relative workspace path points to legal/packaging boilerplate
+/// (`LICENSE`, `LICENSE.*`, `COPYING`, `COPYING.*`, `NOTICE`, `NOTICE.*`, `MANIFEST.in`).
+pub fn is_boilerplate_rel_path(lower_path: &str) -> bool {
+    let base = lower_path.rsplit('/').next().unwrap_or(lower_path);
+    base == "license"
+        || base.starts_with("license.")
+        || base == "copying"
+        || base.starts_with("copying.")
+        || base == "notice"
+        || base.starts_with("notice.")
+        || base == "manifest.in"
+}
+
+/// Returns `true` if a lowercased relative workspace path points to a config file
+/// (`.toml`, `.cfg`, `.ini`) that should rank below production code without being ignored.
+pub fn is_config_rel_path(lower_path: &str) -> bool {
+    lower_path.ends_with(".toml") || lower_path.ends_with(".cfg") || lower_path.ends_with(".ini")
+}
+
 /// Classifies a relative workspace path into search priority tiers:
-/// `0` = production/source code, `1` = tests/specs/fixtures, `2` = docs/data.
+/// `0` = production/source code, `1` = tests/specs/fixtures/configs, `2` = docs/data/boilerplate.
 pub fn path_search_tier(rel_path: &str) -> u8 {
     let lower = rel_path.to_ascii_lowercase();
     if lower.ends_with(".md")
@@ -630,6 +651,7 @@ pub fn path_search_tier(rel_path: &str) -> u8 {
         || lower.starts_with("docs/")
         || lower.contains("/docs/")
         || is_data_rel_path(&lower)
+        || is_boilerplate_rel_path(&lower)
     {
         return 2;
     }
@@ -637,6 +659,7 @@ pub fn path_search_tier(rel_path: &str) -> u8 {
         || lower.starts_with("fixtures/")
         || lower.contains("/fixtures/")
         || lower.contains("/__fixtures__/")
+        || is_config_rel_path(&lower)
     {
         return 1;
     }
@@ -1287,5 +1310,41 @@ mod tests {
 
         assert!(parse_symbol_targets(&["src/a.ts:fnA".into(), "bareSym".into()]).is_err());
         assert!(parse_symbol_targets(&["src/a.ts".into()]).is_err());
+    }
+
+    #[test]
+    fn path_search_tier_demotes_boilerplate_and_configs_without_hitting_code_or_build() {
+        for p in [
+            "LICENSE",
+            "LICENSE.txt",
+            "LICENSE.md",
+            "COPYING",
+            "COPYING.LESSER",
+            "NOTICE",
+            "sub/NOTICE.txt",
+            "MANIFEST.in",
+        ] {
+            assert_eq!(path_search_tier(p), 2, "expected tier 2 for {p}");
+        }
+        for p in ["pyproject.toml", "setup.cfg", "pytest.ini", "a/b.toml"] {
+            assert_eq!(path_search_tier(p), 1, "expected tier 1 for {p}");
+        }
+        for p in [
+            "src/license_validator.py",
+            "src/notice_banner.tsx",
+            "Dockerfile",
+            "Makefile",
+            "src/main.rs",
+            "contests.rs",
+            "src/contests.rs",
+        ] {
+            assert_eq!(path_search_tier(p), 0, "expected tier 0 for {p}");
+        }
+        assert!(is_test_rel_path("tests.rs"));
+        assert!(is_test_rel_path("crates/engine/src/lsp/tests.rs"));
+        assert!(!is_test_rel_path("contests.rs"));
+        assert!(!is_test_rel_path("src/contests.rs"));
+        assert!(!is_test_rel_path("src/my_tests.rs"));
+        assert_eq!(path_search_tier("crates/engine/src/lsp/tests.rs"), 1);
     }
 }

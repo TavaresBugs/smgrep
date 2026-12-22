@@ -24,7 +24,7 @@ use smgrep_engine::daemon::{
 };
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
-use smgrep_engine::reranker::is_qwen_reranker_available;
+use smgrep_engine::reranker::is_rerank_env_enabled;
 use smgrep_engine::store::{IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME};
 use smgrep_engine::trust::{
     list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
@@ -45,11 +45,11 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// Enable Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking explicitly (auto-enabled when model is cached)
+    /// Enable optional Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking (opt-in via --rerank or SMGREP_RERANK=1; no consistent gain over EmbeddingGemma-2 + V1)
     #[arg(long, conflicts_with = "no_rerank")]
     rerank: bool,
-    /// Disable automatic Qwen3-Reranker-0.6B-Q8_0 reranking even if the model is cached
-    #[arg(long, env = "SMGREP_NO_RERANK")]
+    /// Disable Qwen3-Reranker-0.6B-Q8_0 reranking (kept for backwards compatibility; now default off)
+    #[arg(long)]
     no_rerank: bool,
     /// Number of RRF candidates passed to the neural reranker
     #[arg(long, default_value_t = 40)]
@@ -135,7 +135,7 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// What the code does, in your own words; quote each part of the question on its own (up to 4). Prints the code of the best files. With -r/--regex: one pattern
+    /// What the code does, in your own words (up to 4 independent concepts; avoid paraphrasing one flow across descriptions). Prints the code of the best files. With -r/--regex: one pattern
     #[arg(value_name = "QUERY")]
     query: Vec<String>,
 
@@ -245,7 +245,7 @@ enum Commands {
     },
     /// Build or incrementally update the workspace index (Tantivy BM25 + Arroy/Heed vectors)
     Index {
-        /// Embedding preset (reuses existing index model by default, or embeddinggemma-2-q8-768 on CUDA / mxbai-xsmall on CPU)
+        /// Embedding preset (reuses existing index model by default, or embeddinggemma-2-q8-768)
         #[arg(long)]
         model: Option<String>,
         /// Force full reindex ignoring incremental cache
@@ -272,7 +272,7 @@ enum Commands {
     },
     /// Semantic search, same as `smgrep "<query>"`: prints code by default; -o, -m, -c, --snippet, --json or a mode flag print locations
     Search {
-        /// What the code does; quote each part of the question on its own (up to 4)
+        /// What the code does (up to 4 independent concepts; avoid paraphrasing one flow across descriptions)
         #[arg(required = true)]
         query: Vec<String>,
         #[command(flatten)]
@@ -486,6 +486,21 @@ fn build_regex_options(
     }
 }
 
+fn resolve_rerank_flag(
+    mode: SearchMode,
+    cli_rerank: bool,
+    cli_no_rerank: bool,
+    env_enabled: bool,
+) -> bool {
+    if mode == SearchMode::Lex || cli_no_rerank {
+        false
+    } else if cli_rerank {
+        true
+    } else {
+        env_enabled
+    }
+}
+
 fn build_search_options(args: &SearchArgs) -> SearchOptions {
     let mode = if args.lex {
         SearchMode::Lex
@@ -494,13 +509,7 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     } else {
         SearchMode::Hybrid
     };
-    let rerank = if mode == SearchMode::Lex || args.no_rerank {
-        false
-    } else if args.rerank {
-        true
-    } else {
-        is_qwen_reranker_available()
-    };
+    let rerank = resolve_rerank_flag(mode, args.rerank, args.no_rerank, is_rerank_env_enabled());
     SearchOptions {
         path: PathFilter::from_vec(args.path.clone()),
         mode,
@@ -581,20 +590,27 @@ async fn search_brief(
     let mut found = Vec::with_capacity(queries.len());
     let base_opts = build_search_options(args);
     for text in queries {
-        let mut searches = Vec::with_capacity(2);
-        for mode in [SearchMode::Sem, SearchMode::Hybrid] {
-            let opts = SearchOptions {
-                mode,
-                // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
-                // for lexical recall without invoking Qwen3 twice per description.
-                rerank: mode == SearchMode::Sem && base_opts.rerank,
-                content: true,
-                limit: HITS_PER_SEARCH,
-                ..base_opts.clone()
-            };
-            searches.push(backend.search(&text, &opts).await?);
-        }
-        found.push(DescriptionHits { text, searches });
+        let sem_opts = SearchOptions {
+            mode: SearchMode::Sem,
+            // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
+            // for lexical recall without invoking Qwen3 twice per description.
+            rerank: base_opts.rerank,
+            content: true,
+            limit: HITS_PER_SEARCH,
+            ..base_opts.clone()
+        };
+        let hyb_opts = SearchOptions {
+            mode: SearchMode::Hybrid,
+            rerank: false,
+            content: true,
+            limit: HITS_PER_SEARCH,
+            ..base_opts.clone()
+        };
+        let (sem_hits, hyb_hits) = backend.search_pair(&text, &sem_opts, &hyb_opts).await?;
+        found.push(DescriptionHits {
+            text,
+            searches: vec![sem_hits, hyb_hits],
+        });
     }
     Ok(render_brief_with_root(backend.root(), &found))
 }
@@ -845,6 +861,27 @@ impl CliBackend {
             }
             Self::Daemon { client, canon_root } => {
                 client.search(canon_root, query, opts.clone()).await
+            }
+        }
+    }
+
+    async fn search_pair(
+        &self,
+        query: &str,
+        sem_opts: &SearchOptions,
+        hybrid_opts: &SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        match self {
+            Self::Local { engine, .. } => {
+                if sem_opts.rerank {
+                    maybe_reexec_with_cuda_env();
+                }
+                engine.search_brief_pair_sync(query, sem_opts, hybrid_opts)
+            }
+            Self::Daemon { client, canon_root } => {
+                client
+                    .search_pair(canon_root, query, sem_opts.clone(), hybrid_opts.clone())
+                    .await
             }
         }
     }
@@ -1331,6 +1368,16 @@ mod tests {
         let no_rr = Cli::try_parse_from(["smgrep", "--no-rerank", "database connection"]).unwrap();
         assert!(no_rr.search.no_rerank);
         assert!(!build_search_options(&no_rr.search).rerank);
+        assert!(!resolve_rerank_flag(
+            SearchMode::Hybrid,
+            false,
+            false,
+            false
+        ));
+        assert!(resolve_rerank_flag(SearchMode::Hybrid, false, false, true));
+        assert!(resolve_rerank_flag(SearchMode::Hybrid, true, false, false));
+        assert!(!resolve_rerank_flag(SearchMode::Hybrid, false, true, true));
+        assert!(!resolve_rerank_flag(SearchMode::Lex, true, false, true));
         assert_eq!(direct.search.snippet, Some(5));
         assert_eq!(direct.search.path, vec!["src/"]);
 

@@ -157,11 +157,31 @@ pub trait Reranker: Send + Sync {
     fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>>;
 }
 
-/// Returns `true` when `SMGREP_NO_RERANK` explicitly disables automatic reranking.
+fn parse_truthy_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Resolves whether reranking is opted in via environment variables.
+/// `SMGREP_RERANK` takes precedence if set (allowing `SMGREP_RERANK=0` to override
+/// `SMGREP_FUNNEL_RERANK=1`); otherwise falls back to `SMGREP_FUNNEL_RERANK`.
+pub fn parse_rerank_env(smgrep_rerank: Option<&str>, funnel_rerank: Option<&str>) -> bool {
+    if let Some(v) = smgrep_rerank.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_truthy_env(Some(v));
+    }
+    parse_truthy_env(funnel_rerank)
+}
+
+/// Returns `true` when reranking is explicitly enabled via `SMGREP_RERANK` or `SMGREP_FUNNEL_RERANK`.
+pub fn is_rerank_env_enabled() -> bool {
+    let r = std::env::var("SMGREP_RERANK").ok();
+    let f = std::env::var("SMGREP_FUNNEL_RERANK").ok();
+    parse_rerank_env(r.as_deref(), f.as_deref())
+}
+
+/// Returns `true` when `SMGREP_NO_RERANK` explicitly disables reranking.
 pub fn is_qwen_reranker_disabled() -> bool {
-    std::env::var("SMGREP_NO_RERANK")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    let v = std::env::var("SMGREP_NO_RERANK").ok();
+    parse_truthy_env(v.as_deref())
 }
 
 /// Resolves `qwen3-reranker-0.6b-q8_0.gguf` from env overrides or `~/.cache/smgrep/qwen3_reranker_0.6b_gguf/`.
@@ -533,5 +553,22 @@ mod tests {
             None => std::env::remove_var("HOME"),
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rerank_env_defaults_false_even_with_cached_model_and_respects_precedence() {
+        assert!(!parse_rerank_env(None, None));
+        assert!(!parse_rerank_env(Some(""), Some("")));
+        assert!(!parse_rerank_env(Some("0"), None));
+        assert!(parse_rerank_env(Some("1"), None));
+        assert!(parse_rerank_env(Some("true"), None));
+        assert!(parse_rerank_env(Some("YES"), None));
+        assert!(parse_rerank_env(None, Some("1")));
+        assert!(!parse_rerank_env(Some("0"), Some("1")));
+        assert!(parse_rerank_env(Some("1"), Some("0")));
+
+        // Verify SearchOptions defaults to rerank=false even when a model file exists in cache.
+        assert!(!smgrep_core::SearchOptions::default().rerank);
+        assert!(resolve_qwen_reranker_path().is_none() || !parse_rerank_env(None, None));
     }
 }

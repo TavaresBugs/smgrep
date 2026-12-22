@@ -557,6 +557,22 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
     let start = desc
         .find("declare const smg:{")
         .expect("smg declaration missing");
+    let before = &desc[..start];
+    assert!(
+        before.contains("read<=150L")
+            && before.contains("limit=25")
+            && before.contains("outline/diag<=25 paths"),
+        "EXECUTE_TOOL_DESCRIPTION must document limits before declare const smg:{{, got: {before}"
+    );
+    let cli_dts = smgrep_mcp::CLI_HYBRID_EXECUTE_DTS;
+    let cli_start = cli_dts
+        .find("declare const smg:{")
+        .expect("cli-hybrid smg declaration missing");
+    assert!(
+        cli_dts[..cli_start].contains("limit=25")
+            && cli_dts[..cli_start].contains("diag<=25 paths"),
+        "CLI_HYBRID_EXECUTE_DTS must document limits before declare const smg:{{"
+    );
     let block = &desc[start..];
     let mut declared = Vec::new();
     for line in block.lines().skip(1) {

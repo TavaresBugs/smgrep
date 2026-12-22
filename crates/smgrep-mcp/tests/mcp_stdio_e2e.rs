@@ -285,6 +285,11 @@ async fn mcp_hybrid_initialize_schema_and_resources_e2e() {
         smgrep_mcp::EXECUTE_TOOL_DESCRIPTION
     );
     let desc_text = exec_tool["description"].as_str().unwrap();
+    assert!(
+        desc_text
+            .contains("For plain search use `search` or `grep`; use this tool to chain steps."),
+        "execute description missing routing sentence: {desc_text}"
+    );
     assert!(desc_text.contains("type O={root?:string};"));
     assert!(desc_text.contains("outline(paths:string|string[],o?:O)"));
     assert!(desc_text.contains("read(p:string,target?:number|string"));
@@ -292,7 +297,7 @@ async fn mcp_hybrid_initialize_schema_and_resources_e2e() {
     assert!(desc_text.contains("edit(p:string,target:string|{oldText:string;newText:string"));
     let tools_schema_bytes = serde_json::to_string(&list_resp["result"]).unwrap().len();
     assert!(
-        tools_schema_bytes <= 5000,
+        tools_schema_bytes < 5000,
         "tools/list schema too large: {tools_schema_bytes} bytes ({list_resp})"
     );
 
@@ -557,6 +562,22 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
     let start = desc
         .find("declare const smg:{")
         .expect("smg declaration missing");
+    let before = &desc[..start];
+    assert!(
+        before.contains("read<=150L")
+            && before.contains("limit=25")
+            && before.contains("outline/diag<=25 paths"),
+        "EXECUTE_TOOL_DESCRIPTION must document limits before declare const smg:{{, got: {before}"
+    );
+    let cli_dts = smgrep_mcp::CLI_HYBRID_EXECUTE_DTS;
+    let cli_start = cli_dts
+        .find("declare const smg:{")
+        .expect("cli-hybrid smg declaration missing");
+    assert!(
+        cli_dts[..cli_start].contains("limit=25")
+            && cli_dts[..cli_start].contains("diag<=25 paths"),
+        "CLI_HYBRID_EXECUTE_DTS must document limits before declare const smg:{{"
+    );
     let block = &desc[start..];
     let mut declared = Vec::new();
     for line in block.lines().skip(1) {

@@ -278,9 +278,23 @@ pub(crate) async fn execute_bounded_read(
         start + line_count - 1
     };
     let truncated_note = if end > capped_end && line_count >= max_lines {
-        " (truncated to 150 lines; pass smaller range)"
+        format!(
+            " (truncated to {max_lines} lines; pass smaller range; next line {})",
+            actual_end + 1
+        )
+    } else if line_count >= max_lines
+        && backend
+            .read(root, path, capped_end + 1, capped_end + 1)
+            .await
+            .ok()
+            .is_some_and(|s| !s.is_empty())
+    {
+        format!(
+            " (truncated to {max_lines} lines; more lines after {actual_end}; next line {})",
+            actual_end + 1
+        )
     } else {
-        ""
+        String::new()
     };
     let header = format!("{path}:{start}-{actual_end}{truncated_note}");
     if raw.is_empty() {

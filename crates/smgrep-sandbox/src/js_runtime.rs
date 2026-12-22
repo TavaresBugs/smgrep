@@ -314,6 +314,7 @@ pub(super) async fn execute_in_quickjs(
 
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_for_js = Arc::clone(&logs);
+    let logs_for_calls = Arc::clone(&logs);
     let cpu_for_calls = Arc::clone(&cpu_budget);
     let user_code = code;
 
@@ -345,6 +346,7 @@ pub(super) async fn execute_in_quickjs(
                 let allowed_roots = allowed_roots_outer.clone();
                 let cpu_tracker = Arc::clone(&cpu_for_calls);
                 let wall_tracker = Arc::clone(&wall_for_calls);
+                let call_logs = Arc::clone(&logs_for_calls);
                 async move {
                     let elapsed_ms = start_instant.elapsed().as_millis() as u64;
                     let required_window = match method.as_str() {
@@ -365,6 +367,7 @@ pub(super) async fn execute_in_quickjs(
                         allow_verify,
                         &method,
                         &payload_json,
+                        &call_logs,
                     )
                     .await;
                     cpu_tracker.exit_host_call();
@@ -518,6 +521,15 @@ fn req_usize(payload: &JsonValue, sig: &str, field: &str) -> Result<usize> {
         .ok_or_else(|| anyhow!("{sig}: `{field}` must be an integer"))
 }
 
+fn push_truncation_warn(logs: &Mutex<Vec<String>>, msg: String) {
+    if let Ok(mut buf) = logs.lock() {
+        if buf.len() < 200 {
+            buf.push(msg);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_smg_call(
     backend: &dyn SandboxBackend,
     default_root: &Path,
@@ -526,6 +538,7 @@ async fn dispatch_smg_call(
     allow_verify: bool,
     method: &str,
     payload_json: &str,
+    logs: &Mutex<Vec<String>>,
 ) -> Result<JsonValue> {
     if read_only && matches!(method, "edit" | "patch" | "rename") {
         let display_op = if method == "patch" { "edit" } else { method };
@@ -661,6 +674,16 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            if paths.len() > 25 {
+                push_truncation_warn(
+                    logs,
+                    format!(
+                        "warn: smg.outline processed first 25 of {} paths ({} skipped)",
+                        paths.len(),
+                        paths.len() - 25
+                    ),
+                );
+            }
             let flat = execute_outline_flat(backend, &root, &paths).await?;
             Ok(serde_json::to_value(flat)?)
         }
@@ -723,9 +746,17 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
-            let matches = backend
-                .lsp_refs(&root, path, symbol, opts.limit.unwrap_or(25))
-                .await?;
+            let req_limit = opts.limit.unwrap_or(25);
+            let eff_limit = if req_limit == 0 { 50 } else { req_limit };
+            let matches = backend.lsp_refs(&root, path, symbol, req_limit).await?;
+            if matches.len() >= eff_limit {
+                push_truncation_warn(
+                    logs,
+                    format!(
+                        "warn: smg.refs reached limit {eff_limit} for {path}:{symbol} (more references may exist; pass a higher {{ limit }})"
+                    ),
+                );
+            }
             let flat: Vec<FlatMatch> = matches.into_iter().map(match_to_flat).collect();
             Ok(serde_json::to_value(flat)?)
         }
@@ -803,11 +834,31 @@ async fn dispatch_smg_call(
                 .transpose()?
                 .unwrap_or_default();
             let root = resolve_target_root(default_root, allowed_roots, opts.root.as_deref())?;
+            if paths.len() > 25 {
+                push_truncation_warn(
+                    logs,
+                    format!(
+                        "warn: smg.diag processed first 25 of {} paths ({} skipped)",
+                        paths.len(),
+                        paths.len() - 25
+                    ),
+                );
+            }
+            let req_limit = opts.limit.unwrap_or(25);
+            let eff_limit = if req_limit == 0 { 50 } else { req_limit };
             let diag_opts = DiagOptions {
                 severity: opts.severity,
-                limit: opts.limit.unwrap_or(25),
+                limit: req_limit,
             };
             let diags = backend.lsp_diag(&root, paths, diag_opts).await?;
+            if diags.len() >= eff_limit {
+                push_truncation_warn(
+                    logs,
+                    format!(
+                        "warn: smg.diag reached limit {eff_limit} (more diagnostics may exist; pass a higher {{ limit }})"
+                    ),
+                );
+            }
             Ok(serde_json::to_value(diags)?)
         }
         "rename" => {

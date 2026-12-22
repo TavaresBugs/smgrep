@@ -686,7 +686,7 @@ async fn smg_defaults_read_cap_and_verify_filter() {
     assert_eq!(*backend.refs_limits.lock().unwrap(), vec![25]);
     assert_eq!(*backend.diag_limits.lock().unwrap(), vec![25]);
     assert_eq!(*backend.read_ranges.lock().unwrap(), vec![(1, 150)]);
-    assert!(big_read.contains("(truncated to 150 lines; pass smaller range)"));
+    assert!(big_read.contains("(truncated to 150 lines; pass smaller range; next line 151)"));
     let vopts = backend.verify_opts.lock().unwrap();
     assert_eq!(vopts.len(), 1);
     assert_eq!(vopts[0].command, None);
@@ -1621,4 +1621,428 @@ async fn smart_inline_expands_short_symbols_and_keeps_large_ones_compact() {
     assert!(multi_path_out.contains("src/small.ts"));
     assert!(multi_path_out.contains("src/huge.ts"));
     assert!(!multi_path_out.contains("src/medium.ts"));
+}
+
+#[tokio::test]
+async fn codemode_truncation_warnings_fire_for_read_refs_diag_and_outline() {
+    struct TruncBackend;
+
+    #[async_trait]
+    impl SandboxBackend for TruncBackend {
+        async fn search(
+            &self,
+            _root: &Path,
+            _query: &str,
+            _opts: SearchOptions,
+        ) -> Result<Vec<SearchHit>> {
+            Ok(vec![])
+        }
+        async fn regex(
+            &self,
+            _root: &Path,
+            _pattern: &str,
+            _opts: RegexOptions,
+        ) -> Result<Vec<RegexMatch>> {
+            Ok(vec![])
+        }
+        async fn files(&self, _root: &Path, _opts: FilesOptions) -> Result<Vec<FileEntry>> {
+            Ok(vec![])
+        }
+        async fn outline(&self, _root: &Path, path: &str) -> Result<Vec<SymbolOutline>> {
+            Ok(vec![SymbolOutline {
+                name: format!("sym_{path}"),
+                kind: "function".into(),
+                start_line: 1,
+                end_line: 2,
+                signature: None,
+            }])
+        }
+        async fn read(
+            &self,
+            _root: &Path,
+            _path: &str,
+            start_line: usize,
+            end_line: usize,
+        ) -> Result<String> {
+            Ok((start_line..=end_line.min(200))
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        async fn read_symbol(
+            &self,
+            _root: &Path,
+            path: &str,
+            symbol: &str,
+            _start_line: Option<usize>,
+            _max_lines: Option<usize>,
+        ) -> Result<ReadSymbolResult> {
+            Ok(ReadSymbolResult {
+                path: path.into(),
+                symbol: symbol.into(),
+                kind: "function".into(),
+                start: 1,
+                end: 150,
+                total_lines: 180,
+                truncated: true,
+                content: "fn x() {}".into(),
+            })
+        }
+        async fn status(&self, _root: &Path) -> Result<IndexStatus> {
+            Ok(IndexStatus {
+                ready: true,
+                model: "m".into(),
+                dimensions: 768,
+                indexed_files: 1,
+                indexed_chunks: 1,
+                index_size_bytes: 1024,
+                stale_files: 0,
+            })
+        }
+        async fn lsp_refs(
+            &self,
+            _root: &Path,
+            path: &str,
+            _symbol: &str,
+            limit: usize,
+        ) -> Result<Vec<RegexMatch>> {
+            Ok((1..=limit)
+                .map(|i| RegexMatch {
+                    path: path.into(),
+                    line: i,
+                    column: 1,
+                    text: format!("call_{i}()"),
+                    before: vec![],
+                    after: vec![],
+                    symbol: None,
+                    symbol_kind: None,
+                    symbol_range: None,
+                })
+                .collect())
+        }
+        async fn lsp_def(
+            &self,
+            _root: &Path,
+            _path: &str,
+            _symbol: &str,
+        ) -> Result<Vec<SearchHit>> {
+            Ok(vec![])
+        }
+        async fn lsp_hover(
+            &self,
+            _root: &Path,
+            _path: &str,
+            _symbol: &str,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn lsp_diag(
+            &self,
+            _root: &Path,
+            _paths: Vec<String>,
+            opts: DiagOptions,
+        ) -> Result<Vec<DiagnosticItem>> {
+            let n = if opts.limit == 0 { 50 } else { opts.limit };
+            Ok((1..=n)
+                .map(|i| DiagnosticItem {
+                    path: "src/a.rs".into(),
+                    line: i,
+                    col: 1,
+                    severity: "error".into(),
+                    code: None,
+                    message: format!("err {i}"),
+                })
+                .collect())
+        }
+        async fn edit_symbol(
+            &self,
+            _root: &Path,
+            _path: &str,
+            _symbol: &str,
+            _new_body: &str,
+            _start_line: Option<usize>,
+        ) -> Result<LspEditResult> {
+            anyhow::bail!("unused")
+        }
+        async fn lsp_rename(
+            &self,
+            _root: &Path,
+            _path: &str,
+            _symbol: &str,
+            _new_name: &str,
+            _line: Option<usize>,
+        ) -> Result<LspRenameResult> {
+            anyhow::bail!("unused")
+        }
+        async fn patch(
+            &self,
+            _root: &Path,
+            _path: &str,
+            _old_text: &str,
+            _new_text: &str,
+            _opts: PatchOptions,
+        ) -> Result<PatchResult> {
+            anyhow::bail!("unused")
+        }
+        async fn repo_map(&self, _root: &Path, _opts: RepoMapOptions) -> Result<RepoMapResult> {
+            anyhow::bail!("unused")
+        }
+        async fn verify(&self, _root: &Path, _opts: VerifyOptions) -> Result<VerifyResult> {
+            anyhow::bail!("unused")
+        }
+        async fn git_diff(&self, _root: &Path, _opts: GitDiffOptions) -> Result<GitDiffResult> {
+            anyhow::bail!("unused")
+        }
+        async fn git_recent(
+            &self,
+            _root: &Path,
+            _opts: GitRecentOptions,
+        ) -> Result<Vec<GitCommitEntry>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let runner = SandboxRunner::new(
+        Arc::new(TruncBackend),
+        dir.path().to_path_buf(),
+        SandboxConfig::default(),
+    );
+
+    // 1. smg.read default (1..150) on a 200-line file warns that more lines exist after 150.
+    let read_out = runner
+        .execute(r#"return await smg.read("big.rs");"#)
+        .await
+        .unwrap();
+    assert!(
+        read_out.contains("more lines after 150; next line 151"),
+        "read_out={read_out}"
+    );
+
+    // 2. smg.read explicit oversized range warns with next line.
+    let read_big = runner
+        .execute(r#"return await smg.read("big.rs", 1, 200);"#)
+        .await
+        .unwrap();
+    assert!(
+        read_big.contains("truncated to 150 lines; pass smaller range; next line 151"),
+        "read_big={read_big}"
+    );
+
+    // 3. smg.refs warns when hitting default limit (25).
+    let refs_out = runner
+        .execute(r#"return await smg.refs("src/a.rs", "foo");"#)
+        .await
+        .unwrap();
+    assert!(
+        refs_out.contains("warn: smg.refs reached limit 25 for src/a.rs:foo"),
+        "refs_out={refs_out}"
+    );
+
+    // 4. smg.diag warns for BOTH >25 paths AND hitting limit (25).
+    let paths_js = (1..=28)
+        .map(|i| format!("\"src/f{i}.rs\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let diag_out = runner
+        .execute(&format!(r#"return await smg.diag([{paths_js}]);"#))
+        .await
+        .unwrap();
+    assert!(
+        diag_out.contains("warn: smg.diag processed first 25 of 28 paths (3 skipped)"),
+        "diag_out={diag_out}"
+    );
+    assert!(
+        diag_out.contains("warn: smg.diag reached limit 25"),
+        "diag_out={diag_out}"
+    );
+
+    // 5. smg.outline warns when >25 paths.
+    let outline_out = runner
+        .execute(&format!(r#"return await smg.outline([{paths_js}]);"#))
+        .await
+        .unwrap();
+    assert!(
+        outline_out.contains("warn: smg.outline processed first 25 of 28 paths (3 skipped)"),
+        "outline_out={outline_out}"
+    );
+    assert!(
+        outline_out.starts_with("warn: smg.outline processed first 25 of 28 paths (3 skipped)\n\n"),
+        "outline warning must precede result: {outline_out}"
+    );
+
+    // 6. Warnings survive tail truncation when the script output exceeds 24 KB.
+    let huge_refs_out = runner
+        .execute(r#"const r = await smg.refs("src/a.rs", "foo"); return { refs: r, pad: "x".repeat(30000) };"#)
+        .await
+        .unwrap();
+    assert!(
+        huge_refs_out.len() <= smgrep_core::DEFAULT_MAX_OUTPUT_BYTES,
+        "expected <= 24 KB, got {}",
+        huge_refs_out.len()
+    );
+    assert!(
+        huge_refs_out.contains("[truncated:"),
+        "expected truncation notice"
+    );
+    assert!(
+        huge_refs_out.starts_with("warn: smg.refs reached limit 25 for src/a.rs:foo"),
+        "warning must appear before truncated >24KB result: {:?}",
+        &huge_refs_out[..huge_refs_out.len().min(160)]
+    );
+}
+
+#[tokio::test]
+async fn skill_codemode_example_runs_on_real_repo_file() {
+    struct RepoReadBackend;
+
+    #[async_trait]
+    impl SandboxBackend for RepoReadBackend {
+        async fn search(&self, _: &Path, _: &str, _: SearchOptions) -> Result<Vec<SearchHit>> {
+            Ok(vec![])
+        }
+        async fn regex(&self, _: &Path, _: &str, _: RegexOptions) -> Result<Vec<RegexMatch>> {
+            Ok(vec![])
+        }
+        async fn files(&self, _: &Path, _: FilesOptions) -> Result<Vec<FileEntry>> {
+            Ok(vec![])
+        }
+        async fn outline(&self, root: &Path, path: &str) -> Result<Vec<SymbolOutline>> {
+            let text = std::fs::read_to_string(root.join(path))?;
+            let lang = smgrep_engine::language::Language::from_path(Path::new(path));
+            smgrep_engine::outline::extract_outline_from_str(lang, &text)
+        }
+        async fn read(&self, root: &Path, path: &str, start: usize, end: usize) -> Result<String> {
+            smgrep_engine::read::read_lines(root, path, start, end)
+        }
+        async fn read_symbol(
+            &self,
+            root: &Path,
+            path: &str,
+            sym: &str,
+            start: Option<usize>,
+            max_lines: Option<usize>,
+        ) -> Result<ReadSymbolResult> {
+            smgrep_engine::read::read_symbol(root, path, sym, start, max_lines)
+        }
+        async fn status(&self, _: &Path) -> Result<IndexStatus> {
+            Ok(IndexStatus {
+                ready: false,
+                model: "m".into(),
+                dimensions: 768,
+                indexed_files: 0,
+                indexed_chunks: 0,
+                index_size_bytes: 0,
+                stale_files: 0,
+            })
+        }
+        async fn lsp_refs(
+            &self,
+            root: &Path,
+            path: &str,
+            sym: &str,
+            limit: usize,
+        ) -> Result<Vec<RegexMatch>> {
+            // Simple literal scan in repo crate so test stays deterministic with zero LSP daemon overhead.
+            let text = std::fs::read_to_string(root.join(path))?;
+            Ok(text
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.contains(sym))
+                .take(limit)
+                .map(|(i, l)| RegexMatch {
+                    path: path.into(),
+                    line: i + 1,
+                    column: 1,
+                    text: l.trim().to_string(),
+                    before: vec![],
+                    after: vec![],
+                    symbol: None,
+                    symbol_kind: None,
+                    symbol_range: None,
+                })
+                .collect())
+        }
+        async fn lsp_def(&self, _: &Path, _: &str, _: &str) -> Result<Vec<SearchHit>> {
+            Ok(vec![])
+        }
+        async fn lsp_hover(&self, _: &Path, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn lsp_diag(
+            &self,
+            _: &Path,
+            _: Vec<String>,
+            _: DiagOptions,
+        ) -> Result<Vec<DiagnosticItem>> {
+            Ok(vec![])
+        }
+        async fn edit_symbol(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<usize>,
+        ) -> Result<LspEditResult> {
+            anyhow::bail!("unused")
+        }
+        async fn lsp_rename(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<usize>,
+        ) -> Result<LspRenameResult> {
+            anyhow::bail!("unused")
+        }
+        async fn patch(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: PatchOptions,
+        ) -> Result<PatchResult> {
+            anyhow::bail!("unused")
+        }
+        async fn repo_map(&self, _: &Path, _: RepoMapOptions) -> Result<RepoMapResult> {
+            anyhow::bail!("unused")
+        }
+        async fn verify(&self, _: &Path, _: VerifyOptions) -> Result<VerifyResult> {
+            anyhow::bail!("unused")
+        }
+        async fn git_diff(&self, _: &Path, _: GitDiffOptions) -> Result<GitDiffResult> {
+            anyhow::bail!("unused")
+        }
+        async fn git_recent(&self, _: &Path, _: GitRecentOptions) -> Result<Vec<GitCommitEntry>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf();
+    let runner = SandboxRunner::new(Arc::new(RepoReadBackend), ws_root, SandboxConfig::default());
+    let out = runner
+        .execute(
+            r#"
+const syms = await smg.outline('crates/smgrep-engine/src/brief.rs');
+const f = syms.find(s => s.name === 'compute_min_window');
+return {
+  code: await smg.read('crates/smgrep-engine/src/brief.rs', f.start, f.end),
+  refs: await smg.refs('crates/smgrep-engine/src/brief.rs', f.name, { limit: 100 }),
+};
+"#,
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("pub fn compute_min_window("), "out={out}");
+    assert!(
+        out.contains("crates/smgrep-engine/src/brief.rs"),
+        "out={out}"
+    );
 }

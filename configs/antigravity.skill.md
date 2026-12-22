@@ -21,13 +21,13 @@ It prints code for up to 5 results and lists more candidates.
 
 Run through the `cli` tool (shell: `smgrep cli "..."`). Chain up to 8 with `&&`.
 
-| Need | Command |
-|---|---|
-| Only file paths, by meaning | `search -o "concept"` |
-| Search by meaning (no shell) | `search "concept"` |
-| Exact text, strings, config keys | `regex "A\|B" [paths]` (shell: `smgrep -r`) |
-| File structure without bodies | `outline path1 path2` |
-| Read whole functions (up to 150 lines each) | `symbol path fn1 fn2` |
+| Need                                        | Command                                     |
+| ------------------------------------------- | ------------------------------------------- |
+| Only file paths, by meaning                 | `search -o "concept"`                       |
+| Search by meaning (no shell)                | `search "concept"`                          |
+| Exact text, strings, config keys            | `regex "A\|B" [paths]` (shell: `smgrep -r`) |
+| File structure without bodies               | `outline path1 path2`                       |
+| Read whole functions (up to 150 lines each) | `symbol path fn1 fn2`                       |
 
 Known name: use `regex`, not semantic search.
 
@@ -38,19 +38,19 @@ If there is no `cli` tool (default MCP toolset), use the `search` and `grep` too
 Use it to chain several steps in one call:
 
 ```js
-const syms = await smg.outline('src/auth.ts');
-const f = syms.find(s => s.name === 'verifyToken');
+const syms = await smg.outline("src/auth.ts");
+const f = syms.find((s) => s.name === "verifyToken");
 return {
-  code: await smg.read('src/auth.ts', f.start, f.end),
-  refs: await smg.refs('src/auth.ts', f.name, { limit: 100 }),
+  code: await smg.read("src/auth.ts", f.start, f.end),
+  refs: await smg.refs("src/auth.ts", f.name, { limit: 100 }),
 };
 ```
 
-| Need | Functions |
-|---|---|
-| Structure and reading | `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status` |
-| References, definitions, diagnostics | `smg.refs`, `smg.def`, `smg.diag` |
-| Changes | `smg.rename`, `smg.edit` |
+| Need                                 | Functions                                              |
+| ------------------------------------ | ------------------------------------------------------ |
+| Structure and reading                | `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status` |
+| References, definitions, diagnostics | `smg.refs`, `smg.def`, `smg.diag`                      |
+| Changes                              | `smg.rename`, `smg.edit`                               |
 
 Limits (warnings are printed when results are cut):
 

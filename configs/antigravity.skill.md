@@ -27,7 +27,7 @@ symbol src/auth.ts:verifyToken,AuthError src/errors.ts:formatErr
 
 ### Shell: `smgrep "<part>" "<another part>"`
 
-Outside `cli`, plain `smgrep` with quoted descriptions (up to 4, one per part of the question, English works best) prints the code of the 5 best files and lists 10 more, so one call often replaces a search plus several reads. Ranking is a guess: if the code shown only calls or mentions what you need, open the listed candidate that does it. Use `smgrep -r "name"` when you already know the name.
+Outside `cli`, plain `smgrep` with quoted descriptions (up to 4, one per part of the question, English works best) prints the code of the 5 best files and lists 10 more, so one call often replaces a search plus several reads. Ranking is a guess: if the code shown only calls or mentions what you need, open the listed candidate that does it. If part of the answer is missing, open the functions from `# Other functions in shown files` using the indicated lines. Use `smgrep -r "name"` when you already know the name.
 
 ## Rules
 

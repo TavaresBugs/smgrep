@@ -91,6 +91,7 @@ fn resolve_search_scope(store: &HybridStore, opts: &SearchOptions) -> Result<Opt
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidates_from_hits(
     store: &HybridStore,
     query: &str,
@@ -450,7 +451,7 @@ pub fn hybrid_search_pair_with_backends(
     let query_vec = embedder.embed_query(query)?;
     let max_retrieve_k = sem_retrieve_k.max(hyb_retrieve_k);
     let (sem_vec_owned, hyb_vec_owned);
-    let (sem_vec, hyb_vec): (&[(u32, f32)], &[(u32, f32)]) = if same_filter {
+    let (sem_vec, hyb_vec) = if same_filter {
         sem_vec_owned = store.vector_search_filtered(
             &query_vec,
             max_retrieve_k,
@@ -470,7 +471,7 @@ pub fn hybrid_search_pair_with_backends(
             hyb_retrieve_k,
             hyb_scope.allowed_ids.as_ref(),
         )?;
-        (&sem_vec_owned, &hyb_vec_owned)
+        (sem_vec_owned.as_slice(), hyb_vec_owned.as_slice())
     };
 
     let empty_ids = HashSet::new();

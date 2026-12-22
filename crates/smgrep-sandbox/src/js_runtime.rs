@@ -13,9 +13,7 @@ use super::{
 use anyhow::{anyhow, Result};
 use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::prelude::Async;
-use rquickjs::{
-    async_with, AsyncContext, AsyncRuntime, CaughtError, Ctx, Function, Promise, Value,
-};
+use rquickjs::{AsyncContext, AsyncRuntime, CaughtError, Ctx, Function, Promise, Value};
 use serde_json::Value as JsonValue;
 use smgrep_core::{
     DiagOptions, FilesOptions, GitDiffOptions, GitRecentOptions, PatchOptions, RegexOptions,
@@ -319,7 +317,7 @@ pub(super) async fn execute_in_quickjs(
     let cpu_for_calls = Arc::clone(&cpu_budget);
     let user_code = code;
 
-    let eval_future = async_with!(ctx => |ctx| {
+    let eval_future = ctx.async_with(async |ctx| {
         let globals = ctx.globals();
 
         // Register __smg_log
@@ -423,32 +421,41 @@ pub(super) async fn execute_in_quickjs(
     };
 
     let result_value = tokio::select! {
-        res = eval_future => match res {
-            Ok(val) => {
-                if oom_flag.load(Ordering::Acquire) {
-                    anyhow::bail!(
-                        "QuickJS sandbox memory limit ({} MB) exceeded.",
-                        config.memory_limit_bytes.div_ceil(1024 * 1024)
-                    );
-                }
-                val
+        res = eval_future => {
+            if oom_flag.load(Ordering::Acquire) {
+                anyhow::bail!(
+                    "QuickJS sandbox memory limit ({} MB) exceeded.",
+                    config.memory_limit_bytes.div_ceil(1024 * 1024)
+                );
             }
-            Err(err) => {
-                if oom_flag.load(Ordering::Acquire) {
-                    anyhow::bail!(
-                        "QuickJS sandbox memory limit ({} MB) exceeded.",
-                        config.memory_limit_bytes.div_ceil(1024 * 1024)
-                    );
+            match res {
+                Ok(Ok(val)) => val,
+                Ok(Err(err)) => {
+                    if cpu_budget.js_elapsed() >= cpu_limit {
+                        anyhow::bail!(
+                            "JS CPU timeout ({} ms) exceeded in QuickJS sandbox.",
+                            config.timeout_ms
+                        );
+                    }
+                    return Err(err);
                 }
-                if cpu_budget.js_elapsed() >= cpu_limit {
-                    anyhow::bail!(
-                        "JS CPU timeout ({} ms) exceeded in QuickJS sandbox.",
-                        config.timeout_ms
-                    );
+                Err(job_err) => {
+                    if cpu_budget.js_elapsed() >= cpu_limit {
+                        anyhow::bail!(
+                            "JS CPU timeout ({} ms) exceeded in QuickJS sandbox.",
+                            config.timeout_ms
+                        );
+                    }
+                    let err = ctx
+                        .with(|ctx| match job_err.into_value(&ctx) {
+                            Ok(val) => format_js_error(&ctx, ctx.throw(val)),
+                            Err(e) => format_js_error(&ctx, e),
+                        })
+                        .await;
+                    return Err(err);
                 }
-                return Err(err);
             }
-        },
+        }
         hit_ms = wall_waiter => {
             anyhow::bail!(
                 "Wall-clock timeout ({hit_ms} ms) exceeded waiting for async sandbox operation."

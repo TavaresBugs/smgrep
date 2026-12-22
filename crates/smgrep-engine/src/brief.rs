@@ -322,10 +322,8 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         let path = key.0;
 
         if is_visual_hit(hit) {
-            if seen_files.insert(path) {
-                if code_slots < cfg.code_files {
-                    entries.push(PlannedEntry::Visual(hit));
-                }
+            if seen_files.insert(path) && code_slots < cfg.code_files {
+                entries.push(PlannedEntry::Visual(hit));
             }
             continue;
         }

@@ -113,7 +113,7 @@ fn build_candidates_from_hits(
             continue;
         };
         let sym_mult = symbol_match_multiplier(query, &chunk);
-        let micro_mult = micro_chunk_multiplier(&chunk, sym_mult >= 1.75);
+        let micro_mult = micro_chunk_multiplier(&chunk, sym_mult > 1.0);
         let hygiene = hygiene_multiplier(
             &chunk,
             query,
@@ -597,6 +597,13 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
     if smgrep_core::is_test_rel_path(lower_path) {
         return true;
     }
+    if ch
+        .kind
+        .as_deref()
+        .is_some_and(|k| k == "test" || k.starts_with("test_"))
+    {
+        return true;
+    }
     if let Some(ref sym) = ch.symbol {
         if sym.to_ascii_lowercase().starts_with("test_") {
             return true;
@@ -608,8 +615,16 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
             return true;
         }
     }
-    let head = truncate_utf8(&ch.content, 400);
-    head.contains("#[cfg(test)]") || head.contains("#[test]") || head.contains("fn test_")
+    let head = truncate_utf8(&ch.content, 512);
+    head.contains("#[cfg(test)]")
+        || head.contains("#[test]")
+        || head.contains("#[tokio::test")
+        || head.contains("#[async_std::test")
+        || head.contains("#[actix_rt::test")
+        || head.contains("#[rstest")
+        || head.contains("#[test_case")
+        || head.contains("fn test_")
+        || head.contains("def test_")
 }
 
 /// Formats a chunk with `File: {rel_path}\n{body}` header for the `Qwen3-Reranker-0.6B-Q8_0` cross-encoder.
@@ -651,18 +666,23 @@ pub fn visual_rrf_multiplier(ch: &CodeChunk, has_bm25_hit: bool, mode: SearchMod
     }
 }
 
-/// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`)
-/// so they do not outrank full functions unless the query explicitly names the symbol.
+/// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`) and
+/// mid-file 4-6 line symbol-less glue gaps (`symbol.is_none()` with `start_line > 1`,
+/// e.g. closing braces or attributes between items) so they do not outrank full
+/// functions unless the query explicitly names the symbol. Whole 4-6 line files
+/// starting at line 1 (e.g. `Dockerfile` or tiny `Cargo.toml`) are preserved.
 pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
     if exact_symbol_match || is_non_text_media_kind(ch.kind.as_deref()) {
         return 1.0;
     }
     let line_span = ch.end_line.saturating_sub(ch.start_line) + 1;
     if line_span < 4 {
-        0.55
-    } else {
-        1.0
+        return 0.55;
     }
+    if ch.symbol.is_none() && line_span <= 6 && ch.start_line > 1 {
+        return 0.55;
+    }
+    1.0
 }
 
 /// Applies a subtle tie-breaker (`1.12`) only when an exact technical query identifier (>= 6 chars)
@@ -670,7 +690,18 @@ pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
 fn symbol_match_multiplier(query: &str, ch: &CodeChunk) -> f32 {
     let is_code_symbol = matches!(
         ch.kind.as_deref(),
-        Some("function" | "method" | "struct" | "class" | "trait" | "impl" | "interface" | "enum")
+        Some(
+            "function"
+                | "method"
+                | "test_function"
+                | "test_method"
+                | "struct"
+                | "class"
+                | "trait"
+                | "impl"
+                | "interface"
+                | "enum"
+        )
     );
     if !is_code_symbol {
         return 1.0;
@@ -1319,5 +1350,160 @@ mod tests {
         };
         assert_eq_hits(&sep_sem, &pair_sem);
         assert_eq_hits(&sep_hyb, &pair_hyb);
+    }
+
+    #[test]
+    fn hygiene_multiplier_penalizes_inline_test_kinds_and_async_test_attrs() {
+        let cases = [
+            (
+                "kind=test_function",
+                dummy_chunk(
+                    "src/service.rs",
+                    "test_function",
+                    10,
+                    25,
+                    Some("verifies_auth_flow"),
+                    "async fn verifies_auth_flow() { assert!(true); }",
+                ),
+            ),
+            (
+                "kind=test",
+                dummy_chunk(
+                    "src/service.rs",
+                    "test",
+                    30,
+                    45,
+                    Some("verifies_cache_eviction"),
+                    "fn verifies_cache_eviction() { assert!(true); }",
+                ),
+            ),
+            (
+                "#[tokio::test]",
+                dummy_chunk(
+                    "src/worker.rs",
+                    "function",
+                    50,
+                    70,
+                    Some("handles_shutdown"),
+                    "#[tokio::test]\nasync fn handles_shutdown() { assert!(true); }",
+                ),
+            ),
+            (
+                "#[tokio::test(flavor = \"multi_thread\")]",
+                dummy_chunk(
+                    "src/worker.rs",
+                    "function",
+                    80,
+                    105,
+                    Some("handles_concurrent_jobs"),
+                    "#[tokio::test(flavor = \"multi_thread\")]\nasync fn handles_concurrent_jobs() {}",
+                ),
+            ),
+            (
+                "#[rstest]",
+                dummy_chunk(
+                    "src/parser.rs",
+                    "function",
+                    110,
+                    125,
+                    Some("parses_edge_cases"),
+                    "#[rstest]\nfn parses_edge_cases() {}",
+                ),
+            ),
+        ];
+
+        for (label, ch) in &cases {
+            assert!(
+                (hygiene_multiplier(ch, "authentication worker shutdown", false, false) - 0.45)
+                    .abs()
+                    < 1e-6,
+                "expected 0.45 penalty for {label} on normal query"
+            );
+            assert!(
+                (hygiene_multiplier(ch, "test authentication worker", false, false) - 1.0).abs()
+                    < 1e-6,
+                "expected 1.0 for {label} when query mentions 'test'"
+            );
+            assert!(
+                (hygiene_multiplier(ch, "unit authentication worker", false, false) - 1.0).abs()
+                    < 1e-6,
+                "expected 1.0 for {label} when query mentions 'unit'"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_symbol_match_spares_micro_chunk_and_boosts_test_symbols() {
+        let micro_helper = dummy_chunk(
+            "crates/smgrep-engine/src/http.rs",
+            "function",
+            10,
+            12,
+            Some("parse_header"),
+            "fn parse_header(s: &str) -> &str {\n    s.trim()\n}",
+        );
+
+        let exact_sym = symbol_match_multiplier("parse_header", &micro_helper);
+        assert!((exact_sym - 1.12).abs() < 1e-6);
+        assert!((micro_chunk_multiplier(&micro_helper, exact_sym > 1.0) - 1.0).abs() < 1e-6);
+
+        let miss_sym = symbol_match_multiplier("parse request body", &micro_helper);
+        assert!((miss_sym - 1.0).abs() < 1e-6);
+        assert!((micro_chunk_multiplier(&micro_helper, miss_sym > 1.0) - 0.55).abs() < 1e-6);
+
+        let test_fn = dummy_chunk(
+            "crates/smgrep-engine/src/auth.rs",
+            "test_function",
+            40,
+            55,
+            Some("verify_session_timeout"),
+            "#[tokio::test]\nasync fn verify_session_timeout() {}",
+        );
+        assert!((symbol_match_multiplier("verify_session_timeout", &test_fn) - 1.12).abs() < 1e-6);
+
+        let test_method = dummy_chunk(
+            "crates/smgrep-engine/src/auth.rs",
+            "test_method",
+            60,
+            75,
+            Some("checks_retry_backoff"),
+            "fn checks_retry_backoff(&self) {}",
+        );
+        assert!(
+            (symbol_match_multiplier("checks_retry_backoff", &test_method) - 1.12).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn mid_file_tiny_symbol_less_glue_chunks_are_attenuated() {
+        let mid_file_glue = dummy_chunk(
+            "crates/smgrep-mcp/src/lib.rs",
+            "block",
+            853,
+            856,
+            None,
+            "}\n\n#[tool_handler(router = self.tool_router)]\nimpl ServerHandler for SmgrepMcp {",
+        );
+        assert!((micro_chunk_multiplier(&mid_file_glue, false) - 0.55).abs() < 1e-6);
+
+        let whole_small_file = dummy_chunk(
+            "Dockerfile",
+            "block",
+            1,
+            5,
+            None,
+            "FROM rust:1.85-slim\nWORKDIR /app\nCOPY . .\nRUN cargo build --release\nCMD [\"./target/release/smgrep\"]",
+        );
+        assert!((micro_chunk_multiplier(&whole_small_file, false) - 1.0).abs() < 1e-6);
+
+        let named_fn = dummy_chunk(
+            "crates/smgrep-engine/src/search.rs",
+            "function",
+            50,
+            54,
+            Some("helper"),
+            "fn helper(x: usize) -> usize {\n    let y = x + 1;\n    let z = y * 2;\n    z\n}",
+        );
+        assert!((micro_chunk_multiplier(&named_fn, false) - 1.0).abs() < 1e-6);
     }
 }

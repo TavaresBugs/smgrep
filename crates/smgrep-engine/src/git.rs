@@ -7,7 +7,8 @@
 //!   `--no-ext-diff`, `-c core.fsmonitor=false`, `-c core.hooksPath=/dev/null` or `NUL`,
 //!   `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `--end-of-options`, `--`);
 //! - Strict `base`/ref validation (rejects `-*`, whitespace, NUL, and control chars);
-//! - Automatic diff redaction for secret files (`.env`, `.env.*` except templates).
+//! - Automatic diff redaction for secret files (`.env*`, SSH private keys, key/keystore files),
+//!   C-quoted and multi-space paths, PEM private key blocks, and common inline credentials.
 
 use crate::ignore_rules::is_secret_filename;
 use anyhow::{bail, Context, Result};
@@ -120,6 +121,12 @@ async fn run_git_defensive(canon_root: &Path, subcommand_args: &[String]) -> Res
         .arg("--no-optional-locks")
         .arg("-c")
         .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.quotePath=false")
+        .arg("-c")
+        .arg("diff.mnemonicPrefix=false")
+        .arg("-c")
+        .arg("diff.noprefix=false")
         .arg("-c")
         .arg(format!("core.hooksPath={hooks_null}"))
         .args(subcommand_args);
@@ -234,34 +241,390 @@ fn is_secret_rel_path(rel_path: &str) -> bool {
     is_secret_filename(fname)
 }
 
-/// Redacts any diff hunk belonging to secret files (`.env`, `.env.*` except templates).
+fn unescape_git_c_quoted(raw: &str) -> String {
+    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return raw.to_string();
+    }
+    let inner = &raw.as_bytes()[1..raw.len() - 1];
+    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            let next = inner[i + 1];
+            match next {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'0'..=b'7'
+                    if i + 3 < inner.len()
+                        && (b'0'..=b'7').contains(&inner[i + 2])
+                        && (b'0'..=b'7').contains(&inner[i + 3]) =>
+                {
+                    let val = ((inner[i + 1] - b'0') as u16) * 64
+                        + ((inner[i + 2] - b'0') as u16) * 8
+                        + ((inner[i + 3] - b'0') as u16);
+                    if val <= 255 {
+                        out.push(val as u8);
+                        i += 4;
+                    } else {
+                        out.push(inner[i]);
+                        i += 1;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_any_diff_prefix(path: &str) -> &str {
+    for prefix in ["a/", "b/", "i/", "w/", "c/", "o/", "1/", "2/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    path
+}
+
+fn has_rhs_diff_prefix(path: &str) -> bool {
+    ["b/", "w/", "o/", "2/"].iter().any(|p| path.starts_with(p))
+}
+
+fn has_lhs_diff_prefix(path: &str) -> bool {
+    ["a/", "i/", "c/", "1/"].iter().any(|p| path.starts_with(p))
+}
+
+fn diff_git_header_is_secret(line: &str) -> bool {
+    let rest = line
+        .strip_prefix("diff --git ")
+        .unwrap_or("")
+        .trim_end_matches(['\r', '\n']);
+
+    if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 1;
+        let mut escaped = false;
+        let mut end_q = None;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                end_q = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(eq) = end_q {
+            let tok_a = &rest[..=eq];
+            let tok_b = rest[eq + 1..].trim_start_matches(' ');
+            let pa_raw = unescape_git_c_quoted(tok_a);
+            let pb_raw = unescape_git_c_quoted(tok_b);
+            let pa = strip_any_diff_prefix(&pa_raw);
+            let pb = strip_any_diff_prefix(&pb_raw);
+            return is_secret_rel_path(pa) || is_secret_rel_path(pb);
+        }
+        return false;
+    }
+
+    if rest.ends_with('"') {
+        let mut matched_any = false;
+        for (idx, _) in rest.match_indices(" \"") {
+            let tok_a = &rest[..idx];
+            let tok_b = &rest[idx + 1..];
+            let pa_raw = unescape_git_c_quoted(tok_a);
+            let pb_raw = unescape_git_c_quoted(tok_b);
+            if has_rhs_diff_prefix(&pb_raw) {
+                matched_any = true;
+                let pa = strip_any_diff_prefix(&pa_raw);
+                let pb = strip_any_diff_prefix(&pb_raw);
+                if is_secret_rel_path(pa) || is_secret_rel_path(pb) {
+                    return true;
+                }
+            }
+        }
+        if matched_any {
+            return false;
+        }
+    }
+
+    if rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.is_char_boundary(mid)
+            && rest.as_bytes()[mid] == b' '
+            && has_lhs_diff_prefix(&rest[..mid])
+            && has_rhs_diff_prefix(&rest[mid + 1..])
+            && rest[2..mid] == rest[mid + 3..]
+        {
+            return is_secret_rel_path(&rest[2..mid]);
+        }
+    }
+
+    for sep in [" b/", " w/", " o/", " 2/"] {
+        for (idx, _) in rest.match_indices(sep) {
+            let pa = strip_any_diff_prefix(&rest[..idx]);
+            let pb = strip_any_diff_prefix(&rest[idx + 1..]);
+            if is_secret_rel_path(pa) || is_secret_rel_path(pb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn diff_sub_header_is_secret(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let (raw, strip_prefix) = if let Some(rest) = trimmed.strip_prefix("--- ") {
+        (rest.split('\t').next().unwrap_or(rest), true)
+    } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
+        (rest.split('\t').next().unwrap_or(rest), true)
+    } else if let Some(rest) = trimmed.strip_prefix("rename from ") {
+        (rest, false)
+    } else if let Some(rest) = trimmed.strip_prefix("rename to ") {
+        (rest, false)
+    } else if let Some(rest) = trimmed.strip_prefix("copy from ") {
+        (rest, false)
+    } else if let Some(rest) = trimmed.strip_prefix("copy to ") {
+        (rest, false)
+    } else {
+        return false;
+    };
+    if raw == "/dev/null" {
+        return false;
+    }
+    let unescaped = unescape_git_c_quoted(raw);
+    let path = if strip_prefix {
+        strip_any_diff_prefix(&unescaped)
+    } else {
+        unescaped.as_str()
+    };
+    is_secret_rel_path(path)
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn count_while(bytes: &[u8], start: usize, pred: impl Fn(u8) -> bool) -> usize {
+    let mut n = 0;
+    while start + n < bytes.len() && pred(bytes[start + n]) {
+        n += 1;
+    }
+    n
+}
+
+fn match_secret_token(bytes: &[u8], start: usize) -> Option<usize> {
+    let slice = &bytes[start..];
+    if let Some(rest) = slice.strip_prefix(b"github_pat_") {
+        let tail = count_while(rest, 0, is_ascii_word);
+        return (tail >= 20).then_some(b"github_pat_".len() + tail);
+    }
+    for prefix in [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"] {
+        if let Some(rest) = slice.strip_prefix(prefix) {
+            let tail = count_while(rest, 0, |b| b.is_ascii_alphanumeric());
+            if tail >= 20 {
+                return Some(prefix.len() + tail);
+            }
+            return None;
+        }
+    }
+    if let Some(rest) = slice.strip_prefix(b"glpat-") {
+        let tail = count_while(rest, 0, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        });
+        return (tail >= 20).then_some(b"glpat-".len() + tail);
+    }
+    for prefix in [b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxs-"] {
+        if let Some(rest) = slice.strip_prefix(prefix) {
+            let tail = count_while(rest, 0, |b| b.is_ascii_alphanumeric() || b == b'-');
+            if tail >= 10 {
+                return Some(prefix.len() + tail);
+            }
+            return None;
+        }
+    }
+    if let Some(rest) = slice.strip_prefix(b"AIza") {
+        let tail = count_while(rest, 0, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        });
+        return (tail == 35).then_some(b"AIza".len() + tail);
+    }
+    for prefix in [b"AKIA", b"ASIA"] {
+        if let Some(rest) = slice.strip_prefix(prefix) {
+            let tail = count_while(rest, 0, |b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            let followed_by_alnum = rest.get(tail).is_some_and(|b| b.is_ascii_alphanumeric());
+            if tail == 16 && !followed_by_alnum {
+                return Some(prefix.len() + tail);
+            }
+            return None;
+        }
+    }
+    if let Some(rest) = slice.strip_prefix(b"sk-") {
+        let sub_len = if rest.starts_with(b"proj-")
+            || rest.starts_with(b"live-")
+            || rest.starts_with(b"test-")
+        {
+            5
+        } else {
+            0
+        };
+        let tail = count_while(&rest[sub_len..], 0, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        });
+        return (tail >= 20).then_some(b"sk-".len() + sub_len + tail);
+    }
+    None
+}
+
+fn redact_inline_credentials(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::new();
+    let mut last_copy = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_ascii_word(bytes[i - 1]);
+        if at_boundary {
+            if let Some(len) = match_secret_token(bytes, i) {
+                out.push_str(&body[last_copy..i]);
+                out.push_str("[redacted secret]");
+                i += len;
+                last_copy = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last_copy == 0 {
+        body.to_string()
+    } else {
+        out.push_str(&body[last_copy..]);
+        out
+    }
+}
+
+fn split_eol(line: &str) -> (&str, &str) {
+    if let Some(stripped) = line.strip_suffix("\r\n") {
+        (stripped, "\r\n")
+    } else if let Some(stripped) = line.strip_suffix('\n') {
+        (stripped, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+/// Redacts any diff hunk belonging to secret files (`.env*`, SSH private keys, key/keystore files),
+/// as well as inline PEM private key blocks and common credential tokens in non-secret diffs.
 pub fn redact_secret_patch(raw_patch: &str) -> String {
     if raw_patch.is_empty() {
         return String::new();
     }
     let mut out = String::with_capacity(raw_patch.len());
     let mut current_secret = false;
+    let mut in_file_header = false;
+    let mut in_private_key_block = false;
 
     for line in raw_patch.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
-            // Format: diff --git a/<path> b/<path>
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let path_a = parts
-                .get(2)
-                .map(|s| s.trim_start_matches("a/"))
-                .unwrap_or("");
-            let path_b = parts
-                .get(3)
-                .map(|s| s.trim_start_matches("b/"))
-                .unwrap_or("");
-            current_secret = is_secret_rel_path(path_a) || is_secret_rel_path(path_b);
+            current_secret = diff_git_header_is_secret(line);
+            in_file_header = true;
+            in_private_key_block = false;
             out.push_str(line);
             if current_secret {
                 out.push_str("[redacted secret diff]\n");
             }
-        } else if !current_secret {
-            out.push_str(line);
+            continue;
         }
+        if current_secret {
+            continue;
+        }
+        if in_file_header {
+            if line.starts_with("@@ ") {
+                in_file_header = false;
+                out.push_str(line);
+                continue;
+            }
+            if diff_sub_header_is_secret(line) {
+                current_secret = true;
+                out.push_str(line);
+                out.push_str("[redacted secret diff]\n");
+                continue;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if line.starts_with("@@ ") || line.starts_with("\\ No newline") {
+            out.push_str(line);
+            continue;
+        }
+
+        let (no_eol, eol) = split_eol(line);
+        let (prefix, body) =
+            if no_eol.starts_with('+') || no_eol.starts_with('-') || no_eol.starts_with(' ') {
+                (&no_eol[..1], &no_eol[1..])
+            } else {
+                ("", no_eol)
+            };
+
+        if in_private_key_block {
+            if body.contains("-----END ") && body.contains("PRIVATE KEY-----") {
+                in_private_key_block = false;
+            }
+            continue;
+        }
+        if body.contains("-----BEGIN ") && body.contains("PRIVATE KEY-----") {
+            out.push_str(prefix);
+            out.push_str("[redacted private key]");
+            out.push_str(eol);
+            if !(body.contains("-----END ") && body.contains("PRIVATE KEY-----")) {
+                in_private_key_block = true;
+            }
+            continue;
+        }
+
+        out.push_str(prefix);
+        out.push_str(&redact_inline_credentials(body));
+        out.push_str(eol);
     }
     out
 }
@@ -541,4 +904,129 @@ pub async fn git_recent(
     }
 
     Ok(commits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_secret_patch;
+
+    #[test]
+    fn redacts_c_quoted_multi_space_renames_and_key_files() {
+        let patch = concat!(
+            "diff --git \"a/caf\\303\\251/.env\" \"b/caf\\303\\251/.env\"\n",
+            "--- \"a/caf\\303\\251/.env\"\n",
+            "+++ \"b/caf\\303\\251/.env\"\n",
+            "@@ -1 +1 @@\n",
+            "+QUOTED_SECRET_1\n",
+            "diff --git a/dir one two/.env b/dir one two/.env\n",
+            "--- a/dir one two/.env\n",
+            "+++ b/dir one two/.env\n",
+            "@@ -1 +1 @@\n",
+            "+SPACE_SECRET_2\n",
+            "diff --git a/notes.txt b/dir one two/.env\n",
+            "similarity index 100%\n",
+            "rename from notes.txt\n",
+            "rename to dir one two/.env\n",
+            "@@ -1 +1 @@\n",
+            "+RENAME_SECRET_3\n",
+            "diff --git a/notes.txt \"b/caf\\303\\251/.env\"\n",
+            "rename from notes.txt\n",
+            "rename to \"caf\\303\\251/.env\"\n",
+            "@@ -1 +1 @@\n",
+            "+QUOTED_RENAME_SECRET_4\n",
+            "diff --git a/certs/server.pem b/certs/server.pem\n",
+            "@@ -1 +1 @@\n",
+            "+PEM_SECRET_5\n",
+            "diff --git a/secrets/tls.key b/secrets/tls.key\n",
+            "@@ -1 +1 @@\n",
+            "+KEY_SECRET_6\n",
+            "diff --git a/ssh/id_rsa b/ssh/id_rsa\n",
+            "@@ -1 +1 @@\n",
+            "+SSH_SECRET_7\n",
+            "diff --git i/dir one two/.env w/dir one two/.env\n",
+            "--- i/dir one two/.env\t\n",
+            "+++ w/dir one two/.env\t\n",
+            "@@ -1 +1 @@\n",
+            "+MNEMONIC_SPACE_SECRET_8\n",
+            "diff --git a/.env.example b/.env.example\n",
+            "--- a/.env.example\n",
+            "+++ b/.env.example\n",
+            "@@ -1 +1 @@\n",
+            "+API_KEY=your_key_here\n",
+        );
+
+        let redacted = redact_secret_patch(patch);
+        for leak in [
+            "QUOTED_SECRET_1",
+            "SPACE_SECRET_2",
+            "RENAME_SECRET_3",
+            "QUOTED_RENAME_SECRET_4",
+            "PEM_SECRET_5",
+            "KEY_SECRET_6",
+            "SSH_SECRET_7",
+            "MNEMONIC_SPACE_SECRET_8",
+        ] {
+            assert!(
+                !redacted.contains(leak),
+                "secret leaked ({leak}):\n{redacted}"
+            );
+        }
+        assert!(redacted.contains("API_KEY=your_key_here"));
+        assert!(redacted.matches("[redacted secret diff]").count() == 8);
+    }
+
+    #[test]
+    fn redacts_inline_pem_blocks_and_credential_tokens_in_source_diffs() {
+        let sk_tok = format!("{}{}", "sk-proj-", "AbCdEf0123456789_xyz98");
+        let ghp_tok = format!("{}{}", "ghp_", "0123456789aBcDeFgHiJ12");
+        let aws_tok = format!("{}{}", "AKIA", "0123456789ABCDEF");
+        let gcp_tok = format!("{}{}", "AIza", "0123456789abcdefghijklmnopqrstuvwxy");
+        let gl_tok = format!("{}{}", "glpat-", "0123456789abcdefghij_-");
+        let slack_tok = format!("{}{}", "xoxb-", "1234567890-abcdef");
+        let pem_begin = format!("{}RSA PRIVATE KEY-----", "-----BEGIN ");
+        let pem_end = format!("{}RSA PRIVATE KEY-----", "-----END ");
+
+        let patch = format!(
+            "diff --git a/src/config.rs b/src/config.rs\n\
+             --- a/src/config.rs\n\
+             +++ b/src/config.rs\n\
+             @@ -1,10 +1,11 @@\n\
+              pub fn load() {{\n\
+             +    let a = \"{sk_tok}\";\n\
+             +    let b = \"{ghp_tok}\";\n\
+             +    let c = \"{aws_tok}\";\n\
+             +    let d = \"{gcp_tok}\";\n\
+             +    let e = \"{gl_tok}\";\n\
+             +    let f = \"{slack_tok}\";\n\
+             +    let k = \"\n\
+             +{pem_begin}\n\
+             +MIIEpAIBAAKCAQEAtotallyFakeKeyBody\n\
+             +{pem_end}\n\
+             +    \";\n\
+             +    let placeholder = \"API_KEY=your_key_here\";\n\
+              }}\n"
+        );
+
+        let redacted = redact_secret_patch(&patch);
+        for leak in [
+            sk_tok.as_str(),
+            ghp_tok.as_str(),
+            aws_tok.as_str(),
+            gcp_tok.as_str(),
+            gl_tok.as_str(),
+            slack_tok.as_str(),
+            "MIIEpAIBAAKCAQEAtotallyFakeKeyBody",
+            pem_begin.as_str(),
+            pem_end.as_str(),
+        ] {
+            assert!(
+                !redacted.contains(leak),
+                "inline secret leaked ({leak}):\n{redacted}"
+            );
+        }
+        assert!(redacted.contains("pub fn load() {"));
+        assert!(redacted.contains("let placeholder = \"API_KEY=your_key_here\";"));
+        assert_eq!(redacted.matches("[redacted secret]").count(), 6);
+        assert_eq!(redacted.matches("[redacted private key]").count(), 1);
+    }
 }

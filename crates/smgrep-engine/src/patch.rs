@@ -14,7 +14,9 @@
 
 use crate::ignore_rules::{is_secret_filename, ALWAYS_IGNORED_DIRS};
 use crate::language::Language;
-use crate::outline::{extract_outline_from_str, load_ts_language, resolve_symbol_outline};
+use crate::outline::{
+    extract_outline_from_str, extract_symbol_byte_span, load_ts_language, resolve_symbol_outline,
+};
 use crate::suggest::{levenshtein, resolve_workspace_path_with_suggestions};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -31,11 +33,17 @@ const PROTECTED_WRITE_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
 
 /// Configuration and ignore files always blocked from agent writes to prevent
 /// sandbox bypass via `[verify].commands`, `[lsp.*]`, or ignore-rule tampering.
-const PROTECTED_CONFIG_FILES: &[&str] = &[".smgrep.toml", ".smgrepignore"];
+const PROTECTED_CONFIG_FILES: &[&str] = &[
+    ".smgrep.toml",
+    ".smgrepignore",
+    ".ckignore",
+    ".osgrepignore",
+];
 
 /// Strict write block on internal/dependency directories (`.git/**`, `.smgrep/**`,
-/// `node_modules/**`, `.venv/**`, `venv/**`), smgrep config files (`.smgrep.toml`,
-/// `.smgrepignore`), and secret files, enforced unconditionally regardless of `allow_ignored_read`.
+/// `node_modules/**`, `.venv/**`, `venv/**`), smgrep/legacy ignore config files
+/// (`.smgrep.toml`, `.smgrepignore`, `.ckignore`, `.osgrepignore`), and secret files,
+/// enforced unconditionally regardless of `allow_ignored_read`.
 pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> Result<()> {
     let rel_path = canon_target
         .strip_prefix(canon_root)
@@ -44,7 +52,13 @@ pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> R
 
     for comp in rel_path.components() {
         let s = comp.as_os_str().to_string_lossy();
-        if ALWAYS_IGNORED_DIRS.contains(&s.as_ref()) || PROTECTED_WRITE_DIRS.contains(&s.as_ref()) {
+        if ALWAYS_IGNORED_DIRS
+            .iter()
+            .any(|d| s.eq_ignore_ascii_case(d))
+            || PROTECTED_WRITE_DIRS
+                .iter()
+                .any(|d| s.eq_ignore_ascii_case(d))
+        {
             bail!("Write blocked on protected internal path ({rel_display})");
         }
     }
@@ -388,28 +402,39 @@ pub fn edit_symbol_native(
 
     let chosen = resolve_symbol_outline(&canon_root, &rel, &syms, trimmed_sym, start_line)?;
 
-    // Replace line range [start_line..=end_line] (1-indexed, inclusive)
-    let had_trailing_nl = loaded.text_lf.ends_with('\n');
-    let lines: Vec<&str> = loaded.text_lf.lines().collect();
-    let start_idx = chosen.start_line.saturating_sub(1).min(lines.len());
-    let end_idx = chosen.end_line.min(lines.len());
-
     let new_body_lf = new_body.replace("\r\n", "\n");
     let replacement_trimmed = new_body_lf.trim_end_matches('\n');
 
-    let mut rebuilt: Vec<&str> = Vec::with_capacity(lines.len() + 16);
-    rebuilt.extend_from_slice(&lines[..start_idx]);
-    if !replacement_trimmed.is_empty() {
-        rebuilt.extend(replacement_trimmed.lines());
-    }
-    if end_idx < lines.len() {
-        rebuilt.extend_from_slice(&lines[end_idx..]);
-    }
+    // Prefer exact Tree-sitter byte span so sibling declarations sharing start/end lines survive.
+    let after_lf = if let Some((start_b, end_b)) =
+        extract_symbol_byte_span(lang, &loaded.text_lf, &chosen)
+    {
+        let mut rebuilt = String::with_capacity(loaded.text_lf.len() + replacement_trimmed.len());
+        rebuilt.push_str(&loaded.text_lf[..start_b]);
+        rebuilt.push_str(replacement_trimmed);
+        rebuilt.push_str(&loaded.text_lf[end_b..]);
+        rebuilt
+    } else {
+        let had_trailing_nl = loaded.text_lf.ends_with('\n');
+        let lines: Vec<&str> = loaded.text_lf.lines().collect();
+        let start_idx = chosen.start_line.saturating_sub(1).min(lines.len());
+        let end_idx = chosen.end_line.min(lines.len());
 
-    let mut after_lf = rebuilt.join("\n");
-    if had_trailing_nl && !after_lf.ends_with('\n') {
-        after_lf.push('\n');
-    }
+        let mut rebuilt: Vec<&str> = Vec::with_capacity(lines.len() + 16);
+        rebuilt.extend_from_slice(&lines[..start_idx]);
+        if !replacement_trimmed.is_empty() {
+            rebuilt.extend(replacement_trimmed.lines());
+        }
+        if end_idx < lines.len() {
+            rebuilt.extend_from_slice(&lines[end_idx..]);
+        }
+
+        let mut joined = rebuilt.join("\n");
+        if had_trailing_nl && !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined
+    };
 
     let before_errs = count_syntax_errors(lang, &loaded.text_lf);
     let after_errs = count_syntax_errors(lang, &after_lf);
@@ -479,4 +504,50 @@ fn find_closest_line(content: &str, old_text: &str) -> Option<(usize, String)> {
         }
     }
     best.map(|(_, line, text)| (line, text))
+}
+
+#[cfg(test)]
+mod p1_19_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn p1_19_write_guards_are_case_insensitive_and_cover_ignore_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        for blocked in [
+            ".GIT/config",
+            "NODE_MODULES/pkg/index.js",
+            ".SMGREP/manifest.json",
+            ".ckignore",
+            ".OSGREPIGNORE",
+            ".smgrep.toml",
+            ".smgrepignore",
+        ] {
+            let target = root.join(blocked);
+            assert!(
+                check_path_allowed_for_write(&root, &target).is_err(),
+                "expected write blocked for {blocked}"
+            );
+        }
+
+        // Owner policy: .gitignore stays editable by agents.
+        assert!(check_path_allowed_for_write(&root, &root.join(".gitignore")).is_ok());
+    }
+
+    #[test]
+    fn p1_19_edit_symbol_native_preserves_sibling_symbol_on_same_line() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("shared.ts");
+        std::fs::write(&file, "const a = () => 1; const b = () => 2;\n").unwrap();
+
+        let res = edit_symbol_native(dir.path(), "shared.ts", "a", "() => 10", None).unwrap();
+        assert!(res.ok);
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            after.contains("const b = () => 2;"),
+            "sibling symbol destroyed!\n{after}"
+        );
+    }
 }

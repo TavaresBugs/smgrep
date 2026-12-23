@@ -2046,3 +2046,44 @@ return {
         "out={out}"
     );
 }
+
+#[tokio::test]
+async fn p1_17_cli_hybrid_allowlist_blocks_unadvertised_methods_and_keeps_internal_hover() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = SandboxConfig {
+        allowed_methods: Some(CLI_HYBRID_ALLOWED_METHODS.to_vec()),
+        ..SandboxConfig::default()
+    };
+    let runner = SandboxRunner::new(Arc::new(MockBackend), dir.path().to_path_buf(), cfg);
+
+    for blocked_script in [
+        r#"return await smg.search("auth");"#,
+        r#"return await smg.lookup("auth");"#,
+        r#"return await smg.regex("auth");"#,
+        r#"return await smg.files();"#,
+        r#"return await smg.hover("src/a.rs", "fn_a");"#,
+        r#"return await smg.verify();"#,
+        r#"return await smg.diff();"#,
+        r#"return await smg.recent();"#,
+    ] {
+        let err = runner
+            .execute(blocked_script)
+            .await
+            .expect_err(&format!("expected blocked: {blocked_script}"))
+            .to_string();
+        assert!(err.contains("not allowed"), "err={err}");
+    }
+
+    // `smg.def` must still succeed and enrich internally via backend.lsp_hover.
+    let def_out = runner
+        .execute(r#"return await smg.def("src/a.rs", "read_lines");"#)
+        .await
+        .unwrap();
+    assert!(def_out.contains("read_lines"), "def_out={def_out}");
+
+    let edit_out = runner
+        .execute(r#"return await smg.edit("src/a.rs", "read_lines", "fn read_lines() {}");"#)
+        .await
+        .unwrap();
+    assert!(edit_out.contains("edited src/a.rs"), "edit_out={edit_out}");
+}

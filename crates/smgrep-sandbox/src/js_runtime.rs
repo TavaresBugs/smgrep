@@ -338,12 +338,14 @@ pub(super) async fn execute_in_quickjs(
         let allowed_roots_outer = config.allowed_roots.clone();
         let read_only = config.read_only;
         let allow_verify = config.allow_verify;
+        let allowed_methods_outer = config.allowed_methods.clone();
         let call_fn = Function::new(
             ctx.clone(),
             Async(move |method: String, payload_json: String| {
                 let backend = Arc::clone(&backend);
                 let default_root = default_root.clone();
                 let allowed_roots = allowed_roots_outer.clone();
+                let allowed_methods = allowed_methods_outer.clone();
                 let cpu_tracker = Arc::clone(&cpu_for_calls);
                 let wall_tracker = Arc::clone(&wall_for_calls);
                 let call_logs = Arc::clone(&logs_for_calls);
@@ -365,6 +367,7 @@ pub(super) async fn execute_in_quickjs(
                         &allowed_roots,
                         read_only,
                         allow_verify,
+                        allowed_methods.as_deref(),
                         &method,
                         &payload_json,
                         &call_logs,
@@ -536,10 +539,18 @@ async fn dispatch_smg_call(
     allowed_roots: &[PathBuf],
     read_only: bool,
     allow_verify: bool,
+    allowed_methods: Option<&[&'static str]>,
     method: &str,
     payload_json: &str,
     logs: &Mutex<Vec<String>>,
 ) -> Result<JsonValue> {
+    if let Some(allowed) = allowed_methods {
+        if !allowed.contains(&method) {
+            anyhow::bail!(
+                "Method 'smg.{method}' is not allowed in this MCP toolset. Use `cli` for search/regex/files/outline/symbol/status."
+            );
+        }
+    }
     if read_only && matches!(method, "edit" | "patch" | "rename") {
         let display_op = if method == "patch" { "edit" } else { method };
         anyhow::bail!("Write operation 'smg.{display_op}' is disabled in --read-only MCP mode.");

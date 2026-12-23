@@ -918,6 +918,14 @@ pub(crate) fn enforce_byte_budget(text: String, max_bytes: usize) -> String {
     let notice = format!(
         "\n\n[truncated{last_line_note}: {orig_len} bytes > {max_bytes} bytes limit — narrow limit/path or read target lines directly via host read_file]"
     );
+    // If notice alone exceeds `max_bytes`, clamp cleanly on a UTF-8 char boundary.
+    if notice.len() >= max_bytes {
+        let mut end = max_bytes.min(notice.len());
+        while end > 0 && !notice.is_char_boundary(end) {
+            end -= 1;
+        }
+        return notice[..end].to_string();
+    }
     // If notice was shorter than reserved slack, we still strictly obey `max_bytes`.
     if cut + notice.len() > max_bytes {
         let tight = max_bytes.saturating_sub(notice.len());
@@ -1382,5 +1390,17 @@ mod tests {
             alpha_after_pos > alpha_pos && alpha_after_pos < beta_pos,
             "alpha's trailing context leaked under beta's header!\n{out}"
         );
+    }
+
+    #[test]
+    fn p1_20_enforce_byte_budget_never_exceeds_tiny_max_bytes() {
+        let out = enforce_byte_budget("x".repeat(200), 20);
+        assert!(
+            out.len() <= 20,
+            "enforce_byte_budget exceeded max_bytes=20: len={} out={out:?}",
+            out.len()
+        );
+        let utf8 = enforce_byte_budget("ééééééééééééééé".repeat(10), 7);
+        assert!(utf8.len() <= 7);
     }
 }

@@ -37,6 +37,22 @@ pub const DEFAULT_WALL_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_LSP_WALL_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
+/// QuickJS host methods allowed under `McpToolset::CliHybrid` (`execute` is scoped to
+/// outline/read/repoMap/status + LSP/edit; `hover` stays internal to `def`).
+pub const CLI_HYBRID_ALLOWED_METHODS: &[&str] = &[
+    "repo_map",
+    "outline",
+    "read",
+    "read_symbol",
+    "status",
+    "refs",
+    "def",
+    "diag",
+    "rename",
+    "edit",
+    "patch",
+];
+
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     /// JS CPU time limit (protection against infinite loops in QuickJS).
@@ -54,6 +70,8 @@ pub struct SandboxConfig {
     pub read_only: bool,
     /// Allows `smg.verify` inside QuickJS (still gated by workspace trust in the engine).
     pub allow_verify: bool,
+    /// Optional hard allowlist of QuickJS `dispatch_smg_call` method names (`None` = all allowed).
+    pub allowed_methods: Option<Vec<&'static str>>,
 }
 
 impl Default for SandboxConfig {
@@ -67,6 +85,7 @@ impl Default for SandboxConfig {
             allowed_roots: Vec::new(),
             read_only: false,
             allow_verify: true,
+            allowed_methods: None,
         }
     }
 }

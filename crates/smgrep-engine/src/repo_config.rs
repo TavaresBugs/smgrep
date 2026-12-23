@@ -198,22 +198,12 @@ pub fn init_workspace(workspace_root: &Path, force: bool) -> Result<InitReport> 
     let verify_cmds = default_verify_commands(&canon_root, &stacks);
 
     let ignore_abs = canon_root.join(IGNORE_FILENAME);
-    let mut created_ignore = false;
-    if force || !ignore_abs.exists() {
-        let content = render_smgrepignore(&stacks, &noisy_dirs);
-        fs::write(&ignore_abs, content)
-            .with_context(|| format!("Failed to write {}", ignore_abs.display()))?;
-        created_ignore = true;
-    }
+    let ignore_content = render_smgrepignore(&stacks, &noisy_dirs);
+    let created_ignore = write_config_file_checked(&ignore_abs, &ignore_content, force)?;
 
     let config_abs = canon_root.join(CONFIG_FILENAME);
-    let mut created_config = false;
-    if force || !config_abs.exists() {
-        let content = render_smgreptoml(&stacks, &verify_cmds);
-        fs::write(&config_abs, content)
-            .with_context(|| format!("Failed to write {}", config_abs.display()))?;
-        created_config = true;
-    }
+    let config_content = render_smgreptoml(&stacks, &verify_cmds);
+    let created_config = write_config_file_checked(&config_abs, &config_content, force)?;
 
     Ok(InitReport {
         detected_stacks: stacks,
@@ -223,6 +213,22 @@ pub fn init_workspace(workspace_root: &Path, force: bool) -> Result<InitReport> 
         ignore_path: IGNORE_FILENAME.to_string(),
         config_path: CONFIG_FILENAME.to_string(),
     })
+}
+
+fn write_config_file_checked(path: &Path, content: &str, force: bool) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("Refusing to write through symlink: {}", path.display());
+        }
+        Ok(_) if !force => return Ok(false),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", path.display()));
+        }
+    }
+    fs::write(path, content).with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(true)
 }
 
 pub fn detect_stacks(root: &Path) -> Vec<String> {
@@ -919,5 +925,45 @@ language_id = "kotlin"
         assert!(cfg.lsp_prewarm);
         assert_eq!(cfg.lsp_servers.len(), 1);
         assert_eq!(cfg.lsp_servers["kotlin"].command, "kotlin-language-server");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_15_init_workspace_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let live_target = outside.join("live.toml");
+        fs::write(&live_target, "ORIGINAL").unwrap();
+        symlink(&live_target, root.join(CONFIG_FILENAME)).unwrap();
+
+        let dangling_target = outside.join("dangling.ignore");
+        symlink(&dangling_target, root.join(IGNORE_FILENAME)).unwrap();
+
+        let err = init_workspace(&root, false).expect_err("dangling symlink must be refused");
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "init_workspace wrote through dangling symlink!"
+        );
+
+        let err_force = init_workspace(&root, true).expect_err("live symlink must be refused");
+        assert!(
+            err_force.to_string().to_lowercase().contains("symlink"),
+            "unexpected err: {err_force}"
+        );
+        assert_eq!(
+            fs::read_to_string(&live_target).unwrap(),
+            "ORIGINAL",
+            "init_workspace overwrote external symlink target!"
+        );
     }
 }

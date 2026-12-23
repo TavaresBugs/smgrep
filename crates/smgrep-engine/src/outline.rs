@@ -55,6 +55,89 @@ pub fn extract_outline_from_str(language: Language, source: &str) -> Result<Vec<
     Ok(symbols)
 }
 
+/// Resolves the exact UTF-8 byte span `(start_byte, end_byte)` for a previously extracted
+/// `SymbolOutline`, reusing the same Tree-sitter definition/span rules as `extract_outline_from_str`.
+pub(crate) fn extract_symbol_byte_span(
+    language: Language,
+    source: &str,
+    target: &SymbolOutline,
+) -> Option<(usize, usize)> {
+    let ts_lang = load_ts_language(language)?;
+    let mut parser = Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    let tree = parser.parse(source, None)?;
+    if language == Language::Markdown {
+        find_markdown_section_span(tree.root_node(), source.as_bytes(), target)
+    } else {
+        find_symbol_span(tree.root_node(), source.as_bytes(), language, target)
+    }
+}
+
+fn find_markdown_section_span(
+    node: Node,
+    source: &[u8],
+    target: &SymbolOutline,
+) -> Option<(usize, usize)> {
+    if node.kind() == "section" {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "atx_heading" | "setext_heading") {
+                if let Some((level, title, _)) = parse_markdown_heading(child, source) {
+                    let start_line = node.start_position().row + 1;
+                    let mut end_line = node.end_position().row + 1;
+                    if node.end_position().column == 0 && end_line > start_line {
+                        end_line -= 1;
+                    }
+                    if title == target.name
+                        && format!("h{level}") == target.kind
+                        && start_line == target.start_line
+                        && end_line == target.end_line
+                    {
+                        return Some((node.start_byte(), node.end_byte()));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(span) = find_markdown_section_span(child, source, target) {
+            return Some(span);
+        }
+    }
+    None
+}
+
+fn find_symbol_span(
+    node: Node,
+    source: &[u8],
+    lang: Language,
+    target: &SymbolOutline,
+) -> Option<(usize, usize)> {
+    if let Some(kind_label) = classify_definition(node, lang) {
+        if let Some(name) = extract_name(node, source, lang) {
+            let span_node = outer_js_const_span(node);
+            let start_line = span_node.start_position().row + 1;
+            let end_line = span_node.end_position().row + 1;
+            if name == target.name
+                && kind_label == target.kind
+                && start_line == target.start_line
+                && end_line == target.end_line
+            {
+                return Some((span_node.start_byte(), span_node.end_byte()));
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(span) = find_symbol_span(child, source, lang, target) {
+            return Some(span);
+        }
+    }
+    None
+}
+
 pub(crate) fn load_ts_language(lang: Language) -> Option<TsLanguage> {
     match lang {
         Language::Rust => Some(tree_sitter_rust::LANGUAGE.into()),

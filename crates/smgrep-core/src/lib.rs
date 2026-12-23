@@ -913,8 +913,9 @@ pub fn normalize_rel_path(workspace_root: &Path, target: &Path) -> Result<String
         match comp {
             Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
             Component::CurDir => {}
-            Component::ParentDir => anyhow::bail!("Path outside workspace is not allowed"),
-            Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("Path outside workspace is not allowed")
+            }
         }
     }
     Ok(parts.join("/"))
@@ -1080,29 +1081,6 @@ pub fn strip_empty_json(value: Value) -> Value {
     }
 }
 
-/// Applies cleanup and hard byte-budget guardrails to Code Mode output.
-pub fn apply_output_guard(value: Value, max_bytes: usize) -> String {
-    let cleaned = strip_empty_json(value);
-    let serialized = serde_json::to_string(&cleaned).unwrap_or_else(|_| "null".to_string());
-    if serialized.len() <= max_bytes {
-        return serialized;
-    }
-
-    let mut cut = max_bytes.saturating_sub(220);
-    while cut > 0 && !serialized.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let preview = &serialized[..cut];
-    serde_json::json!({
-        "truncated": true,
-        "originalBytes": serialized.len(),
-        "maxBytes": max_bytes,
-        "hint": "Output exceeded the token budget. Filter, select fewer fields, or lower `limit` in your script before returning.",
-        "preview": preview
-    })
-    .to_string()
-}
-
 fn split_symbol_pair(tok: &str) -> Option<(&str, Vec<String>)> {
     // Scan from the right for a single `:` not belonging to a Rust `::` qualifier.
     let bytes = tok.as_bytes();
@@ -1198,12 +1176,8 @@ mod tests {
             "emptyArr": [],
             "nothing": null
         });
-        let out = apply_output_guard(v, 512);
+        let out = serde_json::to_string(&strip_empty_json(v)).unwrap();
         assert_eq!(out, r#"{"ok":true}"#);
-
-        let big = serde_json::json!({ "data": "x".repeat(2000) });
-        let truncated = apply_output_guard(big, 300);
-        assert!(truncated.contains(r#""truncated":true"#));
     }
 
     #[test]
@@ -1232,6 +1206,19 @@ mod tests {
 
         let escape = Path::new("../etc/passwd");
         assert!(normalize_rel_path(root, escape).is_err());
+
+        // P1 #16: absolute paths outside workspace must be rejected, not stripped.
+        assert!(
+            normalize_rel_path(root, Path::new("/etc/passwd")).is_err(),
+            "out-of-workspace absolute path must fail"
+        );
+        #[cfg(windows)]
+        assert!(normalize_rel_path(root, Path::new(r"C:\Windows\System32\drivers")).is_err());
+        // Valid relative paths without RootDir/Prefix remain allowed.
+        assert_eq!(
+            normalize_rel_path(root, Path::new("src/main.rs")).unwrap(),
+            "src/main.rs"
+        );
     }
 
     #[test]

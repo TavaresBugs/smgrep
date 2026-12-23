@@ -137,7 +137,12 @@ pub fn build_repo_map(workspace_root: &Path, opts: &RepoMapOptions) -> Result<Re
     let scoped: Vec<String> = all_files
         .into_iter()
         .map(|(r, _)| r)
-        .filter(|r| scope_norm.as_ref().is_none_or(|sc| r.starts_with(sc)))
+        .filter(|r| {
+            scope_norm.as_ref().is_none_or(|sc| {
+                let trimmed = sc.trim_end_matches('/');
+                r == trimmed || r.starts_with(&format!("{trimmed}/"))
+            })
+        })
         .collect();
 
     let mut ranked: Vec<(i64, RepoMapEntry)> = scoped
@@ -568,5 +573,27 @@ mod tests {
         assert_eq!(res.items[0].path, "app/src/main/java/demo/net/Policy.kt");
         assert_eq!(res.items[0].refs, 1);
         assert!(res.text.contains("class Policy"));
+    }
+
+    #[test]
+    fn p1_12_repo_map_scope_enforces_segment_boundary() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/app")).unwrap();
+        fs::create_dir_all(root.join("src/app2")).unwrap();
+        fs::write(root.join("src/app/one.rs"), "pub fn one() {}\n").unwrap();
+        fs::write(root.join("src/app2/two.rs"), "pub fn two() {}\n").unwrap();
+
+        let res = build_repo_map(
+            root,
+            &RepoMapOptions {
+                scope: Some("src/app".to_string()),
+                max_tokens: Some(400),
+                max_sigs: Some(4),
+            },
+        )
+        .unwrap();
+        let paths: Vec<&str> = res.items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/app/one.rs"]);
     }
 }

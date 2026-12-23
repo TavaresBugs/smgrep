@@ -291,7 +291,7 @@ fn format_read_symbol(map: &Map<String, Value>) -> String {
         let sym_end = start.saturating_add(total.saturating_sub(1));
         let next_line = end.saturating_add(1);
         let resume = if next_line <= sym_end {
-            format!("; continua em {next_line}-{sym_end}")
+            format!("; continues at {next_line}-{sym_end}")
         } else {
             String::new()
         };
@@ -1323,7 +1323,7 @@ mod tests {
         });
         let rendered = render_compact_output(&sym, &[], 8192);
         assert!(
-            rendered.contains("truncated at line 519, total 1000 lines; continua em 520-1119"),
+            rendered.contains("truncated at line 519, total 1000 lines; continues at 520-1119"),
             "{rendered}"
         );
 

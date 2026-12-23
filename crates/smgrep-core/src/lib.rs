@@ -613,17 +613,32 @@ pub fn format_match_symbol_tag(
 
 /// Returns `true` if a lowercased relative workspace path points to tests or specs.
 pub fn is_test_rel_path(lower_path: &str) -> bool {
+    let base = lower_path.rsplit('/').next().unwrap_or(lower_path);
     lower_path == "tests.rs"
         || lower_path.ends_with("/tests.rs")
         || lower_path.starts_with("tests/")
         || lower_path.starts_with("test/")
         || lower_path.starts_with("e2e/")
+        || lower_path.starts_with("__tests__/")
         || lower_path.contains("/tests/")
         || lower_path.contains("/test/")
         || lower_path.contains("/e2e/")
+        || lower_path.contains("/__tests__/")
         || lower_path.contains("_test.")
+        || lower_path.contains("_spec.")
         || lower_path.contains(".test.")
         || lower_path.contains(".spec.")
+        || (base.starts_with("test_") && base.ends_with(".py"))
+}
+
+fn is_camel_test_filename(rel_path: &str) -> bool {
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    for ext in [".java", ".kt", ".kts", ".cs"] {
+        if let Some(stem) = base.strip_suffix(ext) {
+            return stem.ends_with("Test") || stem.ends_with("Tests");
+        }
+    }
+    false
 }
 
 /// Returns `true` if a lowercased relative workspace path points to structured data or notebooks.
@@ -636,16 +651,37 @@ pub fn is_data_rel_path(lower_path: &str) -> bool {
 }
 
 /// Returns `true` if a lowercased relative workspace path points to legal/packaging boilerplate
-/// (`LICENSE`, `LICENSE.*`, `COPYING`, `COPYING.*`, `NOTICE`, `NOTICE.*`, `MANIFEST.in`).
+/// (`LICENSE`, `LICENSE.txt`, `COPYING`, `COPYING.LESSER`, `NOTICE.md`, `MANIFEST.in`)
+/// without demoting source files like `src/license.rs` or `src/notice.py`.
 pub fn is_boilerplate_rel_path(lower_path: &str) -> bool {
+    const LEGAL_EXTS: &[&str] = &[
+        "txt",
+        "md",
+        "rst",
+        "adoc",
+        "html",
+        "pdf",
+        "apache",
+        "mit",
+        "bsd",
+        "lesser",
+        "gpl",
+        "lgpl",
+        "agpl",
+        "mpl",
+        "isc",
+        "unlicense",
+    ];
     let base = lower_path.rsplit('/').next().unwrap_or(lower_path);
-    base == "license"
-        || base.starts_with("license.")
-        || base == "copying"
-        || base.starts_with("copying.")
-        || base == "notice"
-        || base.starts_with("notice.")
-        || base == "manifest.in"
+    if matches!(base, "license" | "copying" | "notice" | "manifest.in") {
+        return true;
+    }
+    for prefix in ["license.", "copying.", "notice."] {
+        if let Some(ext) = base.strip_prefix(prefix) {
+            return LEGAL_EXTS.contains(&ext);
+        }
+    }
+    false
 }
 
 /// Returns `true` if a lowercased relative workspace path points to a config file
@@ -668,7 +704,9 @@ pub fn path_search_tier(rel_path: &str) -> u8 {
         return 2;
     }
     if is_test_rel_path(&lower)
+        || is_camel_test_filename(rel_path)
         || lower.starts_with("fixtures/")
+        || lower.starts_with("__fixtures__/")
         || lower.contains("/fixtures/")
         || lower.contains("/__fixtures__/")
         || is_config_rel_path(&lower)
@@ -1066,7 +1104,24 @@ pub fn apply_output_guard(value: Value, max_bytes: usize) -> String {
 }
 
 fn split_symbol_pair(tok: &str) -> Option<(&str, Vec<String>)> {
-    let (path, rest) = tok.rsplit_once(':')?;
+    // Scan from the right for a single `:` not belonging to a Rust `::` qualifier.
+    let bytes = tok.as_bytes();
+    let mut split_at = None;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b':' {
+            let prev_colon = i > 0 && bytes[i - 1] == b':';
+            let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev_colon && !next_colon {
+                split_at = Some(i);
+                break;
+            }
+        }
+    }
+    let idx = split_at?;
+    let path = &tok[..idx];
+    let rest = &tok[idx + 1..];
     // Avoid splitting a bare Windows drive prefix like `C:\foo.ts` without `:sym`.
     if path.len() == 1 && rest.starts_with(['\\', '/']) {
         return None;
@@ -1361,5 +1416,41 @@ mod tests {
         assert!(!is_test_rel_path("src/contests.rs"));
         assert!(!is_test_rel_path("src/my_tests.rs"));
         assert_eq!(path_search_tier("crates/engine/src/lsp/tests.rs"), 1);
+
+        // P1 #13: source files named license.* / notice.* stay tier 0.
+        for p in ["src/license.rs", "src/notice.py", "license.ts", "notice.kt"] {
+            assert_eq!(path_search_tier(p), 0, "expected tier 0 for {p}");
+        }
+        // P1 #14: expanded test/spec/fixture conventions.
+        for p in [
+            "test_foo.py",
+            "pkg/test_auth.py",
+            "__tests__/app.tsx",
+            "src/__tests__/app.ts",
+            "spec/foo_spec.rb",
+            "src/FooTest.java",
+            "src/FooTests.kt",
+            "src/AuthTest.cs",
+            "__fixtures__/sample.json",
+        ] {
+            assert!(
+                path_search_tier(p) >= 1,
+                "expected non-prod tier (>=1) for {p}, got {}",
+                path_search_tier(p)
+            );
+        }
+        for p in ["src/Contest.java", "src/Latest.kt", "src/contest.cs"] {
+            assert_eq!(path_search_tier(p), 0, "expected tier 0 for {p}");
+        }
+
+        // P1 #31: Rust :: qualifiers stay attached to symbol after single `:`.
+        let parsed = parse_symbol_targets(&["src/lib.rs:Foo::bar,Baz::qux".to_string()]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![(
+                "src/lib.rs".to_string(),
+                vec!["Foo::bar".to_string(), "Baz::qux".to_string()]
+            )]
+        );
     }
 }

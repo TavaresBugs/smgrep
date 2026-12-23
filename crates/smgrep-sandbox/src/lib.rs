@@ -11,7 +11,7 @@ pub mod render;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cascade::{execute_outline_flat, execute_status_flat};
+pub(crate) use cascade::{execute_outline_flat_with_warning, execute_status_flat};
 pub use cli::DirectCliOpts;
 use js_runtime::execute_in_quickjs;
 
@@ -372,6 +372,9 @@ pub struct DirectSearchOpts {
     pub strict: bool,
     pub lookup: bool,
     pub inline_max_lines: Option<usize>,
+    pub rerank: bool,
+    pub rerank_top: Option<usize>,
+    pub per_file: Option<usize>,
 }
 
 /// Direct options for declarative MCP `grep` (skips QuickJS VM overhead).

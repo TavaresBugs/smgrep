@@ -340,9 +340,8 @@ impl HybridStore {
         }
 
         let matches_any = |path: &str, list: &[(String, String, String)]| -> bool {
-            list.iter().any(|(raw, trimmed, dir_prefix)| {
-                path == trimmed || path.starts_with(dir_prefix) || path.starts_with(raw)
-            })
+            list.iter()
+                .any(|(_raw, trimmed, dir_prefix)| path == trimmed || path.starts_with(dir_prefix))
         };
 
         let rtxn = self.env.read_txn()?;
@@ -373,10 +372,7 @@ impl HybridStore {
         for item in self.chunks_db.iter(&rtxn)? {
             let (id, bytes) = item?;
             let chunk: CodeChunk = bincode::deserialize(bytes)?;
-            if chunk.path == trimmed
-                || chunk.path.starts_with(&dir_prefix)
-                || chunk.path.starts_with(prefix)
-            {
+            if chunk.path == trimmed || chunk.path.starts_with(&dir_prefix) {
                 matched.insert(id);
             }
         }
@@ -1972,5 +1968,27 @@ mod tests {
             fts_docs, 0,
             "Tantivy committed {fts_docs} docs even though LMDB commit failed!"
         );
+    }
+
+    #[test]
+    fn p1_12_path_filters_enforce_segment_boundaries() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/app")).unwrap();
+        fs::create_dir_all(root.join("src/app2")).unwrap();
+        fs::write(root.join("src/app/mod.rs"), "pub fn inside_app() {}\n").unwrap();
+        fs::write(root.join("src/app2/mod.rs"), "pub fn inside_app2() {}\n").unwrap();
+
+        let mut emb = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        let store = HybridStore::open(&root.join(INDEX_DIR_NAME)).unwrap();
+
+        let filtered = store
+            .chunk_ids_matching_filters(&["src/app".to_string()])
+            .unwrap();
+        assert_eq!(filtered.len(), 1, "src/app must not match src/app2");
+
+        let prefixed = store.chunk_ids_matching_prefix("src/app").unwrap();
+        assert_eq!(prefixed.len(), 1, "prefix src/app must not match src/app2");
     }
 }

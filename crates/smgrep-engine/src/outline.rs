@@ -500,6 +500,9 @@ pub fn resolve_symbol_outline(
         bail!("symbol cannot be empty.");
     }
     let leaf_name = trimmed_sym
+        .rsplit("::")
+        .next()
+        .unwrap_or(trimmed_sym)
         .rsplit(&['/', '.'][..])
         .next()
         .unwrap_or(trimmed_sym);
@@ -693,5 +696,20 @@ suspend fun topLevelLoad(url: String) = url
             expr_fn.signature.as_deref(),
             Some("suspend fun topLevelLoad(url: String)")
         );
+    }
+
+    #[test]
+    fn p1_31_resolve_symbol_outline_supports_rust_double_colon() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let syms = vec![SymbolOutline {
+            kind: "method".to_string(),
+            name: "bar".to_string(),
+            start_line: 3,
+            end_line: 5,
+            signature: Some("pub fn bar()".to_string()),
+        }];
+        let resolved = resolve_symbol_outline(dir.path(), "src/lib.rs", &syms, "Foo::bar", None)
+            .expect("Foo::bar should resolve leaf method bar");
+        assert_eq!(resolved.name, "bar");
     }
 }

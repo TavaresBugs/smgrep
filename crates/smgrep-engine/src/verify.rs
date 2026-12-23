@@ -548,10 +548,16 @@ mod tests {
             start.elapsed()
         );
 
+        let emit_script = root.join("emit_noise.py");
+        std::fs::write(
+            &emit_script,
+            "import sys\nsys.stdout.write('A' * 400000 + '\\n')\nsys.stdout.flush()\n",
+        )
+        .unwrap();
         #[cfg(unix)]
-        let noisy_cmd = "python3 -c \"import sys; sys.stdout.write('A'*400000 + '\\n')\"";
+        let noisy_cmd = "python3 emit_noise.py";
         #[cfg(windows)]
-        let noisy_cmd = "python -c \"import sys; sys.stdout.write('A'*400000 + '\\n')\"";
+        let noisy_cmd = "python emit_noise.py";
         let capped = run_shell_command_bounded(
             &root,
             noisy_cmd,
@@ -559,7 +565,14 @@ mod tests {
             MAX_VERIFY_RAW_BYTES,
         )
         .unwrap();
-        assert!(capped.truncated, "stdout > 256 KiB must set truncated");
+        assert!(
+            capped.truncated,
+            "stdout > 256 KiB must set truncated (ok={} exit={} out={} err={})",
+            capped.ok,
+            capped.exit_code,
+            capped.stdout.len(),
+            String::from_utf8_lossy(&capped.stderr)
+        );
         assert!(
             capped.stdout.len() <= MAX_VERIFY_RAW_BYTES,
             "stdout exceeded cap: {}",

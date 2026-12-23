@@ -113,7 +113,7 @@ fn build_candidates_from_hits(
             continue;
         };
         let sym_mult = symbol_match_multiplier(query, &chunk);
-        let micro_mult = micro_chunk_multiplier(&chunk, sym_mult >= 1.75);
+        let micro_mult = micro_chunk_multiplier(&chunk, sym_mult > 1.0);
         let hygiene = hygiene_multiplier(
             &chunk,
             query,
@@ -597,6 +597,13 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
     if smgrep_core::is_test_rel_path(lower_path) {
         return true;
     }
+    if ch
+        .kind
+        .as_deref()
+        .is_some_and(|k| k == "test" || k.starts_with("test_"))
+    {
+        return true;
+    }
     if let Some(ref sym) = ch.symbol {
         if sym.to_ascii_lowercase().starts_with("test_") {
             return true;
@@ -608,8 +615,16 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
             return true;
         }
     }
-    let head = truncate_utf8(&ch.content, 400);
-    head.contains("#[cfg(test)]") || head.contains("#[test]") || head.contains("fn test_")
+    let head = truncate_utf8(&ch.content, 512);
+    head.contains("#[cfg(test)]")
+        || head.contains("#[test]")
+        || head.contains("#[tokio::test")
+        || head.contains("#[async_std::test")
+        || head.contains("#[actix_rt::test")
+        || head.contains("#[rstest")
+        || head.contains("#[test_case")
+        || head.contains("fn test_")
+        || head.contains("def test_")
 }
 
 /// Formats a chunk with `File: {rel_path}\n{body}` header for the `Qwen3-Reranker-0.6B-Q8_0` cross-encoder.
@@ -670,7 +685,18 @@ pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
 fn symbol_match_multiplier(query: &str, ch: &CodeChunk) -> f32 {
     let is_code_symbol = matches!(
         ch.kind.as_deref(),
-        Some("function" | "method" | "struct" | "class" | "trait" | "impl" | "interface" | "enum")
+        Some(
+            "function"
+                | "method"
+                | "test_function"
+                | "test_method"
+                | "struct"
+                | "class"
+                | "trait"
+                | "impl"
+                | "interface"
+                | "enum"
+        )
     );
     if !is_code_symbol {
         return 1.0;
@@ -1319,5 +1345,127 @@ mod tests {
         };
         assert_eq_hits(&sep_sem, &pair_sem);
         assert_eq_hits(&sep_hyb, &pair_hyb);
+    }
+
+    #[test]
+    fn hygiene_multiplier_penalizes_inline_test_kinds_and_async_test_attrs() {
+        let cases = [
+            (
+                "kind=test_function",
+                dummy_chunk(
+                    "src/service.rs",
+                    "test_function",
+                    10,
+                    25,
+                    Some("verifies_auth_flow"),
+                    "async fn verifies_auth_flow() { assert!(true); }",
+                ),
+            ),
+            (
+                "kind=test",
+                dummy_chunk(
+                    "src/service.rs",
+                    "test",
+                    30,
+                    45,
+                    Some("verifies_cache_eviction"),
+                    "fn verifies_cache_eviction() { assert!(true); }",
+                ),
+            ),
+            (
+                "#[tokio::test]",
+                dummy_chunk(
+                    "src/worker.rs",
+                    "function",
+                    50,
+                    70,
+                    Some("handles_shutdown"),
+                    "#[tokio::test]\nasync fn handles_shutdown() { assert!(true); }",
+                ),
+            ),
+            (
+                "#[tokio::test(flavor = \"multi_thread\")]",
+                dummy_chunk(
+                    "src/worker.rs",
+                    "function",
+                    80,
+                    105,
+                    Some("handles_concurrent_jobs"),
+                    "#[tokio::test(flavor = \"multi_thread\")]\nasync fn handles_concurrent_jobs() {}",
+                ),
+            ),
+            (
+                "#[rstest]",
+                dummy_chunk(
+                    "src/parser.rs",
+                    "function",
+                    110,
+                    125,
+                    Some("parses_edge_cases"),
+                    "#[rstest]\nfn parses_edge_cases() {}",
+                ),
+            ),
+        ];
+
+        for (label, ch) in &cases {
+            assert!(
+                (hygiene_multiplier(ch, "authentication worker shutdown", false, false) - 0.45)
+                    .abs()
+                    < 1e-6,
+                "expected 0.45 penalty for {label} on normal query"
+            );
+            assert!(
+                (hygiene_multiplier(ch, "test authentication worker", false, false) - 1.0).abs()
+                    < 1e-6,
+                "expected 1.0 for {label} when query mentions 'test'"
+            );
+            assert!(
+                (hygiene_multiplier(ch, "unit authentication worker", false, false) - 1.0).abs()
+                    < 1e-6,
+                "expected 1.0 for {label} when query mentions 'unit'"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_symbol_match_spares_micro_chunk_and_boosts_test_symbols() {
+        let micro_helper = dummy_chunk(
+            "crates/smgrep-engine/src/http.rs",
+            "function",
+            10,
+            12,
+            Some("parse_header"),
+            "fn parse_header(s: &str) -> &str {\n    s.trim()\n}",
+        );
+
+        let exact_sym = symbol_match_multiplier("parse_header", &micro_helper);
+        assert!((exact_sym - 1.12).abs() < 1e-6);
+        assert!((micro_chunk_multiplier(&micro_helper, exact_sym > 1.0) - 1.0).abs() < 1e-6);
+
+        let miss_sym = symbol_match_multiplier("parse request body", &micro_helper);
+        assert!((miss_sym - 1.0).abs() < 1e-6);
+        assert!((micro_chunk_multiplier(&micro_helper, miss_sym > 1.0) - 0.55).abs() < 1e-6);
+
+        let test_fn = dummy_chunk(
+            "crates/smgrep-engine/src/auth.rs",
+            "test_function",
+            40,
+            55,
+            Some("verify_session_timeout"),
+            "#[tokio::test]\nasync fn verify_session_timeout() {}",
+        );
+        assert!((symbol_match_multiplier("verify_session_timeout", &test_fn) - 1.12).abs() < 1e-6);
+
+        let test_method = dummy_chunk(
+            "crates/smgrep-engine/src/auth.rs",
+            "test_method",
+            60,
+            75,
+            Some("checks_retry_backoff"),
+            "fn checks_retry_backoff(&self) {}",
+        );
+        assert!(
+            (symbol_match_multiplier("checks_retry_backoff", &test_method) - 1.12).abs() < 1e-6
+        );
     }
 }

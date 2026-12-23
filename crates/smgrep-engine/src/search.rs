@@ -666,18 +666,23 @@ pub fn visual_rrf_multiplier(ch: &CodeChunk, has_bm25_hit: bool, mode: SearchMod
     }
 }
 
-/// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`)
-/// so they do not outrank full functions unless the query explicitly names the symbol.
+/// Attenuates 1-3 line micro-chunks (e.g. standalone `const`, `pub mod`) and
+/// mid-file 4-6 line symbol-less glue gaps (`symbol.is_none()` with `start_line > 1`,
+/// e.g. closing braces or attributes between items) so they do not outrank full
+/// functions unless the query explicitly names the symbol. Whole 4-6 line files
+/// starting at line 1 (e.g. `Dockerfile` or tiny `Cargo.toml`) are preserved.
 pub fn micro_chunk_multiplier(ch: &CodeChunk, exact_symbol_match: bool) -> f32 {
     if exact_symbol_match || is_non_text_media_kind(ch.kind.as_deref()) {
         return 1.0;
     }
     let line_span = ch.end_line.saturating_sub(ch.start_line) + 1;
     if line_span < 4 {
-        0.55
-    } else {
-        1.0
+        return 0.55;
     }
+    if ch.symbol.is_none() && line_span <= 6 && ch.start_line > 1 {
+        return 0.55;
+    }
+    1.0
 }
 
 /// Applies a subtle tie-breaker (`1.12`) only when an exact technical query identifier (>= 6 chars)
@@ -1467,5 +1472,38 @@ mod tests {
         assert!(
             (symbol_match_multiplier("checks_retry_backoff", &test_method) - 1.12).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn mid_file_tiny_symbol_less_glue_chunks_are_attenuated() {
+        let mid_file_glue = dummy_chunk(
+            "crates/smgrep-mcp/src/lib.rs",
+            "block",
+            853,
+            856,
+            None,
+            "}\n\n#[tool_handler(router = self.tool_router)]\nimpl ServerHandler for SmgrepMcp {",
+        );
+        assert!((micro_chunk_multiplier(&mid_file_glue, false) - 0.55).abs() < 1e-6);
+
+        let whole_small_file = dummy_chunk(
+            "Dockerfile",
+            "block",
+            1,
+            5,
+            None,
+            "FROM rust:1.85-slim\nWORKDIR /app\nCOPY . .\nRUN cargo build --release\nCMD [\"./target/release/smgrep\"]",
+        );
+        assert!((micro_chunk_multiplier(&whole_small_file, false) - 1.0).abs() < 1e-6);
+
+        let named_fn = dummy_chunk(
+            "crates/smgrep-engine/src/search.rs",
+            "function",
+            50,
+            54,
+            Some("helper"),
+            "fn helper(x: usize) -> usize {\n    let y = x + 1;\n    let z = y * 2;\n    z\n}",
+        );
+        assert!((micro_chunk_multiplier(&named_fn, false) - 1.0).abs() < 1e-6);
     }
 }

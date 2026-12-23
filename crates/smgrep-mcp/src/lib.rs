@@ -803,6 +803,7 @@ impl SmgrepMcpService {
                 strict: req.strict.unwrap_or(false),
                 lookup: req.lookup.unwrap_or(false),
                 inline_max_lines: None,
+                ..DirectSearchOpts::default()
             })
             .await;
         render_tool_result(res)

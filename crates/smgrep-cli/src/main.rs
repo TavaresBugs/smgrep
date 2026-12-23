@@ -1091,12 +1091,29 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
             json,
         } => {
             let grouped = smgrep_core::parse_symbol_targets(&targets)?;
+            let total_targets: usize = grouped.iter().map(|(_, s)| s.len()).sum();
+            let hint = if total_targets == 1 { start_line } else { None };
             let mut results = Vec::new();
+            let mut errs = Vec::new();
             for (file, symbols) in grouped {
-                let hint = if symbols.len() == 1 { start_line } else { None };
                 for symbol in symbols {
-                    results.push(backend.read_symbol(&file, &symbol, hint, max_lines).await?);
+                    match backend.read_symbol(&file, &symbol, hint, max_lines).await {
+                        Ok(res) => results.push(res),
+                        Err(err) => {
+                            let msg = format!("{file}:{symbol}: {err}");
+                            if total_targets == 1 {
+                                return Err(err);
+                            }
+                            errs.push(msg);
+                        }
+                    }
                 }
+            }
+            if results.is_empty() && !errs.is_empty() {
+                anyhow::bail!("{}", errs.join("; "));
+            }
+            for e in errs {
+                eprintln!("warning: {e}");
             }
             render_read_symbol_outputs(&results, json)?;
         }

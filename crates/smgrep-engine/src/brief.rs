@@ -612,9 +612,9 @@ fn format_omitted_note(
         format!("{from_line}")
     };
     if budget {
-        format!("... ({omitted} {noun} omitted — budget) continua em {display_path}:{range}\n")
+        format!("... ({omitted} {noun} omitted — budget) continues at {display_path}:{range}\n")
     } else {
-        format!("... ({omitted} {noun} omitted — continua em {display_path}:{range})\n")
+        format!("... ({omitted} {noun} omitted — continues at {display_path}:{range})\n")
     }
 }
 
@@ -729,7 +729,7 @@ impl PartialSymbolInfo {
 
     fn format_annotation(&self, shown_start: usize, shown_end: usize) -> String {
         format!(
-            " [símbolo completo: {} linhas {}-{} ({}L; mostradas {shown_start}-{shown_end})]",
+            " [full symbol: {} lines {}-{} ({}L; shown {shown_start}-{shown_end})]",
             self.name,
             self.sym_start,
             self.sym_end,
@@ -2272,7 +2272,7 @@ mod tests {
                 151,
                 1,
                 150,
-                Some("... (1 line omitted — continua em ./src/mod.rs:151)"),
+                Some("... (1 line omitted — continues at ./src/mod.rs:151)"),
             ),
         ] {
             let src = make_doc_chunk(len);
@@ -2377,7 +2377,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("... (15 lines omitted — continua em ./f.rs:116-130)"),
+            out.contains("... (15 lines omitted — continues at ./f.rs:116-130)"),
             "{out}"
         );
 
@@ -2415,7 +2415,7 @@ mod tests {
             BriefMergeConfig::default(),
         );
         assert!(
-            out_b.contains("omitted — budget) continua em ./other.rs:"),
+            out_b.contains("omitted — budget) continues at ./other.rs:"),
             "{out_b}"
         );
         assert!(out_b.contains("1 | /// line 1 "), "{out_b}");
@@ -2531,9 +2531,8 @@ mod tests {
         for (lo, hi) in [(120, 219), (500, 599), (1020, 1119)] {
             let h = hit_slice("giant.rs", &lines, lo, hi);
             let out = render_brief_with_root(&dir, &[asked("giant_fn", vec![vec![h]])]);
-            let expected = format!(
-                "[símbolo completo: giant_fn linhas 120-1119 (1000L; mostradas {lo}-{hi})]"
-            );
+            let expected =
+                format!("[full symbol: giant_fn lines 120-1119 (1000L; shown {lo}-{hi})]");
             assert!(
                 out.contains(&expected),
                 "range {lo}-{hi} missing '{expected}':\n{out}"
@@ -2579,7 +2578,7 @@ mod tests {
 
         assert!(out.contains("./ok.rs:10-89 (80L)"), "{out}");
         assert!(
-            !out.contains("símbolo completo:"),
+            !out.contains("full symbol:"),
             "complete 80L function must not emit truncation warning:\n{out}"
         );
     }
@@ -2632,7 +2631,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            !out.contains("símbolo completo:"),
+            !out.contains("full symbol:"),
             "40L method inside large impl must not trigger container cut warning:\n{out}"
         );
     }

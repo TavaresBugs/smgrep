@@ -4,8 +4,8 @@
 //! [`SandboxRunner`], preventing OS shell injection, unbounded content dumps, and cross-root escapes.
 
 use crate::{
-    cascade::execute_read_symbols,
-    execute_outline_flat, execute_status_flat,
+    cascade::execute_read_symbols_partial,
+    execute_outline_flat_with_warning, execute_status_flat,
     render::{enforce_byte_budget, render_compact_output},
     resolve_target_root, DirectGrepOpts, DirectSearchOpts, SandboxRunner, UNAUTHORIZED_ROOT_ERR,
 };
@@ -35,6 +35,9 @@ enum ParsedCliCmd {
         lookup: bool,
         strict: bool,
         inline_max_lines: Option<usize>,
+        rerank: bool,
+        rerank_top: Option<usize>,
+        per_file: Option<usize>,
     },
     Regex {
         pattern: String,
@@ -62,6 +65,7 @@ enum ParsedCliCmd {
     Symbol {
         root: Option<String>,
         targets: Vec<(String, Vec<String>)>,
+        start_line: Option<usize>,
         max_lines: Option<usize>,
     },
     Status {
@@ -355,6 +359,9 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
     let mut lookup = false;
     let mut strict = false;
     let mut inline_max_lines = None;
+    let mut rerank = false;
+    let mut rerank_top = None;
+    let mut per_file = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -383,10 +390,10 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
             "-c" | "--content" => content = true,
             "--lookup" => lookup = true,
             "--strict" => strict = true,
-            "--rerank" | "--json" | "--jsonl" => {}
-            "--rerank-top" | "--per-file" => {
-                let _ = next_flag_usize(flag, inline, args, &mut i)?;
-            }
+            "--rerank" => rerank = true,
+            "--rerank-top" => rerank_top = Some(next_flag_usize(flag, inline, args, &mut i)?),
+            "--per-file" => per_file = Some(next_flag_usize(flag, inline, args, &mut i)?),
+            "--json" | "--jsonl" => {}
             unknown if unknown.starts_with('-') => {
                 bail!("cli search: unsupported option `{unknown}`");
             }
@@ -412,6 +419,9 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
         lookup,
         strict,
         inline_max_lines,
+        rerank,
+        rerank_top,
+        per_file,
     })
 }
 
@@ -470,7 +480,7 @@ fn parse_regex_args(args: &[String], mut root: Option<String>) -> Result<ParsedC
                             'F' => fixed = true,
                             'i' => case_insensitive = true,
                             'w' => word = true,
-                            'l' => files_only = true,
+                            'l' | 'o' => files_only = true,
                             'n' => {}
                             other => {
                                 bail!("cli regex: unsupported short flag `-{other}` in `{short}`")
@@ -565,12 +575,20 @@ fn parse_outline_args(args: &[String], mut root: Option<String>) -> Result<Parse
 
 fn parse_symbol_args(args: &[String], mut root: Option<String>) -> Result<ParsedCliCmd> {
     let mut positional = Vec::new();
+    let mut start_line = None;
     let mut max_lines = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag_eq(&args[i]);
         match flag {
             "--root" => root = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
+            "--start-line" => {
+                let val = next_flag_usize(flag, inline, args, &mut i)?;
+                if val == 0 {
+                    bail!("cli symbol: --start-line must be >= 1");
+                }
+                start_line = Some(val);
+            }
             "--max-lines" => {
                 max_lines = Some(next_flag_usize(flag, inline, args, &mut i)?.max(1));
             }
@@ -585,6 +603,7 @@ fn parse_symbol_args(args: &[String], mut root: Option<String>) -> Result<Parsed
     Ok(ParsedCliCmd::Symbol {
         root,
         targets,
+        start_line,
         max_lines,
     })
 }
@@ -621,6 +640,9 @@ async fn execute_parsed_cli_cmd(
             lookup,
             strict,
             inline_max_lines,
+            rerank,
+            rerank_top,
+            per_file,
         } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
             let eff_limit = if lookup {
@@ -652,6 +674,9 @@ async fn execute_parsed_cli_cmd(
                         strict,
                         lookup,
                         inline_max_lines,
+                        rerank,
+                        rerank_top,
+                        per_file,
                     },
                     section_budget,
                 )
@@ -714,31 +739,47 @@ async fn execute_parsed_cli_cmd(
         }
         ParsedCliCmd::Outline { root, paths } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
-            let flat = execute_outline_flat(runner.backend.as_ref(), &eff_root, &paths).await?;
+            let (flat, warning) =
+                execute_outline_flat_with_warning(runner.backend.as_ref(), &eff_root, &paths)
+                    .await?;
             let val = serde_json::to_value(flat)?;
-            Ok(render_compact_output(&val, &[], section_budget))
+            let logs: Vec<String> = warning.into_iter().collect();
+            Ok(render_compact_output(&val, &logs, section_budget))
         }
         ParsedCliCmd::Symbol {
             root,
             targets,
+            start_line,
             max_lines,
         } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
+            let total_targets: usize = targets.iter().map(|(_, s)| s.len()).sum();
+            let hint = if total_targets == 1 { start_line } else { None };
             let mut all_results = Vec::new();
+            let mut warnings = Vec::new();
             for (path, syms) in targets {
-                let mut part = execute_read_symbols(
+                let (mut part, errs) = execute_read_symbols_partial(
                     runner.backend.as_ref(),
                     &eff_root,
                     &path,
                     &syms,
-                    None,
+                    hint,
                     max_lines,
                 )
                 .await?;
                 all_results.append(&mut part);
+                for err_msg in errs {
+                    if is_fatal_cli_batch_error(&err_msg) {
+                        bail!("{err_msg}");
+                    }
+                    warnings.push(err_msg);
+                }
+            }
+            if all_results.is_empty() && !warnings.is_empty() {
+                bail!("{}", warnings.join("; "));
             }
             let val = serde_json::to_value(all_results)?;
-            Ok(render_compact_output(&val, &[], section_budget))
+            Ok(render_compact_output(&val, &warnings, section_budget))
         }
         ParsedCliCmd::Status { root } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
@@ -777,7 +818,12 @@ pub(crate) async fn run_cli_batch(runner: &SandboxRunner, opts: DirectCliOpts) -
     }
 
     let mut sections = Vec::with_capacity(n);
-    let mut remaining_budget = total_budget.saturating_sub(n * 40);
+    let header_reserve: usize = parsed_cmds
+        .iter()
+        .enumerate()
+        .map(|(i, (lbl, _))| format!("[{}/{n}] {lbl}\n", i + 1).len() + 2)
+        .sum();
+    let mut remaining_budget = total_budget.saturating_sub(header_reserve);
     let mut any_ok = false;
     let mut first_nonfatal_err: Option<String> = None;
     let weights: Vec<usize> = parsed_cmds
@@ -786,8 +832,9 @@ pub(crate) async fn run_cli_batch(runner: &SandboxRunner, opts: DirectCliOpts) -
         .collect();
     for (idx, (label, cmd)) in parsed_cmds.into_iter().enumerate() {
         let remaining_weight: usize = weights[idx..].iter().sum::<usize>().max(1);
-        let cmd_budget =
-            ((remaining_budget * weights[idx]) / remaining_weight).clamp(1024, total_budget);
+        let cmd_budget = ((remaining_budget * weights[idx]) / remaining_weight)
+            .min(remaining_budget)
+            .max(1);
         match execute_parsed_cli_cmd(runner, cmd, opts.root.as_deref(), cmd_budget).await {
             Ok(rendered) => {
                 any_ok = true;
@@ -891,7 +938,7 @@ fn allocate_section_budgets(sizes: &[usize], total_budget: usize) -> Vec<usize> 
             let base = remaining / count;
             let extra = remaining % count;
             for (pos, idx) in undecided.into_iter().enumerate() {
-                budgets[idx] = (base + usize::from(pos < extra)).max(256);
+                budgets[idx] = base + usize::from(pos < extra);
             }
             break;
         }
@@ -1039,5 +1086,49 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
         let caps = allocate_section_budgets(&[300, 400, 900, 2000, 6500], 9200);
         assert_eq!(caps[0..4], [300, 400, 900, 2000]);
         assert_eq!(caps[4], 5600);
+    }
+
+    #[test]
+    fn p1_09_10_11_31_cli_flags_and_tight_budget_work() {
+        // #09: cli symbol --start-line
+        let sym_cmds = split_and_tokenize_cli("symbol src/foo.rs Foo --start-line 10").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&sym_cmds[0].1).unwrap(),
+            ParsedCliCmd::Symbol {
+                start_line: Some(10),
+                ..
+            }
+        ));
+        let sym_zero = split_and_tokenize_cli("symbol src/foo.rs Foo --start-line 0").unwrap();
+        assert!(parse_cli_tokens(&sym_zero[0].1).is_err());
+
+        // #10: cli search preserves --rerank, --rerank-top, --per-file
+        let s_cmds =
+            split_and_tokenize_cli("search \"auth\" --rerank --rerank-top 7 --per-file 1").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&s_cmds[0].1).unwrap(),
+            ParsedCliCmd::Search {
+                rerank: true,
+                rerank_top: Some(7),
+                per_file: Some(1),
+                ..
+            }
+        ));
+
+        // #11: cli regex -io
+        let rx_cmds = split_and_tokenize_cli("regex needle -io").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&rx_cmds[0].1).unwrap(),
+            ParsedCliCmd::Regex {
+                case_insensitive: true,
+                files_only: true,
+                ..
+            }
+        ));
+
+        // #31: tight water-filling budget never exceeds total_budget
+        let caps = allocate_section_budgets(&[500, 500, 500, 500, 500], 800);
+        let sum: usize = caps.iter().sum();
+        assert!(sum <= 800, "budget sum {sum} exceeded 800: {caps:?}");
     }
 }

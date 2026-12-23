@@ -88,9 +88,13 @@ impl SandboxRunner {
             return Ok(render::render_compact_output(&val, &[], max_output_bytes));
         }
 
+        let default_opts = SearchOptions::default();
         let search_opts = SearchOptions {
             path: opts.path.clone(),
             mode: opts.mode,
+            rerank: opts.rerank,
+            rerank_top: opts.rerank_top.unwrap_or(default_opts.rerank_top),
+            per_file: opts.per_file.unwrap_or(default_opts.per_file),
             content: opts.content && !opts.files_only,
             snippet_lines: if opts.files_only || opts.content {
                 None
@@ -99,7 +103,7 @@ impl SandboxRunner {
             },
             strict: opts.strict,
             limit: opts.limit.unwrap_or(8).clamp(1, 50),
-            ..SearchOptions::default()
+            ..default_opts
         };
 
         let inline_max = if opts.files_only {
@@ -241,13 +245,24 @@ impl SandboxRunner {
     }
 }
 
+pub(crate) const MAX_OUTLINE_BATCH_PATHS: usize = 25;
+
 pub(crate) async fn execute_outline_flat(
     backend: &dyn SandboxBackend,
     root: &Path,
     paths: &[String],
 ) -> Result<Vec<FlatSym>> {
+    let (flat, _) = execute_outline_flat_with_warning(backend, root, paths).await?;
+    Ok(flat)
+}
+
+pub(crate) async fn execute_outline_flat_with_warning(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    paths: &[String],
+) -> Result<(Vec<FlatSym>, Option<String>)> {
     let mut flat = Vec::new();
-    for p in paths.iter().take(25) {
+    for p in paths.iter().take(MAX_OUTLINE_BATCH_PATHS) {
         let syms = backend.outline(root, p).await?;
         flat.extend(syms.into_iter().map(|s| FlatSym {
             path: Some(p.clone()),
@@ -258,7 +273,15 @@ pub(crate) async fn execute_outline_flat(
             sig: s.signature,
         }));
     }
-    Ok(flat)
+    let warning = if paths.len() > MAX_OUTLINE_BATCH_PATHS {
+        let omitted = paths.len() - MAX_OUTLINE_BATCH_PATHS;
+        Some(format!(
+            "outline: truncated to first {MAX_OUTLINE_BATCH_PATHS} paths ({omitted} omitted)"
+        ))
+    } else {
+        None
+    };
+    Ok((flat, warning))
 }
 
 pub(crate) async fn execute_bounded_read(
@@ -320,16 +343,47 @@ pub(crate) async fn execute_read_symbols(
     start_line: Option<usize>,
     max_lines: Option<usize>,
 ) -> Result<Vec<ReadSymbolResult>> {
-    let mut results = Vec::with_capacity(symbols.len());
-    let hint = if symbols.len() == 1 { start_line } else { None };
-    for sym in symbols {
-        let mut res = backend
-            .read_symbol(root, path, sym, hint, max_lines)
-            .await?;
-        res.content = format_numbered_lines(&res.content, res.start);
-        results.push(res);
+    let (results, errs) =
+        execute_read_symbols_partial(backend, root, path, symbols, start_line, max_lines).await?;
+    if !errs.is_empty() && results.is_empty() {
+        anyhow::bail!("{}", errs[0]);
+    }
+    if !errs.is_empty() {
+        anyhow::bail!("{}", errs.join("; "));
     }
     Ok(results)
+}
+
+pub(crate) async fn execute_read_symbols_partial(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    path: &str,
+    symbols: &[String],
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+) -> Result<(Vec<ReadSymbolResult>, Vec<String>)> {
+    let mut results = Vec::with_capacity(symbols.len());
+    let mut errs = Vec::new();
+    let hint = if symbols.len() == 1 { start_line } else { None };
+    for sym in symbols {
+        match backend.read_symbol(root, path, sym, hint, max_lines).await {
+            Ok(mut res) => {
+                res.content = format_numbered_lines(&res.content, res.start);
+                results.push(res);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("Access denied:")
+                    || msg.contains("Workspace escape")
+                    || msg.starts_with("Invalid workspace")
+                {
+                    return Err(err);
+                }
+                errs.push(format!("{path}:{sym}: {msg}"));
+            }
+        }
+    }
+    Ok((results, errs))
 }
 
 pub(crate) async fn execute_status_flat(

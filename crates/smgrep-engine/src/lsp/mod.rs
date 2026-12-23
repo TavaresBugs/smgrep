@@ -196,10 +196,24 @@ impl LspManager {
         spec: LspServerSpec,
     ) -> Result<Arc<Mutex<NativeLspSession>>> {
         let key = (canon_root.to_path_buf(), spec.clone());
-        {
+        let cached = {
             let map = self.native_sessions.read().await;
-            if let Some(sess) = map.get(&key) {
-                return Ok(sess.clone());
+            map.get(&key).cloned()
+        };
+        if let Some(sess) = cached {
+            if sess.lock().await.is_alive() {
+                return Ok(sess);
+            }
+            let evicted = {
+                let mut map = self.native_sessions.write().await;
+                if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &sess)) {
+                    map.remove(&key)
+                } else {
+                    None
+                }
+            };
+            if let Some(dead) = evicted {
+                dead.lock().await.shutdown().await;
             }
         }
 
@@ -1115,4 +1129,148 @@ pub(super) fn parse_diag_object(
         code,
         message: truncate_single_line(message, 220),
     })
+}
+
+#[cfg(test)]
+mod p0_health_tests {
+    use super::resolve::NativeServerKind;
+    use super::*;
+    use std::path::PathBuf;
+
+    fn write_mock_lsp(dir: &Path, script_body: &str) -> PathBuf {
+        let p = dir.join("mock_lsp.py");
+        std::fs::write(&p, script_body).unwrap();
+        p
+    }
+
+    const MOCK_LSP_PY: &str = r#"
+import json, sys, time
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii").decode("ascii"))
+    sys.stdout.flush()
+    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.flush()
+
+def recv():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii", errors="replace").strip()
+        if not s:
+            break
+        if ":" in s:
+            k, v = s.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers["content-length"])
+    raw = sys.stdin.buffer.read(n)
+    return json.loads(raw.decode("utf-8"))
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+    elif method == "test/partial_timeout":
+        # Emit truncated frame then stall so client times out mid-frame.
+        sys.stdout.buffer.write(b"Content-Length: 500\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":")
+        sys.stdout.buffer.flush()
+        time.sleep(5)
+    elif method == "test/ping":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+    elif method == "test/die":
+        sys.exit(1)
+"#;
+
+    #[tokio::test]
+    async fn p0_08_mid_frame_timeout_poisons_and_evicts_cached_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = write_mock_lsp(dir.path(), MOCK_LSP_PY);
+        let spec = LspServerSpec::Native(NativeServerKind::Rust);
+        let py = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            PathBuf::from("python3")
+        } else {
+            PathBuf::from("python")
+        };
+
+        let mut sess = NativeLspSession::spawn_with_resolved(
+            dir.path(),
+            spec,
+            py,
+            vec![script.to_string_lossy().into_owned()],
+            5,
+        )
+        .await
+        .unwrap();
+
+        let ok1 = sess
+            .lsp_call("test/ping", json!({}), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(ok1, json!({"ok": true}));
+
+        let err = sess
+            .lsp_call(
+                "test/partial_timeout",
+                json!({}),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect_err("partial frame must time out");
+        assert!(err.to_string().contains("Timed out"), "got: {err}");
+
+        // Without poisoning + eviction, next ping hangs/reads garbage from truncated stream.
+        assert!(
+            !sess.is_alive(),
+            "session remained marked alive after mid-frame timeout!"
+        );
+        sess.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p0_08_dead_cached_session_is_detected_by_is_alive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = write_mock_lsp(dir.path(), MOCK_LSP_PY);
+        let spec = LspServerSpec::Native(NativeServerKind::Rust);
+        let py = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            PathBuf::from("python3")
+        } else {
+            PathBuf::from("python")
+        };
+
+        let mut sess = NativeLspSession::spawn_with_resolved(
+            dir.path(),
+            spec,
+            py,
+            vec![script.to_string_lossy().into_owned()],
+            5,
+        )
+        .await
+        .unwrap();
+        let _ = sess
+            .lsp_call("test/die", json!({}), Duration::from_millis(500))
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !sess.is_alive(),
+            "exited LSP child must report is_alive() == false"
+        );
+        sess.shutdown().await;
+    }
 }

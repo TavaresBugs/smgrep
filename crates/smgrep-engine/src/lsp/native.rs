@@ -29,6 +29,8 @@ pub(super) struct NativeLspSession {
     pub(super) supports_pull_diagnostics: Option<bool>,
     pub(super) opened_docs: HashMap<PathBuf, (i64, [u8; 32])>,
     pub(super) diagnostics_by_uri: HashMap<String, Vec<Value>>,
+    in_frame: bool,
+    poisoned: bool,
 }
 
 impl NativeLspSession {
@@ -114,6 +116,8 @@ impl NativeLspSession {
             supports_pull_diagnostics: None,
             opened_docs: HashMap::new(),
             diagnostics_by_uri: HashMap::new(),
+            in_frame: false,
+            poisoned: false,
         };
 
         let timeout = Duration::from_secs(call_timeout_secs.max(5));
@@ -168,12 +172,24 @@ impl NativeLspSession {
         Ok(session)
     }
 
+    pub(super) fn is_alive(&mut self) -> bool {
+        !self.poisoned && matches!(self.child.try_wait(), Ok(None))
+    }
+
     async fn send_frame(&mut self, payload: &Value) -> Result<()> {
         let body = serde_json::to_vec(payload)?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        self.stdin.write_all(header.as_bytes()).await?;
-        self.stdin.write_all(&body).await?;
-        self.stdin.flush().await?;
+        let write_res: Result<()> = async {
+            self.stdin.write_all(header.as_bytes()).await?;
+            self.stdin.write_all(&body).await?;
+            self.stdin.flush().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
+            self.poisoned = true;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -182,10 +198,18 @@ impl NativeLspSession {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = self.stdout.read_line(&mut line).await?;
+            let n = match self.stdout.read_line(&mut line).await {
+                Ok(n) => n,
+                Err(err) => {
+                    self.poisoned = true;
+                    return Err(err.into());
+                }
+            };
             if n == 0 {
+                self.poisoned = true;
                 bail!("Native LSP closed stdout unexpectedly.");
             }
+            self.in_frame = true;
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
             if trimmed.is_empty() {
                 break;
@@ -196,10 +220,23 @@ impl NativeLspSession {
                 }
             }
         }
-        let len = content_len.ok_or_else(|| anyhow!("Missing Content-Length header from LSP"))?;
+        let Some(len) = content_len else {
+            self.poisoned = true;
+            bail!("Missing Content-Length header from LSP");
+        };
         let mut buf = vec![0u8; len];
-        self.stdout.read_exact(&mut buf).await?;
-        let val: Value = serde_json::from_slice(&buf)?;
+        if let Err(err) = self.stdout.read_exact(&mut buf).await {
+            self.poisoned = true;
+            return Err(err.into());
+        }
+        let val: Value = match serde_json::from_slice(&buf) {
+            Ok(v) => v,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(err.into());
+            }
+        };
+        self.in_frame = false;
         Ok(val)
     }
 
@@ -293,7 +330,7 @@ impl NativeLspSession {
             }))
             .await?;
 
-            let resp = tokio::time::timeout(timeout, async {
+            let resp_res = tokio::time::timeout(timeout, async {
                 loop {
                     let msg = self.read_frame().await?;
                     if msg.get("id").and_then(|v| v.as_u64()) == Some(id)
@@ -304,8 +341,14 @@ impl NativeLspSession {
                     self.handle_server_message(&msg).await?;
                 }
             })
-            .await
-            .map_err(|_| anyhow!("Timed out waiting for native LSP response on '{method}'."))??;
+            .await;
+            let resp = match resp_res {
+                Ok(inner) => inner?,
+                Err(_) => {
+                    self.poisoned = true;
+                    bail!("Timed out waiting for native LSP response on '{method}'.");
+                }
+            };
 
             self.last_used = Instant::now();
 
@@ -342,7 +385,16 @@ impl NativeLspSession {
                 Ok(Ok(msg)) => {
                     let _ = self.handle_server_message(&msg).await;
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(_)) => {
+                    self.poisoned = true;
+                    break;
+                }
+                Err(_) => {
+                    if self.in_frame {
+                        self.poisoned = true;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -388,7 +440,16 @@ impl NativeLspSession {
                 Ok(Ok(msg)) => {
                     let _ = self.handle_server_message(&msg).await;
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(_)) => {
+                    self.poisoned = true;
+                    break;
+                }
+                Err(_) => {
+                    if self.in_frame {
+                        self.poisoned = true;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -414,7 +475,16 @@ impl NativeLspSession {
                 Ok(Ok(msg)) => {
                     let _ = self.handle_server_message(&msg).await;
                 }
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(_)) => {
+                    self.poisoned = true;
+                    break;
+                }
+                Err(_) => {
+                    if self.in_frame {
+                        self.poisoned = true;
+                    }
+                    break;
+                }
             }
         }
     }

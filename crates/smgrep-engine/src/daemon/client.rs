@@ -108,6 +108,7 @@ impl DaemonClient {
     }
 
     /// Shuts down `info.pid` gracefully when its binary fingerprint differs from `local_fp`.
+    /// Per-call HTTP timeouts prevent a hung stale daemon from stalling auto-start.
     pub async fn stop_stale_daemon_if_mismatched(
         runtime_dir: &Path,
         info: &DaemonDiscoveryInfo,
@@ -122,11 +123,17 @@ impl DaemonClient {
             info.pid,
             info.version
         );
-        let _ = client.shutdown().await;
-        for _ in 0..75 {
+        let _ = tokio::time::timeout(Duration::from_millis(1000), client.shutdown()).await;
+        let stop_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < stop_deadline {
             let same_discovery = read_discovery(runtime_dir).is_some_and(|d| d.pid == info.pid);
-            let stopped = !is_pid_alive(info.pid) || client.health().await.is_err();
-            if !same_discovery && stopped {
+            let pid_alive = is_pid_alive(info.pid);
+            let stopped = !pid_alive
+                || !matches!(
+                    tokio::time::timeout(Duration::from_millis(500), client.health()).await,
+                    Ok(Ok(h)) if h.ok
+                );
+            if !pid_alive || (!same_discovery && stopped) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -144,6 +151,26 @@ impl DaemonClient {
         daemon_idle_secs: u64,
         reranker_idle_secs: u64,
         workspace_idle_secs: u64,
+    ) -> Result<(DaemonDiscoveryInfo, Self)> {
+        Self::ensure_running_with_lsp_idle(
+            runtime_dir,
+            port,
+            daemon_idle_secs,
+            reranker_idle_secs,
+            workspace_idle_secs,
+            crate::lsp::DEFAULT_LSP_IDLE_SECS,
+        )
+        .await
+    }
+
+    /// Variant of [`ensure_running`](Self::ensure_running) that forwards `lsp_idle_secs`.
+    pub async fn ensure_running_with_lsp_idle(
+        runtime_dir: &Path,
+        port: u16,
+        daemon_idle_secs: u64,
+        reranker_idle_secs: u64,
+        workspace_idle_secs: u64,
+        lsp_idle_secs: u64,
     ) -> Result<(DaemonDiscoveryInfo, Self)> {
         let local_fp = current_binary_fingerprint();
         let overall_deadline = Instant::now() + Duration::from_secs(15);
@@ -188,6 +215,8 @@ impl DaemonClient {
                 &reranker_idle_secs.to_string(),
                 "--workspace-idle-secs",
                 &workspace_idle_secs.to_string(),
+                "--lsp-idle-secs",
+                &lsp_idle_secs.to_string(),
             ]);
             apply_runtime_env_to_command(&mut cmd, exe.parent());
             cmd.stdin(std::process::Stdio::null())

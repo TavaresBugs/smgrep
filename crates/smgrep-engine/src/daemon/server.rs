@@ -16,7 +16,6 @@ use crate::embedder::LexOnlyEmbedder;
 use crate::files::list_files;
 use crate::git::{git_diff, git_recent};
 use crate::lsp::LspManager;
-use crate::models::DEFAULT_MODEL_ID;
 use crate::outline::extract_outline;
 use crate::patch::{edit_symbol_native, patch_file};
 use crate::read::{read_lines, read_symbol};
@@ -485,9 +484,12 @@ async fn handle_index(
     };
     let root = ws.root.clone();
     let _write_guard = ws.index_lock.write().await;
-    let mut emb_guard = emb_arc.lock().await;
-    let report = index_workspace(&root, emb_guard.as_mut(), &opts).map_err(ApiError::internal)?;
-    drop(emb_guard);
+    let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
+    let report =
+        tokio::task::spawn_blocking(move || index_workspace(&root, emb_guard.as_mut(), &opts))
+            .await
+            .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+            .map_err(ApiError::internal)?;
     drop(_write_guard);
 
     state
@@ -525,17 +527,31 @@ async fn handle_clean(
         .root
         .canonicalize()
         .map_err(|e| ApiError::bad_request(format!("Invalid workspace: {e}")))?;
-    let removed_ws = {
-        let mut guard = state.workspaces.write().await;
-        guard.remove(&canonical)
+    let existing_ws = {
+        let guard = state.workspaces.read().await;
+        guard.get(&canonical).cloned()
     };
-    if let Some(ws) = removed_ws {
-        ws.stop_watcher();
+    if let Some(ws) = existing_ws {
         let _write_guard = ws.index_lock.write().await;
-        let report = clean_workspace_index(&canonical).map_err(ApiError::internal)?;
+        ws.stop_watcher();
+        {
+            let mut guard = state.workspaces.write().await;
+            if guard.get(&canonical).is_some_and(|e| Arc::ptr_eq(e, &ws)) {
+                guard.remove(&canonical);
+            }
+        }
+        let target = canonical.clone();
+        let report = tokio::task::spawn_blocking(move || clean_workspace_index(&target))
+            .await
+            .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+            .map_err(ApiError::internal)?;
         return Ok(Json(report));
     }
-    let report = clean_workspace_index(&canonical).map_err(ApiError::internal)?;
+    let target = canonical.clone();
+    let report = tokio::task::spawn_blocking(move || clean_workspace_index(&target))
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+        .map_err(ApiError::internal)?;
     Ok(Json(report))
 }
 
@@ -630,13 +646,13 @@ async fn handle_read_symbol(
 
 struct PoolRerankerAdapter {
     pool: Arc<ModelPool>,
+    handle: tokio::runtime::Handle,
 }
 
 impl Reranker for PoolRerankerAdapter {
     fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.pool.rerank_docs(query, documents))
-        })
+        self.handle
+            .block_on(self.pool.rerank_docs(query, documents))
     }
 }
 
@@ -654,44 +670,60 @@ async fn handle_search(
     let index_dir = ws.root.join(INDEX_DIR_NAME);
     let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
     let mut headers = HeaderMap::new();
-    if let Some(ref m) = manifest {
-        if ws.should_check_stale(Duration::from_secs(30)) {
-            let stale = count_stale_files(&ws.root, m).unwrap_or(0);
-            if stale > 0 {
-                if let Ok(val) = HeaderValue::from_str(&stale.to_string()) {
-                    headers.insert("x-smgrep-stale-files", val);
-                }
-                state.maybe_spawn_background_catchup(&ws);
+    let Some(m) = manifest else {
+        // Avoid cold-loading embedding models on unindexed workspaces.
+        return Ok((headers, Json(Vec::new())));
+    };
+    if ws.should_check_stale(Duration::from_secs(30)) {
+        let stale = count_stale_files(&ws.root, &m).unwrap_or(0);
+        if stale > 0 {
+            if let Ok(val) = HeaderValue::from_str(&stale.to_string()) {
+                headers.insert("x-smgrep-stale-files", val);
             }
+            state.maybe_spawn_background_catchup(&ws);
         }
     }
-    let (model_id, dimensions) = manifest
-        .as_ref()
-        .map(|m| (m.model_id.clone(), m.dimensions))
-        .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
+    let (model_id, dimensions) = (m.model_id.clone(), m.dimensions);
 
-    let mut adapter = PoolRerankerAdapter {
-        pool: Arc::clone(&state.models),
-    };
-    let rr_opt: Option<&mut dyn Reranker> = if req.opts.rerank {
-        Some(&mut adapter)
-    } else {
-        None
-    };
+    let root = ws.root.clone();
+    let query = req.query.clone();
+    let opts = req.opts.clone();
+    let pool = Arc::clone(&state.models);
+    let handle = tokio::runtime::Handle::current();
 
-    let hits = if req.opts.mode == SearchMode::Lex {
-        let mut lex_emb = LexOnlyEmbedder::new(model_id, dimensions);
-        hybrid_search(&ws.root, &req.query, &req.opts, &mut lex_emb, rr_opt)
-            .map_err(ApiError::internal)?
+    let hits = if opts.mode == SearchMode::Lex {
+        tokio::task::spawn_blocking(move || {
+            let mut adapter = PoolRerankerAdapter { pool, handle };
+            let rr_opt: Option<&mut dyn Reranker> = if opts.rerank {
+                Some(&mut adapter)
+            } else {
+                None
+            };
+            let mut lex_emb = LexOnlyEmbedder::new(model_id, dimensions);
+            hybrid_search(&root, &query, &opts, &mut lex_emb, rr_opt)
+        })
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+        .map_err(ApiError::internal)?
     } else {
         let emb_arc = state
             .models
             .get_or_load_embedder(&model_id)
             .await
             .map_err(ApiError::internal)?;
-        let mut emb_guard = emb_arc.lock().await;
-        hybrid_search(&ws.root, &req.query, &req.opts, emb_guard.as_mut(), rr_opt)
-            .map_err(ApiError::internal)?
+        let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let mut adapter = PoolRerankerAdapter { pool, handle };
+            let rr_opt: Option<&mut dyn Reranker> = if opts.rerank {
+                Some(&mut adapter)
+            } else {
+                None
+            };
+            hybrid_search(&root, &query, &opts, emb_guard.as_mut(), rr_opt)
+        })
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+        .map_err(ApiError::internal)?
     };
 
     Ok((headers, Json(hits)))
@@ -711,44 +743,56 @@ async fn handle_search_pair(
     let index_dir = ws.root.join(INDEX_DIR_NAME);
     let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
     let mut headers = HeaderMap::new();
-    if let Some(ref m) = manifest {
-        if ws.should_check_stale(Duration::from_secs(30)) {
-            let stale = count_stale_files(&ws.root, m).unwrap_or(0);
-            if stale > 0 {
-                if let Ok(val) = HeaderValue::from_str(&stale.to_string()) {
-                    headers.insert("x-smgrep-stale-files", val);
-                }
-                state.maybe_spawn_background_catchup(&ws);
+    let Some(m) = manifest else {
+        return Ok((
+            headers,
+            Json(SearchPairResponse {
+                sem_hits: Vec::new(),
+                hybrid_hits: Vec::new(),
+            }),
+        ));
+    };
+    if ws.should_check_stale(Duration::from_secs(30)) {
+        let stale = count_stale_files(&ws.root, &m).unwrap_or(0);
+        if stale > 0 {
+            if let Ok(val) = HeaderValue::from_str(&stale.to_string()) {
+                headers.insert("x-smgrep-stale-files", val);
             }
+            state.maybe_spawn_background_catchup(&ws);
         }
     }
-    let (model_id, _dimensions) = manifest
-        .as_ref()
-        .map(|m| (m.model_id.clone(), m.dimensions))
-        .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
+    let model_id = m.model_id.clone();
 
-    let mut adapter = PoolRerankerAdapter {
-        pool: Arc::clone(&state.models),
-    };
-    let rr_opt: Option<&mut dyn Reranker> = if req.sem_opts.rerank {
-        Some(&mut adapter)
-    } else {
-        None
-    };
     let emb_arc = state
         .models
         .get_or_load_embedder(&model_id)
         .await
         .map_err(ApiError::internal)?;
-    let mut emb_guard = emb_arc.lock().await;
-    let (sem_hits, hybrid_hits) = hybrid_search_pair_with_backends(
-        &ws.root,
-        &req.query,
-        &req.sem_opts,
-        &req.hybrid_opts,
-        emb_guard.as_mut(),
-        rr_opt,
-    )
+    let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
+    let root = ws.root.clone();
+    let query = req.query.clone();
+    let sem_opts = req.sem_opts.clone();
+    let hybrid_opts = req.hybrid_opts.clone();
+    let pool = Arc::clone(&state.models);
+    let handle = tokio::runtime::Handle::current();
+    let (sem_hits, hybrid_hits) = tokio::task::spawn_blocking(move || {
+        let mut adapter = PoolRerankerAdapter { pool, handle };
+        let rr_opt: Option<&mut dyn Reranker> = if sem_opts.rerank {
+            Some(&mut adapter)
+        } else {
+            None
+        };
+        hybrid_search_pair_with_backends(
+            &root,
+            &query,
+            &sem_opts,
+            &hybrid_opts,
+            emb_guard.as_mut(),
+            rr_opt,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
     .map_err(ApiError::internal)?;
 
     Ok((

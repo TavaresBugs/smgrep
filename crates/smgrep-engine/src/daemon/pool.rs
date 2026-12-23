@@ -5,7 +5,7 @@ use crate::models::resolve_model_spec;
 use crate::reranker::{QwenLlamaReranker, Reranker};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
@@ -29,7 +29,8 @@ pub struct ModelPool {
     embedder_factory: EmbedderFactory,
     reranker_factory: RerankerFactory,
     embedders: RwLock<HashMap<String, LoadedEmbedder>>,
-    reranker: Mutex<Option<LoadedReranker>>,
+    reranker: Arc<Mutex<Option<LoadedReranker>>>,
+    reranker_loaded: AtomicBool,
     embedder_loads_total: AtomicU64,
 }
 
@@ -52,7 +53,8 @@ impl ModelPool {
             embedder_factory,
             reranker_factory,
             embedders: RwLock::new(HashMap::new()),
-            reranker: Mutex::new(None),
+            reranker: Arc::new(Mutex::new(None)),
+            reranker_loaded: AtomicBool::new(false),
             embedder_loads_total: AtomicU64::new(0),
         }
     }
@@ -127,14 +129,14 @@ impl ModelPool {
         self.reranker.lock().await.is_some()
     }
 
-    /// Non-blocking snapshot so `/v1/health` never stalls during reranker initialization or scoring.
+    /// Non-blocking snapshot so `/v1/health` stays accurate even while reranking is in flight.
     pub fn try_is_reranker_loaded(&self) -> bool {
-        self.reranker.try_lock().is_ok_and(|guard| guard.is_some())
+        self.reranker_loaded.load(Ordering::Acquire)
     }
 
-    /// Runs rerank, lazily loading `QwenLlamaReranker` on demand and updating `last_used`.
+    /// Runs rerank on a blocking worker, lazily loading `QwenLlamaReranker` on demand.
     pub async fn rerank_docs(&self, query: &str, docs: &[String]) -> Result<Vec<(usize, f32)>> {
-        let mut guard = self.reranker.lock().await;
+        let mut guard = Arc::clone(&self.reranker).lock_owned().await;
         if guard.is_none() {
             let factory = Arc::clone(&self.reranker_factory);
             let loaded = tokio::task::spawn_blocking(move || factory())
@@ -144,10 +146,17 @@ impl ModelPool {
                 instance: loaded,
                 last_used: Instant::now(),
             });
+            self.reranker_loaded.store(true, Ordering::Release);
         }
-        let entry = guard.as_mut().expect("reranker was just loaded");
-        entry.last_used = Instant::now();
-        entry.instance.rerank(query, docs)
+        let query_owned = query.to_string();
+        let docs_owned = docs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let entry = guard.as_mut().expect("reranker was just loaded");
+            entry.last_used = Instant::now();
+            entry.instance.rerank(&query_owned, &docs_owned)
+        })
+        .await
+        .map_err(|e| anyhow!("Reranker worker thread failed: {e}"))?
     }
 
     /// Unloads the reranker if idle for at least `idle_limit`.
@@ -156,6 +165,7 @@ impl ModelPool {
         if let Some(ref entry) = *guard {
             if entry.last_used.elapsed() >= idle_limit {
                 *guard = None;
+                self.reranker_loaded.store(false, Ordering::Release);
                 tracing::info!("QwenLlamaReranker unloaded due to inactivity");
                 return true;
             }
@@ -196,6 +206,7 @@ impl ModelPool {
         {
             let mut rr = self.reranker.lock().await;
             *rr = None;
+            self.reranker_loaded.store(false, Ordering::Release);
         }
     }
 }

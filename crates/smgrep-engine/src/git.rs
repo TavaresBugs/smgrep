@@ -163,7 +163,7 @@ async fn run_git_defensive(canon_root: &Path, subcommand_args: &[String]) -> Res
         let status = child.wait().await?;
         Ok::<GitOutput, anyhow::Error>(GitOutput {
             status_code: status.code(),
-            success: status.success() || out_trunc,
+            success: status.success(),
             stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
             truncated: out_trunc,
@@ -234,6 +234,24 @@ async fn resolve_branch_and_verify_repo(canon_root: &Path) -> Result<String> {
     }
 
     Ok("HEAD".to_string())
+}
+
+fn parse_numstat_rename_path(raw: &str) -> String {
+    if let (Some(open), Some(close)) = (raw.find('{'), raw.rfind('}')) {
+        if close > open {
+            let inner = &raw[open + 1..close];
+            if let Some((_, rhs)) = inner.rsplit_once(" => ") {
+                let prefix = &raw[..open];
+                let suffix = &raw[close + 1..];
+                let joined = format!("{prefix}{rhs}{suffix}");
+                return joined.replace("//", "/");
+            }
+        }
+    }
+    if let Some((_, rhs)) = raw.rsplit_once(" => ") {
+        return rhs.to_string();
+    }
+    raw.to_string()
 }
 
 fn is_secret_rel_path(rel_path: &str) -> bool {
@@ -730,17 +748,12 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
             let added = cols[0].trim().parse::<usize>().unwrap_or(0);
             let deleted = cols[1].trim().parse::<usize>().unwrap_or(0);
             let raw_path = cols[2].replace('\\', "/");
-            // On numstat rename we may see `old => new`; try direct match first
+            // On numstat rename we may see `old => new` or `prefix/{old => new}/suffix`.
             if let Some(entry) = files_map.get_mut(&raw_path) {
                 entry.added = added;
                 entry.deleted = deleted;
             } else {
-                // Fall back to suffix after " => " when present
-                let clean_path = if let Some((_, rhs)) = raw_path.rsplit_once(" => ") {
-                    rhs.trim_end_matches('}').to_string()
-                } else {
-                    raw_path.clone()
-                };
+                let clean_path = parse_numstat_rename_path(&raw_path);
                 if let Some(entry) = files_map.get_mut(&clean_path) {
                     entry.added = added;
                     entry.deleted = deleted;
@@ -764,10 +777,11 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
         if st_out.success {
             for line in st_out.stdout.lines() {
                 if let Some(rest) = line.strip_prefix("?? ") {
-                    let p = rest.trim().trim_matches('"').replace('\\', "/");
+                    let p = unescape_git_c_quoted(rest.trim()).replace('\\', "/");
                     if !p.is_empty()
                         && !p.starts_with(".smgrep/")
                         && p != ".smgrep"
+                        && !is_secret_rel_path(&p)
                         && !files_map.contains_key(&p)
                     {
                         files_map.insert(
@@ -792,7 +806,7 @@ pub async fn git_diff(workspace_root: &Path, opts: &GitDiffOptions) -> Result<Gi
     // 4. Full patch only when `patch: true`
     let patch = if opts.patch {
         let p_out = run_git_defensive(&canon_root, &build_diff_args(&["--unified=3"])).await?;
-        if !p_out.success {
+        if !p_out.success && !p_out.truncated {
             bail!(
                 "git diff --patch failed (exit {:?}): {}",
                 p_out.status_code,
@@ -1028,5 +1042,23 @@ mod tests {
         assert!(redacted.contains("let placeholder = \"API_KEY=your_key_here\";"));
         assert_eq!(redacted.matches("[redacted secret]").count(), 6);
         assert_eq!(redacted.matches("[redacted private key]").count(), 1);
+    }
+
+    #[test]
+    fn p1_28_parse_numstat_rename_handles_braced_mid_path_and_plain() {
+        use super::parse_numstat_rename_path;
+        assert_eq!(
+            parse_numstat_rename_path("src/{old => new}/lib.rs"),
+            "src/new/lib.rs"
+        );
+        assert_eq!(parse_numstat_rename_path("{a.rs => b.rs}"), "b.rs");
+        assert_eq!(
+            parse_numstat_rename_path("crates/a/{ => sub}/mod.rs"),
+            "crates/a/sub/mod.rs"
+        );
+        assert_eq!(
+            parse_numstat_rename_path("old/file.rs => new/file.rs"),
+            "new/file.rs"
+        );
     }
 }

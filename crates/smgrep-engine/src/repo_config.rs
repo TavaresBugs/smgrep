@@ -538,7 +538,7 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
         }
         if in_array {
             collect_quoted_strings(&line, &mut array_items);
-            if line.contains(']') {
+            if has_closing_bracket_outside_quotes(&line) {
                 apply_array(&mut cfg, &section, &array_key, &array_items);
                 in_array = false;
                 array_key.clear();
@@ -557,7 +557,7 @@ fn parse_smgrep_toml(raw: &str) -> RepoConfig {
         let val = v.trim();
         if val.starts_with('[') {
             collect_quoted_strings(val, &mut array_items);
-            if val.contains(']') {
+            if has_closing_bracket_outside_quotes(val) {
                 apply_array(&mut cfg, &section, key, &array_items);
                 array_items.clear();
             } else {
@@ -687,46 +687,106 @@ fn apply_array(cfg: &mut RepoConfig, section: &str, key: &str, items: &[String])
     }
 }
 
+fn has_closing_bracket_outside_quotes(slice: &str) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for ch in slice.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn collect_quoted_strings(slice: &str, out: &mut Vec<String>) {
-    let mut in_quote = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escape = false;
     let mut cur = String::new();
     for ch in slice.chars() {
         if escape {
-            cur.push(ch);
+            match ch {
+                'n' => cur.push('\n'),
+                't' => cur.push('\t'),
+                'r' => cur.push('\r'),
+                other => cur.push(other),
+            }
             escape = false;
             continue;
         }
-        if in_quote {
+        if in_double {
             if ch == '\\' {
                 escape = true;
             } else if ch == '"' {
                 out.push(cur.clone());
                 cur.clear();
-                in_quote = false;
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if in_single {
+            // TOML literal strings treat backslashes literally.
+            if ch == '\'' {
+                out.push(cur.clone());
+                cur.clear();
+                in_single = false;
             } else {
                 cur.push(ch);
             }
         } else if ch == '"' {
-            in_quote = true;
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
         }
     }
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quote = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escape = false;
     for (idx, ch) in line.char_indices() {
         if escape {
             escape = false;
             continue;
         }
-        if ch == '\\' && in_quote {
-            escape = true;
-        } else if ch == '"' {
-            in_quote = !in_quote;
-        } else if ch == '#' && !in_quote {
-            return &line[..idx];
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
         }
     }
     line
@@ -965,5 +1025,29 @@ language_id = "kotlin"
             "ORIGINAL",
             "init_workspace overwrote external symlink target!"
         );
+    }
+
+    #[test]
+    fn p1_30_toml_parser_handles_single_quotes_brackets_and_escapes() {
+        let raw = r#"
+[verify]
+commands = [
+  'echo "literal # hash" [ok]',
+  "echo \"quoted\" \\ done",
+]
+[lsp.custom]
+extensions = ['kt']
+command = 'kotlin-lsp#bin'
+args = ['--flag=a]b', "two\twords"]
+"#;
+        let cfg = parse_smgrep_toml(raw);
+        assert_eq!(
+            cfg.verify_commands,
+            vec![r#"echo "literal # hash" [ok]"#, r#"echo "quoted" \ done"#,]
+        );
+        let lsp = &cfg.lsp_servers["custom"];
+        assert_eq!(lsp.extensions, vec!["kt"]);
+        assert_eq!(lsp.command, "kotlin-lsp#bin");
+        assert_eq!(lsp.args, vec!["--flag=a]b", "two\twords"]);
     }
 }

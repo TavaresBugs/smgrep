@@ -283,11 +283,16 @@ fn extract_internal_imports(
                         .find(|s| !s.is_empty())
                         .unwrap_or("");
                     if !seg.is_empty() {
-                        if let Some(pkg_root) = from_rel.split("/src/").next() {
-                            for cand in [
-                                format!("{pkg_root}/src/{seg}.rs"),
-                                format!("{pkg_root}/src/{seg}/mod.rs"),
-                            ] {
+                        let src_root = if let Some((pkg_root, _)) = from_rel.split_once("/src/") {
+                            Some(format!("{pkg_root}/src"))
+                        } else if from_rel.starts_with("src/") {
+                            Some("src".to_string())
+                        } else {
+                            None
+                        };
+                        if let Some(root) = src_root {
+                            for cand in [format!("{root}/{seg}.rs"), format!("{root}/{seg}/mod.rs")]
+                            {
                                 if file_set.contains(&cand) && cand != from_rel {
                                     targets.insert(cand);
                                 }
@@ -333,6 +338,65 @@ fn extract_internal_imports(
                             }
                         }
                     }
+                }
+            }
+        }
+        Language::Go => {
+            let mut in_import_block = false;
+            for line in text.lines() {
+                let t = line.trim();
+                let spec_line = if in_import_block {
+                    if t.starts_with(')') {
+                        in_import_block = false;
+                        continue;
+                    }
+                    Some(t)
+                } else if let Some(rest) = t.strip_prefix("import ") {
+                    let rest = rest.trim();
+                    if rest.starts_with('(') {
+                        if !rest.contains(')') {
+                            in_import_block = true;
+                        }
+                        continue;
+                    }
+                    Some(rest)
+                } else {
+                    None
+                };
+                let Some(raw) = spec_line else {
+                    continue;
+                };
+                for pkg in extract_quoted_literals(raw) {
+                    let pkg = pkg.trim_matches('/');
+                    if pkg.is_empty() {
+                        continue;
+                    }
+                    // Try full import path, then progressively shorter suffixes (e.g. strip module host).
+                    let parts: Vec<&str> = pkg.split('/').filter(|s| !s.is_empty()).collect();
+                    let mut matched = false;
+                    for start in 0..parts.len() {
+                        let cand = parts[start..].join("/");
+                        let suffix = format!("/{cand}/");
+                        let prefix = format!("{cand}/");
+                        let mut matches: Vec<&String> = file_set
+                            .iter()
+                            .filter(|f| {
+                                f.ends_with(".go")
+                                    && !f.ends_with("_test.go")
+                                    && *f != from_rel
+                                    && (f.starts_with(&prefix) || f.contains(&suffix))
+                            })
+                            .collect();
+                        if !matches.is_empty() {
+                            matches.sort();
+                            for hit in matches.into_iter().take(3) {
+                                targets.insert(hit.clone());
+                            }
+                            matched = true;
+                            break;
+                        }
+                    }
+                    let _ = matched;
                 }
             }
         }
@@ -403,12 +467,17 @@ fn resolve_jvm_import(
             if let Some(prefix) = module_prefix {
                 if let Some(hit) = file_set
                     .iter()
-                    .find(|f| f.starts_with(prefix) && f.ends_with(&suffix))
+                    .filter(|f| f.starts_with(prefix) && f.ends_with(&suffix))
+                    .min_by_key(|f| (f.len(), f.as_str()))
                 {
                     return Some(hit.clone());
                 }
             }
-            if let Some(hit) = file_set.iter().find(|f| f.ends_with(&suffix)) {
+            if let Some(hit) = file_set
+                .iter()
+                .filter(|f| f.ends_with(&suffix))
+                .min_by_key(|f| (f.len(), f.as_str()))
+            {
                 return Some(hit.clone());
             }
         }
@@ -595,5 +664,51 @@ mod tests {
         .unwrap();
         let paths: Vec<&str> = res.items.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(paths, vec!["src/app/one.rs"]);
+    }
+
+    #[test]
+    fn p1_29_root_rust_and_go_imports_are_resolved() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/helper.rs"), "pub fn help() {}\n").unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "use crate::helper::help;\nfn main() { help(); }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("internal/auth")).unwrap();
+        fs::write(
+            root.join("internal/auth/token.go"),
+            "package auth\nfunc Check() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.go"),
+            "package main\nimport (\n  \"example.com/app/internal/auth\"\n)\nfunc main() { auth.Check() }\n",
+        )
+        .unwrap();
+
+        let res = build_repo_map(
+            root,
+            &RepoMapOptions {
+                scope: None,
+                max_tokens: Some(600),
+                max_sigs: Some(4),
+            },
+        )
+        .unwrap();
+        let helper = res
+            .items
+            .iter()
+            .find(|i| i.path == "src/helper.rs")
+            .expect("src/helper.rs missing");
+        assert_eq!(helper.refs, 1, "root Rust crate import not resolved");
+        let token = res
+            .items
+            .iter()
+            .find(|i| i.path == "internal/auth/token.go")
+            .expect("internal/auth/token.go missing");
+        assert_eq!(token.refs, 1, "Go import edge not resolved");
     }
 }

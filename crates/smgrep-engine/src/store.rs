@@ -571,6 +571,7 @@ struct MediaFileInput {
 struct StagedIndexBatch {
     ids_to_delete: Vec<u32>,
     staged_chunks: Vec<(u32, CodeChunk)>,
+    staged_extra_symbols: HashMap<u32, Vec<String>>,
     embeddings: Vec<Vec<f32>>,
     new_records: Vec<(String, FileRecord)>,
     files_indexed: usize,
@@ -893,6 +894,19 @@ fn sync_code_files(
         }
     }
 
+    let chunker_cfg = ChunkerConfig::from_env();
+    if manifest.files.is_empty() {
+        manifest.chunk_max_chars = chunker_cfg.max_chunk_chars;
+    } else if manifest.chunk_max_chars != chunker_cfg.max_chunk_chars {
+        push_warn(
+            &mut batch.warnings,
+            format!(
+                "Index chunk_max_chars ({}) differs from active setting ({}); run `smgrep index --force` to rebuild uniformly.",
+                manifest.chunk_max_chars, chunker_cfg.max_chunk_chars
+            ),
+        );
+    }
+
     let mut sorted_paths: Vec<(String, PathBuf)> = current_files.into_iter().collect();
     sorted_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -912,6 +926,12 @@ fn sync_code_files(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        if let Some(prev) = manifest.files.get(&rel) {
+            if prev.size_bytes == size_bytes && prev.mtime_secs == mtime_secs {
+                batch.files_skipped += 1;
+                continue;
+            }
+        }
         let Ok(bytes) = fs::read(&abs_path) else {
             continue;
         };
@@ -934,13 +954,39 @@ fn sync_code_files(
         files_to_process.push((rel, sha, mtime_secs, size_bytes, content));
     }
 
-    let chunker_cfg = ChunkerConfig::from_env();
     for (rel, sha, mtime_secs, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
+        let single_chunk_extras = if chunks.len() == 1 {
+            let primary = chunks[0].symbol.as_deref();
+            let lang = crate::language::Language::from_path(Path::new(rel));
+            crate::outline::extract_outline_from_str(lang, content)
+                .ok()
+                .map(|syms| {
+                    let mut extras = Vec::new();
+                    for s in syms {
+                        if primary == Some(s.name.as_str()) {
+                            continue;
+                        }
+                        if !extras.contains(&s.name) {
+                            extras.push(s.name);
+                            if extras.len() >= 64 {
+                                break;
+                            }
+                        }
+                    }
+                    extras
+                })
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
         let mut chunk_ids = Vec::with_capacity(chunks.len());
         for ch in chunks {
             let id = allocate_chunk_id(manifest);
             chunk_ids.push(id);
+            if let Some(ref extras) = single_chunk_extras {
+                batch.staged_extra_symbols.insert(id, extras.clone());
+            }
             batch.staged_chunks.push((id, ch));
         }
         batch.new_records.push((
@@ -1298,6 +1344,11 @@ fn commit_index_updates(
             }
             if let Some(ref sym) = ch.symbol {
                 doc.add_text(store.symbol_field, expand_code_tokens(sym));
+            }
+            if let Some(extras) = batch.staged_extra_symbols.get(id) {
+                for sym in extras {
+                    doc.add_text(store.symbol_field, expand_code_tokens(sym));
+                }
             }
             if let Some(ref sig) = ch.signature {
                 doc.add_text(store.signature_field, expand_code_tokens(sig));
@@ -1990,5 +2041,44 @@ mod tests {
 
         let prefixed = store.chunk_ids_matching_prefix("src/app").unwrap();
         assert_eq!(prefixed.len(), 1, "prefix src/app must not match src/app2");
+    }
+
+    #[test]
+    fn p1_26_27_chunk_max_chars_warn_and_secondary_bm25_symbols() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/pair.rs"),
+            "pub fn alpha_entry() { let _ = 1; }\npub fn beta_secondary() { let _ = 2; }\n",
+        )
+        .unwrap();
+
+        let mut emb = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        let first = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        assert_eq!(first.chunks_added, 1, "short file stays single-chunk");
+
+        // Verify secondary symbol is indexed in Tantivy symbol_field.
+        let store = HybridStore::open(&root.join(INDEX_DIR_NAME)).unwrap();
+        let hits = store.bm25_search("beta_secondary", 5).unwrap();
+        assert_eq!(hits.len(), 1, "secondary symbol missing from BM25 index");
+
+        // Verify manifest.chunk_max_chars mismatch warns and continues cleanly.
+        let index_dir = root.join(INDEX_DIR_NAME);
+        let mut manifest = IndexManifest::load(&index_dir).unwrap().unwrap();
+        manifest.chunk_max_chars = 4096;
+        manifest.save(&index_dir).unwrap();
+        drop(store);
+
+        let second = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        assert!(
+            second
+                .warnings
+                .iter()
+                .any(|w| w.contains("chunk_max_chars")),
+            "expected chunk_max_chars warning, got: {:?}",
+            second.warnings
+        );
+        assert_eq!(second.files_skipped, 1, "mtime+size fast-path skipped file");
     }
 }

@@ -14,6 +14,8 @@ extend-exclude = [
 extend-ignore-re = [
     # Latin-1 raw byte escape test literal (`// café` in ISO-8859-1)
     'caf\\xe9',
+    # UTF-8 octal C-quoted test literal (`café` in Rust raw/escaped git diff fixture)
+    'caf\\\\303\\\\251',
     # Windows `tasklist` CLI output-format flag (`tasklist /FI ... /FO CSV /NH`)
     '"/FO"',
 ]

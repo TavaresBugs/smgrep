@@ -137,7 +137,7 @@ Controlled comparison on `openai/whisper` (`86098128c0b4f24f0e2aa2994de830614b47
   - `s3_expand_cut` improves `Full >=95%` from `55.77%` to `63.46%` without hurting `R@1`, but **`36.54%` of Top-1 responses remain incomplete** on multi-function or `>150L` spans. It is a free border-stitch improvement, not a complete fix for function-level selection.
   - Injecting `:: Parent.symbol` into embedding `title:` hurt semantic `R@1` by `-2.50 pp` on both chunkers (while improving literal `D_exact` `R@1` from `83.3%` to `87.5%`), so it was reverted.
   - Shrinking `lines65` chunks down to a single symbol by line overlap (`S1`) or query-token overlap (`S2`) dropped Top-1 overlap from `76.92%` to `54.81%` / `59.62%` (failing on cross-language PT→EN queries) and was discarded.
-  - `lines65` stays default and `SMGREP_CHUNK_MODE=ast` remains opt-in for reproducibility; Whisper is a small Python corpus, so large TypeScript/Rust/C# repositories with `>150L` functions and large classes require separate validation.
+  - **Historical note:** At the time of this Whisper ablation, `lines65` was default and `SMGREP_CHUNK_MODE=ast` was opt-in. Current builds default to `ChunkMode::Ast` (with `SMGREP_CHUNK_MODE=lines65` to opt back in) and `Qwen3-Reranker-0.6B-Q8_0` (`RERANK_MAX_DOC_CHARS = 4096`, opt-in via `SMGREP_RERANK=1`). Whisper is a small Python corpus, so large TypeScript/Rust/C# repositories with `>150L` functions and large classes should be evaluated separately.
 
 ---
 

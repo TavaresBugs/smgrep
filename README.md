@@ -85,7 +85,7 @@ Main dependencies only. More in [Architecture](docs/ARCHITECTURE.md).
 | Concern       | How                                                                                | Decision                                                                             |
 | :------------ | :--------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------- |
 | Output        | [Code of 5 files in the first answer](crates/smgrep-engine/src/brief.rs)           | AST-aligned chunks by default (`minWin65 top-2` + `[anchor]`) cut extra agent rounds |
-| Ranking       | [Meaning + words + optional Qwen3 reranker](crates/smgrep-engine/src/search.rs)    | `Qwen3-Reranker-0.6B-Q8_0` auto-enables when cached (`--no-rerank` skips)            |
+| Ranking       | [Meaning + words + optional Qwen3 reranker](crates/smgrep-engine/src/search.rs)    | `Qwen3-Reranker-0.6B-Q8_0` is opt-in (`SMGREP_RERANK=1` / `--rerank`, `4,096` chars) |
 | Several parts | [The 2 best files of each part go first](crates/smgrep-engine/src/brief.rs)        | One part of the question cannot push out another                                     |
 | Speed         | [A local background process](crates/smgrep-engine/src/daemon/server.rs)            | The model loads once, not on every search                                            |
 | Exact text    | [Search without index or model](crates/smgrep-engine/src/regex_search.rs)          | When you know the name, loading a model is a waste                                   |

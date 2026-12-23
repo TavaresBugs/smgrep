@@ -21,13 +21,13 @@ It prints code for up to 5 results and lists more candidates.
 
 Run through the `cli` tool (shell: `smgrep cli "..."`). Chain up to 8 with `&&`.
 
-| Need                                        | Command                                     |
-| ------------------------------------------- | ------------------------------------------- |
-| Only file paths, by meaning                 | `search -o "concept"`                       |
-| Search by meaning (no shell)                | `search "concept"`                          |
-| Exact text, strings, config keys            | `regex "A\|B" [paths]` (shell: `smgrep -r`) |
-| File structure without bodies               | `outline path1 path2`                       |
-| Read whole functions (up to 150 lines each) | `symbol path fn1 fn2`                       |
+| Need                                                 | Command                                     |
+| ---------------------------------------------------- | ------------------------------------------- |
+| Only file paths, by meaning                          | `search -o "concept"`                       |
+| Search by meaning (no shell)                         | `search "concept"`                          |
+| Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r`) |
+| File structure without bodies                        | `outline path1 path2`                       |
+| Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                       |
 
 Known name: use `regex`, not semantic search.
 
@@ -54,7 +54,7 @@ return {
 
 Limits (warnings are printed when results are cut):
 
-- `smg.read` returns at most 150 lines per call. For longer code, read the next line range; get the end line from `smg.outline`.
+- `smg.read(path, start, end)` defaults to a 150-line window. `smg.read(path, symbol)` returns the full AST symbol bounded by `SMGREP_MAX_OUTPUT_BYTES` (default 24 KB).
 - When reading by name, `startLine` only picks between symbols with the same name. It does not continue a cut one.
 - `smg.refs` and `smg.diag` return 25 results by default (`limit: 0` defaults to 50). Pass `{ limit }` when you need more.
 - `smg.outline` and `smg.diag` process only the first 25 paths.

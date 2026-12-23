@@ -65,6 +65,7 @@ fn line_col_to_byte_offset(
     line_starts: &[usize],
     line0: usize,
     utf16_char0: usize,
+    has_bom: bool,
 ) -> usize {
     let Some(&line_start) = line_starts.get(line0) else {
         return text_lf.len();
@@ -74,10 +75,17 @@ fn line_col_to_byte_offset(
         None => text_lf.len(),
     };
     let line_str = &text_lf[line_start..line_end];
+    // LSP servers see raw disk/didOpen text including UTF-8 BOM (1 UTF-16 code unit on line 0),
+    // while `load_file_preserving_format` strips BOM from `text_lf` and restores it on write.
+    let target_units = if has_bom && line0 == 0 {
+        utf16_char0.saturating_sub(1)
+    } else {
+        utf16_char0
+    };
 
     let mut units = 0usize;
     for (byte_idx, ch) in line_str.char_indices() {
-        if units >= utf16_char0 {
+        if units >= target_units {
             return line_start + byte_idx;
         }
         units += ch.len_utf16();
@@ -255,9 +263,15 @@ where
                 &line_starts,
                 sp.start_line,
                 sp.start_char,
+                loaded.has_bom,
             );
-            let end_b =
-                line_col_to_byte_offset(&loaded.text_lf, &line_starts, sp.end_line, sp.end_char);
+            let end_b = line_col_to_byte_offset(
+                &loaded.text_lf,
+                &line_starts,
+                sp.end_line,
+                sp.end_char,
+                loaded.has_bom,
+            );
             if end_b < start_b {
                 bail!("Invalid LSP edit byte range in '{rel}' for '{symbol}'.");
             }
@@ -345,4 +359,41 @@ where
         files_changed: file_edits.len(),
         edits: file_edits,
     })
+}
+
+#[cfg(test)]
+mod bom_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn p0_07_utf8_bom_line0_coordinates_do_not_corrupt_rename() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("index.ts");
+        let code_no_bom = "export function foo(): number { return 1; }\nexport const x = foo();\n";
+        let mut raw = vec![0xEFu8, 0xBB, 0xBF];
+        raw.extend_from_slice(code_no_bom.as_bytes());
+        std::fs::write(&file, &raw).unwrap();
+
+        let uri = super::super::path_to_file_uri(&file.canonicalize().unwrap());
+        // Exact WorkspaceEdit returned by real typescript-language-server on BOM-prefixed file:
+        let workspace_edit = json!({
+            "changes": {
+                uri: [
+                    { "newText": "bar", "range": { "start": { "line": 0, "character": 17 }, "end": { "line": 0, "character": 20 } } },
+                    { "newText": "bar", "range": { "start": { "line": 1, "character": 17 }, "end": { "line": 1, "character": 20 } } }
+                ]
+            }
+        });
+
+        let res = apply_workspace_edit(dir.path(), "foo", "bar", &workspace_edit).unwrap();
+        assert!(res.ok);
+        let after = std::fs::read(&file).unwrap();
+        assert!(after.starts_with(&[0xEF, 0xBB, 0xBF]), "UTF-8 BOM lost");
+        let after_str = std::str::from_utf8(&after[3..]).unwrap();
+        assert_eq!(
+            after_str, "export function bar(): number { return 1; }\nexport const x = bar();\n",
+            "line 0 rename corrupted under UTF-8 BOM"
+        );
+    }
 }

@@ -584,7 +584,7 @@ fn format_match_list(items: &[Value]) -> String {
             &mut groups.last_mut().expect("pushed group").1
         };
 
-        let push_ctx = |rows: &mut Vec<MatchRow>, arr_key: &str| {
+        let push_ctx = |rows: &mut Vec<MatchRow>, arr_key: &str, owner_header: Option<&str>| {
             if let Some(ctx_arr) = m.get(arr_key).and_then(|v| v.as_array()) {
                 for ctx in ctx_arr {
                     if let (Some(cl), Some(ct)) = (
@@ -596,7 +596,7 @@ fn format_match_list(items: &[Value]) -> String {
                                 line: cl,
                                 is_context: true,
                                 text: ct.trim_end().to_string(),
-                                symbol_header: None,
+                                symbol_header: owner_header.map(str::to_string),
                             });
                         }
                     }
@@ -604,20 +604,21 @@ fn format_match_list(items: &[Value]) -> String {
             }
         };
 
-        push_ctx(rows, "before");
+        let owner_header = symbol_header.as_deref();
+        push_ctx(rows, "before", owner_header);
         if let Some(existing) = rows.iter_mut().find(|r| r.line == line) {
             existing.is_context = false;
             existing.text = text;
-            existing.symbol_header = symbol_header;
+            existing.symbol_header = symbol_header.clone();
         } else {
             rows.push(MatchRow {
                 line,
                 is_context: false,
                 text,
-                symbol_header,
+                symbol_header: symbol_header.clone(),
             });
         }
-        push_ctx(rows, "after");
+        push_ctx(rows, "after", symbol_header.as_deref());
     }
 
     groups
@@ -678,16 +679,12 @@ fn format_match_list(items: &[Value]) -> String {
                     .join("\n");
                 format!("{path} ({count} {noun})\n{}", fence_block(lang, &body))
             } else {
-                // Multi-symbol file: keep each symbol header cleanly above its pure code lines
+                // Multi-symbol file: keep each symbol header cleanly above its own matches and context
                 let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
                 for r in &rows {
                     let line_str = format!("{:>max_width$} | {}", r.line, r.text);
-                    if !r.is_context {
-                        if sections.last().is_none_or(|(h, _)| h != &r.symbol_header) {
-                            sections.push((r.symbol_header.clone(), Vec::new()));
-                        }
-                    } else if sections.is_empty() {
-                        sections.push((None, Vec::new()));
+                    if sections.last().is_none_or(|(h, _)| h != &r.symbol_header) {
+                        sections.push((r.symbol_header.clone(), Vec::new()));
                     }
                     sections
                         .last_mut()
@@ -1339,6 +1336,51 @@ mod tests {
         assert!(
             capped.contains("truncated (stopped at line "),
             "expected stopped line in notice: {capped}"
+        );
+    }
+
+    #[test]
+    fn p0_06_multi_symbol_context_lines_stay_under_owning_symbol_header() {
+        let matches = json!([
+            {
+                "path": "src/multi.rs",
+                "line": 10,
+                "col": 1,
+                "text": "let a = needle();",
+                "symbol": "alpha",
+                "symbolKind": "function",
+                "symbolRange": [8, 12],
+                "before": [{ "line": 9, "text": "// alpha before" }],
+                "after": [{ "line": 11, "text": "// alpha after" }]
+            },
+            {
+                "path": "src/multi.rs",
+                "line": 20,
+                "col": 1,
+                "text": "let b = needle();",
+                "symbol": "beta",
+                "symbolKind": "function",
+                "symbolRange": [18, 22],
+                "before": [{ "line": 19, "text": "// beta before" }],
+                "after": [{ "line": 21, "text": "// beta after" }]
+            }
+        ]);
+        let out = render_compact_output(&matches, &[], 8192);
+        let alpha_pos = out.find("[function alpha]").expect("alpha header missing");
+        let beta_pos = out.find("[function beta]").expect("beta header missing");
+        let beta_before_pos = out
+            .find("// beta before")
+            .expect("beta before context missing");
+        assert!(
+            beta_before_pos > beta_pos && alpha_pos < beta_pos,
+            "beta's leading context leaked under alpha's header!\n{out}"
+        );
+        let alpha_after_pos = out
+            .find("// alpha after")
+            .expect("alpha after context missing");
+        assert!(
+            alpha_after_pos > alpha_pos && alpha_after_pos < beta_pos,
+            "alpha's trailing context leaked under beta's header!\n{out}"
         );
     }
 }

@@ -1,7 +1,9 @@
 //! Deterministic lexical/regex search (`smg.regex`) using `grep-searcher` and `grep-regex` (ripgrep core),
 //! enhanced with production-first hygiene ranking, definition prioritization, and enclosing Tree-sitter AST bounds.
 
-use crate::ignore_rules::build_fast_regex_walker;
+use crate::ignore_rules::{
+    allow_ignored_read_from_env, build_fast_regex_walker, check_path_allowed_for_read,
+};
 use crate::language::Language;
 use crate::outline::{extract_outline_from_str, load_ts_language};
 use anyhow::{Context, Result};
@@ -269,12 +271,16 @@ fn resolve_regex_targets(canon_root: &Path, opts: &RegexOptions) -> Result<Vec<P
     if rels.is_empty() {
         return Ok(vec![canon_root.to_path_buf()]);
     }
+    let allow_ignored = allow_ignored_read_from_env();
     let mut targets = Vec::with_capacity(rels.len());
     let mut seen = HashSet::with_capacity(rels.len());
     let mut first_missing: Option<WorkspacePathError> = None;
     for rel in rels {
         match resolve_workspace_path_checked(canon_root, &rel) {
             Ok(resolved) => {
+                if resolved != canon_root {
+                    check_path_allowed_for_read(canon_root, &resolved, allow_ignored)?;
+                }
                 if seen.insert(resolved.clone()) {
                     targets.push(resolved);
                 }
@@ -560,5 +566,85 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert_eq!(escape_err, smgrep_core::WORKSPACE_ESCAPE_ERR);
+    }
+
+    #[test]
+    fn blocks_explicit_and_walked_secrets_internal_dirs_and_ignored_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("certs")).unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".smgrep")).unwrap();
+
+        fs::write(root.join(".gitignore"), "ignored_secret.txt\n").unwrap();
+        fs::write(root.join(".env"), "NEEDLE=secret_env\n").unwrap();
+        fs::write(root.join(".env.local"), "NEEDLE=secret_env_local\n").unwrap();
+        fs::write(root.join(".env.example"), "NEEDLE=safe_template\n").unwrap();
+        fs::write(root.join("certs/server.pem"), "NEEDLE=secret_pem\n").unwrap();
+        fs::write(root.join("secrets/id_rsa"), "NEEDLE=secret_ssh\n").unwrap();
+        fs::write(root.join(".git/config"), "NEEDLE=secret_git\n").unwrap();
+        fs::write(
+            root.join(".smgrep/manifest.json"),
+            "{\"k\":\"NEEDLE=secret_smgrep\"}\n",
+        )
+        .unwrap();
+        fs::write(root.join("ignored_secret.txt"), "NEEDLE=secret_ignored\n").unwrap();
+        fs::write(
+            root.join("src/app.rs"),
+            "pub const NEEDLE: &str = \"public_ok\";\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join(".env"), root.join("innocent.txt")).unwrap();
+
+        for blocked in [
+            vec![".env"],
+            vec![".env.local"],
+            vec!["certs/server.pem"],
+            vec!["secrets/id_rsa"],
+            vec![".git/config"],
+            vec![".git"],
+            vec![".smgrep/manifest.json"],
+            vec![".smgrep"],
+            vec!["ignored_secret.txt"],
+            vec!["src", ".env"],
+            #[cfg(unix)]
+            vec!["innocent.txt"],
+        ] {
+            let err = regex_search(
+                root,
+                "NEEDLE",
+                &RegexOptions {
+                    paths: blocked.into_iter().map(String::from).collect(),
+                    ..RegexOptions::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("Access denied"),
+                "expected Access denied, got: {err}"
+            );
+        }
+
+        let walked = regex_search(root, "NEEDLE", &RegexOptions::default()).unwrap();
+        let walked_paths: Vec<&str> = walked.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(walked_paths, vec!["src/app.rs"]);
+
+        let example = regex_search(
+            root,
+            "NEEDLE",
+            &RegexOptions {
+                paths: vec![".env.example".into()],
+                ..RegexOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(example.len(), 1);
+        assert_eq!(example[0].path, ".env.example");
+        assert!(example[0].text.contains("safe_template"));
     }
 }

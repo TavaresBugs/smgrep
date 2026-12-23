@@ -249,6 +249,11 @@ impl HybridStore {
         })
     }
 
+    pub fn close(self) {
+        let Self { env, .. } = self;
+        env.prepare_for_closing().wait();
+    }
+
     pub fn vector_search(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<(u32, f32)>> {
         self.vector_search_filtered(query_vec, top_k, None)
     }
@@ -698,11 +703,79 @@ fn merge_media_embeddings(
     }
 }
 
+fn make_temp_sibling_dir(index_dir: &Path, label: &str) -> PathBuf {
+    let parent = index_dir.parent().unwrap_or_else(|| Path::new("."));
+    let base = index_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(INDEX_DIR_NAME);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!("{base}.{label}-{pid}-{nanos}"))
+}
+
+fn close_lmdb_handle(index_dir: &Path) {
+    let lmdb_dir = index_dir.join("vectors.mdb");
+    if lmdb_dir.is_dir() {
+        let open_res = unsafe {
+            EnvOpenOptions::new()
+                .map_size(lmdb_map_size_bytes())
+                .max_dbs(4)
+                .open(&lmdb_dir)
+        };
+        match open_res {
+            Ok(env) => env.prepare_for_closing().wait(),
+            Err(heed::Error::BadOpenOptions { env, .. }) => env.prepare_for_closing().wait(),
+            Err(_) => {}
+        }
+    }
+}
+
+fn swap_index_dir(live_dir: &Path, staging_dir: &Path) -> Result<()> {
+    if !live_dir.exists() {
+        fs::rename(staging_dir, live_dir).with_context(|| {
+            format!(
+                "Failed to promote staging index {} to {}",
+                staging_dir.display(),
+                live_dir.display()
+            )
+        })?;
+        return Ok(());
+    }
+
+    close_lmdb_handle(live_dir);
+    let backup_dir = make_temp_sibling_dir(live_dir, "backup");
+    fs::rename(live_dir, &backup_dir).with_context(|| {
+        format!(
+            "Failed to move existing index {} to backup {}",
+            live_dir.display(),
+            backup_dir.display()
+        )
+    })?;
+
+    if let Err(err) = fs::rename(staging_dir, live_dir) {
+        let _ = fs::rename(&backup_dir, live_dir);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed to promote staging index {} to {} (previous index restored)",
+                staging_dir.display(),
+                live_dir.display()
+            )
+        });
+    }
+
+    let _ = fs::remove_dir_all(&backup_dir);
+    Ok(())
+}
+
 fn open_index_for_write(
     canon_root: &Path,
     embedder: &dyn Embedder,
     needs_rebuild: bool,
-) -> Result<(PathBuf, HybridStore, IndexManifest)> {
+) -> Result<(PathBuf, PathBuf, bool, HybridStore, IndexManifest)> {
     let index_dir = canon_root.join(INDEX_DIR_NAME);
     let existing_manifest = IndexManifest::load(&index_dir)?;
 
@@ -722,9 +795,12 @@ fn open_index_for_write(
         }
     }
 
-    if needs_rebuild && index_dir.exists() {
-        remove_index_dir(&index_dir)?;
-    }
+    let is_staged = needs_rebuild && index_dir.exists();
+    let work_dir = if is_staged {
+        make_temp_sibling_dir(&index_dir, "staging")
+    } else {
+        index_dir.clone()
+    };
 
     let manifest = if needs_rebuild {
         IndexManifest::new(embedder.model_id(), embedder.dimensions())
@@ -733,8 +809,8 @@ fn open_index_for_write(
             .unwrap_or_else(|| IndexManifest::new(embedder.model_id(), embedder.dimensions()))
     };
 
-    let store = HybridStore::open(&index_dir)?;
-    Ok((index_dir, store, manifest))
+    let store = HybridStore::open(&work_dir)?;
+    Ok((index_dir, work_dir, is_staged, store, manifest))
 }
 
 fn discover_workspace_inputs(canon_root: &Path, repo_cfg: &RepoConfig) -> DiscoveredInputs {
@@ -775,6 +851,17 @@ fn discover_workspace_inputs(canon_root: &Path, repo_cfg: &RepoConfig) -> Discov
         audio_files,
         visual_rel_set,
         audio_rel_set,
+    }
+}
+
+fn remove_manifest_entry_if_present(
+    manifest: &mut IndexManifest,
+    rel: &str,
+    batch: &mut StagedIndexBatch,
+) {
+    if let Some(rec) = manifest.files.remove(rel) {
+        batch.ids_to_delete.extend(rec.chunk_ids);
+        batch.files_removed += 1;
     }
 }
 
@@ -820,6 +907,7 @@ fn sync_code_files(
         };
         let size_bytes = meta.len();
         if size_bytes == 0 || size_bytes > 2 * 1024 * 1024 {
+            remove_manifest_entry_if_present(manifest, &rel, batch);
             continue;
         }
         let mtime_secs = meta
@@ -832,9 +920,11 @@ fn sync_code_files(
             continue;
         };
         if bytes.iter().take(8192).any(|&b| b == 0) {
+            remove_manifest_entry_if_present(manifest, &rel, batch);
             continue;
         }
         let Ok(content) = String::from_utf8(bytes) else {
+            remove_manifest_entry_if_present(manifest, &rel, batch);
             continue;
         };
         let sha = sha256_hex(content.as_bytes());
@@ -1219,39 +1309,55 @@ fn commit_index_updates(
             doc.add_text(store.content_field, expand_code_tokens(&ch.content));
             fts_writer.add_document(doc)?;
         }
-        fts_writer.commit()?;
+        // Flush Tantivy segments without publishing meta.json until LMDB commits.
+        let prepared_fts = fts_writer.prepare_commit()?;
 
-        let mut wtxn = store.env.write_txn()?;
-        let writer = Writer::<Cosine>::new(store.vectors, 0, dimensions);
+        let next_total_chunks = manifest.total_chunks()
+            + batch
+                .new_records
+                .iter()
+                .map(|(_, rec)| rec.chunk_ids.len())
+                .sum::<usize>();
 
-        for &old_id in &batch.ids_to_delete {
-            let _ = writer.del_item(&mut wtxn, old_id);
-            let _ = store.chunks_db.delete(&mut wtxn, &old_id);
+        let lmdb_res: Result<()> = (|| {
+            let mut wtxn = store.env.write_txn()?;
+            let writer = Writer::<Cosine>::new(store.vectors, 0, dimensions);
+
+            for &old_id in &batch.ids_to_delete {
+                let _ = writer.del_item(&mut wtxn, old_id);
+                let _ = store.chunks_db.delete(&mut wtxn, &old_id);
+            }
+
+            for ((id, ch), vec) in batch.staged_chunks.iter().zip(batch.embeddings.iter()) {
+                writer.add_item(&mut wtxn, *id, vec).map_err(|e| {
+                    map_lmdb_write_error(e, store.map_size_bytes, "Arroy vector insert")
+                })?;
+                let encoded = bincode::serialize(ch)?;
+                store.chunks_db.put(&mut wtxn, id, &encoded).map_err(|e| {
+                    map_lmdb_write_error(e, store.map_size_bytes, "chunk metadata write")
+                })?;
+            }
+
+            if next_total_chunks > 0 {
+                let mut rng = StdRng::seed_from_u64(42);
+                writer.builder(&mut rng).build(&mut wtxn).map_err(|e| {
+                    map_lmdb_write_error(e, store.map_size_bytes, "Arroy tree build")
+                })?;
+            }
+            wtxn.commit()
+                .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "LMDB commit"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = lmdb_res {
+            let _ = prepared_fts.abort();
+            return Err(err);
         }
 
-        for ((id, ch), vec) in batch.staged_chunks.iter().zip(batch.embeddings.iter()) {
-            writer.add_item(&mut wtxn, *id, vec).map_err(|e| {
-                map_lmdb_write_error(e, store.map_size_bytes, "Arroy vector insert")
-            })?;
-            let encoded = bincode::serialize(ch)?;
-            store.chunks_db.put(&mut wtxn, id, &encoded).map_err(|e| {
-                map_lmdb_write_error(e, store.map_size_bytes, "chunk metadata write")
-            })?;
-        }
-
+        prepared_fts.commit()?;
         for (rel, rec) in batch.new_records {
             manifest.files.insert(rel, rec);
         }
-
-        if manifest.total_chunks() > 0 {
-            let mut rng = StdRng::seed_from_u64(42);
-            writer
-                .builder(&mut rng)
-                .build(&mut wtxn)
-                .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "Arroy tree build"))?;
-        }
-        wtxn.commit()
-            .map_err(|e| map_lmdb_write_error(e, store.map_size_bytes, "LMDB commit"))?;
     }
 
     Ok((
@@ -1274,39 +1380,59 @@ pub fn index_workspace(
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let needs_rebuild = opts.force || opts.switch_model;
-    let (index_dir, store, mut manifest) =
+    let (index_dir, work_dir, is_staged, store, mut manifest) =
         open_index_for_write(&canon_root, embedder, needs_rebuild)?;
 
-    let repo_cfg = RepoConfig::load(&canon_root);
-    let inputs = discover_workspace_inputs(&canon_root, &repo_cfg);
-    let mut batch = StagedIndexBatch::default();
-    let media = sync_code_files(inputs, &mut manifest, embedder, &mut batch)?;
-    sync_visual_index(
-        &canon_root,
-        &repo_cfg,
-        &media.visual,
-        &mut manifest,
-        embedder,
-        &mut batch,
-    );
-    sync_audio_index(
-        &canon_root,
-        &repo_cfg,
-        &media.audio,
-        &mut manifest,
-        embedder,
-        &mut batch,
-    );
-    let (files_indexed, files_skipped, files_removed, chunks_added, warnings) =
-        commit_index_updates(
+    let build_res = (|| -> Result<(usize, usize, usize, usize, Vec<String>)> {
+        let repo_cfg = RepoConfig::load(&canon_root);
+        let inputs = discover_workspace_inputs(&canon_root, &repo_cfg);
+        let mut batch = StagedIndexBatch::default();
+        let media = sync_code_files(inputs, &mut manifest, embedder, &mut batch)?;
+        sync_visual_index(
+            &canon_root,
+            &repo_cfg,
+            &media.visual,
+            &mut manifest,
+            embedder,
+            &mut batch,
+        );
+        sync_audio_index(
+            &canon_root,
+            &repo_cfg,
+            &media.audio,
+            &mut manifest,
+            embedder,
+            &mut batch,
+        );
+        let stats = commit_index_updates(
             &store,
             &mut manifest,
             embedder.dimensions(),
             needs_rebuild,
             batch,
         )?;
+        manifest.save(&work_dir)?;
+        Ok(stats)
+    })();
 
-    manifest.save(&index_dir)?;
+    let (files_indexed, files_skipped, files_removed, chunks_added, warnings) = match build_res {
+        Ok(stats) => stats,
+        Err(err) => {
+            if is_staged {
+                store.close();
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            return Err(err);
+        }
+    };
+
+    if is_staged {
+        store.close();
+        if let Err(err) = swap_index_dir(&index_dir, &work_dir) {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(err);
+        }
+    }
 
     Ok(IndexReport {
         model: manifest.model_id.clone(),
@@ -1491,20 +1617,7 @@ pub fn count_stale_files(workspace_root: &Path, manifest: &IndexManifest) -> Res
 /// Closes any cached LMDB handle for `index_dir/vectors.mdb` before deleting `index_dir`,
 /// which is required on Windows so open memory-mapped handles do not block `remove_dir_all`.
 fn remove_index_dir(index_dir: &Path) -> Result<()> {
-    let lmdb_dir = index_dir.join("vectors.mdb");
-    if lmdb_dir.is_dir() {
-        let open_res = unsafe {
-            EnvOpenOptions::new()
-                .map_size(lmdb_map_size_bytes())
-                .max_dbs(4)
-                .open(&lmdb_dir)
-        };
-        match open_res {
-            Ok(env) => env.prepare_for_closing().wait(),
-            Err(heed::Error::BadOpenOptions { env, .. }) => env.prepare_for_closing().wait(),
-            Err(_) => {}
-        }
-    }
+    close_lmdb_handle(index_dir);
     fs::remove_dir_all(index_dir)
         .with_context(|| format!("Failed to remove index directory {}", index_dir.display()))?;
     Ok(())
@@ -1822,5 +1935,42 @@ mod tests {
         fs::remove_file(root.join("src/b.rs")).unwrap();
         index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
         assert_eq!(index_status(root).unwrap().stale_files, 0);
+    }
+
+    #[test]
+    fn p0_04_lmdb_failure_does_not_publish_tantivy_docs() {
+        let dir = TempDir::new().unwrap();
+        let index_dir = dir.path().join(".smgrep");
+        let store = HybridStore::open_with_map_size(&index_dir, 1024 * 1024).unwrap();
+        let mut manifest = IndexManifest::new("mock-v1", 64);
+
+        let mut batch = StagedIndexBatch::default();
+        for i in 1..=600u32 {
+            let chunk = CodeChunk {
+                path: format!("src/f{i}.rs"),
+                start_line: 1,
+                end_line: 10,
+                symbol: Some(format!("sym_{i}")),
+                kind: Some("function".to_string()),
+                signature: Some(format!("pub fn sym_{i}()")),
+                content: format!(
+                    "pub fn sym_{i}() {{ let s = \"{}\"; }}",
+                    "payload_block_".repeat(160)
+                ),
+            };
+            batch.staged_chunks.push((i, chunk));
+            batch.embeddings.push(vec![0.1f32; 64]);
+        }
+
+        let res = commit_index_updates(&store, &mut manifest, 64, false, batch);
+        assert!(res.is_err(), "expected 1 MiB LMDB map to fail");
+
+        let reader = store.fts_index.reader().unwrap();
+        reader.reload().unwrap();
+        let fts_docs = reader.searcher().num_docs();
+        assert_eq!(
+            fts_docs, 0,
+            "Tantivy committed {fts_docs} docs even though LMDB commit failed!"
+        );
     }
 }

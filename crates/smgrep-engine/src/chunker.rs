@@ -28,6 +28,8 @@ pub const AST_MIN_STANDALONE_LINES: usize = 10;
 /// prevent vector dilution on very large functions. Larger symbols are split in the index while
 /// remaining readable in full via `read_symbol` / `smgrep symbol`.
 pub const AST_MAX_SYMBOL_LINES: usize = 150;
+/// Maximum contiguous leading doc-comment / attribute lines attached to an AST symbol.
+const MAX_LEADING_PREAMBLE_LINES: usize = 25;
 
 /// Chunking strategy (`Ast` symbol-aligned default vs opt-out `Lines65` windowing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,7 +150,7 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         );
     }
 
-    let (raw_chunks, line_cap) =
+    let (mut raw_chunks, line_cap) =
         if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
             (
                 chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg),
@@ -160,6 +162,24 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
                 max_lines,
             )
         };
+
+    if lang == Language::Rust {
+        let cfg_test_ranges = find_rust_cfg_test_ranges(&lines);
+        if !cfg_test_ranges.is_empty() {
+            for ch in &mut raw_chunks {
+                if cfg_test_ranges
+                    .iter()
+                    .any(|&(r_start, r_end)| ch.start_line >= r_start && ch.end_line <= r_end)
+                {
+                    ch.kind = match ch.kind.take() {
+                        Some(k) if k.starts_with("test") => Some(k),
+                        Some(k) => Some(format!("test_{k}")),
+                        None => Some("test".to_string()),
+                    };
+                }
+            }
+        }
+    }
 
     enforce_chunk_caps(raw_chunks, rel_path, &lines, &symbols, lang, cfg, line_cap)
 }
@@ -335,9 +355,18 @@ fn flush_micro_buffer(
     lang: Language,
     pending: &mut Option<(usize, usize)>,
 ) {
-    let Some((start, end)) = pending.take() else {
+    let Some((mut start, mut end)) = pending.take() else {
         return;
     };
+    while start < end && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if start >= end {
+        return;
+    }
     let content = lines[start..end].join("\n");
     if content.trim().is_empty() {
         return;
@@ -354,6 +383,437 @@ fn flush_micro_buffer(
         signature: meta.signature,
         content,
     });
+}
+
+fn scan_back_to_opener(
+    lines: &[&str],
+    idx: usize,
+    lower_bound: usize,
+    is_opener: impl Fn(&str) -> bool,
+    should_abort: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let mut j = idx;
+    while j > lower_bound {
+        j -= 1;
+        let t = lines[j].trim();
+        if should_abort(t) {
+            return None;
+        }
+        if is_opener(t) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Walks backwards from `sym_start` (0-based) to attach contiguous leading doc-comments,
+/// comments, attributes, and decorators up to `MAX_LEADING_PREAMBLE_LINES` without crossing
+/// `floor` or any blank line.
+fn attach_leading_preamble_start(
+    lines: &[&str],
+    sym_start: usize,
+    floor: usize,
+    lang: Language,
+) -> usize {
+    let lower_bound = floor.max(sym_start.saturating_sub(MAX_LEADING_PREAMBLE_LINES));
+    let mut pos = sym_start;
+
+    while pos > lower_bound {
+        let idx = pos - 1;
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty() {
+            break;
+        }
+
+        // Single-line comments / doc-comments (exclude Rust inner module doc-comments `//!`).
+        if trimmed.starts_with("//") {
+            if trimmed.starts_with("//!") {
+                break;
+            }
+            pos = idx;
+            continue;
+        }
+
+        // Hash comments for Python / Ruby / Shell (exclude `#!` shebangs).
+        if matches!(lang, Language::Python | Language::Ruby | Language::Shell)
+            && trimmed.starts_with('#')
+        {
+            if trimmed.starts_with("#!") {
+                break;
+            }
+            pos = idx;
+            continue;
+        }
+
+        // Block comments ending with `*/` (exclude Rust inner block doc-comments `/*!`).
+        if trimmed.ends_with("*/") {
+            if trimmed.starts_with("/*") {
+                if trimmed.starts_with("/*!") {
+                    break;
+                }
+                pos = idx;
+                continue;
+            }
+            if trimmed.contains("/*") {
+                break;
+            }
+            if let Some(open_idx) = scan_back_to_opener(
+                lines,
+                idx,
+                lower_bound,
+                |t| t.starts_with("/*") && !t.starts_with("/*!"),
+                |t| {
+                    t.starts_with("/*!")
+                        || (!t.starts_with("/*") && t.contains("/*"))
+                        || t.ends_with("*/")
+                },
+            ) {
+                pos = open_idx;
+                continue;
+            }
+            break;
+        }
+
+        // Rust outer attributes: single-line `#[...]` and multi-line `#[...\n)]` / `#[...\n]`.
+        // Exclude Rust inner module attributes `#![...]`.
+        if lang == Language::Rust {
+            if trimmed.starts_with("#![") {
+                break;
+            }
+            if trimmed.starts_with("#[") {
+                pos = idx;
+                continue;
+            }
+            if trimmed.ends_with(']') {
+                if let Some(open_idx) = scan_back_to_opener(
+                    lines,
+                    idx,
+                    lower_bound,
+                    |t| t.starts_with("#["),
+                    |t| t.is_empty() || t.starts_with("#!["),
+                ) {
+                    pos = open_idx;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        // Decorators `@decorator` and multi-line `@decorator(...)` for Python/TS/JS/Java/Kotlin.
+        if matches!(
+            lang,
+            Language::Python
+                | Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Java
+                | Language::Kotlin
+        ) {
+            if trimmed.starts_with('@') {
+                pos = idx;
+                continue;
+            }
+            if trimmed.ends_with(')') {
+                if let Some(open_idx) = scan_back_to_opener(
+                    lines,
+                    idx,
+                    lower_bound,
+                    |t| t.starts_with('@') && t.matches('(').count() > t.matches(')').count(),
+                    str::is_empty,
+                ) {
+                    pos = open_idx;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        // C# attributes `[Attr]` and multi-line `[Attr(...)]`.
+        if lang == Language::CSharp {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                pos = idx;
+                continue;
+            }
+            if trimmed.ends_with(']') {
+                if let Some(open_idx) = scan_back_to_opener(
+                    lines,
+                    idx,
+                    lower_bound,
+                    |t| t.starts_with('['),
+                    str::is_empty,
+                ) {
+                    pos = open_idx;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        break;
+    }
+
+    pos
+}
+
+fn is_rust_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn match_rust_cfg_test_attr(s: &str) -> Option<usize> {
+    let mut rest = s.strip_prefix('#')?.trim_start();
+    rest = rest.strip_prefix('[')?.trim_start();
+    rest = rest.strip_prefix("cfg")?.trim_start();
+    rest = rest.strip_prefix('(')?.trim_start();
+    rest = rest.strip_prefix("test")?.trim_start();
+    rest = rest.strip_prefix(')')?.trim_start();
+    rest = rest.strip_prefix(']')?;
+    Some(s.len() - rest.len())
+}
+
+/// Finds 1-based inclusive line ranges `(cfg_line, close_line)` of Rust items guarded by
+/// `#[cfg(test)]` that have a braced body (e.g., inline `#[cfg(test)] mod tests { ... }`).
+fn find_rust_cfg_test_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    enum ScanState {
+        Scanning,
+        WaitingForOpenBrace {
+            cfg_line: usize,
+            paren_depth: usize,
+            bracket_depth: usize,
+        },
+        InBlock {
+            cfg_line: usize,
+            brace_depth: usize,
+        },
+    }
+
+    let mut ranges = Vec::new();
+    let mut state = ScanState::Scanning;
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut in_raw_string: Option<usize> = None;
+
+    for (line_idx, &line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+
+        while i < len {
+            if let Some(hashes) = in_raw_string {
+                if bytes[i] == b'"'
+                    && i + 1 + hashes <= len
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    i += 1 + hashes;
+                    in_raw_string = None;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if in_string {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if block_comment_depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Line comment skips the remainder of this line.
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+
+            // Block comment start.
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth = 1;
+                i += 2;
+                continue;
+            }
+
+            // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+            if bytes[i] == b'r' {
+                let valid_prefix = i == 0
+                    || !is_rust_ident_continue(bytes[i - 1])
+                    || ((bytes[i - 1] == b'b' || bytes[i - 1] == b'c')
+                        && (i == 1 || !is_rust_ident_continue(bytes[i - 2])));
+                if valid_prefix {
+                    let mut j = i + 1;
+                    while j < len && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' {
+                        in_raw_string = Some(j - (i + 1));
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Normal string literal.
+            if bytes[i] == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+
+            // Char literal vs lifetime (`'{'`, `'}'`, `'\''`, `'\u{7b}'` vs `'a`).
+            if bytes[i] == b'\'' {
+                let rest = &line[i + 1..];
+                if rest.starts_with('\\') {
+                    let mut chars = rest.char_indices();
+                    chars.next(); // `\`
+                    let _ = chars.next(); // escaped char
+                    if let Some((close_idx, _)) = chars.take(10).find(|&(_, ch)| ch == '\'') {
+                        i += 1 + close_idx + 1;
+                        continue;
+                    }
+                } else {
+                    let mut chars = rest.char_indices();
+                    if let Some((_, ch)) = chars.next() {
+                        if ch != '\'' {
+                            if let Some((close_idx, '\'')) = chars.next() {
+                                i += 1 + close_idx + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            match state {
+                ScanState::Scanning => {
+                    if bytes[i] == b'#' {
+                        if let Some(consumed) = match_rust_cfg_test_attr(&line[i..]) {
+                            state = ScanState::WaitingForOpenBrace {
+                                cfg_line: line_idx + 1,
+                                paren_depth: 0,
+                                bracket_depth: 0,
+                            };
+                            i += consumed;
+                            continue;
+                        }
+                    }
+                }
+                ScanState::WaitingForOpenBrace {
+                    cfg_line,
+                    ref mut paren_depth,
+                    ref mut bracket_depth,
+                } => match bytes[i] {
+                    b'(' => *paren_depth += 1,
+                    b')' => *paren_depth = paren_depth.saturating_sub(1),
+                    b'[' => *bracket_depth += 1,
+                    b']' => *bracket_depth = bracket_depth.saturating_sub(1),
+                    b';' if *paren_depth == 0 && *bracket_depth == 0 => {
+                        state = ScanState::Scanning;
+                    }
+                    b'{' if *paren_depth == 0 && *bracket_depth == 0 => {
+                        state = ScanState::InBlock {
+                            cfg_line,
+                            brace_depth: 1,
+                        };
+                    }
+                    _ => {}
+                },
+                ScanState::InBlock {
+                    cfg_line,
+                    ref mut brace_depth,
+                } => match bytes[i] {
+                    b'{' => *brace_depth += 1,
+                    b'}' => {
+                        *brace_depth -= 1;
+                        if *brace_depth == 0 {
+                            ranges.push((cfg_line, line_idx + 1));
+                            state = ScanState::Scanning;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+
+            i += 1;
+        }
+    }
+
+    ranges
+}
+
+struct AstSegment<'a> {
+    start: usize,
+    end: usize,
+    body_span: usize,
+    sym: Option<&'a SymbolOutline>,
+}
+
+fn build_ast_segments<'a>(
+    lines: &[&str],
+    chosen: &[&'a SymbolOutline],
+    lang: Language,
+    max_chars: usize,
+) -> Vec<AstSegment<'a>> {
+    let n = lines.len();
+    let mut segments: Vec<AstSegment<'a>> = Vec::new();
+    let mut cursor = 0usize;
+    for sym in chosen {
+        let s = sym.start_line.saturating_sub(1).min(n);
+        let e = sym.end_line.min(n).max(s);
+        let mut eff_start = if e > s {
+            attach_leading_preamble_start(lines, s, cursor, lang)
+        } else {
+            s
+        };
+        if ((e - s) <= AST_MAX_SYMBOL_LINES && (e - eff_start) > AST_MAX_SYMBOL_LINES)
+            || (slice_char_len(lines, s, e) <= max_chars
+                && slice_char_len(lines, eff_start, e) > max_chars)
+        {
+            eff_start = s;
+        }
+        if eff_start > cursor {
+            segments.push(AstSegment {
+                start: cursor,
+                end: eff_start,
+                body_span: 0,
+                sym: None,
+            });
+        }
+        if e > eff_start {
+            segments.push(AstSegment {
+                start: eff_start,
+                end: e,
+                body_span: e - s,
+                sym: Some(sym),
+            });
+        }
+        cursor = e;
+    }
+    if cursor < n {
+        segments.push(AstSegment {
+            start: cursor,
+            end: n,
+            body_span: 0,
+            sym: None,
+        });
+    }
+    segments
 }
 
 fn chunk_file_content_ast(
@@ -401,40 +861,7 @@ fn chunk_file_content_ast(
         return chunk_lines_range(rel_path, lines, symbols, lang, 0, n, cfg, None);
     }
 
-    struct Segment<'a> {
-        start: usize,
-        end: usize,
-        sym: Option<&'a SymbolOutline>,
-    }
-
-    let mut segments: Vec<Segment<'_>> = Vec::new();
-    let mut cursor = 0usize;
-    for sym in chosen {
-        let s = sym.start_line.saturating_sub(1).min(n);
-        let e = sym.end_line.min(n).max(s);
-        if s > cursor {
-            segments.push(Segment {
-                start: cursor,
-                end: s,
-                sym: None,
-            });
-        }
-        if e > s {
-            segments.push(Segment {
-                start: s,
-                end: e,
-                sym: Some(sym),
-            });
-        }
-        cursor = e;
-    }
-    if cursor < n {
-        segments.push(Segment {
-            start: cursor,
-            end: n,
-            sym: None,
-        });
-    }
+    let segments = build_ast_segments(lines, &chosen, lang, max_chars);
 
     let mut chunks = Vec::new();
     let mut pending: Option<(usize, usize)> = None;
@@ -443,7 +870,8 @@ fn chunk_file_content_ast(
         let span = seg.end - seg.start;
         let chars = slice_char_len(lines, seg.start, seg.end);
         if let Some(sym) = seg.sym {
-            if (AST_MIN_STANDALONE_LINES..=AST_MAX_SYMBOL_LINES).contains(&span)
+            if seg.body_span >= AST_MIN_STANDALONE_LINES
+                && span <= AST_MAX_SYMBOL_LINES
                 && chars <= max_chars
             {
                 flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
@@ -985,5 +1413,247 @@ export function decryptSecret(payload: string): string {
         }
         assert!(single_chunks.iter().any(|c| c.start_line == 1));
         assert!(single_chunks.iter().any(|c| c.end_line == 3));
+    }
+
+    #[test]
+    fn ast_mode_attaches_leading_doc_comments_and_attrs_without_inner_or_blank_detached() {
+        let mut src = String::from(
+            "\
+//! Inner module doc comment must NOT attach to the first function.
+#![allow(dead_code)]
+
+// Standalone file note separated by a blank line must NOT attach.
+
+/// Splits a code file into AST chunks by symbol boundaries.
+/// Preserves doc-comments and outer attributes with the symbol.
+#[allow(clippy::too_many_arguments)]
+#[tool(
+    name = \"split_ast\",
+    description = \"Splits files into AST chunks\"
+)]
+pub fn split_ast_symbol(items: &[i32]) -> i32 {
+    let mut total = 0;
+    for (idx, val) in items.iter().enumerate() {
+        if idx % 2 == 0 {
+            total += *val;
+        } else {
+            total -= *val;
+        }
+    }
+    let adjusted = total.saturating_add(1);
+    let clamped = adjusted.clamp(-100, 100);
+    clamped * 2
+}
+
+",
+        );
+
+        // Pad file over DEFAULT_MAX_CHUNK_LINES so `ChunkMode::Ast` runs instead of the <=100L single-chunk path.
+        for idx in 0..8 {
+            src.push_str(&format!(
+                "/// Padding helper {idx}.\n#[inline]\npub fn pad_fn_{idx}(x: i32) -> i32 {{\n"
+            ));
+            for step in 0..10 {
+                src.push_str(&format!("    let v{step} = x.wrapping_add({step});\n"));
+            }
+            src.push_str("    v0 + v9\n}\n\n");
+        }
+
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("src/ast_preamble.rs", &src, cfg);
+
+        let target = chunks
+            .iter()
+            .find(|c| c.symbol.as_deref() == Some("split_ast_symbol"))
+            .expect("split_ast_symbol chunk");
+        assert!(
+            target
+                .content
+                .contains("/// Splits a code file into AST chunks by symbol boundaries."),
+            "doc comment should attach to split_ast_symbol:\n{}",
+            target.content
+        );
+        assert!(
+            target
+                .content
+                .contains("#[allow(clippy::too_many_arguments)]"),
+            "single-line outer attr should attach:\n{}",
+            target.content
+        );
+        assert!(
+            target.content.contains("#[tool(") && target.content.contains("name = \"split_ast\""),
+            "multi-line outer attr should attach:\n{}",
+            target.content
+        );
+        assert!(
+            !target.content.contains("//! Inner module doc comment"),
+            "inner module doc comment must NOT attach:\n{}",
+            target.content
+        );
+        assert!(
+            !target.content.contains("#![allow(dead_code)]"),
+            "inner module attr must NOT attach:\n{}",
+            target.content
+        );
+        assert!(
+            !target.content.contains("Standalone file note"),
+            "blank-separated comment must NOT attach:\n{}",
+            target.content
+        );
+
+        // No orphan `symbol: None` chunk should hold the attached doc-comment or attributes.
+        assert!(
+            !chunks.iter().any(|c| c.symbol.is_none()
+                && (c.content.contains("Splits a code file into AST chunks")
+                    || c.content.contains("#[tool("))),
+            "doc-comment/attr leaked into an orphan symbol:None chunk"
+        );
+    }
+
+    #[test]
+    fn rust_cfg_test_module_tags_test_and_helper_chunks_but_not_production() {
+        let mut src = String::from(
+            "\
+#[cfg(test)]
+mod external_tests;
+
+",
+        );
+        for idx in 0..5 {
+            src.push_str(&format!(
+                "/// Production function {idx}.\npub fn prod_compute_{idx}(input: i32) -> i32 {{\n    let _marker = \"#[cfg(test)]\";\n"
+            ));
+            for step in 0..12 {
+                src.push_str(&format!("    let p{step} = input.wrapping_add({step});\n"));
+            }
+            src.push_str("    p0 + p11\n}\n\n");
+        }
+
+        src.push_str(
+            "\
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_helper_with_braces(flag: bool) -> &'static str {
+        let close_char = '}';
+        let open_char = '{';
+        let escaped_quote = '\\'';
+        let raw = r#\"} still inside {\"#;
+        // } comment brace should not terminate mod tests
+        /* } block comment brace should not terminate mod tests */
+        let _tuple = (open_char, close_char, escaped_quote, raw);
+        if flag {
+            \"{}\"
+        } else {
+            \"}{\"
+        }
+    }
+
+    #[test]
+    fn verifies_production_and_helper() {
+        let res = prod_compute_0(10);
+        let a = test_helper_with_braces(true);
+        let b = test_helper_with_braces(false);
+        assert!(res > 0);
+        assert_eq!(a, \"{}\");
+        assert_eq!(b, \"}{\");
+        let check_1 = res + 1;
+        let check_2 = check_1 + 2;
+        let check_3 = check_2 + 3;
+        assert!(check_3 > res);
+    }
+}
+",
+        );
+
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("src/with_inline_tests.rs", &src, cfg);
+
+        for idx in 0..5 {
+            let name = format!("prod_compute_{idx}");
+            let prod = chunks
+                .iter()
+                .find(|c| c.symbol.as_deref() == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("missing production chunk {name}"));
+            assert!(
+                !prod.kind.as_deref().unwrap_or("").starts_with("test"),
+                "production chunk {name} must not be tagged as test, got {:?}",
+                prod.kind
+            );
+        }
+
+        let helper = chunks
+            .iter()
+            .find(|c| c.symbol.as_deref() == Some("test_helper_with_braces"))
+            .expect("test_helper_with_braces chunk");
+        assert!(
+            helper.kind.as_deref().unwrap_or("").starts_with("test"),
+            "helper inside #[cfg(test)] should be tagged test_*, got {:?}",
+            helper.kind
+        );
+
+        let test_fn = chunks
+            .iter()
+            .find(|c| c.symbol.as_deref() == Some("verifies_production_and_helper"))
+            .expect("verifies_production_and_helper chunk");
+        assert!(
+            test_fn.kind.as_deref().unwrap_or("").starts_with("test"),
+            "#[test] fn inside #[cfg(test)] should be tagged test_*, got {:?}",
+            test_fn.kind
+        );
+        assert!(
+            test_fn.content.contains("#[test]"),
+            "#[test] attribute should stay attached to test function:\n{}",
+            test_fn.content
+        );
+    }
+
+    #[test]
+    fn micro_symbol_with_doc_comment_stays_grouped_in_micro_buffer() {
+        let mut src = String::new();
+        for idx in 0..3 {
+            src.push_str(&format!(
+                "/// Doc line 1 for micro_helper_{idx}.\n/// Doc line 2 for micro_helper_{idx}.\n/// Doc line 3 for micro_helper_{idx}.\npub fn micro_helper_{idx}(x: i32) -> i32 {{\n    let a = x + {idx};\n    let b = a * 2;\n    let c = b - 1;\n    let d = c + 3;\n    let e = d ^ {idx};\n    e\n}}\n\n"
+            ));
+        }
+        // Push total file past DEFAULT_MAX_CHUNK_LINES (100L) so AST mode runs.
+        src.push_str("pub fn large_anchor(v: i32) -> i32 {\n");
+        for i in 0..85 {
+            src.push_str(&format!("    let x{i} = v.wrapping_add({i});\n"));
+        }
+        src.push_str("    x0 + x84\n}\n");
+
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("src/micro_docs.rs", &src, cfg);
+        let grouped = chunks
+            .iter()
+            .find(|c| {
+                c.content.contains("micro_helper_0")
+                    && c.content.contains("micro_helper_1")
+                    && c.content.contains("micro_helper_2")
+            })
+            .expect("all three 7L micro helpers (even with 3L docs each = 10L total) should stay grouped");
+        assert!(
+            grouped
+                .content
+                .contains("/// Doc line 1 for micro_helper_0."),
+            "leading doc-comment must remain inside the grouped chunk"
+        );
+        assert!(
+            grouped
+                .content
+                .contains("/// Doc line 1 for micro_helper_2."),
+            "leading doc-comment must remain inside the grouped chunk"
+        );
     }
 }

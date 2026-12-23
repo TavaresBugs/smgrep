@@ -693,7 +693,7 @@ impl SmgrepMcpService {
     pub fn new_with_toolset(
         backend: Arc<dyn SandboxBackend>,
         default_root: PathBuf,
-        config: SandboxConfig,
+        mut config: SandboxConfig,
         toolset: McpToolset,
     ) -> Self {
         let mut tool_router = Self::tool_router();
@@ -713,6 +713,7 @@ impl SmgrepMcpService {
                 }
             }
             McpToolset::CliHybrid => {
+                config.allowed_methods = Some(smgrep_sandbox::CLI_HYBRID_ALLOWED_METHODS.to_vec());
                 tool_router.map.remove("search");
                 tool_router.map.remove("grep");
                 if let Some(route) = tool_router.map.get_mut("cli") {

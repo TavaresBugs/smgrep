@@ -213,7 +213,9 @@ pub fn is_ignored_by_watcher(
         }
     }
     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-        if is_default_noise_entry(fname, path.is_dir()) {
+        if is_default_noise_entry(fname, path.is_dir())
+            || (!path.is_dir() && is_secret_filename(fname))
+        {
             return true;
         }
     }
@@ -516,5 +518,17 @@ mod tests {
             })
             .collect();
         assert_eq!(files, vec!["certs/server.pem.example", "src/keys.rs"]);
+        assert!(
+            is_ignored_by_watcher(root, &root.join("certs/server.pem"), None),
+            "watcher must ignore secret files"
+        );
+        assert!(
+            is_ignored_by_watcher(root, &root.join(".env"), None),
+            "watcher must ignore .env"
+        );
+        assert!(
+            !is_ignored_by_watcher(root, &root.join(".env.example"), None),
+            "watcher must allow .env.example"
+        );
     }
 }

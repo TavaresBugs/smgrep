@@ -346,6 +346,7 @@ impl LspManager {
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
+            sess.refresh_opened_docs().await?;
             let uri = sess
                 .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
                 .await?;
@@ -420,6 +421,7 @@ impl LspManager {
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
+            sess.refresh_opened_docs().await?;
             let uri = sess
                 .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
                 .await?;
@@ -517,6 +519,7 @@ impl LspManager {
             let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
             let timeout = Duration::from_secs(self.config.call_timeout_secs.max(5));
             let mut sess = sess_arc.lock().await;
+            sess.refresh_opened_docs().await?;
             let uri = sess
                 .ensure_open_and_wait(&canon_target, Duration::from_secs(10))
                 .await?;
@@ -591,6 +594,7 @@ impl LspManager {
             for (spec, group_targets) in spec_groups {
                 let sess_arc = self.get_or_spawn_native(&canon_root, spec).await?;
                 let mut sess = sess_arc.lock().await;
+                sess.refresh_opened_docs().await?;
 
                 let mut opened: Vec<(String, String)> = Vec::with_capacity(group_targets.len());
                 for (canon_target, rel) in &group_targets {
@@ -926,13 +930,7 @@ impl LspManager {
             }
         };
 
-        Ok(parse_serena_rename(
-            &canon_root,
-            &rel,
-            symbol,
-            new_name,
-            &raw,
-        ))
+        parse_serena_rename(&canon_root, symbol, new_name, &raw)
     }
 }
 
@@ -956,9 +954,18 @@ pub(super) fn path_to_file_uri(path: &Path) -> String {
 }
 
 pub(super) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri
-        .strip_prefix("file://localhost")
-        .or_else(|| uri.strip_prefix("file://"))?;
+    let raw_after_scheme = uri.strip_prefix("file://")?;
+    let rest = if raw_after_scheme.starts_with('/') {
+        raw_after_scheme
+    } else if raw_after_scheme.len() >= 10
+        && raw_after_scheme[..9].eq_ignore_ascii_case("localhost")
+        && raw_after_scheme.as_bytes()[9] == b'/'
+    {
+        &raw_after_scheme[9..]
+    } else {
+        // Reject remote hosts (`file://host/path`) per RFC 8089 security hygiene.
+        return None;
+    };
     let mut bytes = Vec::with_capacity(rest.len());
     let raw = rest.as_bytes();
     let mut i = 0usize;
@@ -1153,6 +1160,8 @@ def send(obj):
     sys.stdout.buffer.write(body)
     sys.stdout.buffer.flush()
 
+closed_uris = []
+
 def recv():
     headers = {}
     while True:
@@ -1186,6 +1195,13 @@ while True:
         send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
     elif method == "test/die":
         sys.exit(1)
+    elif method == "test/huge_header":
+        sys.stdout.buffer.write(b"Content-Length: 999999999\r\n\r\n{}")
+        sys.stdout.buffer.flush()
+    elif method == "test/did_close_log":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"closed": closed_uris}})
+    elif method == "textDocument/didClose":
+        closed_uris.append(msg.get("params", {}).get("textDocument", {}).get("uri", ""))
 "#;
 
     #[tokio::test]
@@ -1270,6 +1286,98 @@ while True:
         assert!(
             !sess.is_alive(),
             "exited LSP child must report is_alive() == false"
+        );
+        sess.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p1_22_oversized_content_length_fails_and_poisons_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = write_mock_lsp(dir.path(), MOCK_LSP_PY);
+        let spec = LspServerSpec::Native(NativeServerKind::Rust);
+        let py = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            PathBuf::from("python3")
+        } else {
+            PathBuf::from("python")
+        };
+
+        let mut sess = NativeLspSession::spawn_with_resolved(
+            dir.path(),
+            spec,
+            py,
+            vec![script.to_string_lossy().into_owned()],
+            5,
+        )
+        .await
+        .unwrap();
+
+        let err = sess
+            .lsp_call("test/huge_header", json!({}), Duration::from_secs(2))
+            .await
+            .expect_err("oversized Content-Length must fail");
+        assert!(
+            err.to_string().contains("maximum frame size"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !sess.is_alive(),
+            "session must be poisoned after huge frame"
+        );
+        sess.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p1_22_refresh_opened_docs_sends_did_close_for_deleted_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = write_mock_lsp(dir.path(), MOCK_LSP_PY);
+        let file = dir.path().join("temp.rs");
+        std::fs::write(&file, "pub fn x() {}\n").unwrap();
+        let canon = file.canonicalize().unwrap();
+        let expected_uri = path_to_file_uri(&canon);
+
+        let spec = LspServerSpec::Native(NativeServerKind::Rust);
+        let py = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            PathBuf::from("python3")
+        } else {
+            PathBuf::from("python")
+        };
+
+        let mut sess = NativeLspSession::spawn_with_resolved(
+            dir.path(),
+            spec,
+            py,
+            vec![script.to_string_lossy().into_owned()],
+            5,
+        )
+        .await
+        .unwrap();
+
+        let _ = sess.ensure_open(&canon).await.unwrap();
+        std::fs::remove_file(&canon).unwrap();
+        sess.refresh_opened_docs().await.unwrap();
+
+        let log = sess
+            .lsp_call("test/did_close_log", json!({}), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let closed = log["closed"].as_array().cloned().unwrap_or_default();
+        assert!(
+            closed.iter().any(|u| u.as_str() == Some(&expected_uri)),
+            "expected didClose for {expected_uri}, got: {log}"
+        );
+        assert!(
+            !sess.opened_docs.contains_key(&canon),
+            "deleted file stayed in opened_docs"
         );
         sess.shutdown().await;
     }

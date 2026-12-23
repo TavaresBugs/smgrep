@@ -7,10 +7,15 @@ use crate::repo_config::{detect_stacks, RepoConfig};
 use crate::trust::{check_workspace_trust_at, trust_store_path};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const MAX_OUTPUT_LINES_PER_STEP: usize = 35;
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_VERIFY_RAW_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,12 +58,26 @@ pub fn run_verify_with_trust_file(
     opts: &VerifyOptions,
     trust_file: &Path,
 ) -> Result<VerifyResult> {
+    run_verify_with_limits(
+        workspace_root,
+        opts,
+        trust_file,
+        DEFAULT_VERIFY_TIMEOUT,
+        MAX_VERIFY_RAW_BYTES,
+    )
+}
+
+fn run_verify_with_limits(
+    workspace_root: &Path,
+    opts: &VerifyOptions,
+    trust_file: &Path,
+    timeout: Duration,
+    max_raw_bytes: usize,
+) -> Result<VerifyResult> {
     let canon_root = workspace_root
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
-    if opts.command.is_none() {
-        check_workspace_trust_at(&canon_root, trust_file)?;
-    }
+    check_workspace_trust_at(&canon_root, trust_file)?;
     let cfg = RepoConfig::load(&canon_root);
 
     let base_commands: Vec<String> = if let Some(ref single) = opts.command {
@@ -105,16 +124,28 @@ pub fn run_verify_with_trust_file(
     let mut rendered = Vec::new();
 
     for cmd_str in commands {
-        let output = run_shell_command(&canon_root, &cmd_str)?;
-        let code = output.status.code().unwrap_or(-1);
-        let ok = output.status.success();
+        let output = run_shell_command_bounded(&canon_root, &cmd_str, timeout, max_raw_bytes)?;
+        let code = output.exit_code;
+        let ok = output.ok;
         all_ok = all_ok && ok;
 
-        let combined = format!(
+        let mut combined = format!(
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if output.timed_out {
+            combined.push_str(&format!(
+                "\nverify error: command timed out after {}s and was terminated",
+                timeout.as_secs().max(1)
+            ));
+        }
+        if output.truncated {
+            combined.push_str(&format!(
+                "\nverify warning: output capped at {} KiB raw bytes per stream",
+                max_raw_bytes / 1024
+            ));
+        }
         let lines = filter_verify_lines(&combined, ok);
         let badge = if ok { "OK" } else { "FAIL" };
         rendered.push(format!("[{badge}] {cmd_str}"));
@@ -165,20 +196,149 @@ fn auto_detect_verify_commands(root: &Path) -> Vec<String> {
     cmds
 }
 
-fn run_shell_command(cwd: &Path, cmd_str: &str) -> Result<std::process::Output> {
+struct BoundedOutput {
+    ok: bool,
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    truncated: bool,
+}
+
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    mut stream: R,
+    max_bytes: usize,
+) -> thread::JoinHandle<(Vec<u8>, bool)> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if kept.len() < max_bytes {
+                        let remain = max_bytes - kept.len();
+                        let take = n.min(remain);
+                        kept.extend_from_slice(&buf[..take]);
+                        if n > remain {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+fn kill_process_group(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     #[cfg(windows)]
-    let out = Command::new("cmd")
-        .args(["/C", cmd_str])
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("Failed to execute verify command: {cmd_str}"))?;
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+fn run_shell_command_bounded(
+    cwd: &Path,
+    cmd_str: &str,
+    timeout: Duration,
+    max_raw_bytes: usize,
+) -> Result<BoundedOutput> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd_str])
+            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+        c
+    };
     #[cfg(not(windows))]
-    let out = Command::new("sh")
-        .args(["-lc", cmd_str])
+    let mut cmd = {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("sh");
+        c.args(["-lc", cmd_str]).process_group(0);
+        c
+    };
+
+    let mut child = cmd
         .current_dir(cwd)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("Failed to execute verify command: {cmd_str}"))?;
-    Ok(out)
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| spawn_capped_reader(s, max_raw_bytes));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| spawn_capped_reader(s, max_raw_bytes));
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_process_group(&mut child);
+                    break child.wait().with_context(|| {
+                        format!("Failed waiting on timed-out verify command: {cmd_str}")
+                    })?;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                return Err(err)
+                    .with_context(|| format!("Failed waiting on verify command: {cmd_str}"));
+            }
+        }
+    };
+
+    let (stdout, out_trunc) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let (stderr, err_trunc) = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(BoundedOutput {
+        ok: !timed_out && status.success(),
+        exit_code: if timed_out {
+            -1
+        } else {
+            status.code().unwrap_or(-1)
+        },
+        stdout,
+        stderr,
+        timed_out,
+        truncated: out_trunc || err_trunc,
+    })
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -340,5 +500,83 @@ mod tests {
         assert!(filtered.ok);
         assert_eq!(filtered.steps.len(), 1);
         assert!(filtered.steps[0].command.contains("lint"));
+    }
+
+    #[test]
+    fn p1_18_verify_requires_trust_for_explicit_command_and_bounds_output() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let trust_file = dir.path().join("cache/trusted.json");
+
+        let untrusted = run_verify_with_trust_file(
+            &root,
+            &VerifyOptions {
+                command: Some("echo should-not-run".into()),
+                ..VerifyOptions::default()
+            },
+            &trust_file,
+        );
+        assert!(
+            untrusted.is_err(),
+            "opts.command must require workspace trust"
+        );
+
+        trust_workspace_at(&root, &trust_file).unwrap();
+
+        #[cfg(unix)]
+        let timeout_cmd = "sleep 5 & sleep 5";
+        #[cfg(windows)]
+        let timeout_cmd = "ping -n 6 127.0.0.1 >nul";
+        let start = Instant::now();
+        let timed = run_verify_with_limits(
+            &root,
+            &VerifyOptions {
+                command: Some(timeout_cmd.into()),
+                ..VerifyOptions::default()
+            },
+            &trust_file,
+            Duration::from_millis(250),
+            MAX_VERIFY_RAW_BYTES,
+        )
+        .unwrap();
+        assert!(!timed.ok);
+        assert!(timed.text.contains("timed out"), "text={}", timed.text);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout kill took too long: {:?}",
+            start.elapsed()
+        );
+
+        let emit_script = root.join("emit_noise.py");
+        std::fs::write(
+            &emit_script,
+            "import sys\nsys.stdout.write('A' * 400000 + '\\n')\nsys.stdout.flush()\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        let noisy_cmd = "python3 emit_noise.py";
+        #[cfg(windows)]
+        let noisy_cmd = "python emit_noise.py";
+        let capped = run_shell_command_bounded(
+            &root,
+            noisy_cmd,
+            Duration::from_secs(5),
+            MAX_VERIFY_RAW_BYTES,
+        )
+        .unwrap();
+        assert!(
+            capped.truncated,
+            "stdout > 256 KiB must set truncated (ok={} exit={} out={} err={})",
+            capped.ok,
+            capped.exit_code,
+            capped.stdout.len(),
+            String::from_utf8_lossy(&capped.stderr)
+        );
+        assert!(
+            capped.stdout.len() <= MAX_VERIFY_RAW_BYTES,
+            "stdout exceeded cap: {}",
+            capped.stdout.len()
+        );
     }
 }

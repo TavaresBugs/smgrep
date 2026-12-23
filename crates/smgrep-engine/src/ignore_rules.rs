@@ -152,7 +152,13 @@ pub fn build_fast_regex_walker(workspace_root: &Path, search_root: &Path) -> Wal
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            !is_default_noise_entry(name.as_ref(), is_dir)
+            if is_default_noise_entry(name.as_ref(), is_dir) {
+                return false;
+            }
+            if !is_dir && is_secret_filename(name.as_ref()) {
+                return false;
+            }
+            true
         });
 
     for filename in CUSTOM_IGNORE_FILES {
@@ -224,8 +230,10 @@ pub fn is_ignored_by_watcher(
     false
 }
 
-/// Returns whether a filename matches a standard secret file (`.env`, `.env.*`),
-/// excluding safe templates (`.env.example`, `.env.sample`, `.env.template`).
+/// Returns whether a filename matches a standard secret file (`.env`, `.env.*` excluding
+/// safe templates `.env.example`, `.env.sample`, `.env.template`), SSH private key
+/// basenames (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`), or key/keystore extensions
+/// (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`).
 pub fn is_secret_filename(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     if lower == ".env" {
@@ -236,6 +244,20 @@ pub fn is_secret_filename(file_name: &str) -> bool {
             lower.as_str(),
             ".env.example" | ".env.sample" | ".env.template"
         );
+    }
+    if matches!(
+        lower.as_str(),
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+    ) {
+        return true;
+    }
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        if matches!(
+            ext,
+            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx"
+        ) {
+            return true;
+        }
     }
     false
 }
@@ -248,8 +270,8 @@ pub fn allow_ignored_read_from_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Enforces a consistent access policy for `read` and `outline`:
-/// - Always blocks `.git/**`, `.smgrep/**`, and secret files (`.env`, `.env.*` except `.env.example`/`.env.sample`/`.env.template`);
+/// Enforces a consistent access policy for `read`, `outline`, and `regex` explicit targets:
+/// - Always blocks `.git/**`, `.smgrep/**`, and secret files matched by [`is_secret_filename`];
 /// - Honors `.gitignore`, `.ckignore`, `.smgrepignore`, and `.osgrepignore`
 ///   (unless `allow_ignored` is explicitly enabled).
 pub fn check_path_allowed_for_read(
@@ -270,7 +292,7 @@ pub fn check_path_allowed_for_read(
         }
     }
 
-    // 2. Standard secret files (.env, .env.* except .env.example/.env.sample/.env.template)
+    // 2. Standard secret files (.env*, SSH private keys, and key/keystore extensions)
     if let Some(fname) = canon_target.file_name().and_then(|s| s.to_str()) {
         if is_secret_filename(fname) {
             anyhow::bail!("Access denied: secret file blocked by default ({rel_display})");
@@ -439,5 +461,60 @@ mod tests {
             &root.join("src/index.ts"),
             None
         ));
+    }
+
+    #[test]
+    fn secret_filename_rules_and_walker_filter() {
+        for secret in [
+            ".env",
+            ".env.local",
+            "server.pem",
+            "TLS.KEY",
+            "cert.p12",
+            "store.pfx",
+            "trust.jks",
+            "app.keystore",
+            "vault.kdbx",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+        ] {
+            assert!(is_secret_filename(secret), "expected secret: {secret}");
+        }
+
+        for allowed in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "server.pem.example",
+            "id_rsa.pub",
+            "keys.rs",
+        ] {
+            assert!(!is_secret_filename(allowed), "expected allowed: {allowed}");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("certs")).unwrap();
+        fs::write(root.join("src/keys.rs"), "pub const K: &str = \"ok\";\n").unwrap();
+        fs::write(root.join("certs/server.pem"), "SECRET_PEM").unwrap();
+        fs::write(root.join("certs/server.pem.example"), "EXAMPLE_PEM").unwrap();
+        fs::write(root.join("id_rsa"), "SECRET_SSH").unwrap();
+
+        let files: Vec<String> = build_walker(root, root)
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+            .map(|e| {
+                e.path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(files, vec!["certs/server.pem.example", "src/keys.rs"]);
     }
 }

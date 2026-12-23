@@ -250,6 +250,25 @@ fn chunk_gap(a: &SearchHit, b: &SearchHit) -> usize {
     }
 }
 
+fn can_fuse_adjacent(a: &SearchHit, b: &SearchHit) -> bool {
+    if chunk_gap(a, b) > ADJACENT_MERGE_MAX_GAP {
+        return false;
+    }
+    let distinct_symbols = match (a.symbol.as_deref(), b.symbol.as_deref()) {
+        (Some(sa), Some(sb)) => !sa.is_empty() && !sb.is_empty() && sa != sb,
+        _ => false,
+    };
+    if distinct_symbols {
+        let (a_lo, a_hi) = hit_bounds(a);
+        let (b_lo, b_hi) = hit_bounds(b);
+        let merged_len = a_hi.max(b_hi).saturating_sub(a_lo.min(b_lo)) + 1;
+        if merged_len > FUSED_EXCERPT_LINES {
+            return false;
+        }
+    }
+    true
+}
+
 fn hit_contains(outer: &SearchHit, inner: &SearchHit) -> bool {
     let (o_lo, o_hi) = hit_bounds(outer);
     let (i_lo, i_hi) = hit_bounds(inner);
@@ -355,7 +374,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             // If this file has a displaced top-1 anchor, either fuse it immediately (0 extra slots)
             // or reserve a slot for it while preserving diversity.
             if let Some(&(a_key, a_score, a_hit)) = displaced_anchor.get(path) {
-                if chunk_gap(hit, a_hit) <= ADJACENT_MERGE_MAX_GAP {
+                if can_fuse_adjacent(hit, a_hit) {
                     entries[idx] = PlannedEntry::Fused {
                         primary: hit,
                         secondary: a_hit,
@@ -399,7 +418,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             continue;
         }
 
-        let is_adjacent = chunk_gap(p_hit, hit) <= ADJACENT_MERGE_MAX_GAP;
+        let is_adjacent = can_fuse_adjacent(p_hit, hit);
         let slots_open = code_slots + reserved_anchors.len() < cfg.code_files;
 
         if is_adjacent {
@@ -2681,5 +2700,172 @@ mod tests {
                 "expected file f{idx}.rs to remain visible:\n{code_section}"
             );
         }
+    }
+
+    #[test]
+    fn distinct_large_adjacent_symbols_do_not_fuse_and_render_separate_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-distinct-large-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut lines: Vec<String> = Vec::with_capacity(213);
+        lines.push("pub fn compute_invoice_ledger_totals() {".to_string()); // line 1
+        for i in 2..=111 {
+            lines.push(format!("    let ledger_step_{i} = {i};"));
+        }
+        lines.push("}".to_string()); // line 112
+        lines.push(String::new()); // line 113 (gap = 1)
+        lines.push("pub fn format_receipt_summary_rows() {".to_string()); // line 114
+        for i in 115..=212 {
+            lines.push(format!("    let receipt_step_{i} = {i};"));
+        }
+        lines.push("}".to_string()); // line 213
+        assert_eq!(lines.len(), 213);
+        std::fs::write(dir.join("pipeline.rs"), lines.join("\n")).unwrap();
+
+        let mk = |sym: &str, lo: usize, hi: usize| SearchHit {
+            path: "pipeline.rs".into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some(sym.into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[lo - 1..hi].join("\n")),
+        };
+
+        let h_ledger = mk("compute_invoice_ledger_totals", 1, 112);
+        let h_receipt = mk("format_receipt_summary_rows", 114, 213);
+        assert_eq!(chunk_gap(&h_receipt, &h_ledger), 1);
+        assert!(!can_fuse_adjacent(&h_receipt, &h_ledger));
+        assert!(!can_fuse_adjacent(&h_ledger, &h_receipt));
+
+        let found = [asked(
+            "compute monthly ledger totals and format receipt rows",
+            vec![vec![h_receipt, h_ledger]],
+        )];
+        let plan = select_brief_plan(&found, BriefMergeConfig::default());
+        assert_eq!(plan.entries.len(), 2);
+        assert!(
+            plan.entries
+                .iter()
+                .all(|e| matches!(e, PlannedEntry::Single(_))),
+            "distinct large adjacent symbols must stay separate Single entries"
+        );
+
+        let out = render_brief_with_root(&dir, &found);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let code_section = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        assert_eq!(
+            code_section.matches("./pipeline.rs:").count(),
+            2,
+            "expected two separate blocks with own headers:\n{code_section}"
+        );
+        assert!(
+            code_section.contains("./pipeline.rs:114-213 (100L)"),
+            "{code_section}"
+        );
+        assert!(
+            code_section.contains("./pipeline.rs:1-112 (112L)"),
+            "{code_section}"
+        );
+        assert!(
+            code_section.contains("1 | pub fn compute_invoice_ledger_totals() {"),
+            "{code_section}"
+        );
+        assert!(
+            code_section.contains("114 | pub fn format_receipt_summary_rows() {"),
+            "{code_section}"
+        );
+    }
+
+    #[test]
+    fn distinct_short_adjacent_symbols_within_fused_cap_still_fuse() {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-distinct-short-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut lines: Vec<String> = Vec::with_capacity(60);
+        lines.push("pub fn short_alpha() {".to_string()); // line 1
+        for i in 2..=29 {
+            lines.push(format!("    let alpha_{i} = {i};"));
+        }
+        lines.push("}".to_string()); // line 30
+        lines.push(String::new()); // line 31 (gap = 1)
+        lines.push("pub fn short_beta() {".to_string()); // line 32
+        for i in 33..=59 {
+            lines.push(format!("    let beta_{i} = {i};"));
+        }
+        lines.push("}".to_string()); // line 60
+        assert_eq!(lines.len(), 60);
+        std::fs::write(dir.join("short.rs"), lines.join("\n")).unwrap();
+
+        let mk = |sym: &str, lo: usize, hi: usize| SearchHit {
+            path: "short.rs".into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some(sym.into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[lo - 1..hi].join("\n")),
+        };
+
+        let h_alpha = mk("short_alpha", 1, 30);
+        let h_beta = mk("short_beta", 32, 60);
+        assert_eq!(chunk_gap(&h_alpha, &h_beta), 1);
+        assert!(can_fuse_adjacent(&h_alpha, &h_beta));
+
+        let found = [asked("short alpha beta", vec![vec![h_alpha, h_beta]])];
+        let plan = select_brief_plan(&found, BriefMergeConfig::default());
+        assert_eq!(plan.entries.len(), 1);
+        assert!(
+            matches!(plan.entries[0], PlannedEntry::Fused { .. }),
+            "distinct short adjacent symbols within FUSED_EXCERPT_LINES must fuse"
+        );
+
+        let out = render_brief_with_root(&dir, &found);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let code_section = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        assert_eq!(
+            code_section.matches("./short.rs:").count(),
+            1,
+            "expected one fused block:\n{code_section}"
+        );
+        assert!(
+            code_section.contains("1 | pub fn short_alpha() {"),
+            "{code_section}"
+        );
+        assert!(
+            code_section.contains("32 | pub fn short_beta() {"),
+            "{code_section}"
+        );
+        assert!(code_section.contains("60 | }"), "{code_section}");
     }
 }

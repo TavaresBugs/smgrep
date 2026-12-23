@@ -28,7 +28,7 @@ pub const QWEN3_RERANKER_FILENAME: &str = "qwen3-reranker-0.6b-q8_0.gguf";
 pub const QWEN3_RERANKER_SHA256: &str =
     "22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48";
 const RERANK_BATCH_SIZE: usize = 10;
-const RERANK_MAX_DOC_CHARS: usize = 1500;
+pub const RERANK_MAX_DOC_CHARS: usize = 4096;
 const RERANK_STARTUP_TIMEOUT_SECS: u64 = 30;
 const RERANK_REQUEST_TIMEOUT_SECS: u64 = 60;
 
@@ -269,9 +269,9 @@ impl QwenLlamaReranker {
             "-c",
             "4096",
             "-b",
-            "2048",
+            "4096",
             "-ub",
-            "2048",
+            "4096",
             "-fa",
             "on",
             "-ngl",
@@ -485,6 +485,20 @@ mod tests {
         let t = truncate_doc(&s, 7);
         assert_eq!(t.chars().count(), 7);
         assert_eq!(truncate_doc("abc", 10), "abc");
+    }
+
+    #[test]
+    fn truncate_doc_matches_4096_char_cap() {
+        assert_eq!(RERANK_MAX_DOC_CHARS, 4096);
+
+        let intact = "a".repeat(3500);
+        assert_eq!(truncate_doc(&intact, RERANK_MAX_DOC_CHARS), intact);
+
+        let multibyte = "áéíóú".repeat(1000);
+        assert_eq!(multibyte.chars().count(), 5000);
+        let truncated = truncate_doc(&multibyte, RERANK_MAX_DOC_CHARS);
+        assert_eq!(truncated.chars().count(), 4096);
+        assert!(multibyte.starts_with(truncated));
     }
 
     #[test]

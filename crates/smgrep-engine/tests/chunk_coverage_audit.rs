@@ -31,7 +31,7 @@ use smgrep_engine::ignore_rules::build_walker;
 use smgrep_engine::language::Language;
 use smgrep_engine::models::resolve_model_spec;
 use smgrep_engine::outline::extract_outline_from_str;
-use smgrep_engine::reranker::{QwenLlamaReranker, Reranker};
+use smgrep_engine::reranker::{QwenLlamaReranker, Reranker, RERANK_MAX_DOC_CHARS};
 use smgrep_engine::store::IndexOptions;
 use smgrep_engine::LocalEngine;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,8 +40,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-/// Mirrors `reranker.rs:32` (`const RERANK_MAX_DOC_CHARS: usize = 1500;`, private).
-const RERANK_MAX_DOC_CHARS: usize = 1500;
 /// Mirrors `search.rs:182` (max 2 chunks per file entering Qwen3 rerank slice).
 const RERANK_MAX_CHUNKS_PER_FILE: usize = 2;
 /// Mirrors `store.rs:822` (`size_bytes > 2 * 1024 * 1024`).

@@ -956,15 +956,16 @@ async fn run_daemon_lifecycle(runtime_dir: &Path, action: DaemonAction) -> Resul
             idle_secs,
             reranker_idle_secs,
             workspace_idle_secs,
-            lsp_idle_secs: _,
+            lsp_idle_secs,
             foreground: _,
         } => {
-            let (info, _) = DaemonClient::ensure_running(
+            let (info, _) = DaemonClient::ensure_running_with_lsp_idle(
                 runtime_dir,
                 port,
                 idle_secs,
                 reranker_idle_secs,
                 workspace_idle_secs,
+                lsp_idle_secs,
             )
             .await?;
             print_compact_json(&info)?;

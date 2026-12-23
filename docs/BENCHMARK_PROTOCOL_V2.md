@@ -117,7 +117,7 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 
 ## 7. Locked Implementation & Pre-Registered `fastapi/fastapi` Gate
 
-- **Reranker (implemented):** **`ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`** (`Apache-2.0`) auto-enables when cached (`~/.cache/smgrep/qwen3_reranker_0.6b_gguf/qwen3-reranker-0.6b-q8_0.gguf`), with `--no-rerank` / `SMGREP_NO_RERANK=1`, daemon idle auto-unload (`300 s`), `smgrep doctor` SHA-256 check, and Stage-1 RRF fallback on missing model/GPU/CUDA failure. Legacy `jina-reranker-v2` (`CC-BY-NC-4.0`) is removed; `jinaai/jina-reranker-v3.5` (`CC-BY-NC-4.0`) is out of scope.
+- **Reranker (implemented, opt-in):** **`ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`** (`Apache-2.0`) is **opt-in** even when cached (`~/.cache/smgrep/qwen3_reranker_0.6b_gguf/qwen3-reranker-0.6b-q8_0.gguf`): pass `--rerank` or set `SMGREP_RERANK=1` / `SMGREP_FUNNEL_RERANK=1` (`RERANK_MAX_DOC_CHARS = 4096`), with `--no-rerank` / `SMGREP_NO_RERANK=1`, daemon idle auto-unload (`300 s`), `smgrep doctor` SHA-256 check, and Stage-1 RRF fallback on missing model/GPU/CUDA failure. Legacy `jina-reranker-v2` (`CC-BY-NC-4.0`) is removed; `jinaai/jina-reranker-v3.5` (`CC-BY-NC-4.0`) is out of scope.
 - **Chunking default (`ChunkMode::Ast`):** promoted to default in `chunker.rs` (`SMGREP_CHUNK_MODE=lines65` opts back into `Lines65`) after passing the real Rust binary check on `fastapi/fastapi@48f3584d` (`30/30` non-exact: `R@1 100%` vs `83.3%`, `R@5 100%` vs `93.3%`, `SpH5 100%` vs `83.3%`, `MRR 1.0000` vs `0.8833`, `B_top2 4,050` vs `3,914` [`+3.5%`], `B_top5 6,433` vs `9,665` [`-33.4%`], `BothFiles@5 10/10` vs `8/10`).
 - **Display window (`minWin65 top-2`):** kept as default in `brief.rs` (`25% up / 75% down`, smart clamp, `[anchor start-end]`, no stacking).
 - **Real Rust binary verification (done):** `embeddinggemma-2-q8-768` + `Qwen3-Reranker-0.6B-Q8_0` co-reside inside the `8 GiB` RTX 3070 (`4,911–4,927 MiB` used, `2,936 MiB` free, `0` faults). Note: `brief` currently invokes the reranker twice per description (once for `--sem`, once for `--hybrid`); optimizing that is deferred.
@@ -126,5 +126,5 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 
 1. **Done (`TradeJournal@d3efd478`):** isolated `Lines65` vs `AST v2` + `Qwen3`, simulated `minWin65` (`top-2` vs `all-5`, `B_until`/`B_top2`/`B_top5`, `AnchorHit@5`).
 2. **Done (`fastapi/fastapi@48f3584d`, real Rust binary):** verified `AST v2` + `Qwen3` + `post_rerank_multiplier` + `minWin65 top-2` (`30/30` non-exact, `10/10` multi-part BothFiles@5).
-3. **Done (implementation):** `ChunkMode::Ast` default (`SMGREP_CHUNK_MODE=lines65` opt-out), `minWin65 top-2` + `[anchor]`, `Qwen3` auto-enable/fallback, `jina-v2` removed.
+3. **Done (implementation):** `ChunkMode::Ast` default (`SMGREP_CHUNK_MODE=lines65` opt-out), `minWin65 top-2` + `[anchor]`, `Qwen3` opt-in (`SMGREP_RERANK=1`, `4,096c` cap) with Stage-1 fallback, `jina-v2` removed.
 4. **Next — `fastapi/fastapi` Layer B (`2`-run pilot, then remaining `10` runs = `12` total `6×2×1`):** close the benchmark after updating `docs/BENCHMARK.md`.

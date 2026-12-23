@@ -38,7 +38,7 @@ smgrep "retry logic" --snippet 5                                  # locations wi
 - The index is updated before the search. A missing index is created only at the root of a Git repository; anywhere else, run `smgrep index` first.
 - Any flag that shapes the list (`-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank`, `--hybrid`, `--sem`, `--lex`) prints locations and takes one query.
 - Default indexing uses AST symbol-aligned chunks (`ChunkMode::Ast`), and the top-2 brief hits expand short spans to 65 lines with `[anchor start-end]` preserved. Set `SMGREP_CHUNK_MODE=lines65` to opt back into fixed 65-line windows.
-- If `qwen3-reranker-0.6b-q8_0.gguf` (`Apache-2.0`) is present in `~/.cache/smgrep/qwen3_reranker_0.6b_gguf/`, semantic/hybrid searches auto-enable it (`~+1.35 GiB` VRAM, single pass on the dense branch in default `brief`). Pass `--no-rerank` (or `SMGREP_NO_RERANK=1`) to skip, and if the model, `llama-server`, or CUDA is unavailable `smgrep` warns and falls back cleanly to stage-1 scores.
+- `qwen3-reranker-0.6b-q8_0.gguf` (`Apache-2.0`) is **opt-in** even when cached in `~/.cache/smgrep/qwen3_reranker_0.6b_gguf/`: pass `--rerank` or set `SMGREP_RERANK=1` / `SMGREP_FUNNEL_RERANK=1` (`~+1.35 GiB` VRAM, `4,096`-char doc cap). Default searches keep it off for fast latency (`--no-rerank` / `SMGREP_NO_RERANK=1` forces it off). If enabled and the model, `llama-server`, or CUDA is unavailable, `smgrep` warns and falls back cleanly to stage-1 scores.
 - The order is a guess. Check that the code shown does what you asked, and not only calls it.
 
 ### Search exact text or regex (no index needed)
@@ -53,7 +53,7 @@ smgrep -r -F "parse_config(" -C 2          # literal text, 2 lines of context
 
 ```bash
 smgrep outline src/main.rs                           # symbols and line bounds in a file
-smgrep symbol src/auth.ts:verifyToken src/db.ts:open # complete symbols across files (<=150 lines each)
+smgrep symbol src/auth.ts:verifyToken src/db.ts:open # complete AST symbols across files (no 150-line cap; byte-bounded)
 ```
 
 ### Limits
@@ -122,7 +122,7 @@ language_id = "kotlin"
 - **TypeScript / Next.js Monorepo:**
   - Keep `.next/`, `next-env.d.ts`, `public/` icons, and `**/vendor/` in `.smgrepignore`.
   - Set `[verify].commands` to your typecheck + architecture check + test runner (run selectively via `smgrep verify --filter tsc`).
-  - Use `smg.repoMap({ scope: "packages/core/src", maxTokens: 1200 })` in MCP Code Mode to inspect a single subsystem (`smg.read(path)` and `smg.read(path, symbol)` both cap reads at 150 lines).
+  - Use `smg.repoMap({ scope: "packages/core/src", maxTokens: 1200 })` in MCP Code Mode to inspect a single subsystem (`smg.read(path, start, end)` defaults to a 150-line window; `smg.read(path, symbol)` returns the full AST symbol bounded by `SMGREP_MAX_OUTPUT_BYTES`).
 - **Rust Workspace:**
   - `rust-analyzer` is used automatically for `smg.refs`, `smg.def` (with hover type/doc summary), `smg.diag`, and `smg.rename`.
   - Default `[verify].commands`: `["cargo check --workspace", "cargo test --workspace"]`.

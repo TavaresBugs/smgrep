@@ -18,36 +18,43 @@ struct TextEditSpan {
     new_text: String,
 }
 
-fn collect_text_edits(val: &Value, out: &mut Vec<TextEditSpan>) {
+fn collect_text_edits(val: &Value, symbol: &str, out: &mut Vec<TextEditSpan>) -> Result<()> {
     let Some(arr) = val.as_array() else {
-        return;
+        bail!("Malformed LSP WorkspaceEdit: expected edits array for '{symbol}'.");
     };
     for item in arr {
         let Some(obj) = item.as_object() else {
-            continue;
+            bail!("Malformed LSP WorkspaceEdit: edit item is not an object for '{symbol}'.");
         };
         let Some(range) = obj.get("range") else {
-            continue;
+            bail!("Malformed LSP WorkspaceEdit: missing edit range for '{symbol}'.");
         };
         let Some(start) = range.get("start") else {
-            continue;
+            bail!("Malformed LSP WorkspaceEdit: missing range.start for '{symbol}'.");
         };
         let Some(end) = range.get("end") else {
-            continue;
+            bail!("Malformed LSP WorkspaceEdit: missing range.end for '{symbol}'.");
         };
-        let new_text = obj
-            .get("newText")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let (Some(start_line), Some(start_char), Some(end_line), Some(end_char)) = (
+            start.get("line").and_then(|v| v.as_u64()),
+            start.get("character").and_then(|v| v.as_u64()),
+            end.get("line").and_then(|v| v.as_u64()),
+            end.get("character").and_then(|v| v.as_u64()),
+        ) else {
+            bail!("Malformed LSP WorkspaceEdit: invalid range coordinates for '{symbol}'.");
+        };
+        let Some(new_text) = obj.get("newText").and_then(|v| v.as_str()) else {
+            bail!("Malformed LSP WorkspaceEdit: missing newText string for '{symbol}'.");
+        };
         out.push(TextEditSpan {
-            start_line: start.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            start_char: start.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            end_line: end.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            end_char: end.get("character").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            new_text,
+            start_line: start_line as usize,
+            start_char: start_char as usize,
+            end_line: end_line as usize,
+            end_char: end_char as usize,
+            new_text: new_text.to_string(),
         });
     }
+    Ok(())
 }
 
 fn build_line_starts(text_lf: &str) -> Vec<usize> {
@@ -126,6 +133,11 @@ fn collect_workspace_edit_targets(
     {
         had_doc_changes = true;
         for dc in doc_changes {
+            if !dc.is_object() {
+                bail!(
+                    "Malformed LSP WorkspaceEdit: documentChanges entry is not an object for '{symbol}'."
+                );
+            }
             if let Some(kind) = dc.get("kind").and_then(|v| v.as_str()) {
                 bail!(
                     "LSP rename returned unsupported workspace operation '{kind}' for '{symbol}'."
@@ -136,14 +148,18 @@ fn collect_workspace_edit_targets(
                 .and_then(|td| td.get("uri"))
                 .and_then(|u| u.as_str())
             else {
-                continue;
+                bail!("Malformed LSP WorkspaceEdit: missing textDocument.uri for '{symbol}'.");
             };
-            if let (Some(abs), Some(edits_val)) = (file_uri_to_path(uri), dc.get("edits")) {
-                let mut spans = Vec::new();
-                collect_text_edits(edits_val, &mut spans);
-                if !spans.is_empty() {
-                    targets.push((abs, spans));
-                }
+            let Some(abs) = file_uri_to_path(uri) else {
+                bail!("Malformed LSP WorkspaceEdit: invalid file URI '{uri}' for '{symbol}'.");
+            };
+            let Some(edits_val) = dc.get("edits") else {
+                bail!("Malformed LSP WorkspaceEdit: missing edits array for '{uri}'.");
+            };
+            let mut spans = Vec::new();
+            collect_text_edits(edits_val, symbol, &mut spans)?;
+            if !spans.is_empty() {
+                targets.push((abs, spans));
             }
         }
     }
@@ -152,12 +168,13 @@ fn collect_workspace_edit_targets(
     if targets.is_empty() && !had_doc_changes {
         if let Some(changes) = workspace_edit.get("changes").and_then(|v| v.as_object()) {
             for (uri, edits_val) in changes {
-                if let Some(abs) = file_uri_to_path(uri) {
-                    let mut spans = Vec::new();
-                    collect_text_edits(edits_val, &mut spans);
-                    if !spans.is_empty() {
-                        targets.push((abs, spans));
-                    }
+                let Some(abs) = file_uri_to_path(uri) else {
+                    bail!("Malformed LSP WorkspaceEdit: invalid file URI '{uri}' for '{symbol}'.");
+                };
+                let mut spans = Vec::new();
+                collect_text_edits(edits_val, symbol, &mut spans)?;
+                if !spans.is_empty() {
+                    targets.push((abs, spans));
                 }
             }
         }
@@ -229,6 +246,8 @@ where
         let rel = normalize_rel_path(&canon_root, &canon_target)?;
         let loaded = load_file_preserving_format(&canon_target, &rel)?;
 
+        // Pre-LSP hash check covers all already-opened docs; unopened targets still undergo
+        // commit-time SHA-256 anti-TOCTOU verification in `commit_atomic_edit`.
         if let Some(expected_sha256) = expected_hashes.get(&canon_target) {
             if loaded.raw_sha256 != *expected_sha256 {
                 bail!(
@@ -394,6 +413,53 @@ mod bom_tests {
         assert_eq!(
             after_str, "export function bar(): number { return 1; }\nexport const x = bar();\n",
             "line 0 rename corrupted under UTF-8 BOM"
+        );
+    }
+
+    #[test]
+    fn p1_21_malformed_document_changes_fails_closed_without_partial_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let good = dir.path().join("good.ts");
+        std::fs::write(&good, "export const foo = 1;\n").unwrap();
+        let uri = super::super::path_to_file_uri(&good.canonicalize().unwrap());
+
+        let workspace_edit = json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": uri },
+                    "edits": [
+                        { "newText": "bar", "range": { "start": { "line": 0, "character": 13 }, "end": { "line": 0, "character": 16 } } }
+                    ]
+                },
+                {
+                    "textDocument": {},
+                    "edits": [
+                        { "newText": "x", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } } }
+                    ]
+                }
+            ]
+        });
+
+        let err = apply_workspace_edit(dir.path(), "foo", "bar", &workspace_edit)
+            .expect_err("malformed/remote URI in documentChanges must fail closed");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&good).unwrap(),
+            "export const foo = 1;\n",
+            "partial write happened despite malformed sibling entry!"
+        );
+    }
+
+    #[test]
+    fn p1_21_file_uri_rejects_remote_host_and_allows_localhost() {
+        assert!(super::super::file_uri_to_path("file://evil.example/etc/passwd").is_none());
+        assert_eq!(
+            super::super::file_uri_to_path("file://localhost/tmp/a.rs"),
+            Some(PathBuf::from("/tmp/a.rs"))
+        );
+        assert_eq!(
+            super::super::file_uri_to_path("file:///tmp/a.rs"),
+            Some(PathBuf::from("/tmp/a.rs"))
         );
     }
 }

@@ -186,8 +186,9 @@ pub fn check_symbol_in_local_outline(
     rel_path: &str,
     symbol: &str,
 ) -> Option<bool> {
-    // Hierarchical Serena path (`Struct/method`) or wildcard delegates to Serena
-    if symbol.contains('/') || symbol.contains('*') {
+    // Hierarchical Serena/qualified paths (`Struct/method`, `Class.method`, `Type::method`) or wildcards defer to LSP
+    if symbol.contains('/') || symbol.contains('*') || symbol.contains('.') || symbol.contains("::")
+    {
         return None;
     }
     let syms = extract_outline(canon_root, rel_path).ok()?;
@@ -233,4 +234,34 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[n]
+}
+
+#[cfg(test)]
+mod p1_22_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn p1_22_check_symbol_defers_dot_and_double_colon_qualifiers() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("lib.rs");
+        std::fs::write(&src, "pub struct Foo;\nimpl Foo { pub fn bar(&self) {} }\n").unwrap();
+
+        assert_eq!(
+            check_symbol_in_local_outline(dir.path(), "lib.rs", "Foo.bar"),
+            None
+        );
+        assert_eq!(
+            check_symbol_in_local_outline(dir.path(), "lib.rs", "Foo::bar"),
+            None
+        );
+        assert_eq!(
+            check_symbol_in_local_outline(dir.path(), "lib.rs", "missing_fn"),
+            Some(false)
+        );
+        assert_eq!(
+            check_symbol_in_local_outline(dir.path(), "lib.rs", "bar"),
+            Some(true)
+        );
+    }
 }

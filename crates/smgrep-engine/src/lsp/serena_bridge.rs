@@ -517,14 +517,25 @@ pub(super) fn parse_serena_diags(
 
 pub(super) fn parse_serena_rename(
     canon_root: &Path,
-    default_rel: &str,
     symbol: &str,
     new_name: &str,
     result: &Value,
-) -> LspRenameResult {
+) -> Result<LspRenameResult> {
+    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        let msg = extract_mcp_text(result);
+        anyhow::bail!("Serena rename failed for '{symbol}': {}", msg.trim());
+    }
+
     let mut edits: Vec<RenameFileEdit> = Vec::new();
 
     if let Some(val) = extract_json_payload(result) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("rename reported ok=false");
+            anyhow::bail!("Serena rename failed for '{symbol}': {msg}");
+        }
         if let Some(arr) = val
             .get("edits")
             .or_else(|| val.get("files"))
@@ -600,17 +611,51 @@ pub(super) fn parse_serena_rename(
     }
 
     if edits.is_empty() {
-        edits.push(RenameFileEdit {
-            path: default_rel.to_string(),
-            count: 1,
-        });
+        anyhow::bail!(
+            "Serena rename returned no parseable edit targets for '{symbol}' -> '{new_name}'."
+        );
     }
 
-    LspRenameResult {
+    Ok(LspRenameResult {
         ok: true,
         symbol: symbol.to_string(),
         new_name: new_name.to_string(),
         files_changed: edits.len(),
         edits,
+    })
+}
+
+#[cfg(test)]
+mod p1_21_serena_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn p1_21_parse_serena_rename_fails_on_error_and_unparsable_payloads() {
+        let root = Path::new("/tmp/repo");
+        let err_payload = json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "Symbol ambiguous" }]
+        });
+        assert!(parse_serena_rename(root, "foo", "bar", &err_payload).is_err());
+
+        let false_ok = json!({
+            "content": [{ "type": "text", "text": "{\"ok\": false, \"message\": \"conflict\"}" }]
+        });
+        assert!(parse_serena_rename(root, "foo", "bar", &false_ok).is_err());
+
+        let garbage = json!({
+            "content": [{ "type": "text", "text": "something unexpected happened" }]
+        });
+        assert!(parse_serena_rename(root, "foo", "bar", &garbage).is_err());
+
+        let valid = json!({
+            "content": [{ "type": "text", "text": "{\"edits\": [{\"path\": \"src/a.rs\", \"count\": 2}]}" }]
+        });
+        let res = parse_serena_rename(root, "foo", "bar", &valid).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.files_changed, 1);
+        assert_eq!(res.edits[0].path, "src/a.rs");
+        assert_eq!(res.edits[0].count, 2);
     }
 }

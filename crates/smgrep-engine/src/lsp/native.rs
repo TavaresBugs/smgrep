@@ -224,6 +224,13 @@ impl NativeLspSession {
             self.poisoned = true;
             bail!("Missing Content-Length header from LSP");
         };
+        const MAX_LSP_FRAME_BYTES: usize = 32 * 1024 * 1024;
+        if len > MAX_LSP_FRAME_BYTES {
+            self.poisoned = true;
+            bail!(
+                "LSP Content-Length {len} exceeds maximum frame size ({MAX_LSP_FRAME_BYTES} bytes)"
+            );
+        }
         let mut buf = vec![0u8; len];
         if let Err(err) = self.stdout.read_exact(&mut buf).await {
             self.poisoned = true;
@@ -542,8 +549,20 @@ impl NativeLspSession {
             .map(|(p, (ver, hash))| (p.clone(), *ver, *hash))
             .collect();
         for (path, ver, prev_hash) in tracked {
-            let Ok(raw_bytes) = std::fs::read(&path) else {
-                continue;
+            let raw_bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let uri = path_to_file_uri(&path);
+                    self.opened_docs.remove(&path);
+                    self.diagnostics_by_uri.remove(&uri);
+                    self.lsp_notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": uri } }),
+                    )
+                    .await?;
+                    continue;
+                }
+                Err(_) => continue,
             };
             let hash = sha256_bytes(&raw_bytes);
             if hash == prev_hash {

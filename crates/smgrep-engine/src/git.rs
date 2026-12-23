@@ -245,7 +245,7 @@ fn unescape_git_c_quoted(raw: &str) -> String {
     if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
         return raw.to_string();
     }
-    let inner = &raw[1..raw.len() - 1].as_bytes();
+    let inner = &raw.as_bytes()[1..raw.len() - 1];
     let mut out: Vec<u8> = Vec::with_capacity(inner.len());
     let mut i = 0;
     while i < inner.len() {

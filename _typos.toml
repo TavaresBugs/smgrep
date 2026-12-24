@@ -18,4 +18,6 @@ extend-ignore-re = [
     'caf\\\\303\\\\251',
     # Windows `tasklist` CLI output-format flag (`tasklist /FI ... /FO CSV /NH`)
     '"/FO"',
+    # Portuguese BM25 stopword literals in `crates/smgrep-engine/src/store.rs`
+    '"(classe|dum|vai)"',
 ]

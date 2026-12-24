@@ -799,8 +799,9 @@ impl OutlineCache {
 /// Filters out containers (`class`, `impl`, `mod`, `module`, `trait`, `namespace`) so a short
 /// method inside a large container never produces a false truncation warning. Prefers the
 /// smallest symbol that fully contains `start..=end`; otherwise falls back to the best
-/// overlapping symbol only when it covers more than half of the displayed block (e.g. a chunk
-/// with leading doc comments attached before the symbol signature).
+/// overlapping symbol when it covers more than half of the displayed block (e.g. a chunk
+/// with leading doc comments attached before the symbol signature), or finally to a unique
+/// boundary-truncated symbol with at least 10 lines and >= 25% overlap using pure AST geometry.
 fn most_specific_enclosing_symbol(
     syms: &[SymbolOutline],
     start: usize,
@@ -825,13 +826,21 @@ fn most_specific_enclosing_symbol(
     }
 
     let block_len = end.saturating_sub(start) + 1;
-    syms.iter()
+    let overlapping: Vec<(&SymbolOutline, usize)> = syms
+        .iter()
         .filter(|s| !is_container_kind(&s.kind) && s.end_line >= s.start_line)
         .filter(|s| s.start_line <= end && s.end_line >= start)
-        .filter_map(|s| {
+        .map(|s| {
             let ov_lo = s.start_line.max(start);
             let ov_hi = s.end_line.min(end);
             let overlap = ov_hi.saturating_sub(ov_lo) + 1;
+            (s, overlap)
+        })
+        .collect();
+
+    if let Some((sym, _, _)) = overlapping
+        .iter()
+        .filter_map(|&(s, overlap)| {
             // Require strict majority overlap so a block spanning two small functions doesn't
             // falsely blame either function.
             if overlap * 2 > block_len {
@@ -842,7 +851,23 @@ fn most_specific_enclosing_symbol(
             }
         })
         .max_by_key(|&(_, overlap, span)| (overlap, std::cmp::Reverse(span)))
-        .map(|(s, _, _)| s)
+    {
+        return Some(sym);
+    }
+
+    // Step 3: pure AST geometry for misaligned boundary-sliced chunks (never `hit.symbol`).
+    let max_overlap = overlapping.iter().map(|&(_, ov)| ov).max()?;
+    let mut top = overlapping.iter().filter(|&&(_, ov)| ov == max_overlap);
+    let &(best_sym, best_ov) = top.next()?;
+    if top.next().is_some() {
+        return None;
+    }
+    let is_truncated = best_sym.start_line < start || best_sym.end_line > end;
+    if is_truncated && best_ov >= 10 && best_ov * 4 >= block_len {
+        Some(best_sym)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1679,13 +1704,19 @@ fn build_block_body(
             } else {
                 sym.sym_start
             };
-            let target_lo = lead_lo.min(h_lo).clamp(1, lines.len());
-            let target_hi = sym.sym_end.max(h_hi).clamp(target_lo, lines.len());
+            let trail_hi = if h_hi > sym.sym_end && h_hi - sym.sym_end <= 10 {
+                h_hi
+            } else {
+                sym.sym_end
+            };
+            let target_lo = lead_lo.clamp(1, lines.len());
+            let target_hi = trail_hi.clamp(target_lo, lines.len());
             let span = target_hi - target_lo + 1;
-            if span <= WHOLE_SYMBOL_MAX_LINES + 10 {
+            if span <= WHOLE_SYMBOL_MAX_LINES + 20 {
                 let mut expanded = pb.primary_hit.clone();
                 expanded.start_line = target_lo;
                 expanded.end_line = target_hi;
+                expanded.symbol = Some(sym.name.clone());
                 expanded.content = Some(lines[target_lo - 1..target_hi].join("\n"));
                 let fallback_stitch = if !pb.extra_match_ranges.is_empty() {
                     let mut wins = Vec::with_capacity(1 + pb.extra_match_ranges.len());
@@ -5625,5 +5656,316 @@ mod tests {
             "same-file forwarder ratio {sf_ratio:.4} exceeds 4.0% ({}/{total})",
             same_file_hits.len()
         );
+    }
+
+    #[test]
+    fn misaligned_chunk_detects_truncated_enclosing_symbol_via_geometry_and_clamps_lead_lo() {
+        let dir = make_temp_dir("misaligned-geom");
+        let mut lines: Vec<String> = Vec::new();
+        // lines 1..=25: prev_fn (25L; chunk 17..=76 sees 9L tail 17..=25)
+        lines.push("pub fn prev_fn() {".to_string());
+        for i in 2..=24 {
+            lines.push(format!("    let p_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        // line 26: blank
+        lines.push(String::new());
+        // lines 27..=34: tiny_helper_a (8L)
+        lines.push("fn tiny_helper_a() {".to_string());
+        for i in 1..=6 {
+            lines.push(format!("    let a_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        // line 35: blank
+        lines.push(String::new());
+        // lines 36..=43: tiny_helper_b (8L)
+        lines.push("fn tiny_helper_b() {".to_string());
+        for i in 1..=6 {
+            lines.push(format!("    let b_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        // lines 44..=56: comments/padding (13L)
+        for i in 44..=56 {
+            lines.push(format!("// preamble comment {i}"));
+        }
+        assert_eq!(lines.len(), 56);
+        // lines 57..=197: target_141l_fn (141L; chunk 17..=76 sees 20L head 57..=76)
+        lines.push("pub fn target_141l_fn() {".to_string()); // line 57
+        for i in 1..=139 {
+            if i == 138 {
+                lines.push("    let target_141l_tail = 195;".to_string()); // line 195
+            } else {
+                lines.push(format!("    let t_{i} = {i};"));
+            }
+        }
+        lines.push("}".to_string()); // line 197
+        assert_eq!(lines.len(), 197);
+        // lines 198..=245: trailing comments/helpers past sym_end
+        lines.push(String::new()); // line 198
+        for i in 199..=245 {
+            lines.push(format!("// trailing noise {i}"));
+        }
+        assert_eq!(lines.len(), 245);
+
+        let src = lines.join("\n");
+        std::fs::write(dir.join("misaligned.rs"), &src).unwrap();
+
+        let syms = extract_outline_from_str(Language::Rust, &src).unwrap();
+        let detected = most_specific_enclosing_symbol(&syms, 17, 76)
+            .expect("expected Step 3 geometry to detect target_141l_fn");
+        assert_eq!(detected.name, "target_141l_fn");
+        assert_eq!((detected.start_line, detected.end_line), (57, 197));
+
+        let misaligned_hit = SearchHit {
+            path: "misaligned.rs".into(),
+            start_line: 17,
+            end_line: 76,
+            symbol: Some("tiny_helper_b".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[16..76].join("\n")),
+        };
+        let out =
+            render_brief_with_root(&dir, &[asked("target_141l_fn", vec![vec![misaligned_hit]])]);
+        let code_sec = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap()
+            .split("# Other functions in shown files")
+            .next()
+            .unwrap();
+        assert!(
+            code_sec.contains("./misaligned.rs:57-197 (141L) [target_141l_fn]"),
+            "expected clean expansion at sym_start=57 with enclosing symbol name:\n{code_sec}"
+        );
+        assert!(
+            code_sec.contains("57 | pub fn target_141l_fn() {"),
+            "missing line 57:\n{code_sec}"
+        );
+        assert!(
+            code_sec.contains("target_141l_tail"),
+            "missing tail marker:\n{code_sec}"
+        );
+        assert!(
+            !code_sec
+                .lines()
+                .any(|l| l.trim_start().starts_with("17 | "))
+                && !code_sec.contains("tiny_helper_a"),
+            "unrelated leading lines must be dropped:\n{code_sec}"
+        );
+        assert!(
+            !code_sec.contains("[full symbol:"),
+            "fully expanded function must not emit [full symbol:]:\n{code_sec}"
+        );
+
+        let mut files = HashMap::new();
+        files.insert("misaligned.rs", lines.clone());
+        assert_header_matches_lines_and_omissions(&out, &files);
+
+        // Symmetric trailing clamp check: chunk 57..=240 (43L past sym_end=197) clamps target_hi to 197.
+        let trailing_hit = SearchHit {
+            path: "misaligned.rs".into(),
+            start_line: 57,
+            end_line: 240,
+            symbol: Some("target_141l_fn".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[56..240].join("\n")),
+        };
+        let out_trail =
+            render_brief_with_root(&dir, &[asked("target_141l_fn", vec![vec![trailing_hit]])]);
+        let code_trail = out_trail
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap()
+            .split("# Other functions in shown files")
+            .next()
+            .unwrap();
+        assert!(
+            code_trail.contains("./misaligned.rs:57-197 (141L) [target_141l_fn]"),
+            "expected trailing clamp to sym_end=197:\n{code_trail}"
+        );
+        assert!(
+            !code_trail.contains("trailing noise"),
+            "unrelated trailing lines past sym_end + 10 must be dropped:\n{code_trail}"
+        );
+        assert_header_matches_lines_and_omissions(&out_trail, &files);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_spanning_complete_small_functions_or_tied_overlaps_returns_no_enclosing_symbol() {
+        // Subcase A: two complete small functions inside 1..=60 (28L and 25L).
+        let mut lines_a = vec!["// line 1".to_string()];
+        lines_a.push("pub fn first_small() {".to_string()); // line 2
+        for i in 1..=26 {
+            lines_a.push(format!("    let f_{i} = {i};"));
+        }
+        lines_a.push("}".to_string()); // line 29 (28L)
+        lines_a.push(String::new()); // line 30
+        lines_a.push("pub fn second_small() {".to_string()); // line 31
+        for i in 1..=23 {
+            lines_a.push(format!("    let s_{i} = {i};"));
+        }
+        lines_a.push("}".to_string()); // line 55 (25L)
+        for i in 56..=60 {
+            lines_a.push(format!("// pad {i}"));
+        }
+        let syms_a = extract_outline_from_str(Language::Rust, &lines_a.join("\n")).unwrap();
+        assert!(
+            most_specific_enclosing_symbol(&syms_a, 1, 60).is_none(),
+            "chunk spanning two complete small functions must return None"
+        );
+
+        // Subcase B: complete function (22L) overlaps more than truncated function (18L) in 1..=60.
+        let mut lines_b = vec!["// line 1".to_string()];
+        lines_b.push("pub fn complete_mid() {".to_string()); // line 2
+        for i in 1..=20 {
+            lines_b.push(format!("    let c_{i} = {i};"));
+        }
+        lines_b.push("}".to_string()); // line 23 (22L)
+        for i in 24..=42 {
+            lines_b.push(format!("// pad {i}"));
+        }
+        lines_b.push("pub fn trunc_tail() {".to_string()); // line 43
+        for i in 1..=36 {
+            lines_b.push(format!("    let t_{i} = {i};"));
+        }
+        lines_b.push("}".to_string()); // line 80 (overlap 43..=60 = 18L)
+        let syms_b = extract_outline_from_str(Language::Rust, &lines_b.join("\n")).unwrap();
+        assert!(
+            most_specific_enclosing_symbol(&syms_b, 1, 60).is_none(),
+            "truncated candidate smaller than overlapping complete function must return None"
+        );
+
+        // Subcase C: tie between two truncated functions (20L tail + 20L head in 11..=70).
+        let mut lines_c = vec!["pub fn trunc_top() {".to_string()]; // line 1
+        for i in 1..=28 {
+            lines_c.push(format!("    let a_{i} = {i};"));
+        }
+        lines_c.push("}".to_string()); // line 30 (overlap 11..=30 = 20L)
+        for i in 31..=50 {
+            lines_c.push(format!("// pad {i}"));
+        }
+        lines_c.push("pub fn trunc_bot() {".to_string()); // line 51
+        for i in 1..=48 {
+            lines_c.push(format!("    let b_{i} = {i};"));
+        }
+        lines_c.push("}".to_string()); // line 100 (overlap 51..=70 = 20L)
+        let syms_c = extract_outline_from_str(Language::Rust, &lines_c.join("\n")).unwrap();
+        assert!(
+            most_specific_enclosing_symbol(&syms_c, 11, 70).is_none(),
+            "tied truncated overlaps must return None"
+        );
+    }
+
+    #[test]
+    fn inner_nested_hit_symbol_does_not_override_outer_enclosing_symbol_expansion() {
+        let dir = make_temp_dir("nested-outer");
+        let mut lines: Vec<String> = Vec::new();
+        // lines 1..=56: pad comments + small helpers
+        for i in 1..=56 {
+            lines.push(format!("// leading pad {i}"));
+        }
+        assert_eq!(lines.len(), 56);
+        // lines 57..=197: outer_pipeline (141L) containing nested inner_step (lines 62..=70, 9L)
+        lines.push("pub fn outer_pipeline() {".to_string()); // line 57
+        for i in 58..=61 {
+            lines.push(format!("    let pre_{i} = {i};"));
+        }
+        lines.push("    fn inner_step() {".to_string()); // line 62
+        for i in 63..=69 {
+            lines.push(format!("        let in_{i} = {i};"));
+        }
+        lines.push("    }".to_string()); // line 70
+        for i in 71..=196 {
+            if i == 195 {
+                lines.push("    let outer_done_marker = 195;".to_string()); // line 195
+            } else {
+                lines.push(format!("    let step_{i} = {i};"));
+            }
+        }
+        lines.push("}".to_string()); // line 197
+        assert_eq!(lines.len(), 197);
+
+        std::fs::write(dir.join("nested.rs"), lines.join("\n")).unwrap();
+        let mut files = HashMap::new();
+        files.insert("nested.rs", lines.clone());
+
+        // Subcase 1: chunk 57..=116 contained inside outer_pipeline with misleading inner_step label.
+        let h_contained = SearchHit {
+            path: "nested.rs".into(),
+            start_line: 57,
+            end_line: 116,
+            symbol: Some("inner_step".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[56..116].join("\n")),
+        };
+        let out_contained =
+            render_brief_with_root(&dir, &[asked("outer_pipeline", vec![vec![h_contained]])]);
+        assert!(
+            out_contained.contains("./nested.rs:57-197 (141L) [outer_pipeline]"),
+            "expected outer_pipeline expansion and header label:\n{out_contained}"
+        );
+        assert!(
+            out_contained.contains("outer_done_marker"),
+            "missing outer tail marker:\n{out_contained}"
+        );
+        assert!(
+            !out_contained.contains("[full symbol:"),
+            "fully expanded outer_pipeline must not emit [full symbol:]:\n{out_contained}"
+        );
+        assert_header_matches_lines_and_omissions(&out_contained, &files);
+
+        // Subcase 2: misaligned chunk 17..=76 starting 40L before outer_pipeline with inner_step label.
+        let h_misaligned = SearchHit {
+            path: "nested.rs".into(),
+            start_line: 17,
+            end_line: 76,
+            symbol: Some("inner_step".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[16..76].join("\n")),
+        };
+        let out_misaligned =
+            render_brief_with_root(&dir, &[asked("outer_pipeline", vec![vec![h_misaligned]])]);
+        let code_misaligned = out_misaligned
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap()
+            .split("# Other functions in shown files")
+            .next()
+            .unwrap();
+        assert!(
+            code_misaligned.contains("./nested.rs:57-197 (141L) [outer_pipeline]"),
+            "misaligned chunk with inner_step label must expand outer_pipeline from line 57:\n{code_misaligned}"
+        );
+        assert!(
+            code_misaligned.contains("outer_done_marker"),
+            "missing outer tail marker in misaligned case:\n{code_misaligned}"
+        );
+        assert!(
+            !code_misaligned
+                .lines()
+                .any(|l| l.trim_start().starts_with("17 | ")),
+            "unrelated leading pad lines must be dropped:\n{code_misaligned}"
+        );
+        assert_header_matches_lines_and_omissions(&out_misaligned, &files);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

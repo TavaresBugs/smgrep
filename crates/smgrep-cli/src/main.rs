@@ -1588,9 +1588,11 @@ mod tests {
             pooling_mean: true,
             flash_attn: true,
             mmproj: true,
+            reranking: true,
         };
         let formatted = format_doctor_llama_state("/usr/bin/llama-server", caps);
         assert!(formatted.contains("-mm: ok"));
+        assert!(formatted.contains("--reranking: ok"));
         let report = IndexReport {
             model: "nemotron-3.5-embed-q6-1024".into(),
             dimensions: 1024,

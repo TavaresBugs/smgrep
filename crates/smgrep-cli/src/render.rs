@@ -406,7 +406,7 @@ pub(crate) fn render_recent_output(
 
 pub(crate) fn format_doctor_llama_state(bin: &str, caps: LlamaServerCapabilities) -> String {
     format!(
-        "ok ({bin}) [--pooling mean: {}, -fa on: {}, -mm: {}]",
+        "ok ({bin}) [--pooling mean: {}, -fa on: {}, -mm: {}, --reranking: {}]",
         if caps.pooling_mean {
             "ok"
         } else {
@@ -414,6 +414,7 @@ pub(crate) fn format_doctor_llama_state(bin: &str, caps: LlamaServerCapabilities
         },
         if caps.flash_attn { "ok" } else { "unsupported" },
         if caps.mmproj { "ok" } else { "unsupported" },
+        if caps.reranking { "ok" } else { "unsupported" },
     )
 }
 

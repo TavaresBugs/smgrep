@@ -117,20 +117,25 @@ pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
     }
 }
 
-pub(super) fn l2_normalize(slice: &[f32], target_dim: usize) -> Vec<f32> {
-    let take = slice.len().min(target_dim);
-    let mut vec = Vec::with_capacity(target_dim);
-    vec.extend_from_slice(&slice[..take]);
-    if vec.len() < target_dim {
-        vec.resize(target_dim, 0.0);
+pub(super) fn l2_normalize(slice: &[f32], target_dim: usize) -> Result<Vec<f32>> {
+    if target_dim == 0 {
+        bail!("Embedding target dimension must be greater than 0");
     }
-    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for v in &mut vec {
-            *v /= norm;
-        }
+    if slice.len() < target_dim {
+        bail!(
+            "Embedding dimension mismatch: expected at least {target_dim} dims, got {}",
+            slice.len()
+        );
     }
-    vec
+    let truncated = &slice[..target_dim];
+    if truncated.iter().any(|v| !v.is_finite()) {
+        bail!("Embedding vector contains non-finite value (NaN or infinity)");
+    }
+    let norm = truncated.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        bail!("Embedding vector has invalid zero or non-finite L2 norm ({norm})");
+    }
+    Ok(truncated.iter().map(|v| v / norm).collect())
 }
 
 /// Resolves the user home directory cross-platform (`HOME`, falling back to `USERPROFILE` on Windows).

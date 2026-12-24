@@ -104,7 +104,7 @@ fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability(
     }
 
     let caps_full = parse_llama_server_capabilities(
-        "  --pooling mean|last\n  -fa, --flash-attn\n  -mm, --mmproj FNAME",
+        "  --pooling mean|last\n  -fa, --flash-attn\n  -mm, --mmproj FNAME\n  --reranking",
     );
     assert_eq!(
         caps_full,
@@ -112,12 +112,14 @@ fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability(
             pooling_mean: true,
             flash_attn: true,
             mmproj: true,
+            reranking: true,
         }
     );
 
     let caps_old = parse_llama_server_capabilities("  --pooling mean\n  -fa, --flash-attn\n");
     assert!(caps_old.pooling_mean && caps_old.flash_attn);
     assert!(!caps_old.mmproj);
+    assert!(!caps_old.reranking);
 }
 
 #[test]
@@ -153,4 +155,93 @@ fn embeddinggemma2_presets_and_multimodal_payload_respect_no_text_prefix() {
     assert_eq!(audio_arr.len(), 1);
     assert_eq!(audio_arr[0]["type"], "input_audio");
     assert_eq!(audio_arr[0]["input_audio"]["format"], "wav");
+}
+
+#[test]
+fn p2_33_l2_normalize_rejects_short_nan_inf_zero_and_keeps_matryoshka_truncation() {
+    // Rejects target_dim == 0
+    assert!(l2_normalize(&[1.0, 2.0], 0).is_err());
+
+    // Rejects short vector instead of silent zero-padding
+    let short_err =
+        l2_normalize(&[3.0, 4.0], 4).expect_err("short vector must fail instead of zero-padding");
+    assert!(
+        short_err
+            .to_string()
+            .contains("Embedding dimension mismatch: expected at least 4 dims, got 2"),
+        "unexpected error: {short_err}"
+    );
+
+    // Rejects NaN and +/-inf
+    assert!(l2_normalize(&[1.0, f32::NAN, 0.0], 3).is_err());
+    assert!(l2_normalize(&[1.0, f32::INFINITY, 0.0], 3).is_err());
+    assert!(l2_normalize(&[1.0, f32::NEG_INFINITY, 0.0], 3).is_err());
+
+    // Rejects zero-norm vector
+    assert!(l2_normalize(&[0.0, 0.0, 0.0], 3).is_err());
+
+    // Preserves Matryoshka truncation when slice.len() > target_dim
+    let trunc = l2_normalize(&[3.0, 4.0, 100.0, 200.0], 2).unwrap();
+    assert_eq!(trunc.len(), 2);
+    assert!((trunc[0] - 0.6).abs() < 1e-5);
+    assert!((trunc[1] - 0.8).abs() < 1e-5);
+}
+
+#[test]
+fn p2_33_parse_embeddings_json_rejects_non_numeric_entries() {
+    let payload = json!({
+        "data": [
+            { "index": 0, "embedding": [3.0, "not-a-number", 0.0, 0.0] }
+        ]
+    });
+    let err = parse_embeddings_json(&payload, 4, 1)
+        .expect_err("non-numeric embedding entry must fail instead of coercing to 0.0");
+    assert!(
+        err.to_string().contains("non-numeric"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn p2_33_resilient_embeddings_fails_fast_on_fatal_and_bisects_splittable() {
+    let inputs: Vec<String> = (0..8).map(|i| format!("doc_{i}")).collect();
+
+    // Fatal / 503 error must NOT retry/bisect (exactly 1 attempt).
+    assert!(!is_splittable_embed_http_error(503, "service unavailable"));
+    assert!(!is_splittable_embed_http_error(502, "bad gateway"));
+    assert!(!is_splittable_embed_http_error(504, "gateway timeout"));
+    assert!(!is_splittable_embed_http_error(500, "cuda out of memory"));
+    assert!(is_splittable_embed_http_error(400, "bad request"));
+    assert!(is_splittable_embed_http_error(413, "payload too large"));
+    assert!(is_splittable_embed_http_error(
+        500,
+        "input exceeds n_batch ubatch tokens"
+    ));
+
+    let mut fatal_calls = 0usize;
+    let fatal_res = request_embeddings_resilient_with(&inputs, &mut |_batch| {
+        fatal_calls += 1;
+        Err(EmbedBatchError::Fatal(anyhow::anyhow!("HTTP 503")))
+    });
+    assert!(fatal_res.is_err());
+    assert_eq!(
+        fatal_calls, 1,
+        "fatal/503 error must fail in 1 call instead of 2N-1 retry storm"
+    );
+
+    // Splittable 400 error bisects cleanly until batch size <= 2 succeeds.
+    let mut split_calls = 0usize;
+    let split_res = request_embeddings_resilient_with(&inputs, &mut |batch| {
+        split_calls += 1;
+        if batch.len() > 2 {
+            Err(EmbedBatchError::Splittable(anyhow::anyhow!(
+                "HTTP 400: batch too large"
+            )))
+        } else {
+            Ok(batch.iter().map(|_| vec![1.0_f32, 0.0]).collect())
+        }
+    })
+    .unwrap();
+    assert_eq!(split_res.len(), 8);
+    assert!(split_calls > 1, "expected bisection on splittable error");
 }

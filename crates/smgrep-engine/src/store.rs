@@ -41,6 +41,11 @@ use tantivy::{Index, IndexSettings, ReloadPolicy, TantivyDocument, Term};
 pub const INDEX_DIR_NAME: &str = ".smgrep";
 pub const MANIFEST_VERSION: u32 = 2;
 pub const DEFAULT_LMDB_MAP_MB: usize = 512;
+pub const EXACT_SCAN_MAX_VECTORS: usize = 20_000;
+
+fn decode_chunk_path_borrowed(bytes: &[u8]) -> Result<&str> {
+    bincode::deserialize::<&str>(bytes).context("Failed to deserialize chunk path prefix from LMDB")
+}
 
 fn parse_lmdb_map_size_bytes(raw: Option<&str>) -> usize {
     let mb = raw
@@ -357,9 +362,9 @@ impl HybridStore {
         let rtxn = self.env.read_txn()?;
         for item in self.chunks_db.iter(&rtxn)? {
             let (id, bytes) = item?;
-            let chunk: CodeChunk = bincode::deserialize(bytes)?;
-            let ok_inc = includes.is_empty() || matches_any(&chunk.path, &includes);
-            let ok_exc = !matches_any(&chunk.path, &excludes);
+            let path = decode_chunk_path_borrowed(bytes)?;
+            let ok_inc = includes.is_empty() || matches_any(path, &includes);
+            let ok_exc = !matches_any(path, &excludes);
             if ok_inc && ok_exc {
                 matched.insert(id);
             }
@@ -381,8 +386,8 @@ impl HybridStore {
         let rtxn = self.env.read_txn()?;
         for item in self.chunks_db.iter(&rtxn)? {
             let (id, bytes) = item?;
-            let chunk: CodeChunk = bincode::deserialize(bytes)?;
-            if chunk.path == trimmed || chunk.path.starts_with(&dir_prefix) {
+            let path = decode_chunk_path_borrowed(bytes)?;
+            if path == trimmed || path.starts_with(&dir_prefix) {
                 matched.insert(id);
             }
         }
@@ -442,7 +447,7 @@ impl HybridStore {
             }
         }
 
-        if total <= 20_000 {
+        if total <= EXACT_SCAN_MAX_VECTORS {
             let mut scored = Vec::with_capacity(total);
             for item in reader.iter(&rtxn)? {
                 let (id, vec) = item?;
@@ -779,6 +784,7 @@ fn open_index_for_write(
     canon_root: &Path,
     embedder: &dyn Embedder,
     needs_rebuild: bool,
+    map_size_bytes: usize,
 ) -> Result<(PathBuf, PathBuf, bool, HybridStore, IndexManifest)> {
     let index_dir = canon_root.join(INDEX_DIR_NAME);
     let existing_manifest = IndexManifest::load(&index_dir)?;
@@ -813,7 +819,7 @@ fn open_index_for_write(
             .unwrap_or_else(|| IndexManifest::new(embedder.model_id(), embedder.dimensions()))
     };
 
-    let store = HybridStore::open(&work_dir)?;
+    let store = HybridStore::open_with_map_size(&work_dir, map_size_bytes)?;
     Ok((index_dir, work_dir, is_staged, store, manifest))
 }
 
@@ -873,6 +879,7 @@ fn sync_code_files(
     inputs: DiscoveredInputs,
     manifest: &mut IndexManifest,
     embedder: &mut dyn Embedder,
+    chunk_mode: Option<crate::chunker::ChunkMode>,
     batch: &mut StagedIndexBatch,
 ) -> Result<MediaQueues> {
     let DiscoveredInputs {
@@ -901,7 +908,10 @@ fn sync_code_files(
         }
     }
 
-    let chunker_cfg = ChunkerConfig::from_env();
+    let mut chunker_cfg = ChunkerConfig::from_env();
+    if let Some(mode) = chunk_mode {
+        chunker_cfg.mode = mode;
+    }
     if manifest.files.is_empty() {
         manifest.chunk_max_chars = chunker_cfg.max_chunk_chars;
     } else if manifest.chunk_max_chars != chunker_cfg.max_chunk_chars {
@@ -1384,9 +1394,13 @@ fn commit_index_updates(
                 })?;
             }
 
-            if next_total_chunks > 0 {
+            if next_total_chunks > 0 && writer.need_build(&wtxn)? {
                 let mut rng = StdRng::seed_from_u64(42);
-                writer.builder(&mut rng).build(&mut wtxn).map_err(|e| {
+                let mut builder = writer.builder(&mut rng);
+                if next_total_chunks <= EXACT_SCAN_MAX_VECTORS {
+                    builder.split_after(EXACT_SCAN_MAX_VECTORS);
+                }
+                builder.build(&mut wtxn).map_err(|e| {
                     map_lmdb_write_error(e, store.map_size_bytes, "Arroy tree build")
                 })?;
             }
@@ -1421,19 +1435,34 @@ pub fn index_workspace(
     embedder: &mut dyn Embedder,
     opts: &IndexOptions,
 ) -> Result<IndexReport> {
+    index_workspace_with_overrides(workspace_root, embedder, opts, None, None)
+}
+
+/// Runs incremental indexing with optional per-request LMDB map size and chunk mode overrides.
+pub fn index_workspace_with_overrides(
+    workspace_root: &Path,
+    embedder: &mut dyn Embedder,
+    opts: &IndexOptions,
+    lmdb_map_mb: Option<usize>,
+    chunk_mode: Option<crate::chunker::ChunkMode>,
+) -> Result<IndexReport> {
     let start = Instant::now();
     let canon_root = workspace_root
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
     let needs_rebuild = opts.force || opts.switch_model;
+    let map_size_bytes = lmdb_map_mb
+        .filter(|&n| n >= 1)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or_else(lmdb_map_size_bytes);
     let (index_dir, work_dir, is_staged, store, mut manifest) =
-        open_index_for_write(&canon_root, embedder, needs_rebuild)?;
+        open_index_for_write(&canon_root, embedder, needs_rebuild, map_size_bytes)?;
 
     let build_res = (|| -> Result<(usize, usize, usize, usize, Vec<String>)> {
         let repo_cfg = RepoConfig::load(&canon_root);
         let inputs = discover_workspace_inputs(&canon_root, &repo_cfg);
         let mut batch = StagedIndexBatch::default();
-        let media = sync_code_files(inputs, &mut manifest, embedder, &mut batch)?;
+        let media = sync_code_files(inputs, &mut manifest, embedder, chunk_mode, &mut batch)?;
         sync_visual_index(
             &canon_root,
             &repo_cfg,
@@ -2130,6 +2159,95 @@ mod tests {
         assert!(
             !sanitize_bm25_query("como para de").is_empty(),
             "all-stopword query must preserve fallback tokens"
+        );
+    }
+
+    #[test]
+    fn p2_33_decode_chunk_path_borrowed_matches_full_deserialize() {
+        let chunk = CodeChunk {
+            path: "src/café/handler.rs".to_string(),
+            start_line: 10,
+            end_line: 250,
+            symbol: Some("handle_request".to_string()),
+            kind: Some("function".to_string()),
+            signature: Some("pub fn handle_request(req: Request) -> Response".to_string()),
+            content: "let payload = \"multi-kb-body\";\n".repeat(400),
+        };
+        let bytes = bincode::serialize(&chunk).unwrap();
+        assert!(bytes.len() > 8192);
+        let decoded_path = decode_chunk_path_borrowed(&bytes).unwrap();
+        assert_eq!(decoded_path, chunk.path);
+    }
+
+    #[test]
+    fn p2_33_small_index_builds_single_descendant_and_overrides_work() {
+        use crate::chunker::ChunkMode;
+
+        let mut source = String::new();
+        for i in 0..4 {
+            source.push_str(&format!("pub fn worker_fn_{i}(input: i32) -> i32 {{\n"));
+            for line in 0..27 {
+                source.push_str(&format!("    let v_{line} = input + {line};\n"));
+            }
+            source.push_str("    v_0 + v_26\n");
+            source.push_str("}\n\n");
+        }
+        assert!(source.lines().count() >= 120);
+
+        let dir_ast = TempDir::new().unwrap();
+        fs::create_dir_all(dir_ast.path().join("src")).unwrap();
+        fs::write(dir_ast.path().join("src/workers.rs"), &source).unwrap();
+
+        let mut emb_ast = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        let rep_ast = index_workspace_with_overrides(
+            dir_ast.path(),
+            &mut emb_ast,
+            &IndexOptions::default(),
+            Some(64),
+            Some(ChunkMode::Ast),
+        )
+        .unwrap();
+        assert_eq!(
+            rep_ast.total_chunks, 4,
+            "Ast mode should emit 4 function chunks"
+        );
+
+        let store_ast =
+            HybridStore::open_with_map_size(&dir_ast.path().join(INDEX_DIR_NAME), 64 * 1024 * 1024)
+                .unwrap();
+        let qvec = emb_ast.embed_query("worker_fn_2").unwrap();
+        let hits = store_ast.vector_search(&qvec, 5).unwrap();
+        assert!(!hits.is_empty(), "vector_search must return results");
+
+        let dir_lines = TempDir::new().unwrap();
+        fs::create_dir_all(dir_lines.path().join("src")).unwrap();
+        fs::write(dir_lines.path().join("src/workers.rs"), &source).unwrap();
+
+        let mut emb_lines = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        let rep_lines = index_workspace_with_overrides(
+            dir_lines.path(),
+            &mut emb_lines,
+            &IndexOptions::default(),
+            Some(64),
+            Some(ChunkMode::Lines65),
+        )
+        .unwrap();
+        assert_ne!(
+            rep_lines.total_chunks, rep_ast.total_chunks,
+            "Lines65 override should differ from Ast chunk count (ast={}, lines={})",
+            rep_ast.total_chunks, rep_lines.total_chunks
+        );
+
+        let store_lines = HybridStore::open_with_map_size(
+            &dir_lines.path().join(INDEX_DIR_NAME),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let qvec_lines = emb_lines.embed_query("worker_fn_2").unwrap();
+        let hits_lines = store_lines.vector_search(&qvec_lines, 5).unwrap();
+        assert!(
+            !hits_lines.is_empty(),
+            "vector_search must return results for Lines65 index"
         );
     }
 }

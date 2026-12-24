@@ -7,14 +7,17 @@
 //! - Missing symbol in `path`: queries local `extract_outline` via Tree-sitter and lists
 //!   up to 8 available/closest symbols with line ranges (`Available: ...`).
 
-use crate::files::list_files;
 use crate::outline::extract_outline;
 use anyhow::{anyhow, bail, Result};
 use smgrep_core::{
-    resolve_workspace_path_checked, validate_rel_path_lexical, FilesOptions, SymbolOutline,
+    normalize_rel_path, resolve_workspace_path_checked, validate_rel_path_lexical, SymbolOutline,
     WorkspacePathError, WORKSPACE_ESCAPE_ERR,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+const MAX_SUGGEST_SCAN_FILES: usize = 50_000;
+const STRONG_SUGGEST_SCORE: i32 = 60;
 
 /// Checks whether a raw path string tries to escape the workspace root using the canonical lexical validator.
 pub fn is_traversal_attempt(_canon_root: &Path, raw_path: &str) -> bool {
@@ -52,17 +55,114 @@ pub fn suggest_closest_files(
     missing_rel: &str,
     max_suggestions: usize,
 ) -> Vec<String> {
-    let opts = FilesOptions {
-        glob: None,
-        path: None,
-        limit: 5000,
-    };
-    let Ok(entries) = list_files(canon_root, &opts) else {
-        return Vec::new();
-    };
-    if entries.is_empty() {
+    suggest_closest_files_with_cap(
+        canon_root,
+        missing_rel,
+        max_suggestions,
+        MAX_SUGGEST_SCAN_FILES,
+    )
+}
+
+fn nearest_existing_ancestor_inside(canon_root: &Path, missing_rel: &str) -> Option<PathBuf> {
+    let clean_rel = validate_rel_path_lexical(missing_rel).ok()?;
+    let mut cur = clean_rel.parent();
+    while let Some(rel_dir) = cur {
+        if rel_dir.as_os_str().is_empty() {
+            break;
+        }
+        let candidate = canon_root.join(rel_dir);
+        if candidate.is_dir() {
+            if let Ok(canon_dir) = candidate.canonicalize() {
+                if canon_dir.starts_with(canon_root) && canon_dir != canon_root {
+                    return Some(canon_dir);
+                }
+            }
+        }
+        cur = rel_dir.parent();
+    }
+    None
+}
+
+fn score_suggest_candidate(
+    cand_rel: &str,
+    needle: &str,
+    needle_base: &str,
+    needle_tokens: &[String],
+) -> Option<i32> {
+    if let Some(fname) = Path::new(cand_rel).file_name().and_then(|s| s.to_str()) {
+        if crate::ignore_rules::is_secret_filename(fname) {
+            return None;
+        }
+    }
+    let cand_lower = cand_rel.to_lowercase();
+    let cand_base = Path::new(&cand_lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&cand_lower);
+
+    let mut score: i32 = 0;
+
+    // Exact basename match (highest priority)
+    if !needle_base.is_empty() && cand_base == needle_base {
+        score += 120;
+    } else if !needle_base.is_empty()
+        && (cand_base.contains(needle_base) || needle_base.contains(cand_base))
+    {
+        score += 65;
+    } else if !needle_base.is_empty() {
+        let dist = levenshtein(needle_base, cand_base);
+        if dist <= 3 {
+            score += 55 - (dist as i32 * 12);
+        }
+    }
+
+    // Path suffix (e.g. "src/read.rs" matches "crates/.../src/read.rs")
+    if cand_lower.ends_with(&format!("/{needle}")) || cand_lower == needle {
+        score += 100;
+    }
+
+    // Path token overlap
+    let cand_tokens = split_path_tokens(&cand_lower);
+    let shared = needle_tokens
+        .iter()
+        .filter(|t| cand_tokens.iter().any(|ct| ct == *t))
+        .count() as i32;
+    score += shared * 15;
+
+    if score >= 30 {
+        // Slightly penalize much longer paths for clean tie-breaking
+        let len_penalty = (cand_lower.len() as i32) / 25;
+        Some(score - len_penalty)
+    } else {
+        None
+    }
+}
+
+fn push_top_k(top: &mut Vec<(i32, String)>, score: i32, path: String, max_suggestions: usize) {
+    if top.len() == max_suggestions {
+        if let Some((worst_score, worst_path)) = top.last() {
+            if score < *worst_score || (score == *worst_score && path >= *worst_path) {
+                return;
+            }
+        }
+    }
+    top.push((score, path));
+    top.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    top.truncate(max_suggestions);
+}
+
+pub(crate) fn suggest_closest_files_with_cap(
+    canon_root: &Path,
+    missing_rel: &str,
+    max_suggestions: usize,
+    max_scan_files: usize,
+) -> Vec<String> {
+    if max_suggestions == 0 || max_scan_files == 0 {
         return Vec::new();
     }
+    let canon_root = canon_root
+        .canonicalize()
+        .unwrap_or_else(|_| canon_root.to_path_buf());
 
     let needle = missing_rel
         .replace('\\', "/")
@@ -75,65 +175,65 @@ pub fn suggest_closest_files(
         .to_string();
     let needle_tokens = split_path_tokens(&needle);
 
-    let mut scored: Vec<(i32, String)> = entries
-        .into_iter()
-        .filter_map(|e| {
-            if let Some(fname) = Path::new(&e.path).file_name().and_then(|s| s.to_str()) {
-                if crate::ignore_rules::is_secret_filename(fname) {
-                    return None;
-                }
+    let mut top: Vec<(i32, String)> = Vec::with_capacity(max_suggestions + 1);
+    let mut ancestor_seen: HashSet<String> = HashSet::new();
+    let mut scanned = 0usize;
+
+    // 1. Ancestor-first streaming walk inside the nearest existing parent directory.
+    if let Some(ancestor_dir) = nearest_existing_ancestor_inside(&canon_root, missing_rel) {
+        let walker = crate::ignore_rules::build_walker(&canon_root, &ancestor_dir).build();
+        for dent in walker.flatten() {
+            if scanned >= max_scan_files {
+                break;
             }
-            let cand_lower = e.path.to_lowercase();
-            let cand_base = Path::new(&cand_lower)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&cand_lower);
-
-            let mut score: i32 = 0;
-
-            // Exact basename match (highest priority)
-            if !needle_base.is_empty() && cand_base == needle_base {
-                score += 120;
-            } else if !needle_base.is_empty()
-                && (cand_base.contains(&needle_base) || needle_base.contains(cand_base))
+            if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let Ok(rel) = normalize_rel_path(&canon_root, dent.path()) else {
+                continue;
+            };
+            if rel.is_empty() || !ancestor_seen.insert(rel.clone()) {
+                continue;
+            }
+            scanned += 1;
+            if let Some(score) =
+                score_suggest_candidate(&rel, &needle, &needle_base, &needle_tokens)
             {
-                score += 65;
-            } else if !needle_base.is_empty() {
-                let dist = levenshtein(&needle_base, cand_base);
-                if dist <= 3 {
-                    score += 55 - (dist as i32 * 12);
-                }
+                push_top_k(&mut top, score, rel, max_suggestions);
             }
+        }
 
-            // Path suffix (e.g. "src/read.rs" matches "crates/.../src/read.rs")
-            if cand_lower.ends_with(&format!("/{needle}")) || cand_lower == needle {
-                score += 100;
-            }
+        let strong_hits = top
+            .iter()
+            .filter(|(score, _)| *score >= STRONG_SUGGEST_SCORE)
+            .count();
+        if strong_hits >= max_suggestions || scanned >= max_scan_files {
+            return top.into_iter().map(|(_, p)| p).collect();
+        }
+    }
 
-            // Path token overlap
-            let cand_tokens = split_path_tokens(&cand_lower);
-            let shared = needle_tokens
-                .iter()
-                .filter(|t| cand_tokens.iter().any(|ct| ct == *t))
-                .count() as i32;
-            score += shared * 15;
+    // 2. Fallback streaming walk over the full workspace root (skipping ancestor-already-seen files).
+    let walker = crate::ignore_rules::build_walker(&canon_root, &canon_root).build();
+    for dent in walker.flatten() {
+        if scanned >= max_scan_files {
+            break;
+        }
+        if !dent.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(rel) = normalize_rel_path(&canon_root, dent.path()) else {
+            continue;
+        };
+        if rel.is_empty() || ancestor_seen.contains(&rel) {
+            continue;
+        }
+        scanned += 1;
+        if let Some(score) = score_suggest_candidate(&rel, &needle, &needle_base, &needle_tokens) {
+            push_top_k(&mut top, score, rel, max_suggestions);
+        }
+    }
 
-            if score >= 30 {
-                // Slightly penalize much longer paths for clean tie-breaking
-                let len_penalty = (cand_lower.len() as i32) / 25;
-                Some((score - len_penalty, e.path))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored
-        .into_iter()
-        .take(max_suggestions)
-        .map(|(_, p)| p)
-        .collect()
+    top.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Generates an autocorrective error message listing up to 8 symbols available in `rel_path` via Tree-sitter.
@@ -262,6 +362,45 @@ mod p1_22_tests {
         assert_eq!(
             check_symbol_in_local_outline(dir.path(), "lib.rs", "bar"),
             Some(true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn suggest_closest_files_walks_nearest_ancestor_first_and_skips_secrets() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("aaa_dir")).unwrap();
+        fs::create_dir_all(root.join("deep/pkg")).unwrap();
+
+        for i in 0..20 {
+            fs::write(
+                root.join(format!("aaa_dir/filler_{i:02}.rs")),
+                "pub fn f() {}\n",
+            )
+            .unwrap();
+        }
+        fs::write(root.join("deep/pkg/target.rs"), "pub fn target() {}\n").unwrap();
+        fs::write(root.join("deep/pkg/.env"), "SECRET=1\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=2\n").unwrap();
+
+        let canon_root = root.canonicalize().unwrap();
+        let hits = suggest_closest_files_with_cap(&canon_root, "deep/pkg/targt.rs", 3, 5);
+        assert!(
+            hits.iter().any(|p| p == "deep/pkg/target.rs"),
+            "expected deep/pkg/target.rs via ancestor-first walk, got: {hits:?}"
+        );
+
+        let env_hits = suggest_closest_files_with_cap(&canon_root, "deep/pkg/.en", 3, 50);
+        assert!(
+            env_hits.iter().all(|p| !p.ends_with(".env")),
+            "secrets must never be suggested: {env_hits:?}"
         );
     }
 }

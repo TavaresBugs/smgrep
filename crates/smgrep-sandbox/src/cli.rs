@@ -4,7 +4,7 @@
 //! [`SandboxRunner`], preventing OS shell injection, unbounded content dumps, and cross-root escapes.
 
 use crate::{
-    cascade::execute_read_symbols_partial,
+    cascade::execute_read_symbols_partial_with_budget,
     execute_outline_flat_with_warning, execute_status_flat,
     render::{enforce_byte_budget, render_compact_output},
     resolve_target_root, DirectGrepOpts, DirectSearchOpts, SandboxRunner, UNAUTHORIZED_ROOT_ERR,
@@ -757,16 +757,35 @@ async fn execute_parsed_cli_cmd(
             let hint = if total_targets == 1 { start_line } else { None };
             let mut all_results = Vec::new();
             let mut warnings = Vec::new();
-            for (path, syms) in targets {
-                let (mut part, errs) = execute_read_symbols_partial(
+            let mut remaining_budget = section_budget;
+            let mut targets_iter = targets.into_iter();
+            while let Some((path, syms)) = targets_iter.next() {
+                if remaining_budget == 0 {
+                    let mut skipped = vec![format!("{path}:{}", syms.join(","))];
+                    for (rem_path, rem_syms) in targets_iter {
+                        skipped.push(format!("{rem_path}:{}", rem_syms.join(",")));
+                    }
+                    warnings.push(format!(
+                        "Stopped symbol batch: output budget ({section_budget} bytes) reached; skipped: {}",
+                        skipped.join(", ")
+                    ));
+                    break;
+                }
+                let (mut part, errs) = execute_read_symbols_partial_with_budget(
                     runner.backend.as_ref(),
                     &eff_root,
                     &path,
                     &syms,
                     hint,
                     max_lines,
+                    remaining_budget,
                 )
                 .await?;
+                let consumed: usize = part
+                    .iter()
+                    .map(|res| res.content.len().saturating_add(96))
+                    .sum();
+                remaining_budget = remaining_budget.saturating_sub(consumed);
                 all_results.append(&mut part);
                 for err_msg in errs {
                     if is_fatal_cli_batch_error(&err_msg) {
@@ -1130,5 +1149,166 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
         let caps = allocate_section_budgets(&[500, 500, 500, 500, 500], 800);
         let sum: usize = caps.iter().sum();
         assert!(sum <= 800, "budget sum {sum} exceeded 800: {caps:?}");
+    }
+
+    #[tokio::test]
+    async fn cli_symbol_batch_stops_outer_file_loop_when_budget_exhausted() {
+        use crate::{SandboxBackend, SandboxConfig};
+        use async_trait::async_trait;
+        use smgrep_core::{
+            DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
+            GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult,
+            PatchOptions, PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit,
+            SearchOptions, SymbolOutline,
+        };
+        use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+        use smgrep_engine::verify::{VerifyOptions, VerifyResult};
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct SymbolCountBackend(AtomicUsize);
+
+        #[async_trait]
+        impl SandboxBackend for SymbolCountBackend {
+            async fn search(&self, _: &Path, _: &str, _: SearchOptions) -> Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            async fn regex(&self, _: &Path, _: &str, _: RegexOptions) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn files(&self, _: &Path, _: FilesOptions) -> Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            async fn outline(&self, _: &Path, _: &str) -> Result<Vec<SymbolOutline>> {
+                Ok(Vec::new())
+            }
+            async fn read(&self, _: &Path, _: &str, _: usize, _: usize) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn read_symbol(
+                &self,
+                _: &Path,
+                path: &str,
+                symbol: &str,
+                _: Option<usize>,
+                _: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ReadSymbolResult {
+                    path: path.to_string(),
+                    symbol: symbol.to_string(),
+                    kind: "function".to_string(),
+                    start: 1,
+                    end: 1,
+                    total_lines: 1,
+                    truncated: false,
+                    content: "z".repeat(4 * 1024),
+                })
+            }
+            async fn status(&self, _: &Path) -> Result<IndexStatus> {
+                unimplemented!()
+            }
+            async fn lsp_refs(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_def(&self, _: &Path, _: &str, _: &str) -> Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            async fn edit_symbol(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<usize>,
+            ) -> Result<LspEditResult> {
+                unimplemented!()
+            }
+            async fn lsp_diag(
+                &self,
+                _: &Path,
+                _: Vec<String>,
+                _: DiagOptions,
+            ) -> Result<Vec<DiagnosticItem>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_rename(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<usize>,
+            ) -> Result<LspRenameResult> {
+                unimplemented!()
+            }
+            async fn lsp_hover(&self, _: &Path, _: &str, _: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            async fn repo_map(&self, _: &Path, _: RepoMapOptions) -> Result<RepoMapResult> {
+                unimplemented!()
+            }
+            async fn verify(&self, _: &Path, _: VerifyOptions) -> Result<VerifyResult> {
+                unimplemented!()
+            }
+            async fn patch(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: PatchOptions,
+            ) -> Result<PatchResult> {
+                unimplemented!()
+            }
+            async fn git_diff(&self, _: &Path, _: GitDiffOptions) -> Result<GitDiffResult> {
+                unimplemented!()
+            }
+            async fn git_recent(
+                &self,
+                _: &Path,
+                _: GitRecentOptions,
+            ) -> Result<Vec<GitCommitEntry>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(SymbolCountBackend(AtomicUsize::new(0)));
+        let runner = SandboxRunner::new(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            SandboxConfig {
+                max_output_bytes: 5 * 1024,
+                ..SandboxConfig::default()
+            },
+        );
+        let cmd = ParsedCliCmd::Symbol {
+            root: None,
+            targets: vec![
+                ("src/a.rs".into(), vec!["sym1".into(), "sym2".into()]),
+                ("src/b.rs".into(), vec!["sym3".into()]),
+                ("src/c.rs".into(), vec!["sym4".into()]),
+            ],
+            start_line: None,
+            max_lines: None,
+        };
+        let rendered = execute_parsed_cli_cmd(&runner, cmd, None, 5 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.0.load(Ordering::SeqCst),
+            2,
+            "expected outer loop to stop before src/b.rs and src/c.rs"
+        );
+        assert!(rendered.contains("src/a.rs:1-1 [function sym1]"));
+        assert!(!rendered.contains("src/b.rs:1-1"));
     }
 }

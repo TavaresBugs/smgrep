@@ -785,9 +785,18 @@ fn format_hit(m: &Map<String, Value>) -> String {
         };
         let mut s = format!("{path}:{start}-{end}{len_tag}{tag} ({score:.3})");
         if let Some(sig) = sig {
-            let sig_lang = if lang.is_empty() { "text" } else { lang };
-            s.push('\n');
-            s.push_str(&fence_block(sig_lang, sig));
+            let sig_first = sig
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            let redundant =
+                content.is_some_and(|code| !sig_first.is_empty() && code.contains(sig_first));
+            if !redundant {
+                let sig_lang = if lang.is_empty() { "text" } else { lang };
+                s.push('\n');
+                s.push_str(&fence_block(sig_lang, sig));
+            }
         }
         s
     };
@@ -1402,5 +1411,55 @@ mod tests {
         );
         let utf8 = enforce_byte_budget("ééééééééééééééé".repeat(10), 7);
         assert!(utf8.len() <= 7);
+    }
+
+    #[test]
+    fn deduplicates_sig_fence_when_contained_in_content() {
+        let with_content = json!([{
+            "path": "src/auth.rs",
+            "start": 10,
+            "end": 12,
+            "symbol": "verify_token",
+            "kind": "function",
+            "sig": "pub fn verify_token(tok: &str) -> bool",
+            "score": 0.95,
+            "content": "10 | pub fn verify_token(tok: &str) -> bool {\n11 |     true\n12 | }"
+        }]);
+        let rendered = render_compact_output(&with_content, &[], 8192);
+        assert_eq!(
+            rendered.matches("```").count(),
+            2,
+            "expected single fenced block when content already includes sig:\n{rendered}"
+        );
+
+        let without_content = json!([{
+            "path": "src/auth.rs",
+            "start": 10,
+            "end": 12,
+            "symbol": "verify_token",
+            "kind": "function",
+            "sig": "pub fn verify_token(tok: &str) -> bool",
+            "score": 0.95
+        }]);
+        let rendered_sig_only = render_compact_output(&without_content, &[], 8192);
+        assert_eq!(rendered_sig_only.matches("```").count(), 2);
+        assert!(rendered_sig_only.contains("pub fn verify_token(tok: &str) -> bool"));
+
+        let distinct_sig = json!([{
+            "path": "src/auth.rs",
+            "start": 10,
+            "end": 12,
+            "symbol": "verify_token",
+            "kind": "function",
+            "sig": "pub fn verify_token(tok: &str) -> bool",
+            "score": 0.95,
+            "content": "11 |     true\n12 | }"
+        }]);
+        let rendered_both = render_compact_output(&distinct_sig, &[], 8192);
+        assert_eq!(
+            rendered_both.matches("```").count(),
+            4,
+            "expected both sig and content fences when sig is absent from content:\n{rendered_both}"
+        );
     }
 }

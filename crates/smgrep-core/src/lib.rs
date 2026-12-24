@@ -37,7 +37,12 @@ pub struct DaemonDiscoveryInfo {
 
 impl DaemonDiscoveryInfo {
     pub fn base_url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        let h = self.host.trim();
+        if h.contains(':') && !(h.starts_with('[') && h.ends_with(']')) {
+            format!("http://[{h}]:{}", self.port)
+        } else {
+            format!("http://{h}:{}", self.port)
+        }
     }
 }
 
@@ -1439,5 +1444,22 @@ mod tests {
                 vec!["Foo::bar".to_string(), "Baz::qux".to_string()]
             )]
         );
+    }
+
+    #[test]
+    fn daemon_discovery_base_url_brackets_ipv6_hosts() {
+        let mk = |host: &str| DaemonDiscoveryInfo {
+            pid: 1,
+            host: host.to_string(),
+            port: 7878,
+            started_at: 0,
+            version: "0.1.0".to_string(),
+            token: String::new(),
+            binary_fingerprint: None,
+        };
+        assert_eq!(mk("::1").base_url(), "http://[::1]:7878");
+        assert_eq!(mk("[::1]").base_url(), "http://[::1]:7878");
+        assert_eq!(mk("fe80::1").base_url(), "http://[fe80::1]:7878");
+        assert_eq!(mk("127.0.0.1").base_url(), "http://127.0.0.1:7878");
     }
 }

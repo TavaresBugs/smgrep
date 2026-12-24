@@ -7,6 +7,7 @@ use crate::repo_config::AudioConfig;
 use crate::visual::{
     detect_bin_with_env, discover_files_by_extensions, encode_base64,
     find_blocked_extensions_in_smgrepignore, find_sibling_or_path_bin,
+    media_probe_timeout_from_env, media_timeout_from_env, run_command_with_timeout,
 };
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -58,18 +59,17 @@ pub fn find_blocked_audio_extensions_in_smgrepignore(
 
 fn detect_audio_total_seconds(ffmpeg_bin: &str, audio_path: &Path) -> Option<f64> {
     let ffprobe_cmd = find_sibling_or_path_bin(ffmpeg_bin, "ffprobe", "ffprobe.exe")?;
-    let out = Command::new(ffprobe_cmd)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(audio_path)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(&ffprobe_cmd);
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(audio_path);
+    let out = run_command_with_timeout(&mut cmd, media_probe_timeout_from_env(), "ffprobe").ok()?;
     if !out.status.success() {
         return None;
     }
@@ -145,8 +145,8 @@ pub fn prepare_audio_file(path: &Path, cfg: &AudioConfig) -> Result<AudioPrepare
         max_secs.saturating_add(1)
     };
 
-    let output = Command::new(&ffmpeg)
-        .args(["-v", "error", "-nostdin", "-y", "-i"])
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"])
         .arg(path)
         .args([
             "-t",
@@ -164,8 +164,8 @@ pub fn prepare_audio_file(path: &Path, cfg: &AudioConfig) -> Result<AudioPrepare
             "-reset_timestamps",
             "1",
         ])
-        .arg(&seg_pattern)
-        .output()
+        .arg(&seg_pattern);
+    let output = run_command_with_timeout(&mut cmd, media_timeout_from_env(), &ffmpeg)
         .with_context(|| format!("Failed to invoke `{ffmpeg}` for {}", path.display()))?;
 
     if !output.status.success() {

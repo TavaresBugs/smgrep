@@ -293,25 +293,34 @@ pub(crate) async fn execute_bounded_read(
 ) -> Result<String> {
     let max_lines = smgrep_engine::read::DEFAULT_READ_MAX_LINES;
     let capped_end = end.min(start.saturating_add(max_lines - 1));
-    let raw = backend.read(root, path, start, capped_end).await?;
-    let line_count = raw.lines().count();
+    let probe_eof = end == capped_end && capped_end == start.saturating_add(max_lines - 1);
+    let request_end = if probe_eof {
+        capped_end.saturating_add(1)
+    } else {
+        capped_end
+    };
+    let raw = backend.read(root, path, start, request_end).await?;
+    let all_lines: Vec<&str> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        raw.split('\n').collect()
+    };
+    let (has_more, line_count, display_raw) = if all_lines.len() > max_lines {
+        (true, max_lines, all_lines[..max_lines].join("\n"))
+    } else {
+        (false, all_lines.len(), raw)
+    };
     let actual_end = if line_count == 0 {
         start
     } else {
         start + line_count - 1
     };
-    let truncated_note = if end > capped_end && line_count >= max_lines {
+    let truncated_note = if end > capped_end && (has_more || line_count >= max_lines) {
         format!(
             " (truncated to {max_lines} lines; pass smaller range; next line {})",
             actual_end + 1
         )
-    } else if line_count >= max_lines
-        && backend
-            .read(root, path, capped_end + 1, capped_end + 1)
-            .await
-            .ok()
-            .is_some_and(|s| !s.is_empty())
-    {
+    } else if has_more {
         format!(
             " (truncated to {max_lines} lines; more lines after {actual_end}; next line {})",
             actual_end + 1
@@ -320,7 +329,7 @@ pub(crate) async fn execute_bounded_read(
         String::new()
     };
     let header = format!("{path}:{start}-{actual_end}{truncated_note}");
-    if raw.is_empty() {
+    if display_raw.is_empty() {
         return Ok(format!("{header}\n(empty)"));
     }
     let inferred = render::fence_lang_from_path(path);
@@ -331,7 +340,7 @@ pub(crate) async fn execute_bounded_read(
     };
     Ok(format!(
         "{header}\n{}",
-        render::fence_block(lang, &format_numbered_lines(&raw, start))
+        render::fence_block(lang, &format_numbered_lines(&display_raw, start))
     ))
 }
 
@@ -362,14 +371,46 @@ pub(crate) async fn execute_read_symbols_partial(
     start_line: Option<usize>,
     max_lines: Option<usize>,
 ) -> Result<(Vec<ReadSymbolResult>, Vec<String>)> {
+    execute_read_symbols_partial_with_budget(
+        backend,
+        root,
+        path,
+        symbols,
+        start_line,
+        max_lines,
+        smgrep_core::max_output_bytes_from_env(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_read_symbols_partial_with_budget(
+    backend: &dyn SandboxBackend,
+    root: &Path,
+    path: &str,
+    symbols: &[String],
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+    byte_budget: usize,
+) -> Result<(Vec<ReadSymbolResult>, Vec<String>)> {
     let mut results = Vec::with_capacity(symbols.len());
     let mut errs = Vec::new();
     let hint = if symbols.len() == 1 { start_line } else { None };
-    for sym in symbols {
+    let mut used_bytes = 0usize;
+    for (idx, sym) in symbols.iter().enumerate() {
         match backend.read_symbol(root, path, sym, hint, max_lines).await {
             Ok(mut res) => {
                 res.content = format_numbered_lines(&res.content, res.start);
+                used_bytes = used_bytes.saturating_add(res.content.len().saturating_add(96));
                 results.push(res);
+                if used_bytes >= byte_budget && idx + 1 < symbols.len() {
+                    let skipped = symbols[idx + 1..].join(", ");
+                    errs.push(format!(
+                        "Stopped symbol batch after {}/{} symbols: output budget ({byte_budget} bytes) reached; skipped: {skipped}",
+                        results.len(),
+                        symbols.len()
+                    ));
+                    break;
+                }
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -1151,6 +1192,211 @@ mod expand_cut_tests {
         assert_eq!(
             compute_expanded_symbol_bounds(40, 100, &only_container_and_giant, 150),
             (40, 100)
+        );
+    }
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::{execute_bounded_read, execute_read_symbols_partial_with_budget, SandboxBackend};
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use smgrep_core::{
+        DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
+        GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult, PatchOptions,
+        PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit, SearchOptions,
+        SymbolOutline,
+    };
+    use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+    use smgrep_engine::verify::{VerifyOptions, VerifyResult};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMockBackend {
+        total_lines: usize,
+        read_calls: AtomicUsize,
+        read_symbol_calls: AtomicUsize,
+        symbol_payload_bytes: usize,
+    }
+
+    impl CountingMockBackend {
+        fn new(total_lines: usize, symbol_payload_bytes: usize) -> Self {
+            Self {
+                total_lines,
+                read_calls: AtomicUsize::new(0),
+                read_symbol_calls: AtomicUsize::new(0),
+                symbol_payload_bytes,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SandboxBackend for CountingMockBackend {
+        async fn search(&self, _: &Path, _: &str, _: SearchOptions) -> Result<Vec<SearchHit>> {
+            Ok(Vec::new())
+        }
+        async fn regex(&self, _: &Path, _: &str, _: RegexOptions) -> Result<Vec<RegexMatch>> {
+            Ok(Vec::new())
+        }
+        async fn files(&self, _: &Path, _: FilesOptions) -> Result<Vec<FileEntry>> {
+            Ok(Vec::new())
+        }
+        async fn outline(&self, _: &Path, _: &str) -> Result<Vec<SymbolOutline>> {
+            Ok(Vec::new())
+        }
+        async fn read(
+            &self,
+            _: &Path,
+            _: &str,
+            start_line: usize,
+            end_line: usize,
+        ) -> Result<String> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            if start_line > self.total_lines {
+                return Ok(String::new());
+            }
+            let hi = end_line.min(self.total_lines);
+            let lines: Vec<String> = (start_line..=hi).map(|n| format!("line {n}")).collect();
+            Ok(lines.join("\n"))
+        }
+        async fn read_symbol(
+            &self,
+            _: &Path,
+            path: &str,
+            symbol: &str,
+            _: Option<usize>,
+            _: Option<usize>,
+        ) -> Result<ReadSymbolResult> {
+            self.read_symbol_calls.fetch_add(1, Ordering::SeqCst);
+            let payload = "x".repeat(self.symbol_payload_bytes);
+            Ok(ReadSymbolResult {
+                path: path.to_string(),
+                symbol: symbol.to_string(),
+                kind: "function".to_string(),
+                start: 1,
+                end: 1,
+                total_lines: 1,
+                truncated: false,
+                content: payload,
+            })
+        }
+        async fn status(&self, _: &Path) -> Result<IndexStatus> {
+            unimplemented!()
+        }
+        async fn lsp_refs(&self, _: &Path, _: &str, _: &str, _: usize) -> Result<Vec<RegexMatch>> {
+            Ok(Vec::new())
+        }
+        async fn lsp_def(&self, _: &Path, _: &str, _: &str) -> Result<Vec<SearchHit>> {
+            Ok(Vec::new())
+        }
+        async fn edit_symbol(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<usize>,
+        ) -> Result<LspEditResult> {
+            unimplemented!()
+        }
+        async fn lsp_diag(
+            &self,
+            _: &Path,
+            _: Vec<String>,
+            _: DiagOptions,
+        ) -> Result<Vec<DiagnosticItem>> {
+            Ok(Vec::new())
+        }
+        async fn lsp_rename(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<usize>,
+        ) -> Result<LspRenameResult> {
+            unimplemented!()
+        }
+        async fn lsp_hover(&self, _: &Path, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn repo_map(&self, _: &Path, _: RepoMapOptions) -> Result<RepoMapResult> {
+            unimplemented!()
+        }
+        async fn verify(&self, _: &Path, _: VerifyOptions) -> Result<VerifyResult> {
+            unimplemented!()
+        }
+        async fn patch(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: PatchOptions,
+        ) -> Result<PatchResult> {
+            unimplemented!()
+        }
+        async fn git_diff(&self, _: &Path, _: GitDiffOptions) -> Result<GitDiffResult> {
+            unimplemented!()
+        }
+        async fn git_recent(&self, _: &Path, _: GitRecentOptions) -> Result<Vec<GitCommitEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_bounded_read_probes_eof_in_single_rpc() {
+        let backend = CountingMockBackend::new(200, 0);
+        let out = execute_bounded_read(&backend, Path::new("."), "src/big.rs", 1, 150)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.read_calls.load(Ordering::SeqCst),
+            1,
+            "expected single-RPC EOF probe"
+        );
+        assert!(
+            out.contains("more lines after 150; next line 151"),
+            "missing truncation hint: {out}"
+        );
+        assert!(
+            !out.contains("151 | "),
+            "probe line 151 must not be rendered in body"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_read_symbols_partial_with_budget_stops_early_and_warns() {
+        let backend = CountingMockBackend::new(10, 6 * 1024);
+        let syms: Vec<String> = (1..=6).map(|i| format!("sym{i}")).collect();
+        let (results, warnings) = execute_read_symbols_partial_with_budget(
+            &backend,
+            Path::new("."),
+            "src/mod.rs",
+            &syms,
+            None,
+            None,
+            10_240,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            backend.read_symbol_calls.load(Ordering::SeqCst),
+            2,
+            "expected budget stop after 2 read_symbol calls"
+        );
+        assert_eq!(results.len(), 2);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("Stopped symbol batch after 2/6 symbols"),
+            "unexpected warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("sym3, sym4, sym5, sym6"),
+            "warning must name skipped symbols: {}",
+            warnings[0]
         );
     }
 }

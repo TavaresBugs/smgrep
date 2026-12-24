@@ -7,12 +7,13 @@
 mod common;
 
 use common::{mock_model_pool, test_daemon_config};
-use smgrep_core::{DaemonDiscoveryInfo, FilesOptions, RegexOptions, SearchOptions};
+use smgrep_core::{DaemonDiscoveryInfo, FilesOptions, RegexOptions, SearchMode, SearchOptions};
 use smgrep_engine::daemon::{
     current_binary_fingerprint, discovery_file_path, is_daemon_binary_stale, start_daemon,
-    write_discovery_atomic, DaemonClient, IndexRequest,
+    write_discovery_atomic, DaemonClient, IndexRequest, ModelPool,
 };
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -488,5 +489,78 @@ async fn stale_daemon_binary_fingerprint_triggers_clean_shutdown_and_replacement
         "mismatched daemon fingerprint must trigger shutdown"
     );
     assert!(!discovery_file_path(runtime.path()).exists());
+    daemon.join_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_unindexed_search_and_search_pair_return_error_without_loading_embedder() {
+    let runtime = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn alpha() -> usize { 1 }\n",
+    )
+    .unwrap();
+
+    let pool = Arc::new(ModelPool::with_factories(
+        Arc::new(|_| anyhow::bail!("embedder must not load on unindexed workspace")),
+        Arc::new(|| anyhow::bail!("reranker must not load on unindexed workspace")),
+    ));
+    let daemon = start_daemon(test_daemon_config(runtime.path()), Arc::clone(&pool))
+        .await
+        .unwrap();
+    let client = DaemonClient::from_info(&daemon.info);
+
+    let err_default = client
+        .search(ws.path(), "alpha", SearchOptions::default())
+        .await
+        .expect_err("default search on unindexed workspace must return an error");
+    assert!(
+        err_default
+            .to_string()
+            .contains("Workspace not yet indexed"),
+        "expected 'Workspace not yet indexed' error, got: {err_default}"
+    );
+
+    let err_lex = client
+        .search(
+            ws.path(),
+            "alpha",
+            SearchOptions {
+                mode: SearchMode::Lex,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("lex search on unindexed workspace must return an error");
+    assert!(
+        err_lex.to_string().contains("Workspace not yet indexed"),
+        "expected 'Workspace not yet indexed' error, got: {err_lex}"
+    );
+
+    let err_pair = client
+        .search_pair(
+            ws.path(),
+            "alpha",
+            SearchOptions {
+                mode: SearchMode::Sem,
+                ..Default::default()
+            },
+            SearchOptions {
+                mode: SearchMode::Hybrid,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("search_pair on unindexed workspace must return an error");
+    assert!(
+        err_pair.to_string().contains("Workspace not yet indexed"),
+        "expected 'Workspace not yet indexed' error, got: {err_pair}"
+    );
+
+    assert_eq!(pool.embedder_loads_total(), 0);
+
+    client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
 }

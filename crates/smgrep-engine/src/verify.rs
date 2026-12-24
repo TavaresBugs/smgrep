@@ -7,6 +7,7 @@ use crate::repo_config::{detect_stacks, RepoConfig};
 use crate::trust::{check_workspace_trust_at, trust_store_path};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -14,8 +15,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT_LINES_PER_STEP: usize = 35;
-pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_VERIFY_RAW_BYTES: usize = 256 * 1024;
+
+pub fn resolve_verify_timeout_from_str(raw: Option<&str>) -> Duration {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs >= 1)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_VERIFY_TIMEOUT)
+}
+
+pub fn verify_timeout_from_env() -> Duration {
+    let raw = std::env::var("SMGREP_VERIFY_TIMEOUT_SECS").ok();
+    resolve_verify_timeout_from_str(raw.as_deref())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +75,7 @@ pub fn run_verify_with_trust_file(
         workspace_root,
         opts,
         trust_file,
-        DEFAULT_VERIFY_TIMEOUT,
+        verify_timeout_from_env(),
         MAX_VERIFY_RAW_BYTES,
     )
 }
@@ -210,28 +223,87 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
     max_bytes: usize,
 ) -> thread::JoinHandle<(Vec<u8>, bool)> {
     thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut truncated = false;
+        let head_cap = max_bytes / 4;
+        let tail_cap = max_bytes - head_cap;
+        let mut head: Vec<u8> = Vec::with_capacity(head_cap.min(8192));
+        let mut tail: VecDeque<u8> = VecDeque::with_capacity(tail_cap.min(8192));
+        let mut omitted: u64 = 0;
         let mut buf = [0u8; 8192];
+
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if kept.len() < max_bytes {
-                        let remain = max_bytes - kept.len();
-                        let take = n.min(remain);
-                        kept.extend_from_slice(&buf[..take]);
-                        if n > remain {
-                            truncated = true;
+                    let mut slice = &buf[..n];
+                    if head.len() < head_cap {
+                        let take = (head_cap - head.len()).min(slice.len());
+                        head.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                    }
+                    if !slice.is_empty() {
+                        if tail_cap == 0 {
+                            omitted = omitted.saturating_add(slice.len() as u64);
+                        } else if slice.len() >= tail_cap {
+                            let drop_existing = tail.len() as u64;
+                            let drop_new = (slice.len() - tail_cap) as u64;
+                            omitted = omitted
+                                .saturating_add(drop_existing)
+                                .saturating_add(drop_new);
+                            tail.clear();
+                            tail.extend(&slice[slice.len() - tail_cap..]);
+                        } else {
+                            let overflow = (tail.len() + slice.len()).saturating_sub(tail_cap);
+                            if overflow > 0 {
+                                tail.drain(..overflow);
+                                omitted = omitted.saturating_add(overflow as u64);
+                            }
+                            tail.extend(slice);
                         }
-                    } else {
-                        truncated = true;
                     }
                 }
                 Err(_) => break,
             }
         }
-        (kept, truncated)
+
+        if omitted == 0 {
+            head.extend(tail);
+            return (head, false);
+        }
+
+        if max_bytes == 0 {
+            return (Vec::new(), true);
+        }
+
+        let base_omitted = omitted;
+        let mut drop_total = 0usize;
+        let mut marker = Vec::new();
+        for _ in 0..4 {
+            let total_omitted = base_omitted.saturating_add(drop_total as u64);
+            marker = format!("\n[... omitted {total_omitted} bytes ...]\n").into_bytes();
+            let needed = (head.len() + tail.len() + marker.len()).saturating_sub(max_bytes);
+            if needed == drop_total {
+                break;
+            }
+            drop_total = needed;
+        }
+
+        if marker.len() > max_bytes {
+            head.extend(tail);
+            head.truncate(max_bytes);
+            return (head, true);
+        }
+
+        let tail_drop = drop_total.min(tail.len());
+        tail.drain(..tail_drop);
+        let head_drop = drop_total.saturating_sub(tail_drop);
+        head.truncate(head.len().saturating_sub(head_drop));
+
+        let mut out = Vec::with_capacity(head.len() + marker.len() + tail.len());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&marker);
+        out.extend(tail);
+        debug_assert!(out.len() <= max_bytes);
+        (out, true)
     })
 }
 
@@ -370,7 +442,7 @@ fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
         .collect();
 
     if ok {
-        let summary: Vec<String> = cleaned
+        let mut summary: Vec<String> = cleaned
             .iter()
             .filter(|l| {
                 let lo = l.to_ascii_lowercase();
@@ -381,10 +453,12 @@ fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
                     || lo.contains("[check-arch] ok")
                     || lo.contains("[tests] ok")
             })
-            .take(6)
             .cloned()
             .collect();
         if !summary.is_empty() {
+            if summary.len() > 6 {
+                return summary.split_off(summary.len() - 6);
+            }
             return summary;
         }
         return cleaned
@@ -418,8 +492,13 @@ fn filter_verify_lines(raw: &str, ok: bool) -> Vec<String> {
     if src.len() <= MAX_OUTPUT_LINES_PER_STEP {
         return src;
     }
-    let mut out: Vec<String> = src.into_iter().take(MAX_OUTPUT_LINES_PER_STEP).collect();
-    out.push("... (truncated)".into());
+    let head_lines = 10;
+    let tail_lines = MAX_OUTPUT_LINES_PER_STEP - head_lines;
+    let omitted = src.len() - MAX_OUTPUT_LINES_PER_STEP;
+    let mut out = Vec::with_capacity(MAX_OUTPUT_LINES_PER_STEP + 1);
+    out.extend_from_slice(&src[..head_lines]);
+    out.push(format!("... ({omitted} lines omitted) ..."));
+    out.extend_from_slice(&src[src.len() - tail_lines..]);
     out
 }
 
@@ -429,8 +508,11 @@ mod tests {
     use crate::trust::trust_workspace_at;
     use tempfile::TempDir;
 
+    static VERIFY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn verify_rejects_untrusted_workspace_and_runs_after_trust() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -504,6 +586,7 @@ mod tests {
 
     #[test]
     fn p1_18_verify_requires_trust_for_explicit_command_and_bounds_output() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -578,5 +661,195 @@ mod tests {
             "stdout exceeded cap: {}",
             capped.stdout.len()
         );
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn r3_verify_timeout_defaults_to_300s_and_parses_env_override() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(DEFAULT_VERIFY_TIMEOUT, Duration::from_secs(300));
+        assert_eq!(
+            resolve_verify_timeout_from_str(None),
+            DEFAULT_VERIFY_TIMEOUT
+        );
+        assert_eq!(
+            resolve_verify_timeout_from_str(Some("")),
+            DEFAULT_VERIFY_TIMEOUT
+        );
+        assert_eq!(
+            resolve_verify_timeout_from_str(Some("0")),
+            DEFAULT_VERIFY_TIMEOUT
+        );
+        assert_eq!(
+            resolve_verify_timeout_from_str(Some("abc")),
+            DEFAULT_VERIFY_TIMEOUT
+        );
+        assert_eq!(
+            resolve_verify_timeout_from_str(Some("45")),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            resolve_verify_timeout_from_str(Some(" 600 ")),
+            Duration::from_secs(600)
+        );
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let trust_file = dir.path().join("cache/trusted.json");
+        trust_workspace_at(&root, &trust_file).unwrap();
+
+        let _guard = EnvGuard::set("SMGREP_VERIFY_TIMEOUT_SECS", "1");
+
+        #[cfg(unix)]
+        let sleep_cmd = "sleep 5 & sleep 5";
+        #[cfg(windows)]
+        let sleep_cmd = "ping -n 6 127.0.0.1 >nul";
+
+        let start = Instant::now();
+        let res = run_verify_with_trust_file(
+            &root,
+            &VerifyOptions {
+                command: Some(sleep_cmd.into()),
+                ..VerifyOptions::default()
+            },
+            &trust_file,
+        )
+        .unwrap();
+        assert!(!res.ok);
+        assert!(res.text.contains("timed out"), "text={}", res.text);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "env timeout override took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn r3_capped_reader_and_filter_preserve_head_and_tail_final_error() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let trust_file = dir.path().join("cache/trusted.json");
+        trust_workspace_at(&root, &trust_file).unwrap();
+
+        let emit_script = root.join("emit_tail.py");
+        std::fs::write(
+            &emit_script,
+            concat!(
+                "import sys\n",
+                "sys.stdout.write('FIRST_START_MARKER\\n')\n",
+                "for i in range(30000):\n",
+                "    sys.stdout.write(f'noise line {i}\\n')\n",
+                "sys.stdout.write('FINAL_FAIL_MARKER: assertion failed at end\\n')\n",
+                "sys.stdout.flush()\n",
+                "sys.exit(1)\n",
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let cmd = "python3 emit_tail.py";
+        #[cfg(windows)]
+        let cmd = "python emit_tail.py";
+
+        let res = run_verify_with_limits(
+            &root,
+            &VerifyOptions {
+                command: Some(cmd.into()),
+                ..VerifyOptions::default()
+            },
+            &trust_file,
+            Duration::from_secs(15),
+            MAX_VERIFY_RAW_BYTES,
+        )
+        .unwrap();
+        assert!(!res.ok);
+        assert!(
+            res.text.contains("FIRST_START_MARKER"),
+            "missing head marker in filtered output:\n{}",
+            res.text
+        );
+        assert!(
+            res.text.contains("FINAL_FAIL_MARKER"),
+            "missing tail marker in filtered output:\n{}",
+            res.text
+        );
+
+        let capped =
+            run_shell_command_bounded(&root, cmd, Duration::from_secs(15), MAX_VERIFY_RAW_BYTES)
+                .unwrap();
+        assert!(capped.truncated, "expected truncated=true");
+        assert!(
+            capped.stdout.len() <= MAX_VERIFY_RAW_BYTES,
+            "stdout exceeded cap: {}",
+            capped.stdout.len()
+        );
+        let raw_stdout = String::from_utf8_lossy(&capped.stdout);
+        assert!(
+            raw_stdout.contains("FIRST_START_MARKER"),
+            "missing head marker in capped stdout"
+        );
+        assert!(
+            raw_stdout.contains("FINAL_FAIL_MARKER"),
+            "missing tail marker in capped stdout"
+        );
+        assert!(
+            raw_stdout.contains("omitted"),
+            "missing omitted marker in capped stdout"
+        );
+
+        let payload = vec![b'x'; 256];
+        for max_bytes in [0usize, 16, 64] {
+            let (out, truncated) =
+                spawn_capped_reader(std::io::Cursor::new(payload.clone()), max_bytes)
+                    .join()
+                    .unwrap();
+            assert!(
+                truncated,
+                "expected truncated=true for max_bytes={max_bytes}"
+            );
+            assert!(
+                out.len() <= max_bytes,
+                "out.len()={} exceeded max_bytes={max_bytes}",
+                out.len()
+            );
+            if max_bytes == 64 {
+                assert!(
+                    String::from_utf8_lossy(&out).contains("omitted"),
+                    "expected omitted marker for max_bytes=64"
+                );
+            }
+        }
+
+        let ok_summaries = (1..=10)
+            .map(|i| format!("test result: ok. {i} passed"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let filtered_ok = filter_verify_lines(&ok_summaries, true);
+        assert_eq!(filtered_ok.len(), 6);
+        assert_eq!(filtered_ok.first().unwrap(), "test result: ok. 5 passed");
+        assert_eq!(filtered_ok.last().unwrap(), "test result: ok. 10 passed");
     }
 }

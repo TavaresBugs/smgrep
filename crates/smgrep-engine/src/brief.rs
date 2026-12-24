@@ -68,6 +68,8 @@ const FUSED_EXCERPT_LINES: usize = EXCERPT_LINES * 2 + ADJACENT_MERGE_MAX_GAP;
 const WHOLE_SYMBOL_MAX_LINES: usize = 180;
 /// Small line gap below which stitched multi-window slices inside one symbol merge cleanly.
 const STITCH_MERGE_GAP_LINES: usize = 5;
+/// Minimum uncovered lines required to harvest an overlapping same-symbol slice (avoids 1-4L bleed).
+const MIN_UNCOVERED_EXTRA_LINES: usize = 5;
 /// Maximum disjoint extra slices harvested into an already-selected `> WHOLE_SYMBOL_MAX_LINES` block.
 const MAX_HARVESTED_EXTRA_SLICES: usize = 2;
 /// Maximum unshown non-container functions listed per shown file in `# Other functions in shown files`.
@@ -1640,10 +1642,42 @@ impl<'a> PlannedCodeBlock<'a> {
     }
 }
 
+fn subtract_covered_ranges(
+    candidate: (usize, usize),
+    covered: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let (mut cur, cand_hi) = candidate;
+    if cur == 0 || cand_hi < cur {
+        return Vec::new();
+    }
+    let merged = merge_windows(covered.to_vec(), 0);
+    let mut out = Vec::new();
+    for (c_lo, c_hi) in merged {
+        if c_hi < cur {
+            continue;
+        }
+        if c_lo > cand_hi {
+            break;
+        }
+        if c_lo > cur {
+            out.push((cur, c_lo - 1));
+        }
+        if c_hi >= cand_hi {
+            return out;
+        }
+        cur = c_hi.saturating_add(1);
+    }
+    if cur <= cand_hi {
+        out.push((cur, cand_hi));
+    }
+    out
+}
+
 fn build_fused_stitched_windows(
     open: (usize, usize),
     extras: &[(usize, usize)],
     file_len: usize,
+    base_lines: usize,
 ) -> Option<Vec<(usize, usize)>> {
     if file_len == 0 || extras.is_empty() {
         return None;
@@ -1683,7 +1717,9 @@ fn build_fused_stitched_windows(
     wins.extend(accepted_extras);
     let merged = merge_windows(wins, STITCH_MERGE_GAP_LINES);
     let total_win: usize = merged.iter().map(|&(a, b)| b - a + 1).sum();
-    (merged.len() > 1 && total_win <= TOP_FULL_EXCERPT_LINES).then_some(merged)
+    // Accept a single merged window when an overlapping same-symbol slice strictly grows past the fused cap.
+    ((merged.len() > 1 || total_win > base_lines) && total_win <= TOP_FULL_EXCERPT_LINES)
+        .then_some(merged)
 }
 
 fn build_block_body(
@@ -1734,10 +1770,12 @@ fn build_block_body(
                 } else {
                     f_lo
                 };
+                let base_lines = (f_hi.saturating_sub(f_lo) + 1).min(FUSED_EXCERPT_LINES);
                 if let Some(merged) = build_fused_stitched_windows(
                     (open_lo, f_hi),
                     &pb.extra_match_ranges,
                     lines.len(),
+                    base_lines,
                 ) {
                     let floor_cap = if is_top_block {
                         MIN_WINDOW_LINES
@@ -1860,7 +1898,9 @@ fn build_block_body(
             wins.extend(pb.extra_match_ranges.iter().copied());
             let merged = merge_windows(wins, STITCH_MERGE_GAP_LINES);
             let total_win: usize = merged.iter().map(|&(a, b)| b - a + 1).sum();
-            if merged.len() > 1 && total_win <= TOP_FULL_EXCERPT_LINES {
+            if (merged.len() > 1 || total_win > raw_hit_lines)
+                && total_win <= TOP_FULL_EXCERPT_LINES
+            {
                 let floor_cap = if is_top_block {
                     MIN_WINDOW_LINES
                 } else {
@@ -3077,17 +3117,6 @@ fn harvest_extra_symbol_slices(
         if pb.extra_match_ranges.len() >= MAX_HARVESTED_EXTRA_SLICES {
             continue;
         }
-        let (b_lo, b_hi) = pb.base_span();
-        if h_lo <= b_hi && b_lo <= h_hi {
-            continue;
-        }
-        if pb
-            .extra_match_ranges
-            .iter()
-            .any(|&(e_lo, e_hi)| h_lo <= e_hi && e_lo <= h_hi)
-        {
-            continue;
-        }
         let Some(sym) = pb.enclosing.as_ref() else {
             continue;
         };
@@ -3101,8 +3130,20 @@ fn harvest_extra_symbol_slices(
         } else {
             h_hi
         };
-        if hi >= lo {
-            pb.push_extra_range(lo, hi);
+        if hi < lo {
+            continue;
+        }
+        let mut covered = Vec::with_capacity(1 + pb.extra_match_ranges.len());
+        covered.push(pb.base_span());
+        covered.extend(pb.extra_match_ranges.iter().copied());
+        for (u_lo, u_hi) in subtract_covered_ranges((lo, hi), &covered) {
+            if u_hi - u_lo + 1 < MIN_UNCOVERED_EXTRA_LINES {
+                continue;
+            }
+            if pb.extra_match_ranges.len() >= MAX_HARVESTED_EXTRA_SLICES {
+                break;
+            }
+            pb.push_extra_range(u_lo, u_hi);
         }
     }
 }
@@ -6677,5 +6718,72 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_third_slice_of_oversized_symbol_harvests_uncovered_portion() {
+        let lines: Vec<String> = (1..=600)
+            .map(|i| {
+                if i == 332 {
+                    "pub fn migrate() {".to_string()
+                } else if i == 520 {
+                    "pub fn create_db() {".to_string()
+                } else if i == 516 || i == 580 {
+                    "}".to_string()
+                } else if (333..516).contains(&i) || (521..580).contains(&i) {
+                    format!("    let value_{i} = compute_{i}({i});")
+                } else {
+                    format!("// filler {i}")
+                }
+            })
+            .collect();
+        let make_hit = |a: usize, b: usize| {
+            let mut h = hit("p.rs", a, &lines[a - 1..b].join("\n"));
+            h.symbol = Some("migrate".into());
+            h.kind = Some("function".into());
+            h
+        };
+        let run = |tag: &str, ranges: &[(usize, usize)]| {
+            let dir = make_temp_dir(tag);
+            let src = lines.join("\n");
+            std::fs::write(dir.join("p.rs"), &src).unwrap();
+            let hits: Vec<SearchHit> = ranges.iter().map(|&(a, b)| make_hit(a, b)).collect();
+            let out =
+                render_brief_with_root(&dir, &[asked("probe query", vec![hits.clone(), hits])]);
+            let mut files: HashMap<&str, Vec<String>> = HashMap::new();
+            files.insert("p.rs", lines.clone());
+            assert_header_matches_lines_and_omissions(&out, &files);
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+        let count_lines = |sec: &str| sec.lines().filter(|l| l.contains(" | ")).count();
+
+        let out_ov = run("issue22-ov", &[(377, 466), (457, 517), (322, 386)]);
+        let code_ov = out_ov.split("# Other functions").next().unwrap();
+        let shown_ov = count_lines(code_ov);
+        assert!(
+            shown_ov > FUSED_EXCERPT_LINES && shown_ov <= TOP_FULL_EXCERPT_LINES,
+            "expected overlapping 3rd slice to expand past {FUSED_EXCERPT_LINES}L up to {TOP_FULL_EXCERPT_LINES}L, got {shown_ov}L:\n{code_ov}"
+        );
+        assert!(
+            code_ov.contains("332 | pub fn migrate() {"),
+            "expected opening of migrate() from uncovered prefix 322-376:\n{code_ov}"
+        );
+
+        let out_ctrl = run("issue22-ctrl", &[(377, 466), (457, 517), (322, 370)]);
+        let code_ctrl = out_ctrl.split("# Other functions").next().unwrap();
+        assert_eq!(count_lines(code_ctrl), TOP_FULL_EXCERPT_LINES);
+        assert!(
+            code_ctrl.contains("... (6 lines omitted: lines 371-376)"),
+            "expected disjoint control gap marker:\n{code_ctrl}"
+        );
+
+        // Edge: tiny 2-line bleed (515..=519) or fully-contained slice (390..=450) stays at fused cap.
+        let out_noise = run(
+            "issue22-noise",
+            &[(377, 466), (457, 517), (390, 450), (515, 519)],
+        );
+        let code_noise = out_noise.split("# Other functions").next().unwrap();
+        assert_eq!(count_lines(code_noise), FUSED_EXCERPT_LINES);
     }
 }

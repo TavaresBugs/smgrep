@@ -945,6 +945,148 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
         "read_symbol content len {} exceeded 80",
         sym_res.content.len()
     );
+    std::env::remove_var("SMGREP_MAX_OUTPUT_BYTES");
+
+    // 5. Raw HTTP header + DaemonClient regex with SMGREP_ALLOW_IGNORED_READ.
+    // Raw header proves handle_regex honors x-smgrep-allow-ignored-read without daemon process env.
+    let regex_hdr_resp = raw_http
+        .post(format!("{}/v1/regex", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "pattern": "ignored line 1",
+            "path": "ignored_note.txt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let regex_hdr_status = regex_hdr_resp.status();
+    let regex_hdr_body = regex_hdr_resp.text().await.unwrap();
+    assert!(
+        regex_hdr_status.is_success(),
+        "x-smgrep-allow-ignored-read=1 header must allow /v1/regex on ignored_note.txt; status={regex_hdr_status} body={regex_hdr_body}"
+    );
+    let regex_hdr_hits: Vec<smgrep_core::RegexMatch> =
+        serde_json::from_str(&regex_hdr_body).unwrap();
+    assert_eq!(regex_hdr_hits.len(), 1);
+
+    assert!(
+        client
+            .regex(
+                ws.path(),
+                "ignored line 1",
+                RegexOptions {
+                    path: Some("ignored_note.txt".into()),
+                    ..RegexOptions::default()
+                },
+            )
+            .await
+            .is_err(),
+        "regex on ignored_note.txt must fail before setting SMGREP_ALLOW_IGNORED_READ"
+    );
+    std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "1");
+    let regex_denied_hdr = raw_http
+        .post(format!("{}/v1/regex", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "0")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "pattern": "ignored line 1",
+            "path": "ignored_note.txt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !regex_denied_hdr.status().is_success(),
+        "x-smgrep-allow-ignored-read=0 header must override daemon env SMGREP_ALLOW_IGNORED_READ=1 on /v1/regex"
+    );
+    let regex_hits = client
+        .regex(
+            ws.path(),
+            "ignored line 1",
+            RegexOptions {
+                path: Some("ignored_note.txt".into()),
+                ..RegexOptions::default()
+            },
+        )
+        .await
+        .expect("regex on ignored_note.txt should succeed when SMGREP_ALLOW_IGNORED_READ=1");
+    assert_eq!(regex_hits.len(), 1);
+    assert!(
+        client
+            .regex(
+                ws.path(),
+                "SECRET",
+                RegexOptions {
+                    path: Some(".env".into()),
+                    ..RegexOptions::default()
+                },
+            )
+            .await
+            .is_err(),
+        ".env must remain blocked for regex even when SMGREP_ALLOW_IGNORED_READ=1"
+    );
+    std::env::remove_var("SMGREP_ALLOW_IGNORED_READ");
+
+    // 6. Raw HTTP header + DaemonClient index with SMGREP_CHUNK_MODE and SMGREP_LMDB_MAP_MB.
+    // 140L fn_alpha + 90L fn_beta (231L total): AST keeps 2 chunks (both <= 150L);
+    // Lines65 (max_lines=100) MUST emit at least 3 chunks.
+    let ws_idx = TempDir::new().unwrap();
+    fs::create_dir_all(ws_idx.path().join("src")).unwrap();
+    let mut multi_src = String::from("pub fn fn_alpha() -> usize {\n    let mut s = 0;\n");
+    for i in 0..136 {
+        multi_src.push_str(&format!("    s += {i};\n"));
+    }
+    multi_src.push_str("    s\n}\n\npub fn fn_beta() -> usize {\n    let mut t = 0;\n");
+    for i in 0..86 {
+        multi_src.push_str(&format!("    t += {i};\n"));
+    }
+    multi_src.push_str("    t\n}\n");
+    fs::write(ws_idx.path().join("src/two_fns.rs"), multi_src).unwrap();
+
+    let ast_hdr_resp = raw_http
+        .post(format!("{}/v1/index", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-chunk-mode", "ast")
+        .header("x-smgrep-lmdb-map-mb", "64")
+        .json(&serde_json::json!({
+            "root": ws_idx.path(),
+            "model": "embeddinggemma-2-q8-768",
+            "force": true,
+            "switch_model": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ast_hdr_resp.status().is_success());
+    let rep_ast: smgrep_engine::store::IndexReport = ast_hdr_resp.json().await.unwrap();
+
+    let l65_hdr_resp = raw_http
+        .post(format!("{}/v1/index", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-chunk-mode", "lines65")
+        .header("x-smgrep-lmdb-map-mb", "64")
+        .json(&serde_json::json!({
+            "root": ws_idx.path(),
+            "model": "embeddinggemma-2-q8-768",
+            "force": true,
+            "switch_model": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(l65_hdr_resp.status().is_success());
+    let rep_lines65: smgrep_engine::store::IndexReport = l65_hdr_resp.json().await.unwrap();
+
+    assert_eq!(rep_ast.total_chunks, 2, "AST mode should yield 2 fn chunks");
+    assert!(
+        rep_lines65.total_chunks > rep_ast.total_chunks,
+        "x-smgrep-chunk-mode=lines65 header must override running daemon chunk mode (ast={}, lines65={})",
+        rep_ast.total_chunks,
+        rep_lines65.total_chunks
+    );
 
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();

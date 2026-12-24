@@ -20,14 +20,15 @@ use crate::lsp::LspManager;
 use crate::outline::extract_outline;
 use crate::patch::{edit_symbol_native, patch_file};
 use crate::read::{read_lines_with_allow_ignored, read_symbol_with_options};
-use crate::regex_search::regex_search;
+use crate::regex_search::regex_search_with_allow_ignored;
 use crate::repo_config::{RepoConfig, CONFIG_FILENAME};
 use crate::repo_map::{build_repo_map, RepoMapResult};
 use crate::reranker::Reranker;
 use crate::search::{hybrid_search, hybrid_search_pair_with_backends};
 use crate::store::{
     clean_workspace_index, count_stale_files, index_status, index_workspace,
-    resolve_index_model_id, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
+    index_workspace_with_overrides, resolve_index_model_id, IndexManifest, IndexOptions,
+    IndexReport, INDEX_DIR_NAME,
 };
 use crate::verify::{run_verify_with_overrides, VerifyResult};
 use crate::watch::FileWatcher;
@@ -421,9 +422,7 @@ struct ClientEnvOverrides {
     trust_file: Option<PathBuf>,
     allow_ignored_read: Option<bool>,
     max_output_bytes: Option<usize>,
-    #[allow(dead_code)]
     lmdb_map_mb: Option<usize>,
-    #[allow(dead_code)]
     chunk_mode: Option<String>,
 }
 
@@ -513,8 +512,12 @@ async fn handle_index(
     Json(req): Json<IndexRequest>,
 ) -> std::result::Result<Json<IndexReport>, ApiError> {
     state.touch_global();
-    // Coordinator will wire `index_workspace_with_overrides` after merging sibling Wave 3 commits.
-    let _env_ov = ClientEnvOverrides::from_headers(&headers);
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let chunk_mode = env_ov.chunk_mode.as_deref().map(|m| match m {
+        "lines65" | "lines" => crate::chunker::ChunkMode::Lines65,
+        _ => crate::chunker::ChunkMode::Ast,
+    });
+    let lmdb_map_mb = env_ov.lmdb_map_mb;
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
@@ -548,11 +551,12 @@ async fn handle_index(
     let root = ws.root.clone();
     let _write_guard = ws.index_lock.write().await;
     let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
-    let report =
-        tokio::task::spawn_blocking(move || index_workspace(&root, emb_guard.as_mut(), &opts))
-            .await
-            .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-            .map_err(ApiError::internal)?;
+    let report = tokio::task::spawn_blocking(move || {
+        index_workspace_with_overrides(&root, emb_guard.as_mut(), &opts, lmdb_map_mb, chunk_mode)
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(ApiError::internal)?;
     drop(_write_guard);
 
     state
@@ -624,17 +628,21 @@ async fn handle_regex(
     Json(req): Json<RegexRequest>,
 ) -> std::result::Result<Json<Vec<RegexMatch>>, ApiError> {
     state.touch_global();
-    // Coordinator will wire `regex_search_with_allow_ignored` after merging sibling Wave 3 commits.
-    let _env_ov = ClientEnvOverrides::from_headers(&headers);
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let allow_ignored = env_ov
+        .allow_ignored_read
+        .unwrap_or_else(crate::ignore_rules::allow_ignored_read_from_env);
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
-    let matches = tokio::task::spawn_blocking(move || regex_search(&root, &req.pattern, &req.opts))
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-        .map_err(ApiError::internal)?;
+    let matches = tokio::task::spawn_blocking(move || {
+        regex_search_with_allow_ignored(&root, &req.pattern, &req.opts, allow_ignored)
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(ApiError::internal)?;
     Ok(Json(matches))
 }
 

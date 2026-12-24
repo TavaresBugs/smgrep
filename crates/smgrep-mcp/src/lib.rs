@@ -546,7 +546,7 @@ impl From<McpSearchMode> for SearchMode {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchToolRequest {
-    /// Behavior query or symbol name (prefer English for CPU).
+    /// Query/symbol. Write in English (keep code/literals).
     pub query: String,
     /// Workspace root override.
     pub root: Option<String>,

@@ -64,6 +64,10 @@ const SECOND_CHUNK_RRF_RATIO: f32 = 0.60;
 const MIN_DISTINCT_CODE_FILES: usize = 3;
 /// Upper bound on lines rendered for a single fused adjacent block (2 chunks + gap).
 const FUSED_EXCERPT_LINES: usize = EXCERPT_LINES * 2 + ADJACENT_MERGE_MAX_GAP;
+/// Maximum line span expanded in full when a hit is a slice of a larger enclosing AST symbol.
+const WHOLE_SYMBOL_MAX_LINES: usize = 180;
+/// Small line gap below which stitched multi-window slices inside one symbol merge cleanly.
+const STITCH_MERGE_GAP_LINES: usize = 5;
 /// Maximum unshown non-container functions listed per shown file in `# Other functions in shown files`.
 const MAX_OTHER_FUNCTIONS_PER_FILE: usize = 30;
 
@@ -139,6 +143,7 @@ impl BriefMergeConfig {
     }
 }
 
+#[cfg(test)]
 fn effective_tail_excerpt_lines(cfg: BriefMergeConfig, shown: usize, used: usize) -> usize {
     if cfg.tail_excerpt_explicit {
         return cfg.tail_excerpt_lines;
@@ -146,7 +151,7 @@ fn effective_tail_excerpt_lines(cfg: BriefMergeConfig, shown: usize, used: usize
     let remaining_blocks = cfg.code_files.saturating_sub(shown).max(1);
     let remaining_chars = MAX_CODE_CHARS.saturating_sub(used);
     let share = remaining_chars / remaining_blocks;
-    (share / 40).clamp(cfg.tail_excerpt_lines, 100)
+    (share / 40).clamp(cfg.tail_excerpt_lines, WHOLE_SYMBOL_MAX_LINES)
 }
 
 /// The searches run for one description, each best first.
@@ -716,8 +721,27 @@ fn covered_fraction(lo: usize, hi: usize, printed: &[(usize, usize)]) -> f64 {
     cov as f64 / total as f64
 }
 
-/// Per-file Tree-sitter outline cache shared across header annotation and
-/// `# Other functions in shown files` so each shown file is parsed at most once.
+/// Per-file line cache so each shown file is read from disk at most once per brief render.
+#[derive(Default)]
+struct FileLinesCache {
+    entries: HashMap<String, Option<Vec<String>>>,
+}
+
+impl FileLinesCache {
+    fn get(&mut self, root: &Path, rel: &str) -> Option<&[String]> {
+        if !self.entries.contains_key(rel) {
+            let parsed = resolve_workspace_path_checked(root, rel)
+                .ok()
+                .and_then(|abs| std::fs::read_to_string(abs).ok())
+                .map(|s| s.lines().map(str::to_string).collect::<Vec<_>>());
+            self.entries.insert(rel.to_string(), parsed);
+        }
+        self.entries.get(rel).and_then(Option::as_deref)
+    }
+}
+
+/// Per-file Tree-sitter outline cache shared across pre-render symbol lookup, header annotation,
+/// and `# Other functions in shown files` so each shown file is parsed at most once.
 #[derive(Default)]
 struct OutlineCache {
     entries: HashMap<String, Option<Vec<SymbolOutline>>>,
@@ -733,6 +757,27 @@ impl OutlineCache {
                 }
                 let abs = resolve_workspace_path_checked(root, rel).ok()?;
                 let text = std::fs::read_to_string(abs).ok()?;
+                extract_outline_from_str(lang, &text).ok()
+            })();
+            self.entries.insert(rel.to_string(), parsed);
+        }
+        self.entries.get(rel).and_then(|opt| opt.as_deref())
+    }
+
+    fn get_with_lines(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        lines_cache: &mut FileLinesCache,
+    ) -> Option<&[SymbolOutline]> {
+        if !self.entries.contains_key(rel) {
+            let parsed = (|| {
+                let lang = Language::from_path(Path::new(rel));
+                if lang == Language::Markdown || lang == Language::Unknown {
+                    return None;
+                }
+                let lines = lines_cache.get(root, rel)?;
+                let text = lines.join("\n");
                 extract_outline_from_str(lang, &text).ok()
             })();
             self.entries.insert(rel.to_string(), parsed);
@@ -813,32 +858,66 @@ impl PartialSymbolInfo {
             self.total_lines()
         )
     }
+
+    fn format_annotation_windows(&self, windows: &[(usize, usize)]) -> String {
+        if windows.len() <= 1 {
+            let (s, e) = windows
+                .first()
+                .copied()
+                .unwrap_or((self.sym_start, self.sym_end));
+            return self.format_annotation(s, e);
+        }
+        let shown = windows
+            .iter()
+            .map(|&(s, e)| format!("{s}-{e}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            " [full symbol: {} lines {}-{} ({}L; shown {shown})]",
+            self.name,
+            self.sym_start,
+            self.sym_end,
+            self.total_lines()
+        )
+    }
+
+    fn is_fully_covered_by(&self, windows: &[(usize, usize)]) -> bool {
+        let mut cur = self.sym_start;
+        for &(lo, hi) in windows {
+            if hi < cur {
+                continue;
+            }
+            if lo > cur {
+                return false;
+            }
+            cur = hi.saturating_add(1);
+            if cur > self.sym_end {
+                return true;
+            }
+        }
+        cur > self.sym_end
+    }
 }
 
-fn find_partial_symbol_for_block(
+fn find_enclosing_symbol(
     root: Option<&Path>,
     cache: &mut OutlineCache,
+    lines_cache: &mut FileLinesCache,
     path: &str,
     start: usize,
     end: usize,
 ) -> Option<PartialSymbolInfo> {
     let r = root?;
-    let syms = cache.get(r, path)?;
+    let syms = cache.get_with_lines(r, path, lines_cache)?;
     let sym = most_specific_enclosing_symbol(syms, start, end)?;
     if sym.name.trim().is_empty() {
         return None;
     }
-    let shown_lo = start.max(sym.start_line);
-    let shown_hi = end.min(sym.end_line);
-    if shown_lo > sym.start_line || shown_hi < sym.end_line {
-        Some(PartialSymbolInfo {
-            name: sym.name.clone(),
-            sym_start: sym.start_line,
-            sym_end: sym.end_line,
-        })
-    } else {
-        None
-    }
+    Some(PartialSymbolInfo {
+        name: sym.name.clone(),
+        sym_start: sym.start_line,
+        sym_end: sym.end_line,
+    })
 }
 
 struct RenderedBlock {
@@ -1251,42 +1330,1043 @@ pub fn render_brief_with_root(root: &Path, descriptions: &[DescriptionHits]) -> 
     render_brief_inner(Some(root), descriptions, BriefMergeConfig::from_env())
 }
 
-fn try_render_code_hit(
-    root: Option<&Path>,
+fn merge_windows(mut windows: Vec<(usize, usize)>, max_gap: usize) -> Vec<(usize, usize)> {
+    windows.retain(|&(lo, hi)| lo > 0 && hi >= lo);
+    if windows.is_empty() {
+        return windows;
+    }
+    windows.sort_by_key(|&(lo, hi)| (lo, hi));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for (lo, hi) in windows {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1.saturating_add(max_gap).saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+fn range_covered_by_windows(lo: usize, hi: usize, windows: &[(usize, usize)]) -> bool {
+    let mut cur = lo;
+    for &(w_lo, w_hi) in windows {
+        if w_hi < cur {
+            continue;
+        }
+        if w_lo > cur {
+            return false;
+        }
+        cur = w_hi.saturating_add(1);
+        if cur > hi {
+            return true;
+        }
+    }
+    cur > hi
+}
+
+type LineWindow = (usize, usize);
+type FormattedWindows = (usize, usize, String, usize, Vec<LineWindow>);
+type RenderedBriefBlocks = (
+    Vec<RenderedBlock>,
+    Vec<String>,
+    HashMap<String, Vec<LineWindow>>,
+);
+
+fn format_windows_with_budget(
+    path: &str,
+    file_lines: &[String],
+    raw_windows: &[LineWindow],
+    max_chars: usize,
+) -> Option<FormattedWindows> {
+    if file_lines.is_empty() {
+        return None;
+    }
+    let clamped: Vec<(usize, usize)> = raw_windows
+        .iter()
+        .filter_map(|&(lo, hi)| {
+            let c_lo = lo.clamp(1, file_lines.len());
+            let c_hi = hi.clamp(1, file_lines.len());
+            (c_hi >= c_lo).then_some((c_lo, c_hi))
+        })
+        .collect();
+    let windows = merge_windows(clamped, 0);
+    let first_start = windows.first()?.0;
+    let final_end = windows.last()?.1;
+    let max_width = final_end.to_string().len();
+
+    let mut out = String::new();
+    let mut acc_chars = 0usize;
+    let mut rendered_windows: Vec<(usize, usize)> = Vec::new();
+    let mut last_rendered_line: Option<usize> = None;
+    let mut prev_win_end: Option<usize> = None;
+    let mut budget_cut = false;
+
+    for &(w_lo, w_hi) in &windows {
+        let mut formatted: Vec<(usize, String)> = Vec::new();
+        for ln in w_lo..=w_hi {
+            let text = &file_lines[ln - 1];
+            if !text.trim().is_empty() {
+                let mut rendered = String::new();
+                let _ = writeln!(
+                    rendered,
+                    "{:>max_width$} | {}",
+                    ln,
+                    clip(text.trim_end(), MAX_LINE_CHARS)
+                );
+                formatted.push((ln, rendered));
+            }
+        }
+        if formatted.is_empty() {
+            continue;
+        }
+
+        let mut kept = 0usize;
+        let mut win_chars = 0usize;
+        for (_, s) in &formatted {
+            let c = s.chars().count();
+            if acc_chars + win_chars + c > max_chars {
+                budget_cut = true;
+                break;
+            }
+            win_chars += c;
+            kept += 1;
+        }
+        if kept == 0 {
+            if rendered_windows.is_empty() {
+                return None;
+            }
+            budget_cut = true;
+            break;
+        }
+
+        if let Some(p_end) = prev_win_end {
+            if w_lo > p_end.saturating_add(1) {
+                let g_lo = p_end + 1;
+                let g_hi = w_lo - 1;
+                let gap = g_hi - g_lo + 1;
+                let noun = if gap == 1 { "line" } else { "lines" };
+                let _ = writeln!(out, "... ({gap} {noun} omitted: lines {g_lo}-{g_hi})");
+            }
+        }
+        for (_, s) in &formatted[..kept] {
+            out.push_str(s);
+        }
+        acc_chars += win_chars;
+        let win_end_rendered = if kept == formatted.len() {
+            w_hi
+        } else {
+            formatted[kept - 1].0
+        };
+        rendered_windows.push((w_lo, win_end_rendered));
+        last_rendered_line = Some(win_end_rendered);
+        prev_win_end = Some(win_end_rendered);
+
+        if budget_cut {
+            break;
+        }
+    }
+
+    let last_line = last_rendered_line?;
+    let header_end = if budget_cut { last_line } else { final_end };
+    if budget_cut && final_end > header_end {
+        let omitted = final_end - header_end;
+        out.push_str(&format_omitted_note(
+            omitted,
+            true,
+            path,
+            header_end + 1,
+            final_end,
+        ));
+    }
+    Some((first_start, header_end, out, acc_chars, rendered_windows))
+}
+
+fn measure_single_chars(
     hit: &SearchHit,
     stems: &HashSet<String>,
-    shown: usize,
-    used: usize,
-    base_max_lines: usize,
+    max_lines: usize,
+    keep_preamble: bool,
+) -> usize {
+    excerpt_with_budget(hit, stems, max_lines, keep_preamble, usize::MAX)
+        .map(|(_, _, _, sz)| sz)
+        .unwrap_or(0)
+}
+
+fn measure_windows_chars(file_lines: &[String], windows: &[(usize, usize)]) -> usize {
+    if file_lines.is_empty() || windows.is_empty() {
+        return 0;
+    }
+    let final_end = windows.last().unwrap().1.min(file_lines.len());
+    let max_width = final_end.to_string().len();
+    let mut total = 0usize;
+    for &(w_lo, w_hi) in windows {
+        let lo = w_lo.clamp(1, file_lines.len());
+        let hi = w_hi.clamp(1, file_lines.len());
+        for ln in lo..=hi {
+            let text = &file_lines[ln - 1];
+            if !text.trim().is_empty() {
+                total += max_width + 3 + clip(text.trim_end(), MAX_LINE_CHARS).chars().count() + 1;
+            }
+        }
+    }
+    total
+}
+
+enum BlockBody {
+    Single {
+        hit: SearchHit,
+        keep_preamble: bool,
+        desired_max_lines: usize,
+        floor_max_lines: usize,
+        anchor: Option<(usize, usize)>,
+        pre_omitted: usize,
+        fallback_stitch: Option<Vec<(usize, usize)>>,
+    },
+    Stitched {
+        path: String,
+        symbol: Option<String>,
+        score: f32,
+        match_pct: Option<f32>,
+        windows: Vec<(usize, usize)>,
+        floor_windows: Vec<(usize, usize)>,
+    },
+}
+
+struct PlannedCodeBlock<'a> {
+    path: &'a str,
+    primary_hit: &'a SearchHit,
+    secondary_hit: Option<&'a SearchHit>,
     is_fused: bool,
-) -> Option<(usize, usize, String, String, usize)> {
-    let is_top_block = shown < MIN_WINDOW_TOP_N;
-    let expanded = if is_top_block && !is_fused {
-        root.and_then(|r| expand_min_window(r, hit))
+    enclosing: Option<PartialSymbolInfo>,
+    extra_match_ranges: Vec<(usize, usize)>,
+    body: Option<BlockBody>,
+}
+
+impl<'a> PlannedCodeBlock<'a> {
+    fn covers_range(&self, lo: usize, hi: usize) -> bool {
+        let (p_lo, p_hi) = hit_bounds(self.primary_hit);
+        if p_lo <= lo && hi <= p_hi {
+            return true;
+        }
+        if let Some(sec) = self.secondary_hit {
+            let (s_lo, s_hi) = hit_bounds(sec);
+            let m_lo = p_lo.min(s_lo);
+            let m_hi = p_hi.max(s_hi);
+            if m_lo <= lo && hi <= m_hi {
+                return true;
+            }
+        }
+        if let Some(ref sym) = self.enclosing {
+            if sym.total_lines() <= WHOLE_SYMBOL_MAX_LINES
+                && sym.sym_start <= lo
+                && hi <= sym.sym_end
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_same_enclosing(&self, sym: &PartialSymbolInfo) -> bool {
+        self.enclosing
+            .as_ref()
+            .is_some_and(|e| e.sym_start == sym.sym_start && e.sym_end == sym.sym_end)
+    }
+
+    fn push_extra_range(&mut self, lo: usize, hi: usize) {
+        if !self.extra_match_ranges.contains(&(lo, hi)) {
+            self.extra_match_ranges.push((lo, hi));
+        }
+    }
+}
+
+fn build_block_body(
+    root: Option<&Path>,
+    lines_cache: &mut FileLinesCache,
+    pb: &PlannedCodeBlock<'_>,
+    idx: usize,
+    cfg: BriefMergeConfig,
+    stems: &HashSet<String>,
+) -> BlockBody {
+    let is_top_block = idx < MIN_WINDOW_TOP_N;
+    let tail_cap_explicit = cfg.tail_excerpt_explicit && !is_top_block;
+
+    if pb.is_fused {
+        let secondary = pb.secondary_hit.unwrap();
+        let v0_max_lines = if is_top_block {
+            TOP_FULL_EXCERPT_LINES
+        } else if tail_cap_explicit {
+            cfg.tail_excerpt_lines
+        } else {
+            pb.primary_hit
+                .content
+                .as_deref()
+                .map(|c| c.lines().count())
+                .unwrap_or(cfg.tail_excerpt_lines)
+        };
+        let v0_hit = if is_top_block {
+            root.and_then(|r| expand_min_window(r, pb.primary_hit))
+        } else {
+            None
+        };
+        let v0_active = v0_hit.as_ref().map(|(h, _, _)| h).unwrap_or(pb.primary_hit);
+        let v0_window =
+            excerpt_with_budget(v0_active, stems, v0_max_lines, is_top_block, MAX_CODE_CHARS)
+                .map(|(s, e, _, _)| (s, e));
+        let (fused, pre_omitted) = fuse_adjacent_hits(root, pb.primary_hit, secondary, v0_window);
+        let fused_lines = fused
+            .content
+            .as_deref()
+            .map(|c| c.lines().count())
+            .unwrap_or(0);
+        let desired = fused_lines.min(FUSED_EXCERPT_LINES);
+        let floor = if is_top_block {
+            desired.min(MIN_WINDOW_LINES)
+        } else {
+            desired.min(cfg.tail_excerpt_lines)
+        };
+        return BlockBody::Single {
+            hit: fused,
+            keep_preamble: true,
+            desired_max_lines: desired,
+            floor_max_lines: floor,
+            anchor: None,
+            pre_omitted,
+            fallback_stitch: None,
+        };
+    }
+
+    let (h_lo, h_hi) = hit_bounds(pb.primary_hit);
+    let raw_hit_lines = pb
+        .primary_hit
+        .content
+        .as_deref()
+        .map(|c| c.lines().count())
+        .unwrap_or(0);
+    let file_lines = root.and_then(|r| lines_cache.get(r, pb.path));
+
+    // Explicit tail override preserves user-configured fixed line cap for blocks 3..5.
+    if tail_cap_explicit {
+        let cap = cfg.tail_excerpt_lines;
+        return BlockBody::Single {
+            hit: pb.primary_hit.clone(),
+            keep_preamble: false,
+            desired_max_lines: cap,
+            floor_max_lines: cap,
+            anchor: None,
+            pre_omitted: 0,
+            fallback_stitch: None,
+        };
+    }
+
+    // Pre-render full symbol expansion for sliced symbols up to WHOLE_SYMBOL_MAX_LINES (180L).
+    if let (Some(sym), Some(lines)) = (pb.enclosing.as_ref(), file_lines) {
+        if sym.total_lines() <= WHOLE_SYMBOL_MAX_LINES && !lines.is_empty() {
+            let lead_lo = if h_lo < sym.sym_start && sym.sym_start - h_lo <= 10 {
+                h_lo
+            } else {
+                sym.sym_start
+            };
+            let target_lo = lead_lo.min(h_lo).clamp(1, lines.len());
+            let target_hi = sym.sym_end.max(h_hi).clamp(target_lo, lines.len());
+            let span = target_hi - target_lo + 1;
+            if span <= WHOLE_SYMBOL_MAX_LINES + 10 {
+                let mut expanded = pb.primary_hit.clone();
+                expanded.start_line = target_lo;
+                expanded.end_line = target_hi;
+                expanded.content = Some(lines[target_lo - 1..target_hi].join("\n"));
+                let fallback_stitch = if !pb.extra_match_ranges.is_empty() {
+                    let mut wins = Vec::with_capacity(1 + pb.extra_match_ranges.len());
+                    wins.push((h_lo.clamp(1, lines.len()), h_hi.clamp(1, lines.len())));
+                    wins.extend(pb.extra_match_ranges.iter().copied());
+                    let merged = merge_windows(wins, STITCH_MERGE_GAP_LINES);
+                    let total_win: usize = merged.iter().map(|&(a, b)| b - a + 1).sum();
+                    (merged.len() > 1 && total_win <= TOP_FULL_EXCERPT_LINES).then_some(merged)
+                } else {
+                    None
+                };
+                let floor = if is_top_block {
+                    span.min(MIN_WINDOW_LINES)
+                } else {
+                    span.min(cfg.tail_excerpt_lines)
+                };
+                return BlockBody::Single {
+                    hit: expanded,
+                    keep_preamble: true,
+                    desired_max_lines: span,
+                    floor_max_lines: floor,
+                    anchor: None,
+                    pre_omitted: 0,
+                    fallback_stitch,
+                };
+            }
+        }
+    }
+
+    // Multi-window stitch for >180L symbols when primary + extra match slices fit inside 150L.
+    if !pb.extra_match_ranges.is_empty() {
+        if let Some(lines) = file_lines {
+            let mut wins = Vec::with_capacity(1 + pb.extra_match_ranges.len());
+            wins.push((h_lo.clamp(1, lines.len()), h_hi.clamp(1, lines.len())));
+            wins.extend(pb.extra_match_ranges.iter().copied());
+            let merged = merge_windows(wins, STITCH_MERGE_GAP_LINES);
+            let total_win: usize = merged.iter().map(|&(a, b)| b - a + 1).sum();
+            if merged.len() > 1 && total_win <= TOP_FULL_EXCERPT_LINES {
+                let floor_cap = if is_top_block {
+                    MIN_WINDOW_LINES
+                } else {
+                    cfg.tail_excerpt_lines
+                };
+                let (p_lo, p_hi) = merged[0];
+                let floor_hi = p_hi.min(p_lo.saturating_add(floor_cap.saturating_sub(1)));
+                return BlockBody::Stitched {
+                    path: pb.path.to_string(),
+                    symbol: pb.primary_hit.symbol.clone(),
+                    score: pb.primary_hit.score,
+                    match_pct: pb.primary_hit.match_pct,
+                    windows: merged,
+                    floor_windows: vec![(p_lo, floor_hi)],
+                };
+            }
+        }
+    }
+
+    // Fallback: top-2 minWin65 expansion (when no enclosing AST symbol applies) or full hit slice.
+    let expanded = if is_top_block {
+        root.and_then(|r| expand_min_window(r, pb.primary_hit))
     } else {
         None
     };
-    let (active, anchor, max_lines) = match expanded.as_ref() {
-        Some((exp, orig_lo, orig_hi)) => (exp, Some((*orig_lo, *orig_hi)), TOP_FULL_EXCERPT_LINES),
-        None if is_fused => (hit, None, FUSED_EXCERPT_LINES),
-        None if is_top_block => (hit, None, TOP_FULL_EXCERPT_LINES),
-        None => (hit, None, base_max_lines),
+    let (active, anchor, desired) = match expanded {
+        Some((exp, orig_lo, orig_hi)) => {
+            let len = exp
+                .content
+                .as_deref()
+                .map(|c| c.lines().count())
+                .unwrap_or(raw_hit_lines);
+            (
+                exp,
+                Some((orig_lo, orig_hi)),
+                len.min(TOP_FULL_EXCERPT_LINES),
+            )
+        }
+        None if is_top_block => (
+            pb.primary_hit.clone(),
+            None,
+            raw_hit_lines.min(TOP_FULL_EXCERPT_LINES),
+        ),
+        None => (pb.primary_hit.clone(), None, raw_hit_lines),
     };
-    let remaining = MAX_CODE_CHARS.saturating_sub(used);
-    let (start, end, text, size) =
-        excerpt_with_budget(active, stems, max_lines, is_top_block, remaining)?;
-    let mut header = format_search_hit_header(
-        &active.path,
-        start,
-        end,
-        active.symbol.as_deref(),
-        active.score,
-        active.match_pct,
-    );
-    if let Some((orig_lo, orig_hi)) = anchor {
-        let _ = write!(header, " [anchor {orig_lo}-{orig_hi}]");
+    let floor = if is_top_block {
+        desired.min(MIN_WINDOW_LINES)
+    } else {
+        desired.min(cfg.tail_excerpt_lines)
+    };
+    BlockBody::Single {
+        hit: active,
+        keep_preamble: is_top_block,
+        desired_max_lines: desired,
+        floor_max_lines: floor,
+        anchor,
+        pre_omitted: 0,
+        fallback_stitch: None,
     }
-    Some((start, end, header, format!("{text}\n"), size))
+}
+
+const FORWARDER_MAX_LINES: usize = 35;
+const FORWARDER_MAX_STATEMENTS: usize = 4;
+
+fn contains_whole_word(text: &str, word: &str) -> bool {
+    let wb = word.as_bytes();
+    let tb = text.as_bytes();
+    if wb.is_empty() || tb.len() < wb.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident(tb[abs - 1]);
+        let end = abs + wb.len();
+        let after_ok = end == tb.len() || !is_ident(tb[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn strip_line_comments_and_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut in_str: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if ch == '#' && i + 1 < chars.len() && chars[i + 1] != '[' && chars[i + 1] != '!' {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            in_str = Some(ch);
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn is_forwarder_noise_call(name: &str) -> bool {
+    matches!(
+        name,
+        "fn" | "def"
+            | "func"
+            | "function"
+            | "async"
+            | "pub"
+            | "return"
+            | "await"
+            | "let"
+            | "const"
+            | "mut"
+            | "where"
+            | "impl"
+            | "sizeof"
+            | "typeof"
+            | "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_default"
+            | "unwrap_or_else"
+            | "expect"
+            | "into"
+            | "from"
+            | "try_into"
+            | "try_from"
+            | "clone"
+            | "copied"
+            | "cloned"
+            | "default"
+            | "some"
+            | "ok"
+            | "err"
+            | "vec"
+            | "format"
+            | "to_string"
+            | "to_owned"
+            | "as_str"
+            | "as_deref"
+            | "as_ref"
+            | "map"
+            | "map_err"
+            | "and_then"
+            | "or_else"
+            | "filter"
+            | "collect"
+            | "iter"
+            | "into_iter"
+            | "len"
+            | "is_empty"
+            | "push"
+            | "insert"
+            | "get"
+            | "parse"
+            | "trim"
+            | "split"
+            | "rsplit"
+            | "next"
+            | "lines"
+            | "chars"
+            | "starts_with"
+            | "ends_with"
+            | "contains"
+            | "to_lowercase"
+            | "to_ascii_lowercase"
+            | "render_tool_result"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "Parameters"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "Mutex"
+    )
+}
+
+fn detect_possible_forwarder(
+    lines: &[&str],
+    sym_name: Option<&str>,
+    sym_kind: Option<&str>,
+) -> Option<String> {
+    if !matches!(sym_kind, None | Some("function") | Some("method")) {
+        return None;
+    }
+    if lines.is_empty() || lines.len() > FORWARDER_MAX_LINES {
+        return None;
+    }
+
+    let mut decl_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with('*')
+            || t.starts_with("#[")
+            || t.starts_with("#![")
+            || t.starts_with('@')
+        {
+            continue;
+        }
+        decl_idx = Some(idx);
+        break;
+    }
+    let start = decl_idx?;
+    let decl = lines[start].trim();
+    if [
+        "struct ",
+        "enum ",
+        "const ",
+        "type ",
+        "trait ",
+        "impl ",
+        "class ",
+        "interface ",
+    ]
+    .iter()
+    .any(|kw| contains_whole_word(decl, kw.trim()))
+    {
+        return None;
+    }
+    let looks_like_fn = ["fn", "def", "func", "function"]
+        .iter()
+        .any(|kw| contains_whole_word(decl, kw));
+    if !looks_like_fn {
+        return None;
+    }
+
+    // Find start of body (after signature closing `)` / `{` or `:`).
+    let mut body_start = start;
+    let mut found_body = false;
+    for (idx, line) in lines.iter().enumerate().skip(start) {
+        let clean = strip_line_comments_and_strings(line);
+        if clean.contains('{') || (decl.starts_with("def ") && clean.trim_end().ends_with(':')) {
+            body_start = idx + 1;
+            found_body = true;
+            break;
+        }
+    }
+    if !found_body || body_start >= lines.len() {
+        return None;
+    }
+
+    const CONTROL_FLOW: &[&str] = &[
+        "if", "else", "for", "while", "loop", "match", "switch", "try", "catch", "except",
+    ];
+
+    let mut semicolons = 0usize;
+    let mut method_calls: Vec<String> = Vec::new();
+    let mut plain_calls: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for line in &lines[body_start..] {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with('*')
+            || t.starts_with("#[")
+            || t.starts_with('@')
+        {
+            continue;
+        }
+        let clean = strip_line_comments_and_strings(line);
+        if CONTROL_FLOW
+            .iter()
+            .any(|kw| contains_whole_word(&clean, kw))
+        {
+            return None;
+        }
+        semicolons += clean.chars().filter(|&c| c == ';').count();
+        if semicolons > FORWARDER_MAX_STATEMENTS {
+            return None;
+        }
+
+        let bytes = clean.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let id_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    let ident = &clean[id_start..i];
+                    let mut p = id_start;
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    let is_method_call = p > 0 && bytes[p - 1] == b'.';
+                    if (!is_method_call && sym_name.is_some_and(|n| n == ident))
+                        || is_forwarder_noise_call(ident)
+                    {
+                        continue;
+                    }
+                    if seen.insert(ident.to_string()) {
+                        if is_method_call {
+                            method_calls.push(ident.to_string());
+                        } else {
+                            plain_calls.push(ident.to_string());
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let total_targets = method_calls.len() + plain_calls.len();
+    if !(1..=3).contains(&total_targets) {
+        return None;
+    }
+    method_calls
+        .into_iter()
+        .next_back()
+        .or_else(|| plain_calls.into_iter().next())
+}
+
+fn render_planned_blocks(
+    root: Option<&Path>,
+    mut selected: Vec<PlannedCodeBlock<'_>>,
+    cfg: BriefMergeConfig,
+    stems: &HashSet<String>,
+    outline_cache: &mut OutlineCache,
+    lines_cache: &mut FileLinesCache,
+) -> RenderedBriefBlocks {
+    for (idx, pb) in selected.iter_mut().enumerate() {
+        let body = build_block_body(root, lines_cache, pb, idx, cfg, stems);
+        pb.body = Some(body);
+    }
+
+    // Pass 1: reserve minimum floors in rank order.
+    let mut allocated: Vec<usize> = vec![0; selected.len()];
+    let mut reserved_total = 0usize;
+    for (idx, pb) in selected.iter().enumerate() {
+        let floor_cost = match pb.body.as_ref().unwrap() {
+            BlockBody::Single {
+                hit,
+                keep_preamble,
+                floor_max_lines,
+                ..
+            } => measure_single_chars(hit, stems, *floor_max_lines, *keep_preamble),
+            BlockBody::Stitched { floor_windows, .. } => root
+                .and_then(|r| lines_cache.get(r, pb.path))
+                .map(|fl| measure_windows_chars(fl, floor_windows))
+                .unwrap_or(0),
+        };
+        let remaining = MAX_CODE_CHARS.saturating_sub(reserved_total);
+        let take = floor_cost.min(remaining);
+        allocated[idx] = take;
+        reserved_total += take;
+    }
+
+    // Pass 2: distribute remaining surplus in rank order (B1 -> B5), no fixed 100L tail cap.
+    let mut surplus = MAX_CODE_CHARS.saturating_sub(reserved_total);
+    for (idx, pb) in selected.iter().enumerate() {
+        let is_top_block = idx < MIN_WINDOW_TOP_N;
+        if cfg.tail_excerpt_explicit && !is_top_block {
+            continue;
+        }
+        let full_cost = match pb.body.as_ref().unwrap() {
+            BlockBody::Single {
+                hit,
+                keep_preamble,
+                desired_max_lines,
+                ..
+            } => measure_single_chars(hit, stems, *desired_max_lines, *keep_preamble),
+            BlockBody::Stitched { windows, .. } => root
+                .and_then(|r| lines_cache.get(r, pb.path))
+                .map(|fl| measure_windows_chars(fl, windows))
+                .unwrap_or(0),
+        };
+        let need = full_cost.saturating_sub(allocated[idx]);
+        let grant = need.min(surplus);
+        allocated[idx] += grant;
+        surplus = surplus.saturating_sub(grant);
+    }
+
+    // Final render within each block's exact allocation.
+    let mut blocks: Vec<RenderedBlock> = Vec::new();
+    let mut shown_file_order: Vec<String> = Vec::new();
+    let mut printed_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+
+    for (idx, pb) in selected.into_iter().enumerate() {
+        let budget = allocated[idx];
+        let body_plan = pb.body.unwrap();
+        let file_lines = root.and_then(|r| lines_cache.get(r, pb.path));
+
+        let rendered = match body_plan {
+            BlockBody::Stitched {
+                path,
+                symbol,
+                score,
+                match_pct,
+                windows,
+                ..
+            } => file_lines.and_then(|fl| {
+                let (s, e, body, _, rwins) =
+                    format_windows_with_budget(&path, fl, &windows, budget)?;
+                let hdr =
+                    format_search_hit_header(&path, s, e, symbol.as_deref(), score, match_pct);
+                Some((s, e, hdr, body, rwins))
+            }),
+            BlockBody::Single {
+                hit,
+                keep_preamble,
+                desired_max_lines,
+                anchor,
+                pre_omitted,
+                fallback_stitch,
+                ..
+            } => {
+                let full_needed =
+                    measure_single_chars(&hit, stems, desired_max_lines, keep_preamble);
+                if full_needed > budget {
+                    if let (Some(stitch_wins), Some(fl)) = (fallback_stitch.as_deref(), file_lines)
+                    {
+                        format_windows_with_budget(&hit.path, fl, stitch_wins, budget).map(
+                            |(s, e, body, _, rwins)| {
+                                let hdr = format_search_hit_header(
+                                    &hit.path,
+                                    s,
+                                    e,
+                                    hit.symbol.as_deref(),
+                                    hit.score,
+                                    hit.match_pct,
+                                );
+                                (s, e, hdr, body, rwins)
+                            },
+                        )
+                    } else {
+                        excerpt_with_budget(&hit, stems, desired_max_lines, keep_preamble, budget)
+                            .map(|(s, e, mut body, _)| {
+                                if pre_omitted > 0 && !body.contains("omitted") {
+                                    let note = format_omitted_note(
+                                        pre_omitted,
+                                        false,
+                                        &hit.path,
+                                        e + 1,
+                                        e + pre_omitted,
+                                    );
+                                    let trimmed = body.trim_end_matches('\n');
+                                    body = format!("{trimmed}\n{note}\n");
+                                } else if !body.ends_with('\n') {
+                                    body.push('\n');
+                                }
+                                let mut hdr = format_search_hit_header(
+                                    &hit.path,
+                                    s,
+                                    e,
+                                    hit.symbol.as_deref(),
+                                    hit.score,
+                                    hit.match_pct,
+                                );
+                                if let Some((orig_lo, orig_hi)) = anchor {
+                                    let _ = write!(hdr, " [anchor {orig_lo}-{orig_hi}]");
+                                }
+                                (s, e, hdr, body, vec![(s, e)])
+                            })
+                    }
+                } else {
+                    excerpt_with_budget(&hit, stems, desired_max_lines, keep_preamble, budget).map(
+                        |(s, e, mut body, _)| {
+                            if pre_omitted > 0 && !body.contains("omitted") {
+                                let note = format_omitted_note(
+                                    pre_omitted,
+                                    false,
+                                    &hit.path,
+                                    e + 1,
+                                    e + pre_omitted,
+                                );
+                                let trimmed = body.trim_end_matches('\n');
+                                body = format!("{trimmed}\n{note}");
+                            }
+                            let mut hdr = format_search_hit_header(
+                                &hit.path,
+                                s,
+                                e,
+                                hit.symbol.as_deref(),
+                                hit.score,
+                                hit.match_pct,
+                            );
+                            if let Some((orig_lo, orig_hi)) = anchor {
+                                let _ = write!(hdr, " [anchor {orig_lo}-{orig_hi}]");
+                            }
+                            (s, e, hdr, body, vec![(s, e)])
+                        },
+                    )
+                }
+            }
+        };
+
+        let Some((start, end, mut header, mut body, rendered_windows)) = rendered else {
+            continue;
+        };
+        if !body.ends_with("\n\n") {
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push('\n');
+        }
+
+        // Annotate partial enclosing symbol only if rendered windows do not cover it whole.
+        let sym_info = pb.enclosing.or_else(|| {
+            let r = root?;
+            let syms = outline_cache.get_with_lines(r, pb.path, lines_cache)?;
+            let sym = most_specific_enclosing_symbol(syms, start, end)?;
+            if sym.name.trim().is_empty() {
+                return None;
+            }
+            Some(PartialSymbolInfo {
+                name: sym.name.clone(),
+                sym_start: sym.start_line,
+                sym_end: sym.end_line,
+            })
+        });
+        if let Some(ref sym) = sym_info {
+            if !sym.is_fully_covered_by(&rendered_windows) {
+                header.push_str(&sym.format_annotation_windows(&rendered_windows));
+            }
+        }
+
+        // Neutral forwarder hint without altering ranking: inspect enclosing symbol lines when known.
+        let forwarder_target = if let (Some(sym), Some(r)) = (sym_info.as_ref(), root) {
+            lines_cache.get(r, pb.path).and_then(|fl| {
+                let s_lo = sym.sym_start.clamp(1, fl.len());
+                let s_hi = sym.sym_end.clamp(s_lo, fl.len());
+                let sym_lines: Vec<&str> = fl[s_lo - 1..s_hi].iter().map(String::as_str).collect();
+                detect_possible_forwarder(
+                    &sym_lines,
+                    Some(sym.name.as_str()),
+                    pb.primary_hit.kind.as_deref(),
+                )
+            })
+        } else {
+            pb.primary_hit.content.as_deref().and_then(|c| {
+                let hit_lines: Vec<&str> = c.lines().collect();
+                detect_possible_forwarder(
+                    &hit_lines,
+                    pb.primary_hit.symbol.as_deref(),
+                    pb.primary_hit.kind.as_deref(),
+                )
+            })
+        };
+        if let Some(target) = forwarder_target {
+            let _ = write!(header, " [possible forwarder -> calls {target}]");
+        }
+
+        // Only emit [match extra: ...] for extra hit slices NOT already covered by rendered windows
+        // (or by a fully shown enclosing symbol whose chunk only included a leading doc comment).
+        let full_sym_shown = sym_info
+            .as_ref()
+            .is_some_and(|s| s.is_fully_covered_by(&rendered_windows));
+        let uncovered_extras: Vec<(usize, usize)> = pb
+            .extra_match_ranges
+            .into_iter()
+            .filter(|&(lo, hi)| {
+                if range_covered_by_windows(lo, hi, &rendered_windows) {
+                    return false;
+                }
+                if full_sym_shown {
+                    if let Some(ref sym) = sym_info {
+                        if lo >= sym.sym_start.saturating_sub(10) && hi <= sym.sym_end {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .collect();
+
+        blocks.push(RenderedBlock {
+            header,
+            body,
+            extra_ranges: uncovered_extras,
+        });
+        if !shown_file_order.iter().any(|p| p == pb.path) {
+            shown_file_order.push(pb.path.to_string());
+        }
+        printed_ranges
+            .entry(pb.path.to_string())
+            .or_default()
+            .extend(rendered_windows);
+    }
+
+    (blocks, shown_file_order, printed_ranges)
+}
+
+fn try_push_single<'a>(
+    root: Option<&Path>,
+    max_code_files: usize,
+    hit: &'a SearchHit,
+    selected: &mut Vec<PlannedCodeBlock<'a>>,
+    outline_cache: &mut OutlineCache,
+    lines_cache: &mut FileLinesCache,
+) -> bool {
+    let (h_lo, h_hi) = hit_bounds(hit);
+    if selected
+        .iter()
+        .any(|b| b.path == hit.path.as_str() && b.covers_range(h_lo, h_hi))
+    {
+        return true;
+    }
+    let enclosing = find_enclosing_symbol(root, outline_cache, lines_cache, &hit.path, h_lo, h_hi);
+    if let Some(ref sym) = enclosing {
+        if let Some(existing) = selected
+            .iter_mut()
+            .find(|b| b.path == hit.path.as_str() && b.has_same_enclosing(sym))
+        {
+            existing.push_extra_range(h_lo, h_hi);
+            return true;
+        }
+    }
+    if selected.len() < max_code_files {
+        selected.push(PlannedCodeBlock {
+            path: hit.path.as_str(),
+            primary_hit: hit,
+            secondary_hit: None,
+            is_fused: false,
+            enclosing,
+            extra_match_ranges: Vec::new(),
+            body: None,
+        });
+        return true;
+    }
+    false
 }
 
 fn render_brief_inner(
@@ -1295,17 +2375,18 @@ fn render_brief_inner(
     cfg: BriefMergeConfig,
 ) -> String {
     let mut outline_cache = OutlineCache::default();
+    let mut lines_cache = FileLinesCache::default();
+    let stems = word_stems(descriptions);
+    let mut selected: Vec<PlannedCodeBlock<'_>> = Vec::new();
+    let mut listed = String::new();
+    let mut listed_count = 0usize;
+
     if cfg.is_single_per_file() {
         let merged = merge_hits_with_config(descriptions, cfg);
         if merged.is_empty() {
             return "No results. Try other words, or `smgrep -r` with a name or literal text.\n"
                 .into();
         }
-        let stems = word_stems(descriptions);
-        let (mut code, mut listed) = (String::new(), String::new());
-        let (mut shown, mut used) = (0, 0);
-        let mut file_order: Vec<&str> = Vec::new();
-        let mut printed_ranges: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
         for hit in merged.into_iter().take(cfg.code_files + LISTED_FILES) {
             if let Some(header) = format_visual_hit_header(
                 &hit.path,
@@ -1319,318 +2400,130 @@ fn render_brief_inner(
                 let _ = writeln!(listed, "{header}");
                 continue;
             }
-            if shown < cfg.code_files {
-                if let Some((start, end, mut header, body, size)) = try_render_code_hit(
-                    root,
-                    hit,
-                    &stems,
-                    shown,
-                    used,
-                    effective_tail_excerpt_lines(cfg, shown, used),
-                    false,
-                ) {
-                    if let Some(partial) = find_partial_symbol_for_block(
-                        root,
-                        &mut outline_cache,
-                        &hit.path,
-                        start,
-                        end,
-                    ) {
-                        header.push_str(&partial.format_annotation(start, end));
+            if !try_push_single(
+                root,
+                cfg.code_files,
+                hit,
+                &mut selected,
+                &mut outline_cache,
+                &mut lines_cache,
+            ) {
+                let _ = writeln!(listed, "{}", one_line(hit));
+            }
+        }
+    } else {
+        let plan = select_brief_plan(descriptions, cfg);
+        if plan.entries.is_empty() && plan.overflow.is_empty() {
+            return "No results. Try other words, or `smgrep -r` with a name or literal text.\n"
+                .into();
+        }
+        for entry in plan.entries {
+            match entry {
+                PlannedEntry::Visual(hit) => {
+                    if listed_count < LISTED_FILES {
+                        if let Some(header) = format_visual_hit_header(
+                            &hit.path,
+                            hit.start_line,
+                            hit.symbol.as_deref(),
+                            hit.signature.as_deref(),
+                            hit.kind.as_deref(),
+                            hit.score,
+                            hit.match_pct,
+                        ) {
+                            let _ = writeln!(listed, "{header}");
+                            listed_count += 1;
+                        }
                     }
-                    let _ = write!(code, "{header}\n{body}");
-                    if !file_order.contains(&hit.path.as_str()) {
-                        file_order.push(hit.path.as_str());
-                    }
-                    printed_ranges
-                        .entry(hit.path.as_str())
-                        .or_default()
-                        .push((start, end));
-                    shown += 1;
-                    used += size;
-                    continue;
                 }
-            }
-            let _ = writeln!(listed, "{}", one_line(hit));
-        }
-        if !listed.is_empty() {
-            let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
-        }
-        if let Some(r) = root {
-            let others =
-                format_other_functions_section(r, &file_order, &printed_ranges, &mut outline_cache);
-            if !others.is_empty() {
-                let _ = writeln!(code, "{others}");
-            }
-        }
-        let _ = writeln!(code, "{CHECK_NOTE}");
-        return code;
-    }
-
-    let plan = select_brief_plan(descriptions, cfg);
-    if plan.entries.is_empty() && plan.overflow.is_empty() {
-        return "No results. Try other words, or `smgrep -r` with a name or literal text.\n".into();
-    }
-    let stems = word_stems(descriptions);
-    let mut blocks: Vec<RenderedBlock> = Vec::new();
-    let mut partial_sliced_blocks: Vec<(&str, usize, usize, usize)> = Vec::new();
-    let mut listed = String::new();
-    let (mut shown, mut used, mut listed_count) = (0usize, 0usize, 0usize);
-    let mut shown_file_order: Vec<&str> = Vec::new();
-    let mut printed_ranges: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
-
-    for entry in plan.entries {
-        match entry {
-            PlannedEntry::Visual(hit) => {
-                if listed_count < LISTED_FILES {
-                    if let Some(header) = format_visual_hit_header(
-                        &hit.path,
-                        hit.start_line,
-                        hit.symbol.as_deref(),
-                        hit.signature.as_deref(),
-                        hit.kind.as_deref(),
-                        hit.score,
-                        hit.match_pct,
-                    ) {
-                        let _ = writeln!(listed, "{header}");
+                PlannedEntry::Single(hit) => {
+                    if !try_push_single(
+                        root,
+                        cfg.code_files,
+                        hit,
+                        &mut selected,
+                        &mut outline_cache,
+                        &mut lines_cache,
+                    ) && listed_count < LISTED_FILES
+                    {
+                        let _ = writeln!(listed, "{}", one_line(hit));
+                        listed_count += 1;
+                    }
+                }
+                PlannedEntry::Fused { primary, secondary } => {
+                    if selected.len() < cfg.code_files {
+                        let (p_lo, p_hi) = hit_bounds(primary);
+                        let (s_lo, s_hi) = hit_bounds(secondary);
+                        let enclosing = find_enclosing_symbol(
+                            root,
+                            &mut outline_cache,
+                            &mut lines_cache,
+                            &primary.path,
+                            p_lo.min(s_lo),
+                            p_hi.max(s_hi),
+                        );
+                        selected.push(PlannedCodeBlock {
+                            path: primary.path.as_str(),
+                            primary_hit: primary,
+                            secondary_hit: Some(secondary),
+                            is_fused: true,
+                            enclosing,
+                            extra_match_ranges: Vec::new(),
+                            body: None,
+                        });
+                    } else if listed_count < LISTED_FILES {
+                        let _ = writeln!(listed, "{}", one_line(primary));
                         listed_count += 1;
                     }
                 }
             }
-            PlannedEntry::Single(hit) => {
-                let (h_lo, h_hi) = hit_bounds(hit);
-                let already_covered = printed_ranges
-                    .get(hit.path.as_str())
-                    .is_some_and(|rs| rs.iter().any(|&(lo, hi)| lo <= h_lo && h_hi <= hi));
-                if already_covered {
-                    continue;
+        }
+        for hit in plan.overflow {
+            if let Some(header) = format_visual_hit_header(
+                &hit.path,
+                hit.start_line,
+                hit.symbol.as_deref(),
+                hit.signature.as_deref(),
+                hit.kind.as_deref(),
+                hit.score,
+                hit.match_pct,
+            ) {
+                if listed_count < LISTED_FILES {
+                    let _ = writeln!(listed, "{header}");
+                    listed_count += 1;
                 }
-                // Anti-peso-morto: do not emit a 2nd code block for another chunk inside an
-                // already-shown partial >150L symbol; record the extra match lines in the 1st header.
-                let dup_block_idx = partial_sliced_blocks
-                    .iter()
-                    .find(|&&(p, sym_lo, sym_hi, _)| {
-                        p == hit.path.as_str() && sym_lo <= h_lo && h_hi <= sym_hi
-                    })
-                    .map(|&(_, _, _, idx)| idx)
-                    .or_else(|| {
-                        let r = root?;
-                        let syms = outline_cache.get(r, &hit.path)?;
-                        let sym = most_specific_enclosing_symbol(syms, h_lo, h_hi)?;
-                        partial_sliced_blocks
-                            .iter()
-                            .find(|&&(p, sym_lo, sym_hi, _)| {
-                                p == hit.path.as_str()
-                                    && sym_lo == sym.start_line
-                                    && sym_hi == sym.end_line
-                            })
-                            .map(|&(_, _, _, idx)| idx)
-                    });
-                if let Some(idx) = dup_block_idx {
-                    blocks[idx].extra_ranges.push((h_lo, h_hi));
-                    continue;
-                }
-                if shown < cfg.code_files {
-                    if let Some((start, end, mut header, body, size)) = try_render_code_hit(
-                        root,
-                        hit,
-                        &stems,
-                        shown,
-                        used,
-                        effective_tail_excerpt_lines(cfg, shown, used),
-                        false,
-                    ) {
-                        let block_idx = blocks.len();
-                        if let Some(partial) = find_partial_symbol_for_block(
-                            root,
-                            &mut outline_cache,
-                            &hit.path,
-                            start,
-                            end,
-                        ) {
-                            header.push_str(&partial.format_annotation(start, end));
-                            if partial.total_lines() > TOP_FULL_EXCERPT_LINES {
-                                partial_sliced_blocks.push((
-                                    hit.path.as_str(),
-                                    partial.sym_start,
-                                    partial.sym_end,
-                                    block_idx,
-                                ));
-                            }
-                        }
-                        blocks.push(RenderedBlock {
-                            header,
-                            body,
-                            extra_ranges: Vec::new(),
-                        });
-                        if !shown_file_order.contains(&hit.path.as_str()) {
-                            shown_file_order.push(hit.path.as_str());
-                        }
-                        printed_ranges
-                            .entry(hit.path.as_str())
-                            .or_default()
-                            .push((start, end));
-                        shown += 1;
-                        used += size;
-                        continue;
-                    }
-                }
+                continue;
+            }
+            if !try_push_single(
+                root,
+                cfg.code_files,
+                hit,
+                &mut selected,
+                &mut outline_cache,
+                &mut lines_cache,
+            ) {
                 if listed_count < LISTED_FILES {
                     let _ = writeln!(listed, "{}", one_line(hit));
                     listed_count += 1;
-                }
-            }
-            PlannedEntry::Fused { primary, secondary } => {
-                if shown < cfg.code_files {
-                    let v0_rendered = try_render_code_hit(
-                        root,
-                        primary,
-                        &stems,
-                        shown,
-                        used,
-                        effective_tail_excerpt_lines(cfg, shown, used),
-                        false,
-                    );
-                    let v0_window = v0_rendered.as_ref().map(|&(s, e, _, _, _)| (s, e));
-                    let (fused, pre_omitted) =
-                        fuse_adjacent_hits(root, primary, secondary, v0_window);
-                    let fused_rendered = try_render_code_hit(
-                        root,
-                        &fused,
-                        &stems,
-                        shown,
-                        used,
-                        FUSED_EXCERPT_LINES,
-                        true,
-                    )
-                    .map(|(s, e, hdr, mut body, sz)| {
-                        if pre_omitted > 0 && !body.contains("omitted") {
-                            let note = format_omitted_note(
-                                pre_omitted,
-                                false,
-                                &fused.path,
-                                e + 1,
-                                e + pre_omitted,
-                            );
-                            let trimmed = body.trim_end_matches('\n');
-                            body = format!("{trimmed}\n{note}\n");
-                        }
-                        (s, e, hdr, body, sz)
-                    });
-                    let rendered = match (fused_rendered, v0_rendered) {
-                        (Some(f), Some(v0)) if f.0 <= v0.0 && f.1 >= v0.1 => Some(f),
-                        (_, Some(v0)) => Some(v0),
-                        (Some(f), None) => Some(f),
-                        (None, None) => None,
-                    };
-                    if let Some((start, end, mut header, body, size)) = rendered {
-                        let block_idx = blocks.len();
-                        if let Some(partial) = find_partial_symbol_for_block(
-                            root,
-                            &mut outline_cache,
-                            &primary.path,
-                            start,
-                            end,
-                        ) {
-                            header.push_str(&partial.format_annotation(start, end));
-                            if partial.total_lines() > TOP_FULL_EXCERPT_LINES {
-                                partial_sliced_blocks.push((
-                                    primary.path.as_str(),
-                                    partial.sym_start,
-                                    partial.sym_end,
-                                    block_idx,
-                                ));
-                            }
-                        }
-                        blocks.push(RenderedBlock {
-                            header,
-                            body,
-                            extra_ranges: Vec::new(),
-                        });
-                        if !shown_file_order.contains(&primary.path.as_str()) {
-                            shown_file_order.push(primary.path.as_str());
-                        }
-                        printed_ranges
-                            .entry(primary.path.as_str())
-                            .or_default()
-                            .push((start, end));
-                        shown += 1;
-                        used += size;
-                        continue;
-                    }
-                }
-                if listed_count < LISTED_FILES {
-                    let _ = writeln!(listed, "{}", one_line(primary));
-                    listed_count += 1;
+                } else {
+                    break;
                 }
             }
         }
     }
 
-    for hit in plan.overflow {
-        if let Some(header) = format_visual_hit_header(
-            &hit.path,
-            hit.start_line,
-            hit.symbol.as_deref(),
-            hit.signature.as_deref(),
-            hit.kind.as_deref(),
-            hit.score,
-            hit.match_pct,
-        ) {
-            if listed_count < LISTED_FILES {
-                let _ = writeln!(listed, "{header}");
-                listed_count += 1;
-            }
-            continue;
-        }
-        if shown < cfg.code_files {
-            if let Some((start, end, mut header, body, size)) = try_render_code_hit(
-                root,
-                hit,
-                &stems,
-                shown,
-                used,
-                effective_tail_excerpt_lines(cfg, shown, used),
-                false,
-            ) {
-                let block_idx = blocks.len();
-                if let Some(partial) =
-                    find_partial_symbol_for_block(root, &mut outline_cache, &hit.path, start, end)
-                {
-                    header.push_str(&partial.format_annotation(start, end));
-                    if partial.total_lines() > TOP_FULL_EXCERPT_LINES {
-                        partial_sliced_blocks.push((
-                            hit.path.as_str(),
-                            partial.sym_start,
-                            partial.sym_end,
-                            block_idx,
-                        ));
-                    }
-                }
-                blocks.push(RenderedBlock {
-                    header,
-                    body,
-                    extra_ranges: Vec::new(),
-                });
-                if !shown_file_order.contains(&hit.path.as_str()) {
-                    shown_file_order.push(hit.path.as_str());
-                }
-                printed_ranges
-                    .entry(hit.path.as_str())
-                    .or_default()
-                    .push((start, end));
-                shown += 1;
-                used += size;
-                continue;
-            }
-        }
-        if listed_count < LISTED_FILES {
-            let _ = writeln!(listed, "{}", one_line(hit));
-            listed_count += 1;
-        } else {
-            break;
-        }
-    }
+    let (blocks, shown_file_order, printed_ranges) = render_planned_blocks(
+        root,
+        selected,
+        cfg,
+        &stems,
+        &mut outline_cache,
+        &mut lines_cache,
+    );
+    let shown_refs: Vec<&str> = shown_file_order.iter().map(String::as_str).collect();
+    let printed_refs: HashMap<&str, Vec<(usize, usize)>> = printed_ranges
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
 
     let mut code = String::new();
     for block in blocks {
@@ -1640,12 +2533,8 @@ fn render_brief_inner(
         let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
     }
     if let Some(r) = root {
-        let others = format_other_functions_section(
-            r,
-            &shown_file_order,
-            &printed_ranges,
-            &mut outline_cache,
-        );
+        let others =
+            format_other_functions_section(r, &shown_refs, &printed_refs, &mut outline_cache);
         if !others.is_empty() {
             let _ = writeln!(code, "{others}");
         }
@@ -3182,6 +4071,631 @@ mod tests {
         assert!(
             has_git_output,
             "expected displaced top1 anchor GitOutput (13-40) to be preserved when slot budget allows"
+        );
+    }
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_rust_fn_file(
+        prefix_lines: usize,
+        fn_name: &str,
+        total_fn_lines: usize,
+        body_marker: Option<(usize, &str)>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        for i in 1..=prefix_lines {
+            lines.push(format!("// pad {i}"));
+        }
+        lines.push(format!("pub fn {fn_name}() {{"));
+        let body_count = total_fn_lines.saturating_sub(2);
+        for i in 1..=body_count {
+            if let Some((offset, marker)) = body_marker {
+                if i == offset {
+                    lines.push(format!("    let {marker} = {i};"));
+                    continue;
+                }
+            }
+            lines.push(format!("    let s_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        lines
+    }
+
+    fn assert_header_matches_lines_and_omissions(output: &str, files: &HashMap<&str, Vec<String>>) {
+        let code_sec = output
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap()
+            .split("# Other functions in shown files")
+            .next()
+            .unwrap();
+        let mut cur_path: Option<String> = None;
+        let mut h_start = 0usize;
+        let mut h_end = 0usize;
+        let mut printed: Vec<usize> = Vec::new();
+        let mut internal_omitted: Vec<(usize, usize)> = Vec::new();
+        let mut trailing_omitted: Option<(usize, usize, usize)> = None;
+
+        let flush = |path: &str,
+                     hs: usize,
+                     he: usize,
+                     printed: &[usize],
+                     internal: &[(usize, usize)],
+                     trailing: Option<(usize, usize, usize)>| {
+            let file_lines = files
+                .get(path)
+                .unwrap_or_else(|| panic!("missing fixture file '{path}'"));
+            assert!(
+                !printed.is_empty(),
+                "block {path}:{hs}-{he} printed 0 lines"
+            );
+            for pair in printed.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "block {path}:{hs}-{he} line numbers not strictly ascending: {printed:?}"
+                );
+            }
+            assert!(
+                printed[0] >= hs && *printed.last().unwrap() <= he,
+                "block {path}:{hs}-{he} printed outside header range: {printed:?}"
+            );
+            for ln in hs..=he {
+                let text = file_lines.get(ln - 1).map(String::as_str).unwrap_or("");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let in_printed = printed.binary_search(&ln).is_ok();
+                let in_gap = internal.iter().any(|&(a, b)| ln >= a && ln <= b);
+                assert!(
+                    in_printed ^ in_gap,
+                    "block {path}:{hs}-{he} line {ln} ('{text}') invariant broken: in_printed={in_printed}, in_gap={in_gap}"
+                );
+            }
+            if let Some((cnt, t_lo, t_hi)) = trailing {
+                assert_eq!(
+                    t_lo,
+                    he + 1,
+                    "block {path}:{hs}-{he} trailing omission must start at {}, got {t_lo}",
+                    he + 1
+                );
+                assert_eq!(
+                    cnt,
+                    t_hi - t_lo + 1,
+                    "block {path}:{hs}-{he} trailing omission count mismatch: {cnt} vs {t_lo}-{t_hi}"
+                );
+            }
+        };
+
+        for line in code_sec.lines() {
+            let s = line.trim();
+            if s.starts_with("./") && s.contains(':') && s.contains("L)") {
+                if let Some(p) = cur_path.take() {
+                    flush(
+                        &p,
+                        h_start,
+                        h_end,
+                        &printed,
+                        &internal_omitted,
+                        trailing_omitted,
+                    );
+                }
+                let after_dot = s.strip_prefix("./").unwrap();
+                let (path_part, rest) = after_dot.split_once(':').unwrap();
+                let (range_part, rest2) = rest.split_once(' ').unwrap();
+                let (s_str, e_str) = range_part.split_once('-').unwrap();
+                h_start = s_str.parse().unwrap();
+                h_end = e_str.parse().unwrap();
+                let len_tok = rest2.strip_prefix('(').unwrap().split_once("L)").unwrap().0;
+                let h_len: usize = len_tok.parse().unwrap();
+                assert_eq!(
+                    h_len,
+                    h_end - h_start + 1,
+                    "header span mismatch on line: {s}"
+                );
+                cur_path = Some(path_part.to_string());
+                printed.clear();
+                internal_omitted.clear();
+                trailing_omitted = None;
+                continue;
+            }
+            if cur_path.is_none() {
+                continue;
+            }
+            if let Some((num_part, _)) = line.split_once(" | ") {
+                if let Ok(ln) = num_part.trim().parse::<usize>() {
+                    printed.push(ln);
+                    continue;
+                }
+            }
+            if s.starts_with("... (") {
+                let inner = s.strip_prefix("... (").unwrap();
+                let cnt: usize = inner.split_once(' ').unwrap().0.parse().unwrap();
+                if let Some((_, r_str)) = s.split_once(": lines ") {
+                    let (a_str, b_str) = r_str.trim_end_matches(')').split_once('-').unwrap();
+                    let a: usize = a_str.parse().unwrap();
+                    let b: usize = b_str.parse().unwrap();
+                    assert_eq!(cnt, b - a + 1, "internal gap count mismatch: {s}");
+                    internal_omitted.push((a, b));
+                } else if let Some((_, tail_ref)) = s.split_once("continues at ./") {
+                    let (_, r_str) = tail_ref.split_once(':').unwrap();
+                    let r_clean = r_str.trim_end_matches(')');
+                    let (a, b) = if let Some((a_s, b_s)) = r_clean.split_once('-') {
+                        (
+                            a_s.parse::<usize>()
+                                .unwrap_or_else(|e| panic!("bad tail start in '{s}': {e}")),
+                            b_s.parse::<usize>()
+                                .unwrap_or_else(|e| panic!("bad tail end in '{s}': {e}")),
+                        )
+                    } else {
+                        let single = r_clean
+                            .parse::<usize>()
+                            .unwrap_or_else(|e| panic!("bad tail line in '{s}': {e}"));
+                        (single, single)
+                    };
+                    trailing_omitted = Some((cnt, a, b));
+                }
+            }
+        }
+        if let Some(p) = cur_path.take() {
+            flush(
+                &p,
+                h_start,
+                h_end,
+                &printed,
+                &internal_omitted,
+                trailing_omitted,
+            );
+        }
+    }
+
+    #[test]
+    fn twopass_expands_154l_and_176l_sliced_symbols_before_printing() {
+        let dir = make_temp_dir("twopass-expand");
+        let f154 = make_rust_fn_file(9, "chunk_ast_like", 154, Some((150, "tail_done_154")));
+        let f176 = make_rust_fn_file(9, "rename_with_rollback", 176, Some((150, "rollback_loop")));
+        let f240 = make_rust_fn_file(9, "giant_rollback_fn", 240, Some((210, "rollback_240")));
+        let sib = make_rust_fn_file(0, "short_helper", 10, None);
+
+        std::fs::write(dir.join("c154.rs"), f154.join("\n")).unwrap();
+        std::fs::write(dir.join("r176.rs"), f176.join("\n")).unwrap();
+        std::fs::write(dir.join("g240.rs"), f240.join("\n")).unwrap();
+        std::fs::write(dir.join("sib.rs"), sib.join("\n")).unwrap();
+
+        let slice = |path: &str, sym: &str, lines: &[String], lo: usize, hi: usize| SearchHit {
+            path: path.into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some(sym.into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[lo - 1..hi].join("\n")),
+        };
+
+        // Fixture 1: 154L function from 50L head slice.
+        let out_154 = render_brief_with_root(
+            &dir,
+            &[asked(
+                "chunk_ast_like",
+                vec![vec![
+                    slice("c154.rs", "chunk_ast_like", &f154, 10, 59),
+                    slice("sib.rs", "short_helper", &sib, 1, 10),
+                ]],
+            )],
+        );
+        assert!(
+            out_154.contains("./c154.rs:10-163 (154L)"),
+            "154L fn must expand in full from 50L slice:\n{out_154}"
+        );
+        assert!(
+            out_154.contains("tail_done_154"),
+            "154L tail marker missing:\n{out_154}"
+        );
+        assert!(
+            !out_154.contains("full symbol:"),
+            "154L complete fn must not emit truncation warning:\n{out_154}"
+        );
+
+        // Fixture 2: 176L function with head + rollback slices.
+        let out_176 = render_brief_with_root(
+            &dir,
+            &[asked(
+                "rename_with_rollback",
+                vec![vec![
+                    slice("r176.rs", "rename_with_rollback", &f176, 10, 73),
+                    slice("sib.rs", "short_helper", &sib, 1, 10),
+                    slice("r176.rs", "rename_with_rollback", &f176, 121, 185),
+                ]],
+            )],
+        );
+        assert!(
+            out_176.contains("./r176.rs:10-185 (176L)"),
+            "176L fn must expand in full:\n{out_176}"
+        );
+        assert!(
+            out_176.contains("rollback_loop"),
+            "176L rollback marker missing:\n{out_176}"
+        );
+        assert!(
+            !out_176.contains("[match extra:"),
+            "176L fully shown fn must not emit [match extra:]:\n{out_176}"
+        );
+
+        // Fixture 3: 240L function (>180L) stitching head (55L) + rollback (60L) = 115L <= 150L.
+        let out_240 = render_brief_with_root(
+            &dir,
+            &[asked(
+                "giant_rollback_fn",
+                vec![vec![
+                    slice("g240.rs", "giant_rollback_fn", &f240, 10, 64),
+                    slice("sib.rs", "short_helper", &sib, 1, 10),
+                    slice("g240.rs", "giant_rollback_fn", &f240, 180, 239),
+                ]],
+            )],
+        );
+        let code_240 = out_240
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        assert_eq!(
+            code_240.matches("./g240.rs:").count(),
+            1,
+            "stitched 240L fn must emit exactly 1 block and no ./path: in gap marker:\n{code_240}"
+        );
+        assert!(
+            code_240.contains("... (115 lines omitted: lines 65-179)"),
+            "240L stitched gap marker missing:\n{code_240}"
+        );
+        assert!(
+            code_240.contains("rollback_240"),
+            "240L stitched rollback marker missing:\n{code_240}"
+        );
+        assert!(
+            !code_240.contains("[match extra:"),
+            "covered stitched extra must not emit [match extra:]:\n{code_240}"
+        );
+
+        let mut files = HashMap::new();
+        files.insert("c154.rs", f154);
+        files.insert("r176.rs", f176);
+        files.insert("g240.rs", f240);
+        files.insert("sib.rs", sib);
+        assert_header_matches_lines_and_omissions(&out_154, &files);
+        assert_header_matches_lines_and_omissions(&out_176, &files);
+        assert_header_matches_lines_and_omissions(&out_240, &files);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn twopass_redistributes_tail_surplus_above_100l_without_cap() {
+        let dir = make_temp_dir("twopass-tail-110");
+        let b1 = make_rust_fn_file(0, "fn_b1", 64, None);
+        let b2 = make_rust_fn_file(0, "fn_b2", 65, None);
+        let b3 = make_rust_fn_file(0, "fn_b3_98", 98, Some((95, "b3_end_98")));
+        let b4 = make_rust_fn_file(0, "fn_b4_110", 110, Some((107, "b4_end_110")));
+        let b5 = make_rust_fn_file(0, "fn_b5_16", 16, None);
+
+        for (name, lines) in [
+            ("b1.rs", &b1),
+            ("b2.rs", &b2),
+            ("b3.rs", &b3),
+            ("b4.rs", &b4),
+            ("b5.rs", &b5),
+        ] {
+            std::fs::write(dir.join(name), lines.join("\n")).unwrap();
+        }
+
+        let mk = |name: &str, sym: &str, lines: &[String]| SearchHit {
+            path: name.into(),
+            start_line: 1,
+            end_line: lines.len(),
+            symbol: Some(sym.into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines.join("\n")),
+        };
+        let found = [asked(
+            "tail surplus",
+            vec![vec![
+                mk("b1.rs", "fn_b1", &b1),
+                mk("b2.rs", "fn_b2", &b2),
+                mk("b3.rs", "fn_b3_98", &b3),
+                mk("b4.rs", "fn_b4_110", &b4),
+                mk("b5.rs", "fn_b5_16", &b5),
+            ]],
+        )];
+
+        let out = render_brief_with_root(&dir, &found);
+        assert!(
+            out.contains("./b3.rs:1-98 (98L)") && out.contains("b3_end_98"),
+            "B3 must print all 98L:\n{out}"
+        );
+        assert!(
+            out.contains("./b4.rs:1-110 (110L)") && out.contains("b4_end_110"),
+            "B4 must print all 110L without 100L cap:\n{out}"
+        );
+        assert!(
+            !out.contains("omitted"),
+            "no lines should be omitted when total fits inside MAX_CODE_CHARS:\n{out}"
+        );
+
+        let explicit_cfg = BriefMergeConfig {
+            tail_excerpt_explicit: true,
+            tail_excerpt_lines: 30,
+            ..BriefMergeConfig::default()
+        };
+        let out_exp = render_brief_inner(Some(&dir), &found, explicit_cfg);
+        assert!(
+            out_exp.contains("(30L) [fn_b3_98]") && out_exp.contains("(30L) [fn_b4_110]"),
+            "explicit tail_excerpt_lines=30 must still cap B3-B5:\n{out_exp}"
+        );
+
+        let mut files = HashMap::new();
+        files.insert("b1.rs", b1);
+        files.insert("b2.rs", b2);
+        files.insert("b3.rs", b3);
+        files.insert("b4.rs", b4);
+        files.insert("b5.rs", b5);
+        assert_header_matches_lines_and_omissions(&out, &files);
+        assert_header_matches_lines_and_omissions(&out_exp, &files);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_interval_matches_printed_lines_and_declared_omissions_invariant() {
+        let dir = make_temp_dir("header-invariant");
+        let (giant_dir, giant_lines) = make_1000_line_rs_file();
+        let h_giant = hit_slice("giant.rs", &giant_lines, 120, 269);
+        let out_giant =
+            render_brief_with_root(&giant_dir, &[asked("giant_fn", vec![vec![h_giant]])]);
+        let mut g_files = HashMap::new();
+        g_files.insert("giant.rs", giant_lines);
+        assert_header_matches_lines_and_omissions(&out_giant, &g_files);
+
+        // Tight budget truncation check: 5 x 140L long lines > MAX_CODE_CHARS.
+        let mut tight_owned: Vec<(String, Vec<String>)> = Vec::new();
+        let mut hits = Vec::new();
+        let long_pad = "x".repeat(90);
+        for i in 1..=5 {
+            let fname = format!("t{i}.rs");
+            let mut lines = vec![format!("pub fn tight_{i}() {{")];
+            for j in 1..=138 {
+                lines.push(format!("    let v_{j} = \"{long_pad}_{j}\";"));
+            }
+            lines.push("}".to_string());
+            std::fs::write(dir.join(&fname), lines.join("\n")).unwrap();
+            hits.push(SearchHit {
+                path: fname.clone(),
+                start_line: 1,
+                end_line: lines.len(),
+                symbol: Some(format!("tight_{i}")),
+                kind: Some("function".into()),
+                signature: None,
+                score: 0.9,
+                match_pct: Some(90.0),
+                snippet: None,
+                content: Some(lines.join("\n")),
+            });
+            tight_owned.push((fname, lines));
+        }
+        let tight_files: HashMap<&str, Vec<String>> = tight_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let out_tight = render_brief_with_root(&dir, &[asked("tight", vec![hits])]);
+        assert_header_matches_lines_and_omissions(&out_tight, &tight_files);
+
+        let _ = std::fs::remove_dir_all(&giant_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forwarder_hint_flags_short_delegating_wrapper_without_changing_rank() {
+        let dir = make_temp_dir("forwarder-yes");
+        let wrapper_lines = [
+            "#[tool(name = \"search\")]",
+            "async fn search(&self, req: SearchReq) -> Result<Out> {",
+            "    let res = self",
+            "        .runner",
+            "        .search_direct(DirectSearchOpts {",
+            "            query: req.query,",
+            "            root: req.root,",
+            "            limit: req.limit,",
+            "        })",
+            "        .await;",
+            "    render_tool_result(res)",
+            "}",
+            "",
+            "pub fn neighbor_noise() {",
+            "    if true {",
+            "        let x = 1;",
+            "    }",
+            "}",
+        ]
+        .join("\n");
+        let other_lines = [
+            "pub fn real_work() {",
+            "    if true {",
+            "        for i in 0..3 {",
+            "            let _ = i;",
+            "        }",
+            "    }",
+            "}",
+        ]
+        .join("\n");
+        std::fs::write(dir.join("wrap.rs"), &wrapper_lines).unwrap();
+        std::fs::write(dir.join("real.rs"), &other_lines).unwrap();
+
+        let h_wrap = SearchHit {
+            path: "wrap.rs".into(),
+            start_line: 1,
+            end_line: 12,
+            symbol: Some("search".into()),
+            kind: Some("method".into()),
+            signature: None,
+            score: 0.99,
+            match_pct: Some(99.0),
+            snippet: None,
+            content: Some(
+                wrapper_lines
+                    .lines()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+        let h_real = SearchHit {
+            path: "real.rs".into(),
+            start_line: 1,
+            end_line: 7,
+            symbol: Some("real_work".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.95,
+            match_pct: Some(95.0),
+            snippet: None,
+            content: Some(other_lines),
+        };
+
+        let out = render_brief_with_root(&dir, &[asked("search", vec![vec![h_wrap, h_real]])]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let wrap_pos = out.find("./wrap.rs:").expect("wrap.rs must be rendered");
+        let real_pos = out.find("./real.rs:").expect("real.rs must be rendered");
+        assert!(
+            wrap_pos < real_pos,
+            "forwarder hint must not alter ranking:\n{out}"
+        );
+        assert!(
+            out.contains("[possible forwarder -> calls search_direct]"),
+            "expected neutral forwarder hint on wrapper header:\n{out}"
+        );
+
+        let pred_src = [
+            "pub fn is_secret_rel_path(rel_path: &str) -> bool {",
+            "    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);",
+            "    is_secret_filename(fname)",
+            "}",
+        ]
+        .join("\n");
+        let chain_src = [
+            "async fn lsp_rename(&self, p: &str) -> Result<()> {",
+            "    self.client().await?.lsp_rename(p).await",
+            "}",
+        ]
+        .join("\n");
+        let d2 = make_temp_dir("forwarder-stdlib");
+        std::fs::write(d2.join("pred.rs"), &pred_src).unwrap();
+        std::fs::write(d2.join("chain.rs"), &chain_src).unwrap();
+        let h_pred = SearchHit {
+            path: "pred.rs".into(),
+            start_line: 1,
+            end_line: 4,
+            symbol: Some("is_secret_rel_path".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(pred_src),
+        };
+        let h_chain = SearchHit {
+            path: "chain.rs".into(),
+            start_line: 1,
+            end_line: 3,
+            symbol: Some("lsp_rename".into()),
+            kind: Some("method".into()),
+            signature: None,
+            score: 0.89,
+            match_pct: Some(89.0),
+            snippet: None,
+            content: Some(chain_src),
+        };
+        let out2 = render_brief_with_root(&d2, &[asked("secret", vec![vec![h_pred, h_chain]])]);
+        let _ = std::fs::remove_dir_all(&d2);
+        assert!(
+            out2.contains("[possible forwarder -> calls is_secret_filename]"),
+            "stdlib rsplit/next must be skipped so substantive target shows:\n{out2}"
+        );
+        assert!(
+            out2.contains("[possible forwarder -> calls lsp_rename]"),
+            "chained receiver delegation must report last method call:\n{out2}"
+        );
+    }
+
+    #[test]
+    fn forwarder_hint_skips_branching_implementations_and_types() {
+        let dir = make_temp_dir("forwarder-no");
+        let branching = [
+            "pub fn check_branch(x: bool) -> usize {",
+            "    if x {",
+            "        helper_a()",
+            "    } else {",
+            "        helper_b()",
+            "    }",
+            "}",
+        ]
+        .join("\n");
+        let long_fn = make_rust_fn_file(0, "long_delegator", 40, None).join("\n");
+        let type_def = [
+            "pub struct DirectSearchOpts {",
+            "    pub query: String,",
+            "    pub limit: usize,",
+            "}",
+        ]
+        .join("\n");
+        std::fs::write(dir.join("branch.rs"), &branching).unwrap();
+        std::fs::write(dir.join("long.rs"), &long_fn).unwrap();
+        std::fs::write(dir.join("opts.rs"), &type_def).unwrap();
+
+        let mk = |path: &str, sym: &str, kind: &str, text: &str| SearchHit {
+            path: path.into(),
+            start_line: 1,
+            end_line: text.lines().count(),
+            symbol: Some(sym.into()),
+            kind: Some(kind.into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(text.to_string()),
+        };
+
+        let out = render_brief_with_root(
+            &dir,
+            &[asked(
+                "check",
+                vec![vec![
+                    mk("branch.rs", "check_branch", "function", &branching),
+                    mk("long.rs", "long_delegator", "function", &long_fn),
+                    mk("opts.rs", "DirectSearchOpts", "struct", &type_def),
+                ]],
+            )],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !out.contains("[possible forwarder"),
+            "branching fn, >35L fn, and struct must not be flagged as forwarders:\n{out}"
         );
     }
 }

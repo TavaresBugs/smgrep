@@ -18,7 +18,7 @@ pub const MAX_DESCRIPTIONS: usize = 4;
 /// Hits asked from each search (dense and hybrid) of each description.
 pub const HITS_PER_SEARCH: usize = 40;
 /// Default intra-file hit cap requested by `search_brief` per pass.
-pub const BRIEF_HITS_PER_FILE: usize = 5;
+pub const BRIEF_HITS_PER_FILE: usize = 8;
 /// Files whose code is printed.
 pub const CODE_FILES: usize = 5;
 /// Files listed in one line after those.

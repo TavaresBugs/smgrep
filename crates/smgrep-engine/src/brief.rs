@@ -738,6 +738,10 @@ impl FileLinesCache {
         }
         self.entries.get(rel).and_then(Option::as_deref)
     }
+
+    fn get_cached(&self, rel: &str) -> Option<&[String]> {
+        self.entries.get(rel).and_then(Option::as_deref)
+    }
 }
 
 /// Per-file Tree-sitter outline cache shared across pre-render symbol lookup, header annotation,
@@ -783,6 +787,10 @@ impl OutlineCache {
             self.entries.insert(rel.to_string(), parsed);
         }
         self.entries.get(rel).and_then(|opt| opt.as_deref())
+    }
+
+    fn get_cached(&self, rel: &str) -> Option<&[SymbolOutline]> {
+        self.entries.get(rel).and_then(Option::as_deref)
     }
 }
 
@@ -840,6 +848,7 @@ fn most_specific_enclosing_symbol(
 #[derive(Debug, Clone)]
 struct PartialSymbolInfo {
     name: String,
+    kind: String,
     sym_start: usize,
     sym_end: usize,
 }
@@ -915,6 +924,7 @@ fn find_enclosing_symbol(
     }
     Some(PartialSymbolInfo {
         name: sym.name.clone(),
+        kind: sym.kind.clone(),
         sym_start: sym.start_line,
         sym_end: sym.end_line,
     })
@@ -1775,8 +1785,7 @@ fn build_block_body(
     }
 }
 
-const FORWARDER_MAX_LINES: usize = 35;
-const FORWARDER_MAX_STATEMENTS: usize = 4;
+const FORWARDER_MAX_LINES: usize = 30;
 
 fn contains_whole_word(text: &str, word: &str) -> bool {
     let wb = word.as_bytes();
@@ -1799,33 +1808,237 @@ fn contains_whole_word(text: &str, word: &str) -> bool {
     false
 }
 
-fn strip_line_comments_and_strings(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let mut in_str: Option<char> = None;
+fn is_test_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return false;
+    };
+    if dirs
+        .iter()
+        .any(|seg| matches!(*seg, "tests" | "test" | "__tests__"))
+    {
+        return true;
+    }
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(*file_name, |(base, _)| base);
+    matches!(stem, "test" | "tests")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+}
+
+fn is_test_symbol_name(name: &str) -> bool {
+    name.starts_with("test_") || name.ends_with("_test")
+}
+
+fn is_skip_forwarder_caller(name: &str) -> bool {
+    matches!(
+        name,
+        "default"
+            | "drop"
+            | "fmt"
+            | "clone"
+            | "eq"
+            | "ne"
+            | "cmp"
+            | "partial_cmp"
+            | "hash"
+            | "from"
+            | "try_from"
+            | "into"
+            | "try_into"
+            | "deref"
+            | "as_ref"
+            | "as_mut"
+    )
+}
+
+fn is_generic_forwarder_callee(name: &str) -> bool {
+    matches!(
+        name,
+        "new"
+            | "default"
+            | "from"
+            | "try_from"
+            | "into"
+            | "try_into"
+            | "fmt"
+            | "drop"
+            | "clone"
+            | "load"
+            | "store"
+            | "lock"
+            | "join"
+            | "wait"
+            | "get"
+            | "set"
+            | "len"
+            | "is_empty"
+            | "push"
+            | "pop"
+            | "insert"
+            | "remove"
+            | "clear"
+            | "open"
+            | "close"
+            | "read"
+            | "write"
+            | "flush"
+            | "run"
+            | "call"
+            | "build"
+            | "parse"
+            | "init"
+            | "next"
+            | "iter"
+            | "ok"
+            | "err"
+            | "some"
+            | "none"
+            | "start"
+            | "stop"
+            | "send"
+            | "recv"
+    )
+}
+
+fn match_rust_char_literal(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'\'') {
+        return None;
+    }
+    let next = *chars.get(start + 1)?;
+    if next == '\\' {
+        let esc = *chars.get(start + 2)?;
+        if esc == 'u' && chars.get(start + 3) == Some(&'{') {
+            let mut j = start + 4;
+            while j < chars.len() && chars[j] != '}' {
+                if !chars[j].is_ascii_hexdigit() && chars[j] != '_' {
+                    return None;
+                }
+                j += 1;
+            }
+            if chars.get(j) == Some(&'}') && chars.get(j + 1) == Some(&'\'') {
+                return Some(j + 2);
+            }
+            return None;
+        }
+        if esc == 'x' {
+            if chars.get(start + 5) == Some(&'\'') {
+                return Some(start + 6);
+            }
+            return None;
+        }
+        if chars.get(start + 3) == Some(&'\'') {
+            return Some(start + 4);
+        }
+        return None;
+    }
+    if next != '\'' && chars.get(start + 2) == Some(&'\'') {
+        return Some(start + 3);
+    }
+    None
+}
+
+fn strip_comments_and_strings(text: &str, is_python: bool, is_rust: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
-        if let Some(q) = in_str {
-            if ch == '\\' {
-                i += 2;
-                continue;
+        if !is_python && ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    i += 2;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
             }
-            if ch == q {
-                in_str = None;
-            }
-            i += 1;
+            out.push(' ');
             continue;
         }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            break;
+        if (!is_python && ch == '/' && chars.get(i + 1) == Some(&'/')) || (is_python && ch == '#') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
         }
-        if ch == '#' && i + 1 < chars.len() && chars[i + 1] != '[' && chars[i + 1] != '!' {
-            break;
+        if is_python
+            && (ch == '"' || ch == '\'')
+            && chars.get(i + 1) == Some(&ch)
+            && chars.get(i + 2) == Some(&ch)
+        {
+            let q = ch;
+            i += 3;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                    i += 3;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            out.push_str("\"\"");
+            continue;
         }
-        if ch == '"' || ch == '\'' {
-            in_str = Some(ch);
+        if ch == '"' {
             i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            out.push_str("\"\"");
+            continue;
+        }
+        if ch == '\'' {
+            if is_rust {
+                if let Some(end) = match_rust_char_literal(&chars, i) {
+                    out.push_str("''");
+                    i = end;
+                    continue;
+                }
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            out.push_str("\"\"");
             continue;
         }
         out.push(ch);
@@ -1834,229 +2047,441 @@ fn strip_line_comments_and_strings(line: &str) -> String {
     out
 }
 
-fn is_forwarder_noise_call(name: &str) -> bool {
-    matches!(
-        name,
-        "fn" | "def"
-            | "func"
-            | "function"
-            | "async"
-            | "pub"
-            | "return"
-            | "await"
-            | "let"
-            | "const"
-            | "mut"
-            | "where"
-            | "impl"
-            | "sizeof"
-            | "typeof"
-            | "unwrap"
-            | "unwrap_or"
-            | "unwrap_or_default"
-            | "unwrap_or_else"
-            | "expect"
-            | "into"
-            | "from"
-            | "try_into"
-            | "try_from"
-            | "clone"
-            | "copied"
-            | "cloned"
-            | "default"
-            | "some"
-            | "ok"
-            | "err"
-            | "vec"
-            | "format"
-            | "to_string"
-            | "to_owned"
-            | "as_str"
-            | "as_deref"
-            | "as_ref"
-            | "map"
-            | "map_err"
-            | "and_then"
-            | "or_else"
-            | "filter"
-            | "collect"
-            | "iter"
-            | "into_iter"
-            | "len"
-            | "is_empty"
-            | "push"
-            | "insert"
-            | "get"
-            | "parse"
-            | "trim"
-            | "split"
-            | "rsplit"
-            | "next"
-            | "lines"
-            | "chars"
-            | "starts_with"
-            | "ends_with"
-            | "contains"
-            | "to_lowercase"
-            | "to_ascii_lowercase"
-            | "render_tool_result"
-            | "Ok"
-            | "Err"
-            | "Some"
-            | "Parameters"
-            | "Box"
-            | "Arc"
-            | "Rc"
-            | "Mutex"
-    )
-}
-
-fn detect_possible_forwarder(
-    lines: &[&str],
-    sym_name: Option<&str>,
-    sym_kind: Option<&str>,
-) -> Option<String> {
-    if !matches!(sym_kind, None | Some("function") | Some("method")) {
-        return None;
-    }
-    if lines.is_empty() || lines.len() > FORWARDER_MAX_LINES {
-        return None;
-    }
-
-    let mut decl_idx: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.is_empty()
-            || t.starts_with("//")
-            || t.starts_with("/*")
-            || t.starts_with('*')
-            || t.starts_with("#[")
-            || t.starts_with("#![")
-            || t.starts_with('@')
-        {
+fn cfg_test_mod_ranges(file_lines: &[String]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut idx = 0usize;
+    while idx < file_lines.len() {
+        let trimmed = file_lines[idx].trim_start();
+        if !trimmed.starts_with("#[cfg(test)]") {
+            idx += 1;
             continue;
         }
-        decl_idx = Some(idx);
-        break;
-    }
-    let start = decl_idx?;
-    let decl = lines[start].trim();
-    if [
-        "struct ",
-        "enum ",
-        "const ",
-        "type ",
-        "trait ",
-        "impl ",
-        "class ",
-        "interface ",
-    ]
-    .iter()
-    .any(|kw| contains_whole_word(decl, kw.trim()))
-    {
-        return None;
-    }
-    let looks_like_fn = ["fn", "def", "func", "function"]
-        .iter()
-        .any(|kw| contains_whole_word(decl, kw));
-    if !looks_like_fn {
-        return None;
-    }
-
-    // Find start of body (after signature closing `)` / `{` or `:`).
-    let mut body_start = start;
-    let mut found_body = false;
-    for (idx, line) in lines.iter().enumerate().skip(start) {
-        let clean = strip_line_comments_and_strings(line);
-        if clean.contains('{') || (decl.starts_with("def ") && clean.trim_end().ends_with(':')) {
-            body_start = idx + 1;
-            found_body = true;
-            break;
+        let look_end = (idx + 4).min(file_lines.len());
+        let mut mod_line_idx: Option<usize> = None;
+        for (offset, line) in file_lines[idx..look_end].iter().enumerate() {
+            let clean = strip_comments_and_strings(line, false, true);
+            if contains_whole_word(&clean, "mod") {
+                mod_line_idx = Some(idx + offset);
+                break;
+            }
+            if offset > 0 && contains_whole_word(&clean, "fn") {
+                break;
+            }
+        }
+        let Some(start_scan) = mod_line_idx else {
+            idx += 1;
+            continue;
+        };
+        let mut depth = 0i32;
+        let mut opened = false;
+        let mut is_external_decl = false;
+        let mut end_line = file_lines.len();
+        for (li, line) in file_lines.iter().enumerate().skip(start_scan) {
+            let clean = strip_comments_and_strings(line, false, true);
+            for ch in clean.chars() {
+                if !opened && ch == ';' {
+                    is_external_decl = true;
+                    break;
+                }
+                if ch == '{' {
+                    depth += 1;
+                    opened = true;
+                } else if ch == '}' && opened {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_line = li + 1;
+                        break;
+                    }
+                }
+            }
+            if is_external_decl || (opened && depth == 0) {
+                break;
+            }
+        }
+        if opened {
+            ranges.push((idx + 1, end_line));
+            idx = end_line;
+        } else {
+            idx += 1;
         }
     }
-    if !found_body || body_start >= lines.len() {
+    ranges
+}
+
+fn line_in_cfg_test_mod(line: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(lo, hi)| line >= lo && line <= hi)
+}
+
+fn is_test_attr_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("#[") && (t.contains("test]") || t.contains("::test(") || t.contains("cfg(test)"))
+}
+
+fn has_test_attr(sym_lines: &[&str], file_lines: Option<&[String]>, sym_start_line: usize) -> bool {
+    if let Some(fl) = file_lines {
+        if sym_start_line > 1 && !fl.is_empty() {
+            let hi = (sym_start_line - 1).min(fl.len());
+            let lo = hi.saturating_sub(3);
+            if fl[lo..hi].iter().any(|l| is_test_attr_line(l)) {
+                return true;
+            }
+        }
+    }
+    for line in sym_lines {
+        let t = line.trim_start();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue;
+        }
+        if t.starts_with("#[") {
+            if is_test_attr_line(t) {
+                return true;
+            }
+            continue;
+        }
+        if t.starts_with('@') {
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn skip_leading_attrs(text: &str) -> &str {
+    let mut s = text;
+    loop {
+        s = s.trim_start();
+        if s.starts_with("#[") || s.starts_with("#![") {
+            let start = s.find('[').unwrap();
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, ch) in s[start..].char_indices() {
+                if ch == '[' {
+                    depth += 1;
+                } else if ch == ']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(start + i + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = end {
+                s = &s[e..];
+                continue;
+            }
+            return "";
+        }
+        if s.starts_with('@') {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        break;
+    }
+    s
+}
+
+fn match_balanced(s: &str, open_idx: usize, open_ch: char, close_ch: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (rel, ch) in s[open_idx..].char_indices() {
+        if ch == open_ch {
+            depth += 1;
+        } else if ch == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_idx + rel);
+            }
+        }
+    }
+    None
+}
+
+fn extract_fn_body(text: &str, is_python: bool, sym_kind: Option<&str>) -> Option<String> {
+    let s = skip_leading_attrs(text);
+    let header_end = s.find(['(', '{']).unwrap_or(s.len());
+    let decl = &s[..header_end];
+    const NON_FN_KWS: &[&str] = &[
+        "struct",
+        "enum",
+        "const",
+        "type",
+        "trait",
+        "impl",
+        "class",
+        "interface",
+        "mod",
+    ];
+    if NON_FN_KWS.iter().any(|kw| contains_whole_word(decl, kw)) {
+        return None;
+    }
+    let has_fn_kw = ["fn", "def", "func", "function"]
+        .iter()
+        .any(|kw| contains_whole_word(decl, kw));
+    if sym_kind.is_none() && !has_fn_kw {
+        return None;
+    }
+    let open_paren = s.find('(')?;
+    let mut close_paren = match_balanced(s, open_paren, '(', ')')?;
+    if is_python {
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        for (rel, ch) in s[close_paren + 1..].char_indices() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                ':' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                    return Some(s[close_paren + 1 + rel + 1..].to_string());
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if contains_whole_word(decl, "func") {
+        let after = s[close_paren + 1..].trim_start();
+        if let Some(next_open_rel) = after.find('(') {
+            let next_brace_rel = after.find('{').unwrap_or(usize::MAX);
+            if next_open_rel < next_brace_rel {
+                let offset = s.len() - after.len() + next_open_rel;
+                close_paren = match_balanced(s, offset, '(', ')')?;
+            }
+        }
+    }
+    let mut p_depth = 0usize;
+    let mut open_brace = None;
+    for (rel, ch) in s[close_paren + 1..].char_indices() {
+        match ch {
+            '(' => p_depth += 1,
+            ')' => p_depth = p_depth.saturating_sub(1),
+            '{' if p_depth == 0 => {
+                open_brace = Some(close_paren + 1 + rel);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let brace = open_brace?;
+    let rbrace = s.rfind('}')?;
+    if rbrace <= brace {
+        return None;
+    }
+    Some(s[brace + 1..rbrace].to_string())
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn strip_leading_kw<'a>(s: &'a str, kw: &str) -> &'a str {
+    let trimmed = s.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(kw) {
+        if rest.starts_with(char::is_whitespace) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn skip_turbofish(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if let Some(after) = trimmed.strip_prefix("::") {
+        let after_ws = after.trim_start();
+        if after_ws.starts_with('<') {
+            if let Some(end) = match_balanced(after_ws, 0, '<', '>') {
+                return &after_ws[end + 1..];
+            }
+        }
+    }
+    s
+}
+
+fn args_have_call_or_macro(args: &str) -> bool {
+    let bytes = args.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_start(bytes[i]) {
+            while i < bytes.len() && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let mut rest = args[i..].trim_start();
+            if let Some(after_bang) = rest.strip_prefix('!') {
+                let after_ws = after_bang.trim_start();
+                if after_ws.starts_with(['(', '[', '{']) {
+                    return true;
+                }
+            }
+            rest = skip_turbofish(rest).trim_start();
+            if rest.starts_with('(') {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn parse_single_call_body(body: &str, sym_name: Option<&str>) -> Option<(String, String)> {
+    let mut s = body.trim();
+    if let Some(stripped) = s.strip_suffix(';') {
+        s = stripped.trim();
+    }
+    if s.is_empty() || s.contains(';') {
+        return None;
+    }
+    s = strip_leading_kw(s, "return");
+    s = strip_leading_kw(s, "await");
+
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !is_ident_start(bytes[0]) {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    let mut seps: Vec<&str> = Vec::new();
+    let mut is_method = false;
+
+    while pos < bytes.len() && is_ident_cont(bytes[pos]) {
+        pos += 1;
+    }
+    parts.push(&s[..pos]);
+
+    loop {
+        let ws_end = s[pos..]
+            .find(|c: char| !c.is_whitespace())
+            .map_or(s.len(), |rel| pos + rel);
+        let tail = &s[ws_end..];
+        let sep = if let Some(after_colons) = tail.strip_prefix("::") {
+            if after_colons.trim_start().starts_with('<') {
+                break;
+            }
+            "::"
+        } else if tail.starts_with('.') {
+            is_method = true;
+            "."
+        } else {
+            break;
+        };
+        let after_sep = ws_end + sep.len();
+        let id_start = s[after_sep..]
+            .find(|c: char| !c.is_whitespace())
+            .map_or(s.len(), |rel| after_sep + rel);
+        if id_start >= bytes.len() || !is_ident_start(bytes[id_start]) {
+            return None;
+        }
+        let mut id_end = id_start;
+        while id_end < bytes.len() && is_ident_cont(bytes[id_end]) {
+            id_end += 1;
+        }
+        seps.push(sep);
+        parts.push(&s[id_start..id_end]);
+        pos = id_end;
+    }
+
+    let after_chain = skip_turbofish(&s[pos..]).trim_start();
+    if !after_chain.starts_with('(') {
+        return None;
+    }
+    let close_idx = match_balanced(after_chain, 0, '(', ')')?;
+    let args = &after_chain[1..close_idx];
+    let mut tail = after_chain[close_idx + 1..].trim();
+    while !tail.is_empty() {
+        if let Some(rest) = tail.strip_prefix('?') {
+            tail = rest.trim_start();
+            continue;
+        }
+        if let Some(after_dot) = tail.strip_prefix('.') {
+            let after_ws = after_dot.trim_start();
+            if let Some(rest) = after_ws.strip_prefix("await") {
+                if rest.is_empty() || !is_ident_cont(rest.as_bytes()[0]) {
+                    tail = rest.trim_start();
+                    continue;
+                }
+            }
+        }
         return None;
     }
 
     const CONTROL_FLOW: &[&str] = &[
         "if", "else", "for", "while", "loop", "match", "switch", "try", "catch", "except",
     ];
-
-    let mut semicolons = 0usize;
-    let mut method_calls: Vec<String> = Vec::new();
-    let mut plain_calls: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for line in &lines[body_start..] {
-        let t = line.trim();
-        if t.is_empty()
-            || t.starts_with("//")
-            || t.starts_with("/*")
-            || t.starts_with('*')
-            || t.starts_with("#[")
-            || t.starts_with('@')
-        {
-            continue;
-        }
-        let clean = strip_line_comments_and_strings(line);
-        if CONTROL_FLOW
-            .iter()
-            .any(|kw| contains_whole_word(&clean, kw))
-        {
-            return None;
-        }
-        semicolons += clean.chars().filter(|&c| c == ';').count();
-        if semicolons > FORWARDER_MAX_STATEMENTS {
-            return None;
-        }
-
-        let bytes = clean.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_alphabetic() || b == b'_' {
-                let id_start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'(' {
-                    let ident = &clean[id_start..i];
-                    let mut p = id_start;
-                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                        p -= 1;
-                    }
-                    let is_method_call = p > 0 && bytes[p - 1] == b'.';
-                    if (!is_method_call && sym_name.is_some_and(|n| n == ident))
-                        || is_forwarder_noise_call(ident)
-                    {
-                        continue;
-                    }
-                    if seen.insert(ident.to_string()) {
-                        if is_method_call {
-                            method_calls.push(ident.to_string());
-                        } else {
-                            plain_calls.push(ident.to_string());
-                        }
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    let total_targets = method_calls.len() + plain_calls.len();
-    if !(1..=3).contains(&total_targets) {
+    if CONTROL_FLOW.iter().any(|kw| contains_whole_word(args, kw)) {
         return None;
     }
-    method_calls
-        .into_iter()
-        .next_back()
-        .or_else(|| plain_calls.into_iter().next())
+    if args_have_call_or_macro(args) {
+        return None;
+    }
+
+    let target = *parts.last()?;
+    if is_generic_forwarder_callee(target) {
+        return None;
+    }
+    let display = if sym_name == Some(target) {
+        if !is_method || (parts.len() == 2 && matches!(parts[0], "self" | "this" | "Self")) {
+            return None;
+        }
+        let mut chain = String::from(parts[0]);
+        for (sep, part) in seps.iter().zip(parts.iter().skip(1)) {
+            chain.push_str(sep);
+            chain.push_str(part);
+        }
+        chain
+    } else {
+        target.to_string()
+    };
+    Some((target.to_string(), display))
+}
+
+fn detect_possible_forwarder(
+    path: &str,
+    lines: &[&str],
+    sym_name: Option<&str>,
+    sym_kind: Option<&str>,
+    file_lines: Option<&[String]>,
+    sym_start_line: usize,
+    known_project_symbols: &HashSet<&str>,
+) -> Option<String> {
+    if is_test_path(path)
+        || !matches!(sym_kind, None | Some("function") | Some("method"))
+        || lines.is_empty()
+        || lines.len() > FORWARDER_MAX_LINES
+    {
+        return None;
+    }
+    if sym_name.is_some_and(|n| is_test_symbol_name(n) || is_skip_forwarder_caller(n)) {
+        return None;
+    }
+    if has_test_attr(lines, file_lines, sym_start_line) {
+        return None;
+    }
+    if let Some(fl) = file_lines {
+        let ranges = cfg_test_mod_ranges(fl);
+        if line_in_cfg_test_mod(sym_start_line, &ranges) {
+            return None;
+        }
+    }
+    let lang = Language::from_path(Path::new(path));
+    let is_python = lang == Language::Python;
+    let is_rust = lang == Language::Rust;
+    let raw = lines.join("\n");
+    let stripped = strip_comments_and_strings(&raw, is_python, is_rust);
+    let body = extract_fn_body(&stripped, is_python, sym_kind)?;
+    let (callee_ident, display) = parse_single_call_body(&body, sym_name)?;
+    if !known_project_symbols.contains(callee_ident.as_str()) {
+        return None;
+    }
+    Some(display)
 }
 
 fn render_planned_blocks(
@@ -2064,6 +2489,7 @@ fn render_planned_blocks(
     mut selected: Vec<PlannedCodeBlock<'_>>,
     cfg: BriefMergeConfig,
     stems: &HashSet<String>,
+    query_project_symbols: &HashSet<&str>,
     outline_cache: &mut OutlineCache,
     lines_cache: &mut FileLinesCache,
 ) -> RenderedBriefBlocks {
@@ -2253,6 +2679,7 @@ fn render_planned_blocks(
             }
             Some(PartialSymbolInfo {
                 name: sym.name.clone(),
+                kind: sym.kind.clone(),
                 sym_start: sym.start_line,
                 sym_end: sym.end_line,
             })
@@ -2263,25 +2690,58 @@ fn render_planned_blocks(
             }
         }
 
-        // Neutral forwarder hint without altering ranking: inspect enclosing symbol lines when known.
-        let forwarder_target = if let (Some(sym), Some(r)) = (sym_info.as_ref(), root) {
-            lines_cache.get(r, pb.path).and_then(|fl| {
+        // Neutral forwarder hint without altering ranking: single-call delegation to a known project symbol.
+        if let Some(r) = root {
+            let _ = lines_cache.get(r, pb.path);
+            let _ = outline_cache.get_with_lines(r, pb.path, lines_cache);
+        }
+        let cached_file_lines = lines_cache.get_cached(pb.path);
+        let cfg_ranges = cached_file_lines
+            .map(cfg_test_mod_ranges)
+            .unwrap_or_default();
+        let mut known_syms: HashSet<&str> = query_project_symbols.clone();
+        if !is_test_path(pb.path) {
+            if let Some(file_syms) = outline_cache.get_cached(pb.path) {
+                for s in file_syms {
+                    if matches!(s.kind.as_str(), "function" | "method")
+                        && !s.name.trim().is_empty()
+                        && !is_test_symbol_name(&s.name)
+                        && !line_in_cfg_test_mod(s.start_line, &cfg_ranges)
+                    {
+                        known_syms.insert(s.name.as_str());
+                    }
+                }
+            }
+        }
+        let forwarder_target = if let (Some(sym), Some(fl)) = (sym_info.as_ref(), cached_file_lines)
+        {
+            if !fl.is_empty() {
                 let s_lo = sym.sym_start.clamp(1, fl.len());
                 let s_hi = sym.sym_end.clamp(s_lo, fl.len());
                 let sym_lines: Vec<&str> = fl[s_lo - 1..s_hi].iter().map(String::as_str).collect();
                 detect_possible_forwarder(
+                    pb.path,
                     &sym_lines,
                     Some(sym.name.as_str()),
-                    pb.primary_hit.kind.as_deref(),
+                    Some(sym.kind.as_str()),
+                    Some(fl),
+                    s_lo,
+                    &known_syms,
                 )
-            })
+            } else {
+                None
+            }
         } else {
             pb.primary_hit.content.as_deref().and_then(|c| {
                 let hit_lines: Vec<&str> = c.lines().collect();
                 detect_possible_forwarder(
+                    pb.path,
                     &hit_lines,
                     pb.primary_hit.symbol.as_deref(),
                     pb.primary_hit.kind.as_deref(),
+                    cached_file_lines,
+                    pb.primary_hit.start_line,
+                    &known_syms,
                 )
             })
         };
@@ -2511,11 +2971,22 @@ fn render_brief_inner(
         }
     }
 
+    let query_project_symbols: HashSet<&str> = descriptions
+        .iter()
+        .flat_map(|d| d.searches.iter())
+        .flat_map(|hits| hits.iter())
+        .filter(|h| !is_test_path(&h.path))
+        .filter(|h| matches!(h.kind.as_deref(), Some("function" | "method")))
+        .filter_map(|h| h.symbol.as_deref())
+        .filter(|s| !s.trim().is_empty() && !is_test_symbol_name(s))
+        .collect();
+
     let (blocks, shown_file_order, printed_ranges) = render_planned_blocks(
         root,
         selected,
         cfg,
         &stems,
+        &query_project_symbols,
         &mut outline_cache,
         &mut lines_cache,
     );
@@ -4509,193 +4980,650 @@ mod tests {
     }
 
     #[test]
-    fn forwarder_hint_flags_short_delegating_wrapper_without_changing_rank() {
-        let dir = make_temp_dir("forwarder-yes");
-        let wrapper_lines = [
-            "#[tool(name = \"search\")]",
-            "async fn search(&self, req: SearchReq) -> Result<Out> {",
-            "    let res = self",
-            "        .runner",
-            "        .search_direct(DirectSearchOpts {",
-            "            query: req.query,",
-            "            root: req.root,",
-            "            limit: req.limit,",
-            "        })",
-            "        .await;",
-            "    render_tool_result(res)",
+    fn forwarder_hint_flags_single_call_project_wrapper_without_changing_rank() {
+        let dir = make_temp_dir("forwarder-single-call");
+        let patch_rs = [
+            "pub fn patch_file(path: &str, old: &str, new: &str) -> bool {",
+            "    patch_file_with_hook(",
+            "        path,",
+            "        old,",
+            "        new,",
+            "        None,",
+            "    )",
             "}",
             "",
-            "pub fn neighbor_noise() {",
+            "pub fn patch_file_with_hook(",
+            "    path: &str,",
+            "    old: &str,",
+            "    new: &str,",
+            "    hook: Option<&str>,",
+            ") -> bool {",
+            "    if hook.is_some() {",
+            "        return false;",
+            "    }",
+            "    old != new && !path.is_empty()",
+            "}",
+        ]
+        .join("\n");
+        let mcp_rs = [
+            "async fn lsp_refs(&self, root: &str, path: &str, sym: &str) -> bool {",
+            "    self.daemon",
+            "        .lsp_refs(root, path, sym)",
+            "        .await",
+            "}",
+            "",
+            "async fn inner_placeholder(&self) -> bool {",
             "    if true {",
-            "        let x = 1;",
+            "        return false;",
             "    }",
+            "    true",
             "}",
         ]
         .join("\n");
-        let other_lines = [
-            "pub fn real_work() {",
-            "    if true {",
-            "        for i in 0..3 {",
-            "            let _ = i;",
-            "        }",
+        let engine_lib = [
+            "pub fn regex_sync(&self, pattern: &str) -> bool {",
+            "    regex_search::regex_search(pattern)",
+            "}",
+        ]
+        .join("\n");
+        let regex_rs = [
+            "pub fn regex_search(pattern: &str) -> bool {",
+            "    if pattern.is_empty() {",
+            "        return false;",
             "    }",
+            "    true",
             "}",
         ]
         .join("\n");
-        std::fs::write(dir.join("wrap.rs"), &wrapper_lines).unwrap();
-        std::fs::write(dir.join("real.rs"), &other_lines).unwrap();
-
-        let h_wrap = SearchHit {
-            path: "wrap.rs".into(),
-            start_line: 1,
-            end_line: 12,
-            symbol: Some("search".into()),
-            kind: Some("method".into()),
-            signature: None,
-            score: 0.99,
-            match_pct: Some(99.0),
-            snippet: None,
-            content: Some(
-                wrapper_lines
-                    .lines()
-                    .take(12)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-        };
-        let h_real = SearchHit {
-            path: "real.rs".into(),
-            start_line: 1,
-            end_line: 7,
-            symbol: Some("real_work".into()),
-            kind: Some("function".into()),
-            signature: None,
-            score: 0.95,
-            match_pct: Some(95.0),
-            snippet: None,
-            content: Some(other_lines),
-        };
-
-        let out = render_brief_with_root(&dir, &[asked("search", vec![vec![h_wrap, h_real]])]);
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let wrap_pos = out.find("./wrap.rs:").expect("wrap.rs must be rendered");
-        let real_pos = out.find("./real.rs:").expect("real.rs must be rendered");
-        assert!(
-            wrap_pos < real_pos,
-            "forwarder hint must not alter ranking:\n{out}"
-        );
-        assert!(
-            out.contains("[possible forwarder -> calls search_direct]"),
-            "expected neutral forwarder hint on wrapper header:\n{out}"
-        );
-
-        let pred_src = [
-            "pub fn is_secret_rel_path(rel_path: &str) -> bool {",
-            "    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);",
-            "    is_secret_filename(fname)",
-            "}",
+        let py_src = [
+            "def wrapper(x):",
+            "    return real_worker(x)",
+            "",
+            "def real_worker(x):",
+            "    if x:",
+            "        return x",
+            "    return 0",
         ]
         .join("\n");
-        let chain_src = [
-            "async fn lsp_rename(&self, p: &str) -> Result<()> {",
-            "    self.client().await?.lsp_rename(p).await",
+        let ts_src = [
+            "export async function runWrap(x: string) {",
+            "    return await realWorker(x);",
             "}",
-        ]
-        .join("\n");
-        let d2 = make_temp_dir("forwarder-stdlib");
-        std::fs::write(d2.join("pred.rs"), &pred_src).unwrap();
-        std::fs::write(d2.join("chain.rs"), &chain_src).unwrap();
-        let h_pred = SearchHit {
-            path: "pred.rs".into(),
-            start_line: 1,
-            end_line: 4,
-            symbol: Some("is_secret_rel_path".into()),
-            kind: Some("function".into()),
-            signature: None,
-            score: 0.9,
-            match_pct: Some(90.0),
-            snippet: None,
-            content: Some(pred_src),
-        };
-        let h_chain = SearchHit {
-            path: "chain.rs".into(),
-            start_line: 1,
-            end_line: 3,
-            symbol: Some("lsp_rename".into()),
-            kind: Some("method".into()),
-            signature: None,
-            score: 0.89,
-            match_pct: Some(89.0),
-            snippet: None,
-            content: Some(chain_src),
-        };
-        let out2 = render_brief_with_root(&d2, &[asked("secret", vec![vec![h_pred, h_chain]])]);
-        let _ = std::fs::remove_dir_all(&d2);
-        assert!(
-            out2.contains("[possible forwarder -> calls is_secret_filename]"),
-            "stdlib rsplit/next must be skipped so substantive target shows:\n{out2}"
-        );
-        assert!(
-            out2.contains("[possible forwarder -> calls lsp_rename]"),
-            "chained receiver delegation must report last method call:\n{out2}"
-        );
-    }
-
-    #[test]
-    fn forwarder_hint_skips_branching_implementations_and_types() {
-        let dir = make_temp_dir("forwarder-no");
-        let branching = [
-            "pub fn check_branch(x: bool) -> usize {",
-            "    if x {",
-            "        helper_a()",
-            "    } else {",
-            "        helper_b()",
+            "",
+            "export async function realWorker(x: string) {",
+            "    if (x.length === 0) {",
+            "        return '';",
             "    }",
+            "    return x;",
             "}",
         ]
         .join("\n");
-        let long_fn = make_rust_fn_file(0, "long_delegator", 40, None).join("\n");
-        let type_def = [
-            "pub struct DirectSearchOpts {",
-            "    pub query: String,",
-            "    pub limit: usize,",
-            "}",
-        ]
-        .join("\n");
-        std::fs::write(dir.join("branch.rs"), &branching).unwrap();
-        std::fs::write(dir.join("long.rs"), &long_fn).unwrap();
-        std::fs::write(dir.join("opts.rs"), &type_def).unwrap();
+        std::fs::write(dir.join("patch.rs"), &patch_rs).unwrap();
+        std::fs::write(dir.join("mcp.rs"), &mcp_rs).unwrap();
+        std::fs::write(dir.join("lib.rs"), &engine_lib).unwrap();
+        std::fs::write(dir.join("regex.rs"), &regex_rs).unwrap();
+        std::fs::write(dir.join("wrap.py"), &py_src).unwrap();
+        std::fs::write(dir.join("wrap.ts"), &ts_src).unwrap();
 
-        let mk = |path: &str, sym: &str, kind: &str, text: &str| SearchHit {
-            path: path.into(),
-            start_line: 1,
-            end_line: text.lines().count(),
-            symbol: Some(sym.into()),
-            kind: Some(kind.into()),
-            signature: None,
-            score: 0.9,
-            match_pct: Some(90.0),
-            snippet: None,
-            content: Some(text.to_string()),
+        let mk = |path: &str, sym: &str, kind: &str, text: &str, lo: usize, hi: usize, sc: f32| {
+            let content = text
+                .lines()
+                .skip(lo - 1)
+                .take(hi - lo + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            SearchHit {
+                path: path.into(),
+                start_line: lo,
+                end_line: hi,
+                symbol: Some(sym.into()),
+                kind: Some(kind.into()),
+                signature: None,
+                score: sc,
+                match_pct: Some(sc * 100.0),
+                snippet: None,
+                content: Some(content),
+            }
         };
 
         let out = render_brief_with_root(
             &dir,
             &[asked(
-                "check",
+                "delegate",
                 vec![vec![
-                    mk("branch.rs", "check_branch", "function", &branching),
-                    mk("long.rs", "long_delegator", "function", &long_fn),
-                    mk("opts.rs", "DirectSearchOpts", "struct", &type_def),
+                    mk("patch.rs", "patch_file", "function", &patch_rs, 1, 8, 0.99),
+                    mk("mcp.rs", "lsp_refs", "method", &mcp_rs, 1, 5, 0.98),
+                    mk("lib.rs", "regex_sync", "method", &engine_lib, 1, 3, 0.97),
+                    mk("wrap.py", "wrapper", "function", &py_src, 1, 2, 0.96),
+                    mk("wrap.ts", "runWrap", "function", &ts_src, 1, 3, 0.95),
+                    mk(
+                        "regex.rs",
+                        "regex_search",
+                        "function",
+                        &regex_rs,
+                        1,
+                        6,
+                        0.50,
+                    ),
                 ]],
             )],
         );
         let _ = std::fs::remove_dir_all(&dir);
 
+        let p_patch = out.find("./patch.rs:").expect("patch.rs rendered");
+        let p_mcp = out.find("./mcp.rs:").expect("mcp.rs rendered");
+        let p_lib = out.find("./lib.rs:").expect("lib.rs rendered");
+        let p_py = out.find("./wrap.py:").expect("wrap.py rendered");
+        let p_ts = out.find("./wrap.ts:").expect("wrap.ts rendered");
         assert!(
-            !out.contains("[possible forwarder"),
-            "branching fn, >35L fn, and struct must not be flagged as forwarders:\n{out}"
+            p_patch < p_mcp && p_mcp < p_lib && p_lib < p_py && p_py < p_ts,
+            "forwarder hint must not alter ranking:\n{out}"
+        );
+        assert!(
+            out.contains("[possible forwarder -> calls patch_file_with_hook]"),
+            "same-file Rust single-call wrapper must be flagged:\n{out}"
+        );
+        assert!(
+            out.contains("[possible forwarder -> calls self.daemon.lsp_refs]"),
+            "multi-line delegate-field same-name wrapper must normalize chain:\n{out}"
+        );
+        assert!(
+            out.contains("[possible forwarder -> calls regex_search]"),
+            "cross-file single-call wrapper targeting hit symbol must be flagged:\n{out}"
+        );
+        assert!(
+            out.contains("[possible forwarder -> calls real_worker]"),
+            "same-file Python single-call wrapper must be flagged:\n{out}"
+        );
+        assert!(
+            out.contains("[possible forwarder -> calls realWorker]"),
+            "same-file TypeScript async single-call wrapper must be flagged:\n{out}"
+        );
+    }
+
+    #[test]
+    fn forwarder_hint_skips_stdlib_tests_multicall_recursion_and_non_project_targets() {
+        let known_all: HashSet<&str> = [
+            "load",
+            "new",
+            "lock",
+            "join",
+            "is_secret_filename",
+            "search_direct",
+            "default_diag_limit",
+            "helper_a",
+            "helper_b",
+            "foo",
+            "bar",
+            "rec",
+            "real_fn",
+            "lsp_refs",
+            "inner_test_target",
+        ]
+        .into_iter()
+        .collect();
+
+        let check_skipped = |label: &str,
+                             path: &str,
+                             sym: &str,
+                             kind: &str,
+                             src: &str,
+                             fl: Option<&[String]>,
+                             start_line: usize| {
+            let lines: Vec<&str> = src.lines().collect();
+            let got = detect_possible_forwarder(
+                path,
+                &lines,
+                Some(sym),
+                Some(kind),
+                fl,
+                start_line,
+                &known_all,
+            );
+            assert!(
+                got.is_none(),
+                "{label} must NOT be flagged as forwarder, got {got:?} for:\n{src}"
+            );
+        };
+
+        check_skipped(
+            "is_running -> is_some",
+            "crates/smgrep-engine/src/watch.rs",
+            "is_running",
+            "method",
+            "pub fn is_running(&self) -> bool {\n    self.debouncer.is_some()\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "embedder_loads_total -> load (even when load is in known symbols)",
+            "crates/smgrep-engine/src/daemon/pool.rs",
+            "embedder_loads_total",
+            "method",
+            "pub fn embedder_loads_total(&self) -> u64 {\n    self.embedder_loads_total.load(Ordering::SeqCst)\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "DiagOptions::default",
+            "crates/smgrep-core/src/lib.rs",
+            "default",
+            "method",
+            "fn default() -> Self {\n    Self { limit: default_diag_limit() }\n}",
+            None,
+            1,
+        );
+        for (name, body) in [
+            ("new", "Widget::new(x)"),
+            ("to_path_buf", "self.root.to_path_buf()"),
+            ("lock", "self.mu.lock()"),
+            ("join", "self.root.join(rel)"),
+            ("var", "std::env::var(\"X\")"),
+        ] {
+            let src = format!("pub fn wrap_{name}(&self) {{\n    {body}\n}}");
+            check_skipped(
+                &format!("generic callee {name}"),
+                "src/lib.rs",
+                &format!("wrap_{name}"),
+                "method",
+                &src,
+                None,
+                1,
+            );
+        }
+        check_skipped(
+            "#[test] attribute inside slice",
+            "src/lib.rs",
+            "checks_behavior",
+            "function",
+            "#[test]\nfn checks_behavior() {\n    real_fn()\n}",
+            None,
+            1,
+        );
+        let tokio_fl: Vec<String> = [
+            "#[tokio::test]",
+            "async fn checks_async() {",
+            "    real_fn().await",
+            "}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        check_skipped(
+            "#[tokio::test] attribute immediately above start line",
+            "src/lib.rs",
+            "checks_async",
+            "function",
+            "async fn checks_async() {\n    real_fn().await\n}",
+            Some(&tokio_fl),
+            2,
+        );
+        let cfg_mod_fl: Vec<String> = [
+            "pub fn real_fn() {}",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn local_helper() {",
+            "        real_fn()",
+            "    }",
+            "}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        check_skipped(
+            "inside #[cfg(test)] mod tests",
+            "src/lib.rs",
+            "local_helper",
+            "function",
+            "    fn local_helper() {\n        real_fn()\n    }",
+            Some(&cfg_mod_fl),
+            4,
+        );
+        check_skipped(
+            "tests/foo.rs path",
+            "crates/smgrep-engine/tests/foo.rs",
+            "wrap_real",
+            "function",
+            "fn wrap_real() {\n    real_fn()\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "src/tests.rs path",
+            "crates/smgrep-sandbox/src/tests.rs",
+            "wrap_real",
+            "function",
+            "fn wrap_real() {\n    real_fn()\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "test_ prefix name",
+            "src/lib.rs",
+            "test_wrap_real",
+            "function",
+            "fn test_wrap_real() {\n    real_fn()\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "multi-call is_secret_rel_path",
+            "crates/smgrep-engine/src/git.rs",
+            "is_secret_rel_path",
+            "function",
+            "pub fn is_secret_rel_path(rel_path: &str) -> bool {\n    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);\n    is_secret_filename(fname)\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "multi-call mcp:search",
+            "crates/smgrep-mcp/src/lib.rs",
+            "search",
+            "method",
+            "async fn search(&self, req: SearchReq) -> bool {\n    let res = self.runner.search_direct(req).await;\n    render_tool_result(res)\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "nested call foo(bar())",
+            "src/lib.rs",
+            "wrap_nested",
+            "function",
+            "fn wrap_nested() {\n    foo(bar())\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "direct recursion fn rec",
+            "src/lib.rs",
+            "rec",
+            "function",
+            "fn rec(n: usize) {\n    rec(n)\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "direct self recursion self.rec",
+            "src/lib.rs",
+            "rec",
+            "method",
+            "fn rec(&self) {\n    self.rec()\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "non-project callee external_lib_call",
+            "src/lib.rs",
+            "call_ext",
+            "function",
+            "fn call_ext(x: usize) {\n    external_lib_call(x)\n}",
+            None,
+            1,
+        );
+        check_skipped(
+            "branching fn",
+            "src/lib.rs",
+            "check_branch",
+            "function",
+            "pub fn check_branch(x: bool) -> usize {\n    if x {\n        helper_a()\n    } else {\n        helper_b()\n    }\n}",
+            None,
+            1,
+        );
+        let long_fn = make_rust_fn_file(0, "long_delegator", 31, None).join("\n");
+        check_skipped(
+            ">30L fn",
+            "src/lib.rs",
+            "long_delegator",
+            "function",
+            &long_fn,
+            None,
+            1,
+        );
+        check_skipped(
+            "struct definition",
+            "src/lib.rs",
+            "DirectSearchOpts",
+            "struct",
+            "pub struct DirectSearchOpts {\n    pub query: String,\n}",
+            None,
+            1,
+        );
+        // Also ensure Rust lifetimes do not break string stripping on a genuine single-call wrapper.
+        let lifetime_src =
+            "pub fn wrap_life<'a>(x: &'a str) -> &'a str {\n    real_fn(x)\n}".to_string();
+        let life_lines: Vec<&str> = lifetime_src.lines().collect();
+        assert_eq!(
+            detect_possible_forwarder(
+                "src/lib.rs",
+                &life_lines,
+                Some("wrap_life"),
+                Some("function"),
+                None,
+                1,
+                &known_all,
+            )
+            .as_deref(),
+            Some("real_fn"),
+            "Rust lifetime annotations must not confuse string stripping"
+        );
+    }
+
+    #[test]
+    fn forwarder_hint_repo_wide_precision_and_zero_test_or_stdlib_hits() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !repo_root.join("crates").is_dir() {
+            return;
+        }
+
+        fn collect_files(dir: &Path, exts: &[&str], out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = entry.file_name();
+                    if matches!(
+                        name.to_str(),
+                        Some(".git" | "target" | ".smgrep" | "node_modules" | ".closeout")
+                    ) {
+                        continue;
+                    }
+                    collect_files(&p, exts, out);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.contains(&e))
+                {
+                    out.push(p);
+                }
+            }
+        }
+
+        let mut files = Vec::new();
+        collect_files(&repo_root.join("crates"), &["rs"], &mut files);
+        collect_files(&repo_root.join("benchmarks"), &["py"], &mut files);
+        collect_files(&repo_root.join("scripts"), &["py"], &mut files);
+
+        struct RepoSym {
+            rel: String,
+            name: String,
+            kind: String,
+            start_line: usize,
+            end_line: usize,
+            is_test: bool,
+        }
+
+        let mut file_lines_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_syms: Vec<RepoSym> = Vec::new();
+        let mut same_file_prod_names: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut all_prod_names: HashSet<String> = HashSet::new();
+
+        for abs in files {
+            let rel = abs
+                .strip_prefix(&repo_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let lang = Language::from_path(&abs);
+            let Ok(text) = std::fs::read_to_string(&abs) else {
+                continue;
+            };
+            let Ok(outline) = extract_outline_from_str(lang, &text) else {
+                continue;
+            };
+            let fl: Vec<String> = text.lines().map(str::to_string).collect();
+            let cfg_ranges = cfg_test_mod_ranges(&fl);
+            for s in outline {
+                if !matches!(s.kind.as_str(), "function" | "method") {
+                    continue;
+                }
+                let s_lo = s.start_line.clamp(1, fl.len().max(1));
+                let s_hi = s.end_line.clamp(s_lo, fl.len().max(1));
+                let slice: Vec<&str> = if fl.is_empty() {
+                    Vec::new()
+                } else {
+                    fl[s_lo - 1..s_hi].iter().map(String::as_str).collect()
+                };
+                let is_test = is_test_path(&rel)
+                    || is_test_symbol_name(&s.name)
+                    || line_in_cfg_test_mod(s.start_line, &cfg_ranges)
+                    || has_test_attr(&slice, Some(&fl), s.start_line);
+                if !is_test {
+                    same_file_prod_names
+                        .entry(rel.clone())
+                        .or_default()
+                        .insert(s.name.clone());
+                    all_prod_names.insert(s.name.clone());
+                }
+                all_syms.push(RepoSym {
+                    rel: rel.clone(),
+                    name: s.name,
+                    kind: s.kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    is_test,
+                });
+            }
+            file_lines_map.insert(rel, fl);
+        }
+
+        let all_prod_refs: HashSet<&str> = all_prod_names.iter().map(String::as_str).collect();
+        let forbidden_targets: HashSet<&str> = [
+            "new",
+            "to_path_buf",
+            "lock",
+            "join",
+            "is_some",
+            "load",
+            "var",
+            "is_some_and",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut same_file_hits: Vec<(String, usize, usize, String, String, bool)> = Vec::new();
+        let mut all_proj_hits: Vec<(String, usize, usize, String, String, bool)> = Vec::new();
+
+        for sym in &all_syms {
+            let fl = &file_lines_map[&sym.rel];
+            if fl.is_empty() {
+                continue;
+            }
+            let s_lo = sym.start_line.clamp(1, fl.len());
+            let s_hi = sym.end_line.clamp(s_lo, fl.len());
+            let slice: Vec<&str> = fl[s_lo - 1..s_hi].iter().map(String::as_str).collect();
+            let sf_refs: HashSet<&str> = same_file_prod_names
+                .get(&sym.rel)
+                .map(|set| set.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+
+            if let Some(target) = detect_possible_forwarder(
+                &sym.rel,
+                &slice,
+                Some(sym.name.as_str()),
+                Some(sym.kind.as_str()),
+                Some(fl),
+                s_lo,
+                &sf_refs,
+            ) {
+                same_file_hits.push((
+                    sym.rel.clone(),
+                    sym.start_line,
+                    sym.end_line,
+                    sym.name.clone(),
+                    target,
+                    sym.is_test,
+                ));
+            }
+            if let Some(target) = detect_possible_forwarder(
+                &sym.rel,
+                &slice,
+                Some(sym.name.as_str()),
+                Some(sym.kind.as_str()),
+                Some(fl),
+                s_lo,
+                &all_prod_refs,
+            ) {
+                all_proj_hits.push((
+                    sym.rel.clone(),
+                    sym.start_line,
+                    sym.end_line,
+                    sym.name.clone(),
+                    target,
+                    sym.is_test,
+                ));
+            }
+        }
+
+        let total = all_syms.len();
+        assert!(total > 1000, "expected full repo scan, got {total} symbols");
+
+        let sf_ratio = same_file_hits.len() as f64 / total as f64;
+        let all_ratio = all_proj_hits.len() as f64 / total as f64;
+        println!(
+            "repo_wide_forwarder_audit: total={total} same_file={}/{total} ({:.2}%) all_project={}/{total} ({:.2}%)",
+            same_file_hits.len(),
+            sf_ratio * 100.0,
+            all_proj_hits.len(),
+            all_ratio * 100.0
+        );
+        for (rel, lo, hi, name, target, _) in &all_proj_hits {
+            println!("  ALL {rel}:{lo}-{hi} {name} -> {target}");
+        }
+
+        let test_hits = all_proj_hits.iter().filter(|h| h.5).count();
+        assert_eq!(test_hits, 0, "test functions must never be flagged");
+        for (rel, lo, _, name, target, _) in &all_proj_hits {
+            let leaf = target.rsplit(['.', ':']).next().unwrap_or(target.as_str());
+            assert!(
+                !forbidden_targets.contains(leaf),
+                "forbidden stdlib target {target:?} flagged on {rel}:{lo} {name}"
+            );
+            assert!(
+                !(rel.ends_with("watch.rs") && name == "is_running"),
+                "watch.rs::is_running must not be flagged"
+            );
+            assert!(
+                !(rel.ends_with("pool.rs") && name == "embedder_loads_total"),
+                "pool.rs::embedder_loads_total must not be flagged"
+            );
+            assert!(
+                !(rel.ends_with("smgrep-core/src/lib.rs") && name == "default"),
+                "smgrep-core/src/lib.rs::default must not be flagged"
+            );
+        }
+        assert!(
+            all_ratio <= 0.05,
+            "all-project forwarder ratio {all_ratio:.4} exceeds 5.0% ({}/{total})",
+            all_proj_hits.len()
+        );
+        assert!(
+            sf_ratio <= 0.04,
+            "same-file forwarder ratio {sf_ratio:.4} exceeds 4.0% ({}/{total})",
+            same_file_hits.len()
         );
     }
 }

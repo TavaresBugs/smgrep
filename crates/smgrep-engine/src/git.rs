@@ -571,6 +571,25 @@ fn split_eol(line: &str) -> (&str, &str) {
     }
 }
 
+fn diff_combined_header_is_secret(line: &str) -> Option<bool> {
+    let rest = line
+        .strip_prefix("diff --cc ")
+        .or_else(|| line.strip_prefix("diff --combined "))?;
+    let trimmed = rest.trim_end_matches(['\r', '\n']);
+    let unescaped = unescape_git_c_quoted(trimmed);
+    // Do NOT strip `a/`/`b/` on combined headers: `diff --cc <rel_path>` has no a/b prefix.
+    Some(is_secret_rel_path(&unescaped))
+}
+
+fn diff_hunk_prefix_cols(line: &str) -> Option<usize> {
+    let at_count = line.bytes().take_while(|&b| b == b'@').count();
+    if at_count >= 2 && line.as_bytes().get(at_count) == Some(&b' ') {
+        Some(at_count - 1)
+    } else {
+        None
+    }
+}
+
 /// Redacts any diff hunk belonging to secret files (`.env*`, SSH private keys, key/keystore files),
 /// as well as inline PEM private key blocks and common credential tokens in non-secret diffs.
 pub fn redact_secret_patch(raw_patch: &str) -> String {
@@ -581,12 +600,19 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
     let mut current_secret = false;
     let mut in_file_header = false;
     let mut in_private_key_block = false;
+    let mut hunk_prefix_cols: usize = 1;
 
     for line in raw_patch.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            current_secret = diff_git_header_is_secret(line);
+        let header_secret = if line.starts_with("diff --git ") {
+            Some(diff_git_header_is_secret(line))
+        } else {
+            diff_combined_header_is_secret(line)
+        };
+        if let Some(is_secret) = header_secret {
+            current_secret = is_secret;
             in_file_header = true;
             in_private_key_block = false;
+            hunk_prefix_cols = 1;
             out.push_str(line);
             if current_secret {
                 out.push_str("[redacted secret diff]\n");
@@ -597,8 +623,9 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
             continue;
         }
         if in_file_header {
-            if line.starts_with("@@ ") {
+            if let Some(cols) = diff_hunk_prefix_cols(line) {
                 in_file_header = false;
+                hunk_prefix_cols = cols;
                 out.push_str(line);
                 continue;
             }
@@ -611,18 +638,28 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
             out.push_str(line);
             continue;
         }
-        if line.starts_with("@@ ") || line.starts_with("\\ No newline") {
+        if let Some(cols) = diff_hunk_prefix_cols(line) {
+            hunk_prefix_cols = cols;
+            out.push_str(line);
+            continue;
+        }
+        if line.starts_with("\\ No newline") {
             out.push_str(line);
             continue;
         }
 
         let (no_eol, eol) = split_eol(line);
-        let (prefix, body) =
-            if no_eol.starts_with('+') || no_eol.starts_with('-') || no_eol.starts_with(' ') {
-                (&no_eol[..1], &no_eol[1..])
-            } else {
-                ("", no_eol)
-            };
+        let (prefix, body) = if no_eol.len() >= hunk_prefix_cols
+            && no_eol.as_bytes()[..hunk_prefix_cols]
+                .iter()
+                .all(|b| matches!(b, b'+' | b'-' | b' '))
+        {
+            no_eol.split_at(hunk_prefix_cols)
+        } else if no_eol.starts_with('+') || no_eol.starts_with('-') || no_eol.starts_with(' ') {
+            (&no_eol[..1], &no_eol[1..])
+        } else {
+            ("", no_eol)
+        };
 
         if in_private_key_block {
             if body.contains("-----END ") && body.contains("PRIVATE KEY-----") {
@@ -1060,5 +1097,74 @@ mod tests {
             parse_numstat_rename_path("old/file.rs => new/file.rs"),
             "new/file.rs"
         );
+    }
+
+    #[test]
+    fn r4_redacts_combined_and_cc_secret_diffs_and_inline_conflict_credentials() {
+        let ghp_tok = format!("{}{}", "ghp_", "0123456789aBcDeFgHiJ12");
+        let aws_tok = format!("{}{}", "AKIA", "0123456789ABCDEF");
+        let pem_begin = format!("{}RSA PRIVATE KEY-----", "-----BEGIN ");
+        let pem_end = format!("{}RSA PRIVATE KEY-----", "-----END ");
+
+        let patch = [
+            "diff --cc .env".to_string(),
+            "index 1111111,2222222..0000000".to_string(),
+            "--- a/.env".to_string(),
+            "+++ b/.env".to_string(),
+            "@@@ -1,1 -1,1 +1,5 @@@".to_string(),
+            "++SECRET_A=ours_secret_value".to_string(),
+            " +SECRET_B=theirs_secret_value".to_string(),
+            "diff --cc \"caf\\303\\251/.env\"".to_string(),
+            "@@@ -1,1 -1,1 +1,2 @@@".to_string(),
+            "++QUOTED_CC_SECRET=cafe_secret_value".to_string(),
+            "diff --combined dir one two/.env".to_string(),
+            "@@@@ -1 -1 -1 +1 @@@@".to_string(),
+            "+++COMBINED_SPACE_SECRET=space_secret_value".to_string(),
+            "diff --cc src/app.rs".to_string(),
+            "index 1111111,2222222..0000000".to_string(),
+            "--- a/src/app.rs".to_string(),
+            "+++ b/src/app.rs".to_string(),
+            "@@@ -1,3 -1,3 +1,12 @@@".to_string(),
+            "  pub fn keep_me() {}".to_string(),
+            "++<<<<<<< HEAD".to_string(),
+            format!("+ let tok = \"{ghp_tok}\";"),
+            "++=======".to_string(),
+            format!(" +let aws = \"{aws_tok}\";"),
+            format!("++{pem_begin}"),
+            "++MIIEpAIBAAKCAQEAConflictPemBody".to_string(),
+            format!("++{pem_end}"),
+            "++>>>>>>> feature".to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let redacted = redact_secret_patch(&patch);
+        for leak in [
+            "SECRET_A",
+            "ours_secret_value",
+            "SECRET_B",
+            "theirs_secret_value",
+            "QUOTED_CC_SECRET",
+            "cafe_secret_value",
+            "COMBINED_SPACE_SECRET",
+            "space_secret_value",
+            ghp_tok.as_str(),
+            aws_tok.as_str(),
+            "MIIEpAIBAAKCAQEAConflictPemBody",
+            pem_begin.as_str(),
+            pem_end.as_str(),
+        ] {
+            assert!(
+                !redacted.contains(leak),
+                "combined diff secret leaked ({leak}):\n{redacted}"
+            );
+        }
+        assert_eq!(redacted.matches("[redacted secret diff]").count(), 3);
+        assert_eq!(redacted.matches("[redacted secret]").count(), 2);
+        assert_eq!(redacted.matches("[redacted private key]").count(), 1);
+        assert!(redacted.contains("  pub fn keep_me() {}"));
+        assert!(redacted.contains("+ let tok = \"[redacted secret]\";"));
+        assert!(redacted.contains(" +let aws = \"[redacted secret]\";"));
+        assert!(redacted.contains("++[redacted private key]"));
     }
 }

@@ -225,3 +225,134 @@ async fn git_diff_and_recent_defensive_full_suite() {
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_real_git_merge_conflict_redacts_env_and_inline_secrets() {
+    let runtime = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    let repo = repo_dir.path();
+
+    let ghp_tok = format!("{}{}", "ghp_", "0123456789aBcDeFgHiJ12");
+    let aws_tok = format!("{}{}", "AKIA", "0123456789ABCDEF");
+    let pem_begin = format!("{}RSA PRIVATE KEY-----", "-----BEGIN ");
+    let pem_end = format!("{}RSA PRIVATE KEY-----", "-----END ");
+
+    run_git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(".env"), "API_KEY=base_env_value\n").unwrap();
+    std::fs::write(
+        repo.join("src/conflict.rs"),
+        "pub fn keep_me() -> i32 { 1 }\npub fn token() -> &'static str { \"base\" }\n",
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "feat: base commit"]);
+
+    run_git(repo, &["checkout", "-b", "feature"]);
+    std::fs::write(repo.join(".env"), "API_KEY=CONFLICT_ENV_THEIRS\n").unwrap();
+    std::fs::write(
+        repo.join("src/conflict.rs"),
+        format!(
+            "pub fn keep_me() -> i32 {{ 1 }}\npub fn token() -> &'static str {{ \"{aws_tok}\" }}\n"
+        ),
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(
+        repo,
+        &["commit", "-m", "feat: feature branch secret changes"],
+    );
+
+    run_git(repo, &["checkout", "main"]);
+    std::fs::write(repo.join(".env"), "API_KEY=CONFLICT_ENV_OURS\n").unwrap();
+    std::fs::write(
+        repo.join("src/conflict.rs"),
+        format!(
+            "pub fn keep_me() -> i32 {{ 1 }}\n\
+             pub fn token() -> &'static str {{ \"{ghp_tok}\" }}\n\
+             const KEY: &str = \"\n{pem_begin}\nCONFLICT_PEM_BODY_OURS\n{pem_end}\n\";\n"
+        ),
+    )
+    .unwrap();
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "feat: main branch secret changes"]);
+
+    let merge_out = std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_NAME", "Test Dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "Test Dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["merge", "feature"])
+        .output()
+        .expect("git merge must execute");
+    assert!(
+        !merge_out.status.success(),
+        "expected merge conflict (non-zero exit), got success:\n{}",
+        String::from_utf8_lossy(&merge_out.stdout)
+    );
+
+    let daemon = start_daemon(test_daemon_config(runtime.path()), mock_model_pool())
+        .await
+        .unwrap();
+    let client = DaemonClient::from_info(&daemon.info);
+
+    let diff_res = client
+        .git_diff(
+            repo,
+            GitDiffOptions {
+                patch: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let patch_txt = diff_res
+        .patch
+        .expect("patch should be present for merge conflict");
+
+    assert!(
+        patch_txt.contains("diff --cc .env"),
+        "expected real git diff --cc .env header:\n{patch_txt}"
+    );
+    assert!(
+        patch_txt.contains("diff --cc src/conflict.rs"),
+        "expected real git diff --cc src/conflict.rs header:\n{patch_txt}"
+    );
+    assert!(
+        patch_txt.contains("[redacted secret diff]"),
+        "expected redacted secret diff marker:\n{patch_txt}"
+    );
+    assert!(
+        patch_txt.contains("[redacted secret]"),
+        "expected redacted inline secret marker:\n{patch_txt}"
+    );
+    assert!(
+        patch_txt.contains("[redacted private key]"),
+        "expected redacted private key marker:\n{patch_txt}"
+    );
+    assert!(
+        patch_txt.contains("pub fn keep_me() -> i32 { 1 }"),
+        "expected safe line preserved:\n{patch_txt}"
+    );
+
+    for leak in [
+        "CONFLICT_ENV_OURS",
+        "CONFLICT_ENV_THEIRS",
+        "base_env_value",
+        ghp_tok.as_str(),
+        aws_tok.as_str(),
+        "CONFLICT_PEM_BODY_OURS",
+        pem_begin.as_str(),
+        pem_end.as_str(),
+    ] {
+        assert!(
+            !patch_txt.contains(leak),
+            "secret leaked in merge conflict patch ({leak}):\n{patch_txt}"
+        );
+    }
+
+    client.shutdown().await.unwrap();
+    daemon.join_handle.await.unwrap().unwrap();
+}

@@ -18,12 +18,30 @@ use smgrep_core::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const MAX_SNIPPET_CHARS: usize = 240;
 const MAX_AST_ENRICH_FILES: usize = 30;
+const MAX_REGEX_AUX_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
 
 #[derive(Clone, Copy)]
 struct FileRegexCtx<'a> {
@@ -139,7 +157,7 @@ fn search_single_file(
     );
 
     if need_context && out.len() > start_idx {
-        if let Ok(bytes) = fs::read(file_path) {
+        if let Some(bytes) = read_file_bounded(file_path, MAX_REGEX_AUX_READ_BYTES) {
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
             for m in &mut out[start_idx..] {
@@ -226,7 +244,7 @@ fn enrich_and_rank_matches(
         if load_ts_language(lang).is_none() {
             continue;
         }
-        let Ok(bytes) = fs::read(&abs) else {
+        let Some(bytes) = read_file_bounded(&abs, MAX_REGEX_AUX_READ_BYTES) else {
             continue;
         };
         let src = String::from_utf8_lossy(&bytes);
@@ -266,12 +284,15 @@ fn enrich_and_rank_matches(
     matches.truncate(limit);
 }
 
-fn resolve_regex_targets(canon_root: &Path, opts: &RegexOptions) -> Result<Vec<PathBuf>> {
+fn resolve_regex_targets(
+    canon_root: &Path,
+    opts: &RegexOptions,
+    allow_ignored: bool,
+) -> Result<Vec<PathBuf>> {
     let rels = opts.effective_paths();
     if rels.is_empty() {
         return Ok(vec![canon_root.to_path_buf()]);
     }
-    let allow_ignored = allow_ignored_read_from_env();
     let mut targets = Vec::with_capacity(rels.len());
     let mut seen = HashSet::with_capacity(rels.len());
     let mut first_missing: Option<WorkspacePathError> = None;
@@ -306,11 +327,20 @@ pub fn regex_search(
     pattern: &str,
     opts: &RegexOptions,
 ) -> Result<Vec<RegexMatch>> {
+    regex_search_with_allow_ignored(workspace_root, pattern, opts, allow_ignored_read_from_env())
+}
+
+pub fn regex_search_with_allow_ignored(
+    workspace_root: &Path,
+    pattern: &str,
+    opts: &RegexOptions,
+    allow_ignored: bool,
+) -> Result<Vec<RegexMatch>> {
     let canon_root = workspace_root
         .canonicalize()
         .with_context(|| format!("Invalid workspace: {}", workspace_root.display()))?;
 
-    let targets = resolve_regex_targets(&canon_root, opts)?;
+    let targets = resolve_regex_targets(&canon_root, opts, allow_ignored)?;
 
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(opts.case_insensitive)
@@ -445,7 +475,7 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::regex_search;
+    use super::{read_file_bounded, regex_search, regex_search_with_allow_ignored};
     use smgrep_core::RegexOptions;
     use std::fs;
     use tempfile::TempDir;
@@ -646,5 +676,54 @@ mod tests {
         assert_eq!(example.len(), 1);
         assert_eq!(example[0].path, ".env.example");
         assert!(example[0].text.contains("safe_template"));
+    }
+
+    #[test]
+    fn read_file_bounded_rejects_oversized_and_allows_within_cap() {
+        let dir = TempDir::new().unwrap();
+        let small = dir.path().join("small.txt");
+        let exact = dir.path().join("exact.txt");
+        let big = dir.path().join("big.txt");
+        fs::write(&small, b"hello").unwrap();
+        fs::write(&exact, vec![b'a'; 16]).unwrap();
+        fs::write(&big, vec![b'b'; 17]).unwrap();
+
+        assert_eq!(
+            read_file_bounded(&small, 16).as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(read_file_bounded(&exact, 16).map(|b| b.len()), Some(16));
+        assert!(
+            read_file_bounded(&big, 16).is_none(),
+            "expected None when file exceeds max_bytes"
+        );
+    }
+
+    #[test]
+    fn regex_search_with_allow_ignored_toggles_gitignored_while_blocking_secrets() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "ignored_notes.txt\n").unwrap();
+        fs::write(root.join("ignored_notes.txt"), "NEEDLE=from_ignored\n").unwrap();
+        fs::write(root.join(".env"), "NEEDLE=from_env\n").unwrap();
+
+        let opts_ignored = RegexOptions {
+            paths: vec!["ignored_notes.txt".into()],
+            ..RegexOptions::default()
+        };
+        let denied = regex_search_with_allow_ignored(root, "NEEDLE", &opts_ignored, false);
+        assert!(denied.is_err());
+
+        let allowed = regex_search_with_allow_ignored(root, "NEEDLE", &opts_ignored, true)
+            .expect("allow_ignored=true should read explicit gitignored non-secret file");
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].path, "ignored_notes.txt");
+
+        let opts_env = RegexOptions {
+            paths: vec![".env".into()],
+            ..RegexOptions::default()
+        };
+        assert!(regex_search_with_allow_ignored(root, "NEEDLE", &opts_env, false).is_err());
+        assert!(regex_search_with_allow_ignored(root, "NEEDLE", &opts_env, true).is_err());
     }
 }

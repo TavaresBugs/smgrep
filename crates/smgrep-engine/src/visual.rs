@@ -11,10 +11,115 @@ use image::ImageFormat;
 use smgrep_core::normalize_rel_path;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+pub const DEFAULT_MEDIA_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_MEDIA_PROBE_TIMEOUT_SECS: u64 = 15;
+const MAX_MEDIA_STDIO_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn media_timeout_from_env() -> Duration {
+    let secs = std::env::var("SMGREP_MEDIA_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_MEDIA_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn media_probe_timeout_from_env() -> Duration {
+    media_timeout_from_env().min(Duration::from_secs(DEFAULT_MEDIA_PROBE_TIMEOUT_SECS))
+}
+
+fn drain_pipe_capped(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let take = n.min(max_bytes - captured.len());
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to spawn `{label}`"))?;
+
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_pipe_capped(pipe, MAX_MEDIA_STDIO_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_pipe_capped(pipe, MAX_MEDIA_STDIO_BYTES)));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child
+            .try_wait()
+            .with_context(|| format!("Failed while waiting for `{label}`"))?
+        {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let join_deadline = Instant::now() + Duration::from_millis(100);
+                    for handle in [stdout_handle, stderr_handle].into_iter().flatten() {
+                        while !handle.is_finished() && Instant::now() < join_deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                        }
+                    }
+                    anyhow::bail!(
+                        "Timed out running `{label}` after {}ms",
+                        timeout.as_millis()
+                    );
+                }
+                let sleep_for =
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(now));
+                std::thread::sleep(sleep_for);
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 pub const VISUAL_KIND_IMAGE: &str = "visual:image";
 pub const VISUAL_KIND_PDF_PAGE: &str = "visual:pdf_page";
@@ -195,7 +300,9 @@ pub fn prepare_image_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepa
 
 fn detect_pdf_total_pages(pdftoppm_bin: &str, pdf_path: &Path) -> Option<usize> {
     let pdfinfo_cmd = find_sibling_or_path_bin(pdftoppm_bin, "pdfinfo", "pdfinfo.exe")?;
-    let out = Command::new(pdfinfo_cmd).arg(pdf_path).output().ok()?;
+    let mut cmd = Command::new(&pdfinfo_cmd);
+    cmd.arg(pdf_path);
+    let out = run_command_with_timeout(&mut cmd, media_probe_timeout_from_env(), "pdfinfo").ok()?;
     if !out.status.success() {
         return None;
     }
@@ -283,11 +390,11 @@ pub fn prepare_pdf_file(path: &Path, cfg: &VisualConfig) -> Result<VisualPrepare
     let max_pages_str = render_limit.to_string();
     let dpi_str = cfg.pdf_dpi.clamp(36, 600).to_string();
 
-    let output = Command::new(&pdftoppm)
-        .args(["-png", "-r", &dpi_str, "-f", "1", "-l", &max_pages_str])
+    let mut cmd = Command::new(&pdftoppm);
+    cmd.args(["-png", "-r", &dpi_str, "-f", "1", "-l", &max_pages_str])
         .arg(path)
-        .arg(&prefix)
-        .output()
+        .arg(&prefix);
+    let output = run_command_with_timeout(&mut cmd, media_timeout_from_env(), &pdftoppm)
         .with_context(|| format!("Failed to invoke `{pdftoppm}` for {}", path.display()))?;
 
     if !output.status.success() {
@@ -494,5 +601,35 @@ mod tests {
         fs::write(root.join(".smgrepignore"), "*.png\n*.pdf\n").unwrap();
         let blocked = find_blocked_visual_extensions_in_smgrepignore(root, &enabled);
         assert_eq!(blocked, vec!["png", "pdf"]);
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hanging_subprocess() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 5"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 6 127.0.0.1 >nul"]);
+            c
+        };
+
+        let started = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(200), "sleep-test")
+            .expect_err("expected timeout error")
+            .to_string();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("Timed out"),
+            "expected 'Timed out' in error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout took too long: {elapsed:?}"
+        );
     }
 }

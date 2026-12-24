@@ -1,5 +1,6 @@
 //! Multi-repository `axum` HTTP daemon server, file watchers, and idle shutdown loop.
 
+use super::client::percent_decode_header_value;
 use super::discovery::{
     constant_time_eq, current_binary_fingerprint, generate_auth_token, remove_discovery_if_pid,
     unix_now_secs, write_discovery_atomic, DaemonConfig, DEFAULT_EMBEDDER_IDLE_SECS,
@@ -18,17 +19,18 @@ use crate::git::{git_diff, git_recent};
 use crate::lsp::LspManager;
 use crate::outline::extract_outline;
 use crate::patch::{edit_symbol_native, patch_file};
-use crate::read::{read_lines, read_symbol};
-use crate::regex_search::regex_search;
+use crate::read::{read_lines_with_allow_ignored, read_symbol_with_options};
+use crate::regex_search::regex_search_with_allow_ignored;
 use crate::repo_config::{RepoConfig, CONFIG_FILENAME};
 use crate::repo_map::{build_repo_map, RepoMapResult};
 use crate::reranker::Reranker;
 use crate::search::{hybrid_search, hybrid_search_pair_with_backends};
 use crate::store::{
     clean_workspace_index, count_stale_files, index_status, index_workspace,
-    resolve_index_model_id, IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME,
+    index_workspace_with_overrides, resolve_index_model_id, IndexManifest, IndexOptions,
+    IndexReport, INDEX_DIR_NAME,
 };
-use crate::verify::{run_verify, VerifyResult};
+use crate::verify::{run_verify_with_overrides, VerifyResult};
 use crate::watch::FileWatcher;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::State;
@@ -412,6 +414,63 @@ impl DaemonState {
     }
 }
 
+// ---------- Per-Request Client Env Overrides ----------
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ClientEnvOverrides {
+    verify_timeout_secs: Option<u64>,
+    trust_file: Option<PathBuf>,
+    allow_ignored_read: Option<bool>,
+    max_output_bytes: Option<usize>,
+    lmdb_map_mb: Option<usize>,
+    chunk_mode: Option<String>,
+}
+
+impl ClientEnvOverrides {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let header_str = |name: &str| -> Option<&str> {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+
+        let verify_timeout_secs = header_str("x-smgrep-verify-timeout-secs")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&secs| secs >= 1);
+
+        let trust_file = header_str("x-smgrep-trust-file")
+            .and_then(percent_decode_header_value)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
+        let allow_ignored_read = header_str("x-smgrep-allow-ignored-read")
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+        let max_output_bytes = header_str("x-smgrep-max-output-bytes")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0);
+
+        let lmdb_map_mb = header_str("x-smgrep-lmdb-map-mb")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1);
+
+        let chunk_mode = header_str("x-smgrep-chunk-mode")
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "ast" | "lines65" | "lines"));
+
+        Self {
+            verify_timeout_secs,
+            trust_file,
+            allow_ignored_read,
+            max_output_bytes,
+            lmdb_map_mb,
+            chunk_mode,
+        }
+    }
+}
+
 // ---------- Standardized HTTP Error ----------
 
 struct ApiError(StatusCode, String);
@@ -449,9 +508,16 @@ async fn handle_shutdown(State(state): State<Arc<DaemonState>>) -> Json<Shutdown
 
 async fn handle_index(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     Json(req): Json<IndexRequest>,
 ) -> std::result::Result<Json<IndexReport>, ApiError> {
     state.touch_global();
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let chunk_mode = env_ov.chunk_mode.as_deref().map(|m| match m {
+        "lines65" | "lines" => crate::chunker::ChunkMode::Lines65,
+        _ => crate::chunker::ChunkMode::Ast,
+    });
+    let lmdb_map_mb = env_ov.lmdb_map_mb;
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
@@ -485,11 +551,12 @@ async fn handle_index(
     let root = ws.root.clone();
     let _write_guard = ws.index_lock.write().await;
     let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
-    let report =
-        tokio::task::spawn_blocking(move || index_workspace(&root, emb_guard.as_mut(), &opts))
-            .await
-            .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-            .map_err(ApiError::internal)?;
+    let report = tokio::task::spawn_blocking(move || {
+        index_workspace_with_overrides(&root, emb_guard.as_mut(), &opts, lmdb_map_mb, chunk_mode)
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(ApiError::internal)?;
     drop(_write_guard);
 
     state
@@ -557,18 +624,25 @@ async fn handle_clean(
 
 async fn handle_regex(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     Json(req): Json<RegexRequest>,
 ) -> std::result::Result<Json<Vec<RegexMatch>>, ApiError> {
     state.touch_global();
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let allow_ignored = env_ov
+        .allow_ignored_read
+        .unwrap_or_else(crate::ignore_rules::allow_ignored_read_from_env);
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
-    let matches = tokio::task::spawn_blocking(move || regex_search(&root, &req.pattern, &req.opts))
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-        .map_err(ApiError::internal)?;
+    let matches = tokio::task::spawn_blocking(move || {
+        regex_search_with_allow_ignored(&root, &req.pattern, &req.opts, allow_ignored)
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(ApiError::internal)?;
     Ok(Json(matches))
 }
 
@@ -608,16 +682,27 @@ async fn handle_outline(
 
 async fn handle_read(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     Json(req): Json<ReadRequest>,
 ) -> std::result::Result<Json<ReadResponse>, ApiError> {
     state.touch_global();
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let allow_ignored = env_ov
+        .allow_ignored_read
+        .unwrap_or_else(crate::ignore_rules::allow_ignored_read_from_env);
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
     let content = tokio::task::spawn_blocking(move || {
-        read_lines(&root, &req.path, req.start_line, req.end_line)
+        read_lines_with_allow_ignored(
+            &root,
+            &req.path,
+            req.start_line,
+            req.end_line,
+            allow_ignored,
+        )
     })
     .await
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
@@ -627,16 +712,32 @@ async fn handle_read(
 
 async fn handle_read_symbol(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     Json(req): Json<ReadSymbolRequest>,
 ) -> std::result::Result<Json<ReadSymbolResult>, ApiError> {
     state.touch_global();
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let allow_ignored = env_ov
+        .allow_ignored_read
+        .unwrap_or_else(crate::ignore_rules::allow_ignored_read_from_env);
+    let max_bytes = env_ov
+        .max_output_bytes
+        .unwrap_or_else(smgrep_core::max_output_bytes_from_env);
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
     let res = tokio::task::spawn_blocking(move || {
-        read_symbol(&root, &req.path, &req.symbol, req.start_line, req.max_lines)
+        read_symbol_with_options(
+            &root,
+            &req.path,
+            &req.symbol,
+            req.start_line,
+            req.max_lines,
+            max_bytes,
+            allow_ignored,
+        )
     })
     .await
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
@@ -941,18 +1042,27 @@ async fn handle_repo_map(
 
 async fn handle_verify(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     Json(req): Json<VerifyRequest>,
 ) -> std::result::Result<Json<VerifyResult>, ApiError> {
     state.touch_global();
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
-    let res = tokio::task::spawn_blocking(move || run_verify(&root, &req.opts))
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let res = tokio::task::spawn_blocking(move || {
+        run_verify_with_overrides(
+            &root,
+            &req.opts,
+            env_ov.trust_file.as_deref(),
+            env_ov.verify_timeout_secs,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(res))
 }
 
@@ -1329,4 +1439,57 @@ pub async fn run_daemon_foreground(config: DaemonConfig) -> Result<()> {
     });
     running.join_handle.await??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::client::percent_encode_header_value;
+    use super::*;
+
+    #[test]
+    fn client_env_overrides_parses_valid_headers_and_ignores_invalid() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-smgrep-verify-timeout-secs",
+            HeaderValue::from_static("12"),
+        );
+        headers.insert(
+            "x-smgrep-trust-file",
+            HeaderValue::from_str(&percent_encode_header_value("café/trusted.json")).unwrap(),
+        );
+        headers.insert(
+            "x-smgrep-allow-ignored-read",
+            HeaderValue::from_static("YES"),
+        );
+        headers.insert("x-smgrep-max-output-bytes", HeaderValue::from_static("256"));
+        headers.insert("x-smgrep-lmdb-map-mb", HeaderValue::from_static("1024"));
+        headers.insert("x-smgrep-chunk-mode", HeaderValue::from_static("LINES65"));
+
+        let ov = ClientEnvOverrides::from_headers(&headers);
+        assert_eq!(ov.verify_timeout_secs, Some(12));
+        assert_eq!(ov.trust_file, Some(PathBuf::from("café/trusted.json")));
+        assert_eq!(ov.allow_ignored_read, Some(true));
+        assert_eq!(ov.max_output_bytes, Some(256));
+        assert_eq!(ov.lmdb_map_mb, Some(1024));
+        assert_eq!(ov.chunk_mode.as_deref(), Some("lines65"));
+
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            "x-smgrep-verify-timeout-secs",
+            HeaderValue::from_static("0"),
+        );
+        bad.insert("x-smgrep-trust-file", HeaderValue::from_static("%ZZ"));
+        bad.insert("x-smgrep-allow-ignored-read", HeaderValue::from_static("0"));
+        bad.insert("x-smgrep-max-output-bytes", HeaderValue::from_static("0"));
+        bad.insert("x-smgrep-lmdb-map-mb", HeaderValue::from_static("0"));
+        bad.insert("x-smgrep-chunk-mode", HeaderValue::from_static("invalid"));
+
+        let bad_ov = ClientEnvOverrides::from_headers(&bad);
+        assert_eq!(bad_ov.verify_timeout_secs, None);
+        assert_eq!(bad_ov.trust_file, None);
+        assert_eq!(bad_ov.allow_ignored_read, Some(false));
+        assert_eq!(bad_ov.max_output_bytes, None);
+        assert_eq!(bad_ov.lmdb_map_mb, None);
+        assert_eq!(bad_ov.chunk_mode, None);
+    }
 }

@@ -380,11 +380,11 @@ fn embed_multimodal_on_port(
     post_embedding_input_on_port(port, spec, &input)
 }
 
-fn request_embeddings_on_port(
+fn request_embeddings_on_port_classified(
     port: u16,
     spec: &ModelSpec,
     inputs: &[String],
-) -> Result<Vec<Vec<f32>>> {
+) -> std::result::Result<Vec<Vec<f32>>, EmbedBatchError> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -398,11 +398,74 @@ fn request_embeddings_on_port(
         "/v1/embeddings",
         Some(&payload),
         Duration::from_secs(120),
-    )?;
+    )
+    .map_err(EmbedBatchError::Fatal)?;
     if code != 200 {
-        bail!("llama-server /v1/embeddings returned HTTP {code}: {body}");
+        let body_str = body.to_string();
+        let err = anyhow!("llama-server /v1/embeddings returned HTTP {code}: {body_str}");
+        return if is_splittable_embed_http_error(code, &body_str) {
+            Err(EmbedBatchError::Splittable(err))
+        } else {
+            Err(EmbedBatchError::Fatal(err))
+        };
     }
-    parse_embeddings_json(&body, spec.dimensions, inputs.len())
+    parse_embeddings_json(&body, spec.dimensions, inputs.len()).map_err(EmbedBatchError::Fatal)
+}
+
+fn request_embeddings_on_port(
+    port: u16,
+    spec: &ModelSpec,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>> {
+    request_embeddings_on_port_classified(port, spec, inputs).map_err(|e| match e {
+        EmbedBatchError::Splittable(err) | EmbedBatchError::Fatal(err) => err,
+    })
+}
+
+#[derive(Debug)]
+pub(super) enum EmbedBatchError {
+    Splittable(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+pub(super) fn is_splittable_embed_http_error(code: u16, body: &str) -> bool {
+    if code == 400 || code == 413 {
+        return true;
+    }
+    if code == 500 {
+        let lower = body.to_ascii_lowercase();
+        return lower.contains("too large")
+            || lower.contains("ubatch")
+            || lower.contains("n_batch")
+            || lower.contains("context")
+            || lower.contains("exceeds")
+            || lower.contains("tokens");
+    }
+    false
+}
+
+pub(super) fn request_embeddings_resilient_with<F>(
+    inputs: &[String],
+    call: &mut F,
+) -> Result<Vec<Vec<f32>>>
+where
+    F: FnMut(&[String]) -> std::result::Result<Vec<Vec<f32>>, EmbedBatchError>,
+{
+    match call(inputs) {
+        Ok(v) => Ok(v),
+        Err(EmbedBatchError::Splittable(err)) if inputs.len() > 1 => {
+            tracing::warn!(
+                "Batch of {} failed ({err}); splitting in half",
+                inputs.len()
+            );
+            let mid = inputs.len() / 2;
+            let mut left = request_embeddings_resilient_with(&inputs[..mid], call)?;
+            let right = request_embeddings_resilient_with(&inputs[mid..], call)?;
+            left.extend(right);
+            Ok(left)
+        }
+        Err(EmbedBatchError::Splittable(err)) | Err(EmbedBatchError::Fatal(err)) => Err(err),
+    }
 }
 
 fn request_embeddings_resilient_on_port(
@@ -410,21 +473,9 @@ fn request_embeddings_resilient_on_port(
     spec: &ModelSpec,
     inputs: &[String],
 ) -> Result<Vec<Vec<f32>>> {
-    match request_embeddings_on_port(port, spec, inputs) {
-        Ok(v) => Ok(v),
-        Err(err) if inputs.len() > 1 => {
-            tracing::warn!(
-                "Batch of {} failed ({err}); splitting in half",
-                inputs.len()
-            );
-            let mid = inputs.len() / 2;
-            let mut left = request_embeddings_resilient_on_port(port, spec, &inputs[..mid])?;
-            let right = request_embeddings_resilient_on_port(port, spec, &inputs[mid..])?;
-            left.extend(right);
-            Ok(left)
-        }
-        Err(err) => Err(err),
-    }
+    request_embeddings_resilient_with(inputs, &mut |batch| {
+        request_embeddings_on_port_classified(port, spec, batch)
+    })
 }
 
 impl LlamaServerEmbedder {
@@ -730,11 +781,17 @@ pub(super) fn parse_embeddings_json(
             .get("embedding")
             .and_then(|v| v.as_array())
             .ok_or_else(|| anyhow!("/v1/embeddings item missing 'embedding' array"))?;
-        let raw_f32: Vec<f32> = raw_arr
-            .iter()
-            .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-            .collect();
-        indexed.push((idx, l2_normalize(&raw_f32, target_dim)));
+        let mut raw_f32: Vec<f32> = Vec::with_capacity(raw_arr.len());
+        for v in raw_arr {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| anyhow!("non-numeric embedding value"))? as f32;
+            if !n.is_finite() {
+                bail!("non-finite embedding value");
+            }
+            raw_f32.push(n);
+        }
+        indexed.push((idx, l2_normalize(&raw_f32, target_dim)?));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
     if indexed.len() != expected_len {
@@ -763,6 +820,7 @@ pub struct LlamaServerCapabilities {
     pub pooling_mean: bool,
     pub flash_attn: bool,
     pub mmproj: bool,
+    pub reranking: bool,
 }
 
 pub(crate) fn read_stderr_tail(path: &Path, max_lines: usize) -> String {
@@ -799,6 +857,7 @@ pub fn parse_llama_server_capabilities(help_text: &str) -> LlamaServerCapabiliti
         mmproj: help_text.contains("-mm,")
             || help_text.contains("--mmproj")
             || help_text.contains("multimodal"),
+        reranking: help_text.contains("--reranking"),
     }
 }
 
@@ -821,6 +880,7 @@ pub fn check_llama_server_capabilities(bin: &str) -> LlamaServerCapabilities {
             pooling_mean: false,
             flash_attn: false,
             mmproj: false,
+            reranking: false,
         };
     };
     let text = format!(

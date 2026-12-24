@@ -611,27 +611,115 @@ fn is_test_chunk(ch: &CodeChunk, lower_path: &str) -> bool {
     {
         return true;
     }
-    if let Some(ref sym) = ch.symbol {
-        if sym.to_ascii_lowercase().starts_with("test_") {
-            return true;
+    has_leading_test_marker(&ch.content)
+}
+
+fn matches_bracket_test_attr(trimmed: &str, prefix: &str) -> bool {
+    trimmed.strip_prefix(prefix).is_some_and(|rest| {
+        rest.starts_with(']') || rest.starts_with('(') || rest.starts_with(char::is_whitespace)
+    })
+}
+
+fn is_test_header_attr(trimmed: &str) -> bool {
+    trimmed.starts_with("#[cfg(test)]")
+        || trimmed.starts_with("#[test]")
+        || matches_bracket_test_attr(trimmed, "#[tokio::test")
+        || matches_bracket_test_attr(trimmed, "#[async_std::test")
+        || matches_bracket_test_attr(trimmed, "#[actix_rt::test")
+        || matches_bracket_test_attr(trimmed, "#[rstest")
+        || matches_bracket_test_attr(trimmed, "#[test_case")
+        || trimmed.starts_with("@pytest.mark")
+        || trimmed.starts_with("@unittest.")
+        || trimmed.strip_prefix("@Test").is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with('(') || rest.starts_with(char::is_whitespace)
+        })
+        || matches_bracket_test_attr(trimmed, "[Fact")
+        || matches_bracket_test_attr(trimmed, "[Theory")
+        || matches_bracket_test_attr(trimmed, "[Test")
+}
+
+fn has_leading_test_marker(content: &str) -> bool {
+    let mut in_block_comment = false;
+    let mut attr_bracket_depth = 0usize;
+    let mut decorator_paren_depth = 0usize;
+
+    for line in content.lines() {
+        let mut rest = line;
+        loop {
+            if in_block_comment {
+                if let Some(end) = rest.find("*/") {
+                    in_block_comment = false;
+                    rest = &rest[end + 2..];
+                } else {
+                    rest = "";
+                    break;
+                }
+            } else {
+                rest = rest.trim_start();
+                if let Some(after) = rest.strip_prefix("/*") {
+                    in_block_comment = true;
+                    rest = after;
+                } else {
+                    break;
+                }
+            }
         }
-    }
-    if let Some(ref sig) = ch.signature {
-        let s = sig.to_ascii_lowercase();
-        if s.contains("fn test_") || s.contains("def test_") {
-            return true;
+
+        let trimmed = rest.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("--")
+            || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
+        {
+            continue;
         }
+
+        if attr_bracket_depth > 0 {
+            for ch in trimmed.chars() {
+                match ch {
+                    '[' => attr_bracket_depth += 1,
+                    ']' => attr_bracket_depth = attr_bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if decorator_paren_depth > 0 {
+            for ch in trimmed.chars() {
+                match ch {
+                    '(' => decorator_paren_depth += 1,
+                    ')' => decorator_paren_depth = decorator_paren_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("#[") || trimmed.starts_with('[') {
+            if is_test_header_attr(trimmed) {
+                return true;
+            }
+            let opens = trimmed.matches('[').count();
+            let closes = trimmed.matches(']').count();
+            attr_bracket_depth = opens.saturating_sub(closes);
+            continue;
+        }
+
+        if trimmed.starts_with('@') {
+            if is_test_header_attr(trimmed) {
+                return true;
+            }
+            let opens = trimmed.matches('(').count();
+            let closes = trimmed.matches(')').count();
+            decorator_paren_depth = opens.saturating_sub(closes);
+            continue;
+        }
+
+        return false;
     }
-    let head = truncate_utf8(&ch.content, 512);
-    head.contains("#[cfg(test)]")
-        || head.contains("#[test]")
-        || head.contains("#[tokio::test")
-        || head.contains("#[async_std::test")
-        || head.contains("#[actix_rt::test")
-        || head.contains("#[rstest")
-        || head.contains("#[test_case")
-        || head.contains("fn test_")
-        || head.contains("def test_")
+
+    false
 }
 
 /// Formats a chunk with `File: {rel_path}\n{body}` header for the `Qwen3-Reranker-0.6B-Q8_0` cross-encoder.
@@ -1604,5 +1692,162 @@ mod tests {
             ..SearchOptions::default()
         });
         assert_eq!(explicit.1, 12);
+    }
+
+    #[test]
+    fn p2_45_is_test_chunk_spares_prod_test_prefix_and_short_rust_inline_tests() {
+        let q = "database connection parsing shutdown";
+
+        // Negative cases: MUST NOT be penalized (1.0).
+        let short_rust_prod_with_inline_tests = dummy_chunk(
+            "src/parser.rs",
+            "function",
+            1,
+            40,
+            Some("parse"),
+            "pub fn parse() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn parse_works() {\n        assert_eq!(super::parse(), 1);\n    }\n}",
+        );
+        let mut prod_rust_test_prefix = dummy_chunk(
+            "src/db.rs",
+            "function",
+            10,
+            25,
+            Some("test_connection"),
+            "pub fn test_connection() -> bool {\n    true\n}",
+        );
+        prod_rust_test_prefix.signature = Some("pub fn test_connection() -> bool".to_string());
+
+        let mut prod_py_class_with_test_method = dummy_chunk(
+            "src/db.py",
+            "class",
+            1,
+            30,
+            Some("DbClient"),
+            "class DbClient:\n    def test_connection(self):\n        return True\n",
+        );
+        prod_py_class_with_test_method.signature = Some("def test_connection(self):".to_string());
+
+        let prod_py_test_prefix_fn = dummy_chunk(
+            "src/db.py",
+            "method",
+            5,
+            15,
+            Some("test_connection"),
+            "def test_connection(self):\n    return True\n",
+        );
+
+        let literal_cfg_test_ref = dummy_chunk(
+            "src/search.rs",
+            "function",
+            50,
+            80,
+            Some("has_marker"),
+            "fn has_marker(head: &str) -> bool {\n    head.contains(\"#[cfg(test)]\")\n}",
+        );
+
+        let non_test_decorators = dummy_chunk(
+            "src/helper.java",
+            "class",
+            1,
+            20,
+            Some("Helper"),
+            "@TestingHelper\npublic class Helper {}",
+        );
+        let non_test_csharp_attr = dummy_chunk(
+            "src/Helper.cs",
+            "class",
+            1,
+            20,
+            Some("Helper"),
+            "[TestHelper]\npublic class Helper {}",
+        );
+
+        for (label, ch) in [
+            (
+                "<=100L rust prod with inline cfg(test)",
+                &short_rust_prod_with_inline_tests,
+            ),
+            ("src/db.rs pub fn test_connection", &prod_rust_test_prefix),
+            (
+                "src/db.py class DbClient with test_connection",
+                &prod_py_class_with_test_method,
+            ),
+            ("src/db.py def test_connection", &prod_py_test_prefix_fn),
+            ("src/search.rs literal #[cfg(test)]", &literal_cfg_test_ref),
+            ("@TestingHelper decorator", &non_test_decorators),
+            ("[TestHelper] attribute", &non_test_csharp_attr),
+        ] {
+            assert!(
+                (hygiene_multiplier(ch, q, false, false) - 1.0).abs() < 1e-6,
+                "expected 1.0 (not penalized) for {label}"
+            );
+        }
+
+        // Positive cases: MUST be penalized (0.45).
+        let leading_tokio_test = dummy_chunk(
+            "src/worker.rs",
+            "function",
+            50,
+            70,
+            Some("handles_shutdown"),
+            "#[tokio::test]\nasync fn handles_shutdown() {}",
+        );
+        let leading_cfg_test = dummy_chunk(
+            "src/lib.rs",
+            "mod",
+            100,
+            140,
+            Some("tests"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {}\n}",
+        );
+        let leading_allow_then_test = dummy_chunk(
+            "src/lib.rs",
+            "function",
+            110,
+            125,
+            Some("foo"),
+            "/* block comment\n * before attrs\n */\n// line comment\n#[allow(dead_code)]\n#[test]\nfn foo() {}",
+        );
+        let leading_pytest_mark = dummy_chunk(
+            "src/worker.py",
+            "function",
+            40,
+            60,
+            Some("test_x"),
+            "# comment\n@pytest.mark.asyncio\ndef test_x():\n    assert True\n",
+        );
+        let leading_junit_test = dummy_chunk(
+            "src/Worker.java",
+            "method",
+            20,
+            35,
+            Some("checksShutdown"),
+            "/* comment */ @Test\npublic void checksShutdown() {}",
+        );
+        let leading_xunit_fact = dummy_chunk(
+            "src/Worker.cs",
+            "method",
+            20,
+            35,
+            Some("ChecksShutdown"),
+            "[Fact]\npublic void ChecksShutdown() {}",
+        );
+
+        for (label, ch) in [
+            ("leading #[tokio::test]", &leading_tokio_test),
+            ("leading #[cfg(test)]", &leading_cfg_test),
+            (
+                "leading #[allow(dead_code)] + #[test]",
+                &leading_allow_then_test,
+            ),
+            ("leading @pytest.mark.asyncio", &leading_pytest_mark),
+            ("leading @Test", &leading_junit_test),
+            ("leading [Fact]", &leading_xunit_fact),
+        ] {
+            assert!(
+                (hygiene_multiplier(ch, q, false, false) - 0.45).abs() < 1e-6,
+                "expected 0.45 penalty for {label}"
+            );
+        }
     }
 }

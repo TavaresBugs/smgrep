@@ -54,6 +54,24 @@ pub fn read_lines(
     start_line: usize,
     end_line: usize,
 ) -> Result<String> {
+    read_lines_with_allow_ignored(
+        workspace_root,
+        path,
+        start_line,
+        end_line,
+        crate::ignore_rules::allow_ignored_read_from_env(),
+    )
+}
+
+/// Reads lines `start_line..=end_line` (1-indexed, inclusive) from `path` inside `workspace_root`,
+/// applying an explicit `allow_ignored` policy for gitignored non-secret files.
+pub fn read_lines_with_allow_ignored(
+    workspace_root: &Path,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+    allow_ignored: bool,
+) -> Result<String> {
     if start_line == 0 || end_line == 0 {
         bail!("start_line and end_line are 1-indexed and must be >= 1");
     }
@@ -63,11 +81,7 @@ pub fn read_lines(
 
     let resolved = resolve_workspace_path_with_suggestions(workspace_root, path)?;
     let canon_root = workspace_root.canonicalize()?;
-    crate::ignore_rules::check_path_allowed_for_read(
-        &canon_root,
-        &resolved,
-        crate::ignore_rules::allow_ignored_read_from_env(),
-    )?;
+    crate::ignore_rules::check_path_allowed_for_read(&canon_root, &resolved, allow_ignored)?;
     if !resolved.is_file() {
         bail!("Path is not a regular file: {path}");
     }
@@ -190,13 +204,30 @@ pub fn read_symbol_with_max_bytes(
     max_lines: Option<usize>,
     max_bytes: usize,
 ) -> Result<smgrep_core::ReadSymbolResult> {
+    read_symbol_with_options(
+        workspace_root,
+        path,
+        symbol,
+        start_line,
+        max_lines,
+        max_bytes,
+        crate::ignore_rules::allow_ignored_read_from_env(),
+    )
+}
+
+/// Reads a single symbol's body with explicit `max_bytes` and `allow_ignored` overrides.
+pub fn read_symbol_with_options(
+    workspace_root: &Path,
+    path: &str,
+    symbol: &str,
+    start_line: Option<usize>,
+    max_lines: Option<usize>,
+    max_bytes: usize,
+    allow_ignored: bool,
+) -> Result<smgrep_core::ReadSymbolResult> {
     let resolved = resolve_workspace_path_with_suggestions(workspace_root, path)?;
     let canon_root = workspace_root.canonicalize()?;
-    crate::ignore_rules::check_path_allowed_for_read(
-        &canon_root,
-        &resolved,
-        crate::ignore_rules::allow_ignored_read_from_env(),
-    )?;
+    crate::ignore_rules::check_path_allowed_for_read(&canon_root, &resolved, allow_ignored)?;
     if !resolved.is_file() {
         bail!("Path is not a regular file: {path}");
     }
@@ -394,5 +425,39 @@ mod tests {
             );
             assert!(err.contains(name), "error should mention '{name}': {err}");
         }
+    }
+
+    #[test]
+    fn read_lines_and_symbol_with_explicit_allow_ignored_override() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(
+            root.join("ignored.rs"),
+            "pub fn hidden_helper() -> usize {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+
+        assert!(read_lines_with_allow_ignored(root, "ignored.rs", 1, 5, false).is_err());
+        let ok = read_lines_with_allow_ignored(root, "ignored.rs", 1, 5, true).unwrap();
+        assert!(ok.contains("hidden_helper"));
+        assert!(read_lines_with_allow_ignored(root, ".env", 1, 5, true).is_err());
+
+        assert!(read_symbol_with_options(
+            root,
+            "ignored.rs",
+            "hidden_helper",
+            None,
+            None,
+            1024,
+            false
+        )
+        .is_err());
+        let sym =
+            read_symbol_with_options(root, "ignored.rs", "hidden_helper", None, None, 40, true)
+                .unwrap();
+        assert!(sym.truncated);
+        assert!(sym.content.len() <= 40);
     }
 }

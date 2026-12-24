@@ -1102,6 +1102,7 @@ fn audit_end_to_end_loss_funnel() {
             desc.push(DescriptionHits {
                 text,
                 searches: vec![s_hits, h_hits],
+                reranked: enable_rerank,
             });
         }
 

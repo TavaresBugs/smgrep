@@ -16,6 +16,8 @@ extend-ignore-re = [
     'caf\\xe9',
     # UTF-8 octal C-quoted test literal (`café` in Rust raw/escaped git diff fixture)
     'caf\\\\303\\\\251',
+    # Percent-encoded UTF-8 header value test literal (`café` in daemon client tests)
+    'caf%C3%A9',
     # Windows `tasklist` CLI output-format flag (`tasklist /FI ... /FO CSV /NH`)
     '"/FO"',
     # Portuguese BM25 stopword literals in `crates/smgrep-engine/src/store.rs`

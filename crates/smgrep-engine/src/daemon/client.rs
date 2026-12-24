@@ -152,13 +152,17 @@ impl DaemonClient {
         reranker_idle_secs: u64,
         workspace_idle_secs: u64,
     ) -> Result<(DaemonDiscoveryInfo, Self)> {
+        let lsp_idle_secs = std::env::var("SMGREP_LSP_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(crate::lsp::DEFAULT_LSP_IDLE_SECS);
         Self::ensure_running_with_lsp_idle(
             runtime_dir,
             port,
             daemon_idle_secs,
             reranker_idle_secs,
             workspace_idle_secs,
-            crate::lsp::DEFAULT_LSP_IDLE_SECS,
+            lsp_idle_secs,
         )
         .await
     }
@@ -249,6 +253,7 @@ impl DaemonClient {
         if !self.token.is_empty() {
             req = req.bearer_auth(&self.token);
         }
+        req = attach_client_env_headers(req);
         let resp = req.send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -594,5 +599,133 @@ impl DaemonClient {
             },
         )
         .await
+    }
+}
+
+/// Percent-encodes `%`, ASCII control bytes (`< 0x20` / `0x7f`), and non-ASCII bytes (`>= 0x80`)
+/// as `%XX` so arbitrary UTF-8 paths and values travel safely in HTTP headers.
+pub(super) fn percent_encode_header_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b == b'%' || !(0x20..0x7f).contains(&b) {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX` sequences produced by [`percent_encode_header_value`] back into UTF-8.
+pub(super) fn percent_decode_header_value(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn attach_client_env_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if let Ok(raw) = std::env::var("SMGREP_VERIFY_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            if secs >= 1 {
+                req = req.header("x-smgrep-verify-timeout-secs", secs.to_string());
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("SMGREP_TRUST_FILE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            req = req.header("x-smgrep-trust-file", percent_encode_header_value(trimmed));
+        }
+    }
+    if let Ok(raw) = std::env::var("SMGREP_ALLOW_IGNORED_READ") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let val = if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                "1"
+            } else {
+                "0"
+            };
+            req = req.header("x-smgrep-allow-ignored-read", val);
+        }
+    }
+    if let Ok(raw) = std::env::var("SMGREP_MAX_OUTPUT_BYTES") {
+        if let Ok(bytes) = raw.trim().parse::<usize>() {
+            if bytes > 0 {
+                req = req.header("x-smgrep-max-output-bytes", bytes.to_string());
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("SMGREP_LMDB_MAP_MB") {
+        if let Ok(mb) = raw.trim().parse::<usize>() {
+            if mb >= 1 {
+                req = req.header("x-smgrep-lmdb-map-mb", mb.to_string());
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("SMGREP_CHUNK_MODE") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "ast" | "lines65" | "lines") {
+            req = req.header("x-smgrep-chunk-mode", lower);
+        }
+    }
+    req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_decode_header_value_round_trips() {
+        let cases = [
+            "/tmp/smgrep/trusted.json",
+            r"C:\Users\Dev\AppData\Local\smgrep\trusted.json",
+            "/tmp/my workspace/dir with spaces/trusted.json",
+            "/tmp/100%real/%20literal%/trusted.json",
+            "café/trusted.json",
+            "line1\nline2\t\x7fend",
+        ];
+        for raw in cases {
+            let encoded = percent_encode_header_value(raw);
+            assert!(
+                encoded.bytes().all(|b| (0x20..0x7f).contains(&b)),
+                "encoded value must be printable ASCII: {encoded:?}"
+            );
+            let decoded = percent_decode_header_value(&encoded).expect("valid percent-encoding");
+            assert_eq!(decoded, raw);
+        }
+
+        assert_eq!(
+            percent_encode_header_value("café/trusted.json"),
+            "caf%C3%A9/trusted.json"
+        );
+        assert_eq!(percent_decode_header_value("%"), None);
+        assert_eq!(percent_decode_header_value("%2"), None);
+        assert_eq!(percent_decode_header_value("%ZZ"), None);
+        assert_eq!(percent_decode_header_value("%FF"), None);
     }
 }

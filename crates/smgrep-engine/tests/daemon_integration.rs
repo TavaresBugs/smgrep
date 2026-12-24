@@ -564,3 +564,388 @@ async fn r2_unindexed_search_and_search_pair_return_error_without_loading_embedd
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();
 }
+
+static CLIENT_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn encode_test_header_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b == b'%' || !(0x20..0x7f).contains(&b) {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use smgrep_engine::trust::trust_workspace_at;
+    use smgrep_engine::verify::{VerifyOptions, VerifyResult};
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+
+    let _env_lock = CLIENT_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    let _guard_trust = EnvVarReset {
+        key: "SMGREP_TRUST_FILE",
+        prev: std::env::var_os("SMGREP_TRUST_FILE"),
+    };
+    let _guard_timeout = EnvVarReset {
+        key: "SMGREP_VERIFY_TIMEOUT_SECS",
+        prev: std::env::var_os("SMGREP_VERIFY_TIMEOUT_SECS"),
+    };
+    let _guard_ignored = EnvVarReset {
+        key: "SMGREP_ALLOW_IGNORED_READ",
+        prev: std::env::var_os("SMGREP_ALLOW_IGNORED_READ"),
+    };
+    let _guard_max_bytes = EnvVarReset {
+        key: "SMGREP_MAX_OUTPUT_BYTES",
+        prev: std::env::var_os("SMGREP_MAX_OUTPUT_BYTES"),
+    };
+    let _guard_lmdb = EnvVarReset {
+        key: "SMGREP_LMDB_MAP_MB",
+        prev: std::env::var_os("SMGREP_LMDB_MAP_MB"),
+    };
+    let _guard_chunk = EnvVarReset {
+        key: "SMGREP_CHUNK_MODE",
+        prev: std::env::var_os("SMGREP_CHUNK_MODE"),
+    };
+
+    for key in [
+        "SMGREP_TRUST_FILE",
+        "SMGREP_VERIFY_TIMEOUT_SECS",
+        "SMGREP_ALLOW_IGNORED_READ",
+        "SMGREP_MAX_OUTPUT_BYTES",
+        "SMGREP_LMDB_MAP_MB",
+        "SMGREP_CHUNK_MODE",
+    ] {
+        std::env::remove_var(key);
+    }
+
+    let runtime = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let trust_dir = TempDir::new().unwrap();
+
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(ws.path().join(".gitignore"), "ignored_note.txt\n").unwrap();
+    fs::write(
+        ws.path().join("ignored_note.txt"),
+        "ignored line 1\nignored line 2\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join(".env"), "SECRET=123\n").unwrap();
+
+    let mut long_src = String::from("pub fn long_fn() -> usize {\n");
+    for i in 0..30 {
+        long_src.push_str(&format!("    let item_{i:02}: usize = {i} + 1;\n"));
+    }
+    long_src.push_str("    item_00\n}\n");
+    fs::write(ws.path().join("src/long.rs"), long_src).unwrap();
+
+    let trusted_file = trust_dir.path().join("café").join("trusted.json");
+    trust_workspace_at(ws.path(), &trusted_file).unwrap();
+    let untrusted_file = trust_dir.path().join("untrusted").join("trusted.json");
+
+    // 1. Start the daemon BEFORE setting client env overrides.
+    let daemon = start_daemon(test_daemon_config(runtime.path()), mock_model_pool())
+        .await
+        .unwrap();
+    let client = DaemonClient::from_info(&daemon.info);
+
+    #[cfg(unix)]
+    let sleep_cmd = "sleep 3";
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 4 127.0.0.1 >nul";
+
+    // Server-side header isolation: even when daemon process env has untrusted trust file /
+    // default timeout / ignored-read disabled / default max-output-bytes, explicit HTTP headers
+    // must override per-request behavior without mutating daemon env.
+    std::env::set_var("SMGREP_TRUST_FILE", &untrusted_file);
+    let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let encoded_trust = encode_test_header_value(&trusted_file.to_string_lossy());
+
+    let start_hdr_verify = Instant::now();
+    let verify_resp = raw_http
+        .post(format!("{}/v1/verify", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-trust-file", &encoded_trust)
+        .header("x-smgrep-verify-timeout-secs", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "opts": { "command": sleep_cmd, "filter": null }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let verify_status = verify_resp.status();
+    let verify_body = verify_resp.text().await.unwrap();
+    assert!(
+        verify_status.is_success(),
+        "daemon must honor x-smgrep-trust-file header over process env; status={verify_status} body={verify_body}"
+    );
+    let verify_hdr_res: VerifyResult = serde_json::from_str(&verify_body).unwrap();
+    assert!(
+        !verify_hdr_res.ok,
+        "timed-out verify command must report ok=false"
+    );
+    assert!(
+        start_hdr_verify.elapsed() < Duration::from_secs(10),
+        "x-smgrep-verify-timeout-secs=1 must bound verify runtime, took {:?}",
+        start_hdr_verify.elapsed()
+    );
+
+    let read_ignored_hdr = raw_http
+        .post(format!("{}/v1/read", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": "ignored_note.txt",
+            "start_line": 1,
+            "end_line": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    let read_ignored_status = read_ignored_hdr.status();
+    let read_ignored_body = read_ignored_hdr.text().await.unwrap();
+    assert!(
+        read_ignored_status.is_success(),
+        "daemon must honor x-smgrep-allow-ignored-read=1 header for gitignored non-secret file; status={read_ignored_status} body={read_ignored_body}"
+    );
+    assert!(read_ignored_body.contains("ignored line 1"));
+    let read_env_hdr = raw_http
+        .post(format!("{}/v1/read", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": ".env",
+            "start_line": 1,
+            "end_line": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    let read_env_status = read_env_hdr.status();
+    let read_env_body = read_env_hdr.text().await.unwrap();
+    assert_eq!(
+        read_env_status,
+        reqwest::StatusCode::BAD_REQUEST,
+        ".env secret file must remain blocked even with x-smgrep-allow-ignored-read=1; body={read_env_body}"
+    );
+    assert!(
+        read_env_body.contains("secret file"),
+        "expected secret file error, got: {read_env_body}"
+    );
+
+    let sym_hdr_resp = raw_http
+        .post(format!("{}/v1/read-symbol", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-max-output-bytes", "80")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": "src/long.rs",
+            "symbol": "long_fn",
+            "start_line": null,
+            "max_lines": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(sym_hdr_resp.status().is_success());
+    let sym_hdr: smgrep_core::ReadSymbolResult = sym_hdr_resp.json().await.unwrap();
+    assert!(
+        sym_hdr.truncated,
+        "x-smgrep-max-output-bytes=80 header must truncate read-symbol output"
+    );
+    assert!(
+        sym_hdr.content.len() <= 80,
+        "truncated content len {} exceeded 80",
+        sym_hdr.content.len()
+    );
+
+    // Explicit header "0" must override daemon's SMGREP_ALLOW_IGNORED_READ=1.
+    std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "1");
+    let read_denied_hdr = raw_http
+        .post(format!("{}/v1/read", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "0")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": "ignored_note.txt",
+            "start_line": 1,
+            "end_line": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    let read_denied_status = read_denied_hdr.status();
+    let read_denied_body = read_denied_hdr.text().await.unwrap();
+    assert_eq!(
+        read_denied_status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "x-smgrep-allow-ignored-read=0 header must override daemon env SMGREP_ALLOW_IGNORED_READ=1; body={read_denied_body}"
+    );
+    assert!(
+        read_denied_body.contains("ignored by workspace rules"),
+        "expected ignored file error, got: {read_denied_body}"
+    );
+    std::env::remove_var("SMGREP_ALLOW_IGNORED_READ");
+
+    // Client-side header attachment verification against a local header-capture server.
+    let captured: Arc<StdMutex<HashMap<String, String>>> = Arc::new(StdMutex::new(HashMap::new()));
+    let captured_clone = Arc::clone(&captured);
+    let capture_app = Router::new().route(
+        "/v1/read",
+        post(move |headers: HeaderMap| {
+            let store = Arc::clone(&captured_clone);
+            async move {
+                let mut map = store.lock().unwrap();
+                map.clear();
+                for (k, v) in headers.iter() {
+                    if let Ok(val) = v.to_str() {
+                        map.insert(k.as_str().to_string(), val.to_string());
+                    }
+                }
+                Json(serde_json::json!({ "content": "captured" }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let capture_addr = listener.local_addr().unwrap();
+    let capture_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, capture_app).await;
+    });
+    let capture_client = DaemonClient::new(format!("http://{capture_addr}"));
+
+    std::env::set_var("SMGREP_VERIFY_TIMEOUT_SECS", "7");
+    std::env::set_var("SMGREP_TRUST_FILE", &trusted_file);
+    std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "true");
+    std::env::set_var("SMGREP_MAX_OUTPUT_BYTES", "80");
+    std::env::set_var("SMGREP_LMDB_MAP_MB", "512");
+    std::env::set_var("SMGREP_CHUNK_MODE", "lines65");
+    capture_client
+        .read(ws.path(), "src/long.rs", 1, 1)
+        .await
+        .unwrap();
+    {
+        let hdrs = captured.lock().unwrap();
+        assert_eq!(
+            hdrs.get("x-smgrep-verify-timeout-secs").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            hdrs.get("x-smgrep-trust-file").map(String::as_str),
+            Some(encoded_trust.as_str())
+        );
+        assert_eq!(
+            hdrs.get("x-smgrep-allow-ignored-read").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            hdrs.get("x-smgrep-max-output-bytes").map(String::as_str),
+            Some("80")
+        );
+        assert_eq!(
+            hdrs.get("x-smgrep-lmdb-map-mb").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            hdrs.get("x-smgrep-chunk-mode").map(String::as_str),
+            Some("lines65")
+        );
+    }
+    std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "false");
+    capture_client
+        .read(ws.path(), "src/long.rs", 1, 1)
+        .await
+        .unwrap();
+    {
+        let hdrs = captured.lock().unwrap();
+        assert_eq!(
+            hdrs.get("x-smgrep-allow-ignored-read").map(String::as_str),
+            Some("0")
+        );
+    }
+    capture_handle.abort();
+
+    for key in [
+        "SMGREP_TRUST_FILE",
+        "SMGREP_VERIFY_TIMEOUT_SECS",
+        "SMGREP_ALLOW_IGNORED_READ",
+        "SMGREP_MAX_OUTPUT_BYTES",
+        "SMGREP_LMDB_MAP_MB",
+        "SMGREP_CHUNK_MODE",
+    ] {
+        std::env::remove_var(key);
+    }
+
+    // 2. End-to-end DaemonClient verify with SMGREP_TRUST_FILE + SMGREP_VERIFY_TIMEOUT_SECS=1.
+    std::env::set_var("SMGREP_TRUST_FILE", &trusted_file);
+    std::env::set_var("SMGREP_VERIFY_TIMEOUT_SECS", "1");
+    let start_verify = Instant::now();
+    let verify_res = client
+        .verify(
+            ws.path(),
+            &VerifyOptions {
+                command: Some(sleep_cmd.into()),
+                filter: None,
+            },
+        )
+        .await
+        .expect("verify should succeed on trust via SMGREP_TRUST_FILE");
+    assert!(!verify_res.ok, "verify sleep command should time out");
+    assert!(
+        start_verify.elapsed() < Duration::from_secs(10),
+        "verify timeout=1s was not honored, took {:?}",
+        start_verify.elapsed()
+    );
+    std::env::remove_var("SMGREP_TRUST_FILE");
+    std::env::remove_var("SMGREP_VERIFY_TIMEOUT_SECS");
+
+    // 3. End-to-end DaemonClient read with SMGREP_ALLOW_IGNORED_READ.
+    assert!(
+        client
+            .read(ws.path(), "ignored_note.txt", 1, 2)
+            .await
+            .is_err(),
+        "ignored_note.txt must fail before setting SMGREP_ALLOW_IGNORED_READ"
+    );
+    std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "1");
+    let ignored_content = client
+        .read(ws.path(), "ignored_note.txt", 1, 2)
+        .await
+        .expect("ignored_note.txt should succeed when SMGREP_ALLOW_IGNORED_READ=1");
+    assert!(ignored_content.contains("ignored line 1"));
+    assert!(
+        client.read(ws.path(), ".env", 1, 2).await.is_err(),
+        ".env must remain blocked even when SMGREP_ALLOW_IGNORED_READ=1"
+    );
+    std::env::remove_var("SMGREP_ALLOW_IGNORED_READ");
+
+    // 4. End-to-end DaemonClient read_symbol with SMGREP_MAX_OUTPUT_BYTES=80.
+    std::env::set_var("SMGREP_MAX_OUTPUT_BYTES", "80");
+    let sym_res = client
+        .read_symbol(ws.path(), "src/long.rs", "long_fn", None, None)
+        .await
+        .unwrap();
+    assert!(sym_res.truncated, "read_symbol should truncate at 80 bytes");
+    assert!(
+        sym_res.content.len() <= 80,
+        "read_symbol content len {} exceeded 80",
+        sym_res.content.len()
+    );
+
+    client.shutdown().await.unwrap();
+    daemon.join_handle.await.unwrap().unwrap();
+}

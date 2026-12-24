@@ -80,6 +80,30 @@ pub fn run_verify_with_trust_file(
     )
 }
 
+/// Runs verification commands with optional per-request trust file and timeout overrides.
+pub fn run_verify_with_overrides(
+    workspace_root: &Path,
+    opts: &VerifyOptions,
+    trust_file: Option<&Path>,
+    timeout_secs: Option<u64>,
+) -> Result<VerifyResult> {
+    let resolved_trust = match trust_file {
+        Some(p) => p.to_path_buf(),
+        None => trust_store_path()?,
+    };
+    let resolved_timeout = timeout_secs
+        .filter(|&s| s >= 1)
+        .map(Duration::from_secs)
+        .unwrap_or_else(verify_timeout_from_env);
+    run_verify_with_limits(
+        workspace_root,
+        opts,
+        &resolved_trust,
+        resolved_timeout,
+        MAX_VERIFY_RAW_BYTES,
+    )
+}
+
 fn run_verify_with_limits(
     workspace_root: &Path,
     opts: &VerifyOptions,
@@ -851,5 +875,43 @@ mod tests {
         assert_eq!(filtered_ok.len(), 6);
         assert_eq!(filtered_ok.first().unwrap(), "test result: ok. 5 passed");
         assert_eq!(filtered_ok.last().unwrap(), "test result: ok. 10 passed");
+    }
+
+    #[test]
+    fn run_verify_with_overrides_honors_trust_file_and_timeout_without_mutating_env() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let trust_file = dir.path().join("custom/trusted.json");
+        let untrusted_file = dir.path().join("other/trusted.json");
+        trust_workspace_at(&root, &trust_file).unwrap();
+
+        let _guard_trust = EnvGuard::set("SMGREP_TRUST_FILE", &untrusted_file.to_string_lossy());
+        let _guard_timeout = EnvGuard::set("SMGREP_VERIFY_TIMEOUT_SECS", "300");
+
+        #[cfg(unix)]
+        let sleep_cmd = "sleep 3";
+        #[cfg(windows)]
+        let sleep_cmd = "ping -n 4 127.0.0.1 >nul";
+
+        let start = Instant::now();
+        let res = run_verify_with_overrides(
+            &root,
+            &VerifyOptions {
+                command: Some(sleep_cmd.into()),
+                ..VerifyOptions::default()
+            },
+            Some(&trust_file),
+            Some(1),
+        )
+        .expect("explicit trust_file override should succeed despite untrusted env var");
+        assert!(!res.ok);
+        assert!(res.text.contains("timed out"), "text={}", res.text);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timeout override=1s took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

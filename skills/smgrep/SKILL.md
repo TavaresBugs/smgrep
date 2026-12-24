@@ -7,7 +7,7 @@ description: Find and read code by meaning in this repository. Use before grep o
 
 ## Start here
 
-Ask for what you need (English works best):
+Write queries in English. If the user asks in another language, translate the intent to English while keeping code identifiers and literal strings unchanged:
 
     smgrep "retry failed HTTP requests"
 

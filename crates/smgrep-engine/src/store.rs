@@ -27,7 +27,7 @@ use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smgrep_core::{normalize_rel_path, CleanReport, IndexStatus};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -107,7 +107,7 @@ pub struct IndexManifest {
     pub dimensions: usize,
     pub chunk_max_chars: usize,
     pub next_chunk_id: u32,
-    pub files: HashMap<String, FileRecord>,
+    pub files: BTreeMap<String, FileRecord>,
 }
 
 impl IndexManifest {
@@ -118,7 +118,7 @@ impl IndexManifest {
             dimensions,
             chunk_max_chars: DEFAULT_MAX_CHUNK_CHARS,
             next_chunk_id: 1,
-            files: HashMap::new(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -593,6 +593,7 @@ struct StagedIndexBatch {
     files_indexed: usize,
     files_skipped: usize,
     files_removed: usize,
+    manifest_dirty: bool,
     warnings: Vec<String>,
 }
 
@@ -649,12 +650,31 @@ fn warn_missing_tool_sample(
     );
 }
 
+fn backfill_record_metadata(
+    rec: &mut FileRecord,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    size_bytes: u64,
+) -> bool {
+    if rec.mtime_secs != mtime_secs
+        || rec.mtime_nanos != mtime_nanos
+        || rec.size_bytes != size_bytes
+    {
+        rec.mtime_secs = mtime_secs;
+        rec.mtime_nanos = mtime_nanos;
+        rec.size_bytes = size_bytes;
+        true
+    } else {
+        false
+    }
+}
+
 fn inspect_media_file(
-    manifest: &IndexManifest,
+    manifest: &mut IndexManifest,
     rel: &str,
     abs_path: &Path,
     max_bytes: u64,
-    files_skipped: &mut usize,
+    batch: &mut StagedIndexBatch,
 ) -> Option<MediaFileInput> {
     let meta = fs::metadata(abs_path).ok()?;
     let size_bytes = meta.len();
@@ -664,9 +684,12 @@ fn inspect_media_file(
     let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
     let raw_bytes = fs::read(abs_path).ok()?;
     let sha = sha256_hex(&raw_bytes);
-    if let Some(prev) = manifest.files.get(rel) {
+    if let Some(prev) = manifest.files.get_mut(rel) {
         if prev.sha256 == sha {
-            *files_skipped += 1;
+            if backfill_record_metadata(prev, mtime_secs, mtime_nanos, size_bytes) {
+                batch.manifest_dirty = true;
+            }
+            batch.files_skipped += 1;
             return None;
         }
     }
@@ -872,6 +895,7 @@ fn remove_manifest_entry_if_present(
     if let Some(rec) = manifest.files.remove(rel) {
         batch.ids_to_delete.extend(rec.chunk_ids);
         batch.files_removed += 1;
+        batch.manifest_dirty = true;
     }
 }
 
@@ -905,6 +929,7 @@ fn sync_code_files(
         if let Some(rec) = manifest.files.remove(&rel) {
             batch.ids_to_delete.extend(rec.chunk_ids);
             batch.files_removed += 1;
+            batch.manifest_dirty = true;
         }
     }
 
@@ -913,7 +938,10 @@ fn sync_code_files(
         chunker_cfg.mode = mode;
     }
     if manifest.files.is_empty() {
-        manifest.chunk_max_chars = chunker_cfg.max_chunk_chars;
+        if manifest.chunk_max_chars != chunker_cfg.max_chunk_chars {
+            manifest.chunk_max_chars = chunker_cfg.max_chunk_chars;
+            batch.manifest_dirty = true;
+        }
     } else if manifest.chunk_max_chars != chunker_cfg.max_chunk_chars {
         push_warn(
             &mut batch.warnings,
@@ -950,8 +978,11 @@ fn sync_code_files(
             continue;
         };
         let sha = sha256_hex(content.as_bytes());
-        if let Some(prev) = manifest.files.get(&rel) {
+        if let Some(prev) = manifest.files.get_mut(&rel) {
             if prev.sha256 == sha {
+                if backfill_record_metadata(prev, mtime_secs, mtime_nanos, size_bytes) {
+                    batch.manifest_dirty = true;
+                }
                 batch.files_skipped += 1;
                 continue;
             }
@@ -1076,13 +1107,8 @@ fn sync_visual_index(
     let mut skipped_missing_pdfs: Vec<String> = Vec::new();
 
     for (rel, abs_path) in visual_files {
-        let Some(input) = inspect_media_file(
-            manifest,
-            rel,
-            abs_path,
-            MAX_VISUAL_FILE_BYTES,
-            &mut batch.files_skipped,
-        ) else {
+        let Some(input) = inspect_media_file(manifest, rel, abs_path, MAX_VISUAL_FILE_BYTES, batch)
+        else {
             continue;
         };
 
@@ -1159,6 +1185,7 @@ fn sync_visual_index(
                 if let Some(prev) = manifest.files.remove(rel) {
                     batch.ids_to_delete.extend(prev.chunk_ids);
                     batch.files_removed += 1;
+                    batch.manifest_dirty = true;
                 }
             }
             Ok(VisualPrepareOutcome::SkippedMissingPdftoppm) => {
@@ -1228,13 +1255,8 @@ fn sync_audio_index(
     let mut skipped_missing_ffmpeg: Vec<String> = Vec::new();
 
     for (rel, abs_path) in audio_files {
-        let Some(input) = inspect_media_file(
-            manifest,
-            rel,
-            abs_path,
-            MAX_AUDIO_FILE_BYTES,
-            &mut batch.files_skipped,
-        ) else {
+        let Some(input) = inspect_media_file(manifest, rel, abs_path, MAX_AUDIO_FILE_BYTES, batch)
+        else {
             continue;
         };
 
@@ -1325,15 +1347,25 @@ fn sync_audio_index(
     }
 }
 
+struct CommitOutcome {
+    files_indexed: usize,
+    files_skipped: usize,
+    files_removed: usize,
+    chunks_added: usize,
+    warnings: Vec<String>,
+    should_save_manifest: bool,
+}
+
 fn commit_index_updates(
     store: &HybridStore,
     manifest: &mut IndexManifest,
     dimensions: usize,
     needs_rebuild: bool,
     batch: StagedIndexBatch,
-) -> Result<(usize, usize, usize, usize, Vec<String>)> {
+) -> Result<CommitOutcome> {
     let mutated =
         !batch.ids_to_delete.is_empty() || !batch.staged_chunks.is_empty() || needs_rebuild;
+    let should_save_manifest = mutated || batch.manifest_dirty;
     let chunks_added = batch.staged_chunks.len();
 
     if mutated {
@@ -1420,13 +1452,14 @@ fn commit_index_updates(
         }
     }
 
-    Ok((
-        batch.files_indexed,
-        batch.files_skipped,
-        batch.files_removed,
+    Ok(CommitOutcome {
+        files_indexed: batch.files_indexed,
+        files_skipped: batch.files_skipped,
+        files_removed: batch.files_removed,
         chunks_added,
-        batch.warnings,
-    ))
+        warnings: batch.warnings,
+        should_save_manifest,
+    })
 }
 
 /// Runs incremental indexing (or full rebuild with `--force` / `--switch-model`) under `<workspace>/.smgrep/`.
@@ -1458,7 +1491,7 @@ pub fn index_workspace_with_overrides(
     let (index_dir, work_dir, is_staged, store, mut manifest) =
         open_index_for_write(&canon_root, embedder, needs_rebuild, map_size_bytes)?;
 
-    let build_res = (|| -> Result<(usize, usize, usize, usize, Vec<String>)> {
+    let build_res = (|| -> Result<CommitOutcome> {
         let repo_cfg = RepoConfig::load(&canon_root);
         let inputs = discover_workspace_inputs(&canon_root, &repo_cfg);
         let mut batch = StagedIndexBatch::default();
@@ -1479,19 +1512,21 @@ pub fn index_workspace_with_overrides(
             embedder,
             &mut batch,
         );
-        let stats = commit_index_updates(
+        let outcome = commit_index_updates(
             &store,
             &mut manifest,
             embedder.dimensions(),
             needs_rebuild,
             batch,
         )?;
-        manifest.save(&work_dir)?;
-        Ok(stats)
+        if outcome.should_save_manifest || !work_dir.join("manifest.json").is_file() {
+            manifest.save(&work_dir)?;
+        }
+        Ok(outcome)
     })();
 
-    let (files_indexed, files_skipped, files_removed, chunks_added, warnings) = match build_res {
-        Ok(stats) => stats,
+    let outcome = match build_res {
+        Ok(outcome) => outcome,
         Err(err) => {
             if is_staged {
                 store.close();
@@ -1512,14 +1547,14 @@ pub fn index_workspace_with_overrides(
     Ok(IndexReport {
         model: manifest.model_id.clone(),
         dimensions: manifest.dimensions,
-        files_indexed,
-        files_skipped,
-        files_removed,
-        chunks_added,
+        files_indexed: outcome.files_indexed,
+        files_skipped: outcome.files_skipped,
+        files_removed: outcome.files_removed,
+        chunks_added: outcome.chunks_added,
         total_files: manifest.files.len(),
         total_chunks: manifest.total_chunks(),
         elapsed_ms: start.elapsed().as_millis() as u64,
-        warnings,
+        warnings: outcome.warnings,
     })
 }
 
@@ -2249,5 +2284,165 @@ mod tests {
             !hits_lines.is_empty(),
             "vector_search must return results for Lines65 index"
         );
+    }
+
+    #[test]
+    fn legacy_mtime_nanos_zero_backfills_once_then_clean_noop_skips_manifest_rewrite() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let a_path = root.join("src/a.rs");
+        let b_path = root.join("src/b.rs");
+        fs::write(&a_path, "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        fs::write(&b_path, "pub fn beta() -> i32 { 2 }\n").unwrap();
+
+        let a_nanos = file_mtime_parts(&fs::metadata(&a_path).unwrap()).1;
+        let b_nanos = file_mtime_parts(&fs::metadata(&b_path).unwrap()).1;
+        assert_ne!(a_nanos, 0, "expected non-zero subsec mtime on src/a.rs");
+        assert_ne!(b_nanos, 0, "expected non-zero subsec mtime on src/b.rs");
+
+        let mut emb = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+        let index_dir = root.join(INDEX_DIR_NAME);
+        let initial = IndexManifest::load(&index_dir).unwrap().unwrap();
+        assert_eq!(initial.files["src/a.rs"].mtime_nanos, a_nanos);
+        assert_eq!(initial.files["src/b.rs"].mtime_nanos, b_nanos);
+
+        // Strip mtime_nanos to simulate a legacy manifest.
+        let manifest_path = index_dir.join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        if let Some(files) = json.get_mut("files").and_then(|v| v.as_object_mut()) {
+            for rec in files.values_mut() {
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.remove("mtime_nanos");
+                }
+            }
+        }
+        fs::write(&manifest_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let legacy = IndexManifest::load(&index_dir).unwrap().unwrap();
+        assert_eq!(legacy.files["src/a.rs"].mtime_nanos, 0);
+        assert_eq!(legacy.files["src/b.rs"].mtime_nanos, 0);
+
+        // First no-op incremental index should backfill mtime_nanos without re-indexing.
+        let rep1 = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        assert_eq!(rep1.files_indexed, 0);
+        assert_eq!(rep1.files_skipped, 2);
+        assert_eq!(rep1.files_removed, 0);
+
+        let reloaded = IndexManifest::load(&index_dir).unwrap().unwrap();
+        assert_eq!(reloaded.files["src/a.rs"].mtime_nanos, a_nanos);
+        assert_eq!(reloaded.files["src/b.rs"].mtime_nanos, b_nanos);
+        assert_eq!(count_stale_files(root, &reloaded).unwrap(), 0);
+
+        let bytes_before = fs::read(&manifest_path).unwrap();
+        let mtime_before = fs::metadata(&manifest_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        // Second clean no-op incremental index must NOT rewrite manifest.json.
+        let rep2 = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        assert_eq!(rep2.files_indexed, 0);
+        assert_eq!(rep2.files_skipped, 2);
+
+        assert_eq!(fs::read(&manifest_path).unwrap(), bytes_before);
+        assert_eq!(
+            fs::metadata(&manifest_path).unwrap().modified().unwrap(),
+            mtime_before
+        );
+        assert_eq!(
+            count_stale_files(root, &IndexManifest::load(&index_dir).unwrap().unwrap()).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn manifest_json_key_serialization_is_deterministic_and_sorted() {
+        let keys_forward = [
+            "src/z.rs", "src/a.rs", "src/m.rs", "src/b.rs", "src/k.rs", "src/c.rs", "src/y.rs",
+            "src/d.rs",
+        ];
+        let mk_rec = |i: u64| FileRecord {
+            sha256: format!("{i:064x}"),
+            mtime_secs: 1_700_000_000 + i,
+            mtime_nanos: 123_456 + i as u32,
+            size_bytes: 100 + i,
+            chunk_ids: vec![i as u32 + 1],
+        };
+
+        let mut m1 = IndexManifest::new("mock-v1", 64);
+        for (i, k) in keys_forward.iter().enumerate() {
+            m1.files.insert((*k).to_string(), mk_rec(i as u64));
+        }
+
+        let mut m2 = IndexManifest::new("mock-v1", 64);
+        for (i, k) in keys_forward.iter().enumerate().rev() {
+            m2.files.insert((*k).to_string(), mk_rec(i as u64));
+        }
+
+        let d1 = TempDir::new().unwrap();
+        let d2 = TempDir::new().unwrap();
+        m1.save(d1.path()).unwrap();
+        let raw1 = fs::read_to_string(d1.path().join("manifest.json")).unwrap();
+        m1.save(d1.path()).unwrap();
+        let raw1_again = fs::read_to_string(d1.path().join("manifest.json")).unwrap();
+        m2.save(d2.path()).unwrap();
+        let raw2 = fs::read_to_string(d2.path().join("manifest.json")).unwrap();
+
+        assert_eq!(raw1, raw1_again);
+        assert_eq!(raw1, raw2);
+
+        let sorted_keys = [
+            "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/k.rs", "src/m.rs", "src/y.rs",
+            "src/z.rs",
+        ];
+        let positions: Vec<usize> = sorted_keys
+            .iter()
+            .map(|k| {
+                raw1.find(&format!("\"{k}\""))
+                    .unwrap_or_else(|| panic!("missing key {k} in manifest:\n{raw1}"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "manifest keys must be strictly sorted lexicographically: {positions:?}\n{raw1}"
+        );
+    }
+
+    #[test]
+    fn inspect_media_file_backfills_legacy_mtime_nanos_and_marks_manifest_dirty() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("img.png");
+        let payload = b"fake-png-payload-bytes";
+        fs::write(&path, payload).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let (disk_secs, disk_nanos) = file_mtime_parts(&meta);
+        assert_ne!(disk_nanos, 0, "expected non-zero subsec mtime on img.png");
+
+        let mut manifest = IndexManifest::new("mock-v1", 64);
+        manifest.files.insert(
+            "img.png".to_string(),
+            FileRecord {
+                sha256: sha256_hex(payload),
+                mtime_secs: disk_secs,
+                mtime_nanos: 0,
+                size_bytes: meta.len(),
+                chunk_ids: vec![1],
+            },
+        );
+
+        let mut batch = StagedIndexBatch::default();
+        let res1 = inspect_media_file(&mut manifest, "img.png", &path, 1024 * 1024, &mut batch);
+        assert!(res1.is_none());
+        assert_eq!(batch.files_skipped, 1);
+        assert!(batch.manifest_dirty);
+        assert_eq!(manifest.files["img.png"].mtime_nanos, disk_nanos);
+
+        batch.manifest_dirty = false;
+        let res2 = inspect_media_file(&mut manifest, "img.png", &path, 1024 * 1024, &mut batch);
+        assert!(res2.is_none());
+        assert_eq!(batch.files_skipped, 2);
+        assert!(!batch.manifest_dirty);
     }
 }

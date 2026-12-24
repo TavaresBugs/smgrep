@@ -27,9 +27,11 @@ pub const LISTED_FILES: usize = 10;
 pub const EXCERPT_LINES: usize = 50;
 /// Default line cap for displayed code blocks 3..5 (variant C: meets avg_chars and mcf bounds).
 pub const TAIL_EXCERPT_LINES: usize = 30;
-/// Legacy public constant retained for API compatibility and `parse_tail_excerpt_lines` clamp.
+/// Public constant retained for API compatibility, `parse_tail_excerpt_lines` clamping, and the
+/// `v0` primary-hit window bound for top fused blocks in `prepare_block`.
 ///
-/// No longer caps displayed lines internally; `P2b` allocation is governed by `MAX_CODE_CHARS`.
+/// Whole-symbol and stitched `P2b` allocation is governed by `MAX_CODE_CHARS`; removing the
+/// remaining `150L` bound on the fused `v0` window is deferred to a follow-up PR.
 pub const TOP_FULL_EXCERPT_LINES: usize = 150;
 /// Total characters of code printed across the brief output.
 ///

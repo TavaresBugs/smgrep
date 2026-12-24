@@ -406,7 +406,8 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
     let mut distinct_code_files = 0usize;
     let mut primary_entry_idx: HashMap<&str, usize> = HashMap::new();
     let mut seen_files: HashSet<&str> = HashSet::new();
-    let mut file_has_second: HashSet<&str> = HashSet::new();
+    let mut file_has_fused: HashSet<&str> = HashSet::new();
+    let mut file_has_disjoint_second: HashSet<&str> = HashSet::new();
     let mut reserved_anchors: Vec<(HitKey, f32, &SearchHit)> = Vec::new();
     let mut reserved_anchor_keys: HashSet<HitKey> = HashSet::new();
 
@@ -446,7 +447,8 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
                         primary: hit,
                         secondary: a_hit,
                     };
-                    file_has_second.insert(path);
+                    file_has_fused.insert(path);
+                    file_has_disjoint_second.insert(path);
                 } else {
                     let used_after = code_slots + reserved_anchors.len() + 1;
                     let slots_left_after = cfg.code_files.saturating_sub(used_after);
@@ -454,7 +456,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
                     if used_after <= cfg.code_files && slots_left_after >= distinct_needed {
                         reserved_anchors.push((a_key, a_score, a_hit));
                         reserved_anchor_keys.insert(a_key);
-                        file_has_second.insert(path);
+                        file_has_disjoint_second.insert(path);
                     }
                 }
             }
@@ -481,7 +483,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             continue;
         }
 
-        if cfg.max_chunks_per_file < 2 || file_has_second.contains(path) {
+        if cfg.max_chunks_per_file < 2 {
             continue;
         }
 
@@ -491,13 +493,19 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         if is_adjacent {
             // Adjacent fusion consumes 0 extra slots: admit if ahead of remaining code slots
             // or competitive relative to the file's primary RRF.
-            if slots_open || score >= p_score * SECOND_CHUNK_RRF_RATIO {
+            if !file_has_fused.contains(path)
+                && (slots_open || score >= p_score * SECOND_CHUNK_RRF_RATIO)
+            {
                 entries[p_idx] = PlannedEntry::Fused {
                     primary: p_hit,
                     secondary: hit,
                 };
-                file_has_second.insert(path);
+                file_has_fused.insert(path);
             }
+            continue;
+        }
+
+        if file_has_disjoint_second.contains(path) || file_has_fused.contains(path) {
             continue;
         }
 
@@ -523,7 +531,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         if competitive {
             entries.push(PlannedEntry::Single(hit));
             code_slots += 1;
-            file_has_second.insert(path);
+            file_has_disjoint_second.insert(path);
         }
     }
 
@@ -3091,5 +3099,89 @@ mod tests {
             ..BriefMergeConfig::default()
         };
         assert_eq!(effective_tail_excerpt_lines(explicit_cfg, 2, 200), 30);
+    }
+
+    #[test]
+    fn p2_46_d6_keep_top1_anchor_preserves_adjacent_fusion_when_reserving_displaced_anchor() {
+        let make_span_hit = |path: &str, sym: &str, kind: &str, lo: usize, hi: usize| SearchHit {
+            path: path.into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some(sym.into()),
+            kind: Some(kind.into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(
+                (lo..=hi)
+                    .map(|ln| format!("// {sym} line {ln}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+
+        let redact_patch = make_span_hit("src/git.rs", "redact_secret_patch", "function", 574, 648);
+        let redact_creds = make_span_hit(
+            "src/git.rs",
+            "redact_inline_credentials",
+            "function",
+            538,
+            572,
+        );
+        let git_output = make_span_hit("src/git.rs", "GitOutput", "struct", 13, 40);
+        let rival1 = make_span_hit("src/rival1.rs", "rival_one", "function", 1, 30);
+        let rival2 = make_span_hit("src/rival2.rs", "rival_two", "function", 1, 30);
+        let rival3 = make_span_hit("src/rival3.rs", "rival_three", "function", 1, 30);
+
+        let found = [asked(
+            "how secret patches and inline credentials are redacted",
+            vec![
+                vec![
+                    redact_patch.clone(),
+                    redact_creds.clone(),
+                    rival1.clone(),
+                    rival2.clone(),
+                    rival3.clone(),
+                ],
+                vec![
+                    git_output.clone(),
+                    rival1.clone(),
+                    rival2.clone(),
+                    rival3.clone(),
+                    redact_patch.clone(),
+                ],
+            ],
+        )];
+
+        let cfg = BriefMergeConfig {
+            keep_top1_anchor: true,
+            ..BriefMergeConfig::default()
+        };
+        let plan = select_brief_plan(&found, cfg);
+
+        let fused_git = plan.entries.iter().find_map(|entry| match entry {
+            PlannedEntry::Fused { primary, secondary } if primary.path == "src/git.rs" => Some((
+                primary.start_line.min(secondary.start_line),
+                primary.end_line.max(secondary.end_line),
+            )),
+            _ => None,
+        });
+        assert_eq!(
+            fused_git,
+            Some((538, 648)),
+            "expected PlannedEntry::Fused covering 538-648 on src/git.rs when keep_top1_anchor=true reserves displaced anchor"
+        );
+
+        let has_git_output = plan.entries.iter().any(|entry| match entry {
+            PlannedEntry::Single(h) => {
+                h.path == "src/git.rs" && h.symbol.as_deref() == Some("GitOutput")
+            }
+            _ => false,
+        });
+        assert!(
+            has_git_output,
+            "expected displaced top1 anchor GitOutput (13-40) to be preserved when slot budget allows"
+        );
     }
 }

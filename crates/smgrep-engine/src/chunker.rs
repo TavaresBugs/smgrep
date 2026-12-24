@@ -347,12 +347,49 @@ fn slice_char_len(lines: &[&str], start: usize, end: usize) -> usize {
     lines[start..end].iter().map(|l| l.len() + 1).sum()
 }
 
+fn is_punctuation_only(text: &str) -> bool {
+    !text.chars().any(|c| c.is_alphanumeric())
+}
+
+fn try_attach_punctuation_to_prev(
+    out: &mut [CodeChunk],
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    line_cap: usize,
+    max_chars: usize,
+) -> bool {
+    let Some(prev) = out.last_mut() else {
+        return false;
+    };
+    let prev_start = prev.start_line.saturating_sub(1);
+    let prev_end = prev.end_line;
+    if start < prev_end || end <= prev_end {
+        return false;
+    }
+    if !lines[prev_end..start].iter().all(|l| l.trim().is_empty()) {
+        return false;
+    }
+    if end - prev_start > line_cap {
+        return false;
+    }
+    if slice_char_len(lines, prev_start, end) > max_chars {
+        return false;
+    }
+    prev.end_line = end;
+    prev.content = lines[prev_start..end].join("\n");
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flush_micro_buffer(
     out: &mut Vec<CodeChunk>,
     rel_path: &str,
     lines: &[&str],
     symbols: &[SymbolOutline],
     lang: Language,
+    line_cap: usize,
+    max_chars: usize,
     pending: &mut Option<(usize, usize)>,
 ) {
     let Some((mut start, mut end)) = pending.take() else {
@@ -369,6 +406,10 @@ fn flush_micro_buffer(
     }
     let content = lines[start..end].join("\n");
     if content.trim().is_empty() {
+        return;
+    }
+    if is_punctuation_only(&content) && (!out.is_empty() || start > 0) {
+        let _ = try_attach_punctuation_to_prev(out, lines, start, end, line_cap, max_chars);
         return;
     }
     let start_line = start + 1;
@@ -874,7 +915,16 @@ fn chunk_file_content_ast(
                 && span <= AST_MAX_SYMBOL_LINES
                 && chars <= max_chars
             {
-                flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+                flush_micro_buffer(
+                    &mut chunks,
+                    rel_path,
+                    lines,
+                    symbols,
+                    lang,
+                    AST_MAX_SYMBOL_LINES,
+                    max_chars,
+                    &mut pending,
+                );
                 let content = lines[seg.start..seg.end].join("\n");
                 if !content.trim().is_empty() {
                     chunks.push(CodeChunk {
@@ -890,7 +940,16 @@ fn chunk_file_content_ast(
                 continue;
             }
             if span > AST_MAX_SYMBOL_LINES || chars > max_chars {
-                flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+                flush_micro_buffer(
+                    &mut chunks,
+                    rel_path,
+                    lines,
+                    symbols,
+                    lang,
+                    AST_MAX_SYMBOL_LINES,
+                    max_chars,
+                    &mut pending,
+                );
                 let parent_meta = ChunkMeta {
                     symbol: Some(sym.name.clone()),
                     kind: Some(sym.kind.clone()),
@@ -921,7 +980,16 @@ fn chunk_file_content_ast(
             let combined_span = seg.end - ps;
             let combined_chars = slice_char_len(lines, ps, seg.end);
             if combined_span > target_lines || combined_chars > max_chars {
-                flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+                flush_micro_buffer(
+                    &mut chunks,
+                    rel_path,
+                    lines,
+                    symbols,
+                    lang,
+                    AST_MAX_SYMBOL_LINES,
+                    max_chars,
+                    &mut pending,
+                );
                 pending = Some((seg.start, seg.end));
             } else {
                 pending = Some((ps, seg.end));
@@ -930,7 +998,16 @@ fn chunk_file_content_ast(
             pending = Some((seg.start, seg.end));
         }
     }
-    flush_micro_buffer(&mut chunks, rel_path, lines, symbols, lang, &mut pending);
+    flush_micro_buffer(
+        &mut chunks,
+        rel_path,
+        lines,
+        symbols,
+        lang,
+        AST_MAX_SYMBOL_LINES,
+        max_chars,
+        &mut pending,
+    );
 
     chunks
 }
@@ -1024,25 +1101,47 @@ fn chunk_lines_range(
 
         let content = lines[i..end].join("\n");
         if !content.trim().is_empty() {
-            let start_line = i + 1;
-            let end_line = end;
-            let meta = match override_meta {
-                Some(m) => ChunkMeta {
-                    symbol: m.symbol.clone(),
-                    kind: m.kind.clone(),
-                    signature: m.signature.clone(),
-                },
-                None => pick_chunk_metadata(symbols, lang, start_line, end_line),
-            };
-            chunks.push(CodeChunk {
-                path: rel_path.to_string(),
-                start_line,
-                end_line,
-                symbol: meta.symbol,
-                kind: meta.kind,
-                signature: meta.signature,
-                content,
-            });
+            if !chunks.is_empty() && is_punctuation_only(&content) {
+                let mut s = i;
+                let mut e = end;
+                while s < e && lines[s].trim().is_empty() {
+                    s += 1;
+                }
+                while e > s && lines[e - 1].trim().is_empty() {
+                    e -= 1;
+                }
+                if s < e {
+                    let attach_start = s.max(chunks.last().map_or(0, |c: &CodeChunk| c.end_line));
+                    let _ = try_attach_punctuation_to_prev(
+                        &mut chunks,
+                        lines,
+                        attach_start,
+                        e,
+                        max_lines,
+                        max_chars,
+                    );
+                }
+            } else {
+                let start_line = i + 1;
+                let end_line = end;
+                let meta = match override_meta {
+                    Some(m) => ChunkMeta {
+                        symbol: m.symbol.clone(),
+                        kind: m.kind.clone(),
+                        signature: m.signature.clone(),
+                    },
+                    None => pick_chunk_metadata(symbols, lang, start_line, end_line),
+                };
+                chunks.push(CodeChunk {
+                    path: rel_path.to_string(),
+                    start_line,
+                    end_line,
+                    symbol: meta.symbol,
+                    kind: meta.kind,
+                    signature: meta.signature,
+                    content,
+                });
+            }
         }
 
         if end >= n {
@@ -1654,6 +1753,71 @@ mod tests {
                 .content
                 .contains("/// Doc line 1 for micro_helper_2."),
             "leading doc-comment must remain inside the grouped chunk"
+        );
+    }
+
+    #[test]
+    fn p2_46_d5_ast_chunker_drops_orphan_closing_brace_chunks() {
+        let mut src = String::from("pub struct Foo;\n\nimpl Foo {\n");
+        for idx in 0..8 {
+            src.push_str(&format!(
+                "    pub fn method_{idx}(&self, x: i32) -> i32 {{\n"
+            ));
+            for step in 0..12 {
+                src.push_str(&format!("        let v{step} = x.wrapping_add({step});\n"));
+            }
+            src.push_str("        v0 + v11\n    }\n\n");
+        }
+        src.push_str("}\n");
+
+        assert!(
+            src.lines().count() > DEFAULT_MAX_CHUNK_LINES,
+            "file must exceed DEFAULT_MAX_CHUNK_LINES to exercise AST chunking"
+        );
+
+        let cfg = ChunkerConfig {
+            mode: ChunkMode::Ast,
+            ..ChunkerConfig::default()
+        };
+        let chunks = chunk_file_content("src/foo.rs", &src, cfg);
+        assert!(chunks.len() >= 8, "expected standalone method chunks");
+        for ch in &chunks {
+            assert!(
+                !is_punctuation_only(&ch.content),
+                "emitted orphan punctuation-only chunk at lines {}-{}: {:?}",
+                ch.start_line,
+                ch.end_line,
+                ch.content
+            );
+        }
+
+        // Standalone tiny JSON file `{}` at line 1 must still emit 1 chunk.
+        let json_chunks = chunk_file_content("config.json", "{}", cfg);
+        assert_eq!(json_chunks.len(), 1);
+        assert_eq!(json_chunks[0].content, "{}");
+
+        // When the preceding symbol is already at AST_MAX_SYMBOL_LINES (150L), a trailing `}`
+        // cannot attach without exceeding the cap, so it is dropped without splitting the symbol.
+        let mut cap_src = String::from(
+            "pub struct Cap;\n\nimpl Cap {\n    pub fn full_cap(&self, x: i32) -> i32 {\n",
+        );
+        for step in 0..148 {
+            cap_src.push_str(&format!("        let v{step} = x.wrapping_add({step});\n"));
+        }
+        cap_src.push_str("    }\n\n}\n");
+        let cap_chunks = chunk_file_content("src/cap.rs", &cap_src, cfg);
+        let full_cap_chunks: Vec<_> = cap_chunks
+            .iter()
+            .filter(|c| c.symbol.as_deref() == Some("full_cap"))
+            .collect();
+        assert_eq!(
+            full_cap_chunks.len(),
+            1,
+            "150L symbol must not be split by trailing closing brace"
+        );
+        assert!(
+            cap_chunks.iter().all(|c| !is_punctuation_only(&c.content)),
+            "must not emit orphan punctuation-only chunk when attachment would exceed line_cap"
         );
     }
 }

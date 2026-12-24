@@ -671,8 +671,12 @@ async fn handle_search(
     let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
     let mut headers = HeaderMap::new();
     let Some(m) = manifest else {
-        // Avoid cold-loading embedding models on unindexed workspaces.
-        return Ok((headers, Json(Vec::new())));
+        // Avoid cold-loading embedding models on unindexed workspaces,
+        // while preserving parity with `--no-daemon` and `is_unindexed_error()` fallback.
+        return Err(ApiError::bad_request(format!(
+            "Workspace not yet indexed at {}. Run `smgrep index` first.",
+            index_dir.display()
+        )));
     };
     if ws.should_check_stale(Duration::from_secs(30)) {
         let stale = count_stale_files(&ws.root, &m).unwrap_or(0);
@@ -744,13 +748,12 @@ async fn handle_search_pair(
     let manifest = IndexManifest::load(&index_dir).map_err(ApiError::internal)?;
     let mut headers = HeaderMap::new();
     let Some(m) = manifest else {
-        return Ok((
-            headers,
-            Json(SearchPairResponse {
-                sem_hits: Vec::new(),
-                hybrid_hits: Vec::new(),
-            }),
-        ));
+        // Avoid cold-loading embedding models on unindexed workspaces,
+        // while preserving parity with `--no-daemon` and `is_unindexed_error()` fallback.
+        return Err(ApiError::bad_request(format!(
+            "Workspace not yet indexed at {}. Run `smgrep index` first.",
+            index_dir.display()
+        )));
     };
     if ws.should_check_stale(Duration::from_secs(30)) {
         let stale = count_stale_files(&ws.root, &m).unwrap_or(0);

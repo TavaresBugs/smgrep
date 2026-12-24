@@ -2693,13 +2693,23 @@ fn render_planned_blocks(
     }
 
     // Final render within each block's exact allocation.
+    struct PendingHeaderSuffix {
+        path: String,
+        symbol: Option<(PartialSymbolInfo, Vec<(usize, usize)>)>,
+        forwarder: Option<String>,
+    }
     let mut blocks: Vec<RenderedBlock> = Vec::new();
+    let mut pending_suffixes: Vec<PendingHeaderSuffix> = Vec::new();
     let mut shown_file_order: Vec<String> = Vec::new();
     let mut printed_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
 
     for (idx, pb) in selected.into_iter().enumerate() {
         let budget = allocated[idx];
         let body_plan = pb.body.unwrap();
+        let expanded_anchor = match &body_plan {
+            BlockBody::Single { anchor, .. } => *anchor,
+            BlockBody::Stitched { .. } => None,
+        };
         let file_lines = root.and_then(|r| lines_cache.get(r, pb.path));
 
         let rendered = match body_plan {
@@ -2806,7 +2816,7 @@ fn render_planned_blocks(
             }
         };
 
-        let Some((start, end, mut header, mut body, rendered_windows)) = rendered else {
+        let Some((start, end, header, mut body, rendered_windows)) = rendered else {
             continue;
         };
         if !body.ends_with("\n\n") {
@@ -2816,13 +2826,19 @@ fn render_planned_blocks(
             body.push('\n');
         }
 
-        // Annotate partial enclosing symbol only if rendered windows do not cover it whole.
+        // Annotate partial enclosing symbol only if rendered windows do not cover it whole
+        // (and reject pure expand_min_window spillover whose original match did not touch `sym`).
         let sym_info = pb.enclosing.or_else(|| {
             let r = root?;
             let syms = outline_cache.get_with_lines(r, pb.path, lines_cache)?;
             let sym = most_specific_enclosing_symbol(syms, start, end)?;
             if sym.name.trim().is_empty() {
                 return None;
+            }
+            if let Some((orig_lo, orig_hi)) = expanded_anchor {
+                if sym.end_line < orig_lo || sym.start_line > orig_hi {
+                    return None;
+                }
             }
             Some(PartialSymbolInfo {
                 name: sym.name.clone(),
@@ -2831,11 +2847,6 @@ fn render_planned_blocks(
                 sym_end: sym.end_line,
             })
         });
-        if let Some(ref sym) = sym_info {
-            if !sym.is_fully_covered_by(&rendered_windows) {
-                header.push_str(&sym.format_annotation_windows(&rendered_windows));
-            }
-        }
 
         // Neutral forwarder hint without altering ranking: single-call delegation to a known project symbol.
         if let Some(r) = root {
@@ -2892,10 +2903,6 @@ fn render_planned_blocks(
                 )
             })
         };
-        if let Some(target) = forwarder_target {
-            let _ = write!(header, " [possible forwarder -> calls {target}]");
-        }
-
         // Only emit [match extra: ...] for extra hit slices NOT already covered by rendered windows
         // (or by a fully shown enclosing symbol whose chunk only included a leading doc comment).
         let full_sym_shown = sym_info
@@ -2924,6 +2931,11 @@ fn render_planned_blocks(
             body,
             extra_ranges: uncovered_extras,
         });
+        pending_suffixes.push(PendingHeaderSuffix {
+            path: pb.path.to_string(),
+            symbol: sym_info.map(|s| (s, rendered_windows.clone())),
+            forwarder: forwarder_target,
+        });
         if !shown_file_order.iter().any(|p| p == pb.path) {
             shown_file_order.push(pb.path.to_string());
         }
@@ -2931,6 +2943,25 @@ fn render_planned_blocks(
             .entry(pb.path.to_string())
             .or_default()
             .extend(rendered_windows);
+    }
+
+    // Append `[full symbol: ...]` (unless already covered across all blocks of this file)
+    // before `[possible forwarder -> calls ...]`, preserving exact suffix ordering.
+    for (block, suffix) in blocks.iter_mut().zip(pending_suffixes) {
+        if let Some((sym, rwins)) = suffix.symbol {
+            let file_wins = printed_ranges
+                .get(&suffix.path)
+                .map(|w| merge_windows(w.clone(), 0))
+                .unwrap_or_default();
+            if !sym.is_fully_covered_by(&rwins) && !sym.is_fully_covered_by(&file_wins) {
+                block
+                    .header
+                    .push_str(&sym.format_annotation_windows(&rwins));
+            }
+        }
+        if let Some(target) = suffix.forwarder {
+            let _ = write!(block.header, " [possible forwarder -> calls {target}]");
+        }
     }
 
     (blocks, shown_file_order, printed_ranges)
@@ -6461,5 +6492,190 @@ mod tests {
             assert_header_matches_lines_and_omissions(&out, &files);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn expand_min_window_spillover_does_not_emit_neighbor_full_symbol_tag() {
+        let dir = make_temp_dir("issue19-spillover");
+        let mut lines: Vec<String> = Vec::new();
+        // lines 1..=26: comments/constants so 27..=41 is not majority-contained in 1..=46
+        for i in 1..=26 {
+            lines.push(format!("// preamble line {i}"));
+        }
+        // lines 27..=41: helper_a (15L, complete inside 1..=46)
+        lines.push("fn helper_a() {".to_string());
+        for i in 1..=13 {
+            lines.push(format!("    let h_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        // lines 42..=46: trailing comments before neighbor function
+        for i in 42..=46 {
+            lines.push(format!("// gap line {i}"));
+        }
+        assert_eq!(lines.len(), 46);
+        // lines 47..=188: big_neighbor_b (142L)
+        lines.push("pub fn big_neighbor_b() {".to_string());
+        for i in 1..=140 {
+            lines.push(format!("    let b_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        assert_eq!(lines.len(), 188);
+
+        let src = lines.join("\n");
+        std::fs::write(dir.join("spill.rs"), &src).unwrap();
+
+        let hit_a = SearchHit {
+            path: "spill.rs".into(),
+            start_line: 1,
+            end_line: 46,
+            symbol: Some("helper_a".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(lines[0..46].join("\n")),
+        };
+        let out = render_brief_with_root(&dir, &[asked("helper_a", vec![vec![hit_a]])]);
+        let code_sec = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap()
+            .split("# Other functions in shown files")
+            .next()
+            .unwrap();
+        assert!(
+            code_sec.contains("[anchor 1-46]"),
+            "expected expand_min_window anchor 1-46:\n{code_sec}"
+        );
+        assert!(
+            !code_sec.contains("[full symbol:"),
+            "expand_min_window spillover into big_neighbor_b must not emit [full symbol:]:\n{code_sec}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_block_already_shown_symbol_suppresses_duplicate_full_symbol_tag() {
+        let dir = make_temp_dir("issue19-cross-block");
+        let mut lines: Vec<String> = Vec::new();
+        for i in 1..=26 {
+            lines.push(format!("// preamble line {i}"));
+        }
+        lines.push("fn helper_a() {".to_string());
+        for i in 1..=13 {
+            lines.push(format!("    let h_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        for i in 42..=46 {
+            lines.push(format!("// gap line {i}"));
+        }
+        // lines 47..=160: main_worker_b (114L <= WHOLE_SYMBOL_MAX_LINES)
+        lines.push("pub fn main_worker_b() {".to_string());
+        for i in 1..=112 {
+            lines.push(format!("    let w_{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        assert_eq!(lines.len(), 160);
+        std::fs::write(dir.join("cross.rs"), lines.join("\n")).unwrap();
+
+        let make_hit =
+            |path: &str, lo: usize, hi: usize, sym: &str, score: f32, src: &[String]| SearchHit {
+                path: path.into(),
+                start_line: lo,
+                end_line: hi,
+                symbol: Some(sym.into()),
+                kind: Some("function".into()),
+                signature: None,
+                score,
+                match_pct: Some(score * 100.0),
+                snippet: None,
+                content: Some(src[lo - 1..hi].join("\n")),
+            };
+        fn make_blk<'a>(
+            h: &'a SearchHit,
+            enclosing: Option<PartialSymbolInfo>,
+        ) -> PlannedCodeBlock<'a> {
+            PlannedCodeBlock {
+                path: h.path.as_str(),
+                primary_hit: h,
+                secondary_hit: None,
+                is_fused: false,
+                enclosing,
+                extra_match_ranges: Vec::new(),
+                body: None,
+            }
+        }
+        let partial_hit = make_hit("cross.rs", 1, 65, "helper_a", 0.9, &lines);
+        let full_hit = make_hit("cross.rs", 47, 160, "main_worker_b", 0.95, &lines);
+        let cfg = BriefMergeConfig::from_env();
+        let stems = HashSet::new();
+        let known_syms = HashSet::new();
+
+        for full_first in [true, false] {
+            let mut outline_cache = OutlineCache::default();
+            let mut lines_cache = FileLinesCache::default();
+            let p_blk = make_blk(&partial_hit, None);
+            let f_blk = make_blk(
+                &full_hit,
+                Some(PartialSymbolInfo {
+                    name: "main_worker_b".into(),
+                    kind: "function".into(),
+                    sym_start: 47,
+                    sym_end: 160,
+                }),
+            );
+            let selected = if full_first {
+                vec![f_blk, p_blk]
+            } else {
+                vec![p_blk, f_blk]
+            };
+            let (blocks, _, _) = render_planned_blocks(
+                Some(&dir),
+                selected,
+                cfg,
+                &stems,
+                &known_syms,
+                &mut outline_cache,
+                &mut lines_cache,
+            );
+            assert_eq!(blocks.len(), 2);
+            for b in &blocks {
+                assert!(
+                    !b.header.contains("[full symbol:"),
+                    "full_first={full_first}: duplicate [full symbol:]: {}",
+                    b.header
+                );
+            }
+        }
+
+        // Negative control: a single truncated block of a >180L symbol MUST still emit [full symbol:].
+        let mut big_lines: Vec<String> = vec!["pub fn huge_fn() {".into()];
+        big_lines.extend((1..=208).map(|i| format!("    let x_{i} = {i};")));
+        big_lines.push("}".into());
+        assert_eq!(big_lines.len(), 210);
+        std::fs::write(dir.join("huge.rs"), big_lines.join("\n")).unwrap();
+        let huge_hit = make_hit("huge.rs", 1, 65, "huge_fn", 0.9, &big_lines);
+        let mut outline_cache = OutlineCache::default();
+        let mut lines_cache = FileLinesCache::default();
+        let (blocks, _, _) = render_planned_blocks(
+            Some(&dir),
+            vec![make_blk(&huge_hit, None)],
+            cfg,
+            &stems,
+            &known_syms,
+            &mut outline_cache,
+            &mut lines_cache,
+        );
+        assert_eq!(blocks.len(), 1);
+        assert!(
+            blocks[0]
+                .header
+                .contains("[full symbol: huge_fn lines 1-210 (210L;"),
+            "expected [full symbol:] for truncated 210L fn: {}",
+            blocks[0].header
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

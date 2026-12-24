@@ -188,6 +188,7 @@ fn rerank_and_calibrate(
     scope: &SearchScope,
     opts: &SearchOptions,
     rerank_top: usize,
+    per_file: usize,
     reranker: Option<&mut dyn Reranker>,
 ) -> Result<Vec<(CodeChunk, f32, f32)>> {
     if !opts.rerank {
@@ -200,9 +201,10 @@ fn rerank_and_calibrate(
     };
     let mut rr_per_file: HashMap<String, usize> = HashMap::new();
     let mut slice: Vec<(CodeChunk, f32)> = Vec::with_capacity(rerank_top);
+    let rr_cap = per_file.max(5);
     for (ch, sc) in &candidates {
         let cnt = rr_per_file.entry(ch.path.clone()).or_insert(0);
-        if *cnt >= 2 {
+        if *cnt >= rr_cap {
             continue;
         }
         *cnt += 1;
@@ -332,7 +334,7 @@ fn search_limits(opts: &SearchOptions) -> (usize, usize, usize, usize, usize) {
         if limit <= 8 {
             1
         } else {
-            2
+            5
         }
     } else {
         opts.per_file
@@ -375,7 +377,9 @@ pub fn hybrid_search(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let ranked = rerank_and_calibrate(candidates, query, &scope, opts, rerank_top, reranker)?;
+    let ranked = rerank_and_calibrate(
+        candidates, query, &scope, opts, rerank_top, per_file, reranker,
+    )?;
     Ok(materialize_search_hits(
         ranked, query, opts, limit, per_file,
     ))
@@ -441,6 +445,7 @@ pub fn hybrid_search_pair_with_backends(
                 &sem_scope,
                 sem_opts,
                 sem_rerank_top,
+                sem_per_file,
                 reranker,
             )?;
             materialize_search_hits(ranked, query, sem_opts, sem_limit, sem_per_file)
@@ -494,6 +499,7 @@ pub fn hybrid_search_pair_with_backends(
             &sem_scope,
             sem_opts,
             sem_rerank_top,
+            sem_per_file,
             reranker,
         )?;
         materialize_search_hits(ranked, query, sem_opts, sem_limit, sem_per_file)
@@ -521,6 +527,7 @@ pub fn hybrid_search_pair_with_backends(
             hyb_scope,
             hybrid_opts,
             hyb_rerank_top,
+            hyb_per_file,
             None,
         )?;
         materialize_search_hits(ranked, query, hybrid_opts, hyb_limit, hyb_per_file)
@@ -1505,5 +1512,97 @@ mod tests {
             "fn helper(x: usize) -> usize {\n    let y = x + 1;\n    let z = y * 2;\n    z\n}",
         );
         assert!((micro_chunk_multiplier(&named_fn, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn d1_rerank_respects_per_file_and_allows_five_chunks_per_file() {
+        struct RecordingReranker {
+            last_doc_count: usize,
+        }
+        impl Reranker for RecordingReranker {
+            fn rerank(&mut self, _query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
+                self.last_doc_count = documents.len();
+                Ok(documents
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, doc)| {
+                        let logit = if doc.contains("chunk_4") { 6.0 } else { -1.0 };
+                        (idx, logit)
+                    })
+                    .collect())
+            }
+        }
+
+        let candidates: Vec<(CodeChunk, f32)> = (0..6)
+            .map(|i| {
+                let start = i * 20 + 1;
+                let end = start + 15;
+                let sym = format!("chunk_{i}");
+                let body = format!("pub fn {sym}() -> usize {{\n    let x = {i};\n    x + 1\n}}");
+                let chunk = dummy_chunk("src/big.rs", "function", start, end, Some(&sym), &body);
+                (chunk, 1.0 - (i as f32) * 0.05)
+            })
+            .collect();
+
+        let scope = SearchScope {
+            allowed_ids: None,
+            explicit_docs_scope: false,
+            explicit_data_scope: false,
+        };
+        let opts = SearchOptions {
+            rerank: true,
+            ..SearchOptions::default()
+        };
+
+        let mut rr = RecordingReranker { last_doc_count: 0 };
+        let ranked_default_floor = rerank_and_calibrate(
+            candidates.clone(),
+            "chunk_4 helper",
+            &scope,
+            &opts,
+            40,
+            1,
+            Some(&mut rr),
+        )
+        .unwrap();
+        assert_eq!(rr.last_doc_count, 5);
+        assert_eq!(ranked_default_floor[0].0.symbol.as_deref(), Some("chunk_4"));
+
+        let ranked_high_cap = rerank_and_calibrate(
+            candidates,
+            "chunk_4 helper",
+            &scope,
+            &opts,
+            40,
+            8,
+            Some(&mut rr),
+        )
+        .unwrap();
+        assert_eq!(rr.last_doc_count, 6);
+        assert_eq!(ranked_high_cap[0].0.symbol.as_deref(), Some("chunk_4"));
+    }
+
+    #[test]
+    fn d1_search_limits_allows_five_per_file_for_large_limits() {
+        let small = search_limits(&SearchOptions {
+            limit: 8,
+            per_file: 0,
+            ..SearchOptions::default()
+        });
+        assert_eq!(small.1, 1);
+
+        let large = search_limits(&SearchOptions {
+            limit: 40,
+            per_file: 0,
+            ..SearchOptions::default()
+        });
+        assert_eq!(large.1, 5);
+
+        let explicit = search_limits(&SearchOptions {
+            limit: 40,
+            per_file: 12,
+            ..SearchOptions::default()
+        });
+        assert_eq!(explicit.1, 12);
     }
 }

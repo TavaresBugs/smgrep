@@ -15,7 +15,7 @@ use smgrep_core::{
     SearchMode, SearchOptions, SymbolOutline,
 };
 use smgrep_engine::brief::{
-    render_brief_with_root, DescriptionHits, HITS_PER_SEARCH, MAX_DESCRIPTIONS,
+    render_brief_with_root, DescriptionHits, BRIEF_HITS_PER_FILE, HITS_PER_SEARCH, MAX_DESCRIPTIONS,
 };
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
@@ -589,6 +589,11 @@ async fn search_brief(
     refresh_index(backend).await?;
     let mut found = Vec::with_capacity(queries.len());
     let base_opts = build_search_options(args);
+    let brief_per_file = if base_opts.per_file == 0 {
+        BRIEF_HITS_PER_FILE
+    } else {
+        base_opts.per_file
+    };
     for text in queries {
         let sem_opts = SearchOptions {
             mode: SearchMode::Sem,
@@ -596,6 +601,7 @@ async fn search_brief(
             // for lexical recall without invoking Qwen3 twice per description.
             rerank: base_opts.rerank,
             content: true,
+            per_file: brief_per_file,
             limit: HITS_PER_SEARCH,
             ..base_opts.clone()
         };
@@ -603,6 +609,7 @@ async fn search_brief(
             mode: SearchMode::Hybrid,
             rerank: false,
             content: true,
+            per_file: brief_per_file,
             limit: HITS_PER_SEARCH,
             ..base_opts.clone()
         };
@@ -610,6 +617,7 @@ async fn search_brief(
         found.push(DescriptionHits {
             text,
             searches: vec![sem_hits, hyb_hits],
+            reranked: sem_opts.rerank,
         });
     }
     Ok(render_brief_with_root(backend.root(), &found))

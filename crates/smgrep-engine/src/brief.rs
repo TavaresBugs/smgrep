@@ -17,6 +17,8 @@ use std::path::Path;
 pub const MAX_DESCRIPTIONS: usize = 4;
 /// Hits asked from each search (dense and hybrid) of each description.
 pub const HITS_PER_SEARCH: usize = 40;
+/// Default intra-file hit cap requested by `search_brief` per pass.
+pub const BRIEF_HITS_PER_FILE: usize = 8;
 /// Files whose code is printed.
 pub const CODE_FILES: usize = 5;
 /// Files listed in one line after those.
@@ -44,6 +46,9 @@ const RRF_K: f32 = 8.0;
 /// does not bury cross-language PT->EN hits when no reranker is active.
 const SEM_SEARCH_WEIGHT: f32 = 1.6;
 const HYBRID_SEARCH_WEIGHT: f32 = 1.0;
+const RERANKED_SEM_WEIGHT: f32 = 4.0;
+const RERANKED_HYBRID_WEIGHT: f32 = 0.4;
+const COMPACT_TYPE_PENALTY: f32 = 1.55;
 /// Minimum displayed window (in lines) for top-ranked hits (provisional default, pending 2nd-repo validation).
 pub const MIN_WINDOW_LINES: usize = 65;
 /// Only the top-N displayed code hits receive `minWin65` expansion to bound fixed payload (`B_top5`).
@@ -71,6 +76,7 @@ struct BriefMergeConfig {
     keep_top1_anchor: bool,
     code_files: usize,
     tail_excerpt_lines: usize,
+    tail_excerpt_explicit: bool,
 }
 
 impl Default for BriefMergeConfig {
@@ -80,6 +86,7 @@ impl Default for BriefMergeConfig {
             keep_top1_anchor: false,
             code_files: CODE_FILES,
             tail_excerpt_lines: TAIL_EXCERPT_LINES,
+            tail_excerpt_explicit: false,
         }
     }
 }
@@ -120,6 +127,10 @@ impl BriefMergeConfig {
             keep_top1_anchor: parse_keep_top1_anchor(keep_anchor.as_deref()),
             code_files: parse_code_files(code_files.as_deref()),
             tail_excerpt_lines: parse_tail_excerpt_lines(tail_lines.as_deref()),
+            tail_excerpt_explicit: tail_lines
+                .as_deref()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some(),
         }
     }
 
@@ -128,11 +139,22 @@ impl BriefMergeConfig {
     }
 }
 
+fn effective_tail_excerpt_lines(cfg: BriefMergeConfig, shown: usize, used: usize) -> usize {
+    if cfg.tail_excerpt_explicit {
+        return cfg.tail_excerpt_lines;
+    }
+    let remaining_blocks = cfg.code_files.saturating_sub(shown).max(1);
+    let remaining_chars = MAX_CODE_CHARS.saturating_sub(used);
+    let share = remaining_chars / remaining_blocks;
+    (share / 40).clamp(cfg.tail_excerpt_lines, 100)
+}
+
 /// The searches run for one description, each best first.
 #[derive(Debug, Clone, Default)]
 pub struct DescriptionHits {
     pub text: String,
     pub searches: Vec<Vec<SearchHit>>,
+    pub reranked: bool,
 }
 
 type HitKey<'a> = (&'a str, usize, usize);
@@ -178,6 +200,42 @@ struct ScoredHits<'a> {
     top1_anchors: HashSet<HitKey<'a>>,
 }
 
+fn is_compact_type_declaration(hit: &SearchHit) -> bool {
+    matches!(
+        hit.kind.as_deref(),
+        Some("struct" | "enum" | "interface" | "type" | "type_alias")
+    ) && hit.end_line.saturating_sub(hit.start_line) < 25
+}
+
+fn query_mentions_type_or_symbol(query: &str, symbol: Option<&str>) -> bool {
+    let sym_lower = symbol.map(str::to_ascii_lowercase);
+    query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .any(|tok| {
+            let lo = tok.to_ascii_lowercase();
+            matches!(
+                lo.as_str(),
+                "struct"
+                    | "enum"
+                    | "interface"
+                    | "type"
+                    | "schema"
+                    | "fields"
+                    | "field"
+                    | "definition"
+                    | "model"
+                    | "payload"
+                    | "dto"
+                    | "tipo"
+                    | "campo"
+                    | "campos"
+            ) || sym_lower
+                .as_deref()
+                .is_some_and(|s| s.len() >= 3 && lo == s)
+        })
+}
+
 fn score_descriptions(descriptions: &[DescriptionHits]) -> ScoredHits<'_> {
     let mut hits: HashMap<HitKey, &SearchHit> = HashMap::new();
     let mut total: HashMap<HitKey, f32> = HashMap::new();
@@ -185,12 +243,13 @@ fn score_descriptions(descriptions: &[DescriptionHits]) -> ScoredHits<'_> {
     let mut top1_anchors: HashSet<HitKey> = HashSet::new();
     for description in descriptions {
         let mut own: HashMap<HitKey, f32> = HashMap::new();
+        let (sem_w, hyb_w) = if description.reranked {
+            (RERANKED_SEM_WEIGHT, RERANKED_HYBRID_WEIGHT)
+        } else {
+            (SEM_SEARCH_WEIGHT, HYBRID_SEARCH_WEIGHT)
+        };
         for (search_idx, search) in description.searches.iter().enumerate() {
-            let weight = if search_idx == 0 {
-                SEM_SEARCH_WEIGHT
-            } else {
-                HYBRID_SEARCH_WEIGHT
-            };
+            let weight = if search_idx == 0 { sem_w } else { hyb_w };
             if search_idx <= 1 {
                 if let Some(first) = search.first() {
                     top1_anchors.insert((first.path.as_str(), first.start_line, first.end_line));
@@ -198,7 +257,15 @@ fn score_descriptions(descriptions: &[DescriptionHits]) -> ScoredHits<'_> {
             }
             for (rank, hit) in search.iter().enumerate() {
                 let key = (hit.path.as_str(), hit.start_line, hit.end_line);
-                let score = weight / ((RRF_K + rank as f32) * path_penalty(&hit.path));
+                let type_penalty = if is_compact_type_declaration(hit)
+                    && !query_mentions_type_or_symbol(&description.text, hit.symbol.as_deref())
+                {
+                    COMPACT_TYPE_PENALTY
+                } else {
+                    1.0
+                };
+                let score =
+                    weight / ((RRF_K + rank as f32) * path_penalty(&hit.path) * type_penalty);
                 hits.entry(key).or_insert(hit);
                 *own.entry(key).or_insert(0.0) += score;
                 *total.entry(key).or_insert(0.0) += score;
@@ -520,7 +587,9 @@ pub fn merge_hits(descriptions: &[DescriptionHits]) -> Vec<&SearchHit> {
 /// The first 5 letters of each word worth matching, so "answers" also finds "answered".
 fn word_stems(descriptions: &[DescriptionHits]) -> HashSet<String> {
     const STOP: &str = "the and for that this with from what when where which does how are was not into onto its \
-        their they them who only can cannot has have had out off over under before after one two same any all";
+        their they them who only can cannot has have had out off over under before after one two same any all \
+        como onde quando para pelo pela com sem por que uma uns umas mais entre sobre antes depois fora foi nao \
+        arquivo codigo funcao";
     let stem = |word: &str| word.chars().take(5).collect::<String>().to_lowercase();
     let stop: HashSet<String> = STOP.split_whitespace().map(stem).collect();
     descriptions
@@ -1249,7 +1318,7 @@ fn render_brief_inner(
                     &stems,
                     shown,
                     used,
-                    cfg.tail_excerpt_lines,
+                    effective_tail_excerpt_lines(cfg, shown, used),
                     false,
                 ) {
                     if let Some(partial) = find_partial_symbol_for_block(
@@ -1360,7 +1429,7 @@ fn render_brief_inner(
                         &stems,
                         shown,
                         used,
-                        cfg.tail_excerpt_lines,
+                        effective_tail_excerpt_lines(cfg, shown, used),
                         false,
                     ) {
                         let block_idx = blocks.len();
@@ -1411,7 +1480,7 @@ fn render_brief_inner(
                         &stems,
                         shown,
                         used,
-                        cfg.tail_excerpt_lines,
+                        effective_tail_excerpt_lines(cfg, shown, used),
                         false,
                     );
                     let v0_window = v0_rendered.as_ref().map(|&(s, e, _, _, _)| (s, e));
@@ -1513,7 +1582,7 @@ fn render_brief_inner(
                 &stems,
                 shown,
                 used,
-                cfg.tail_excerpt_lines,
+                effective_tail_excerpt_lines(cfg, shown, used),
                 false,
             ) {
                 let block_idx = blocks.len();
@@ -1600,6 +1669,15 @@ mod tests {
         DescriptionHits {
             text: text.into(),
             searches,
+            reranked: false,
+        }
+    }
+
+    fn asked_reranked(text: &str, searches: Vec<Vec<SearchHit>>) -> DescriptionHits {
+        DescriptionHits {
+            text: text.into(),
+            searches,
+            reranked: true,
         }
     }
 
@@ -2866,5 +2944,152 @@ mod tests {
             "{code_section}"
         );
         assert!(code_section.contains("60 | }"), "{code_section}");
+    }
+
+    #[test]
+    fn d3_reranked_sem_top1_is_not_overridden_by_unreranked_hybrid_top1() {
+        let fn_target = hit(
+            "src/redact.rs",
+            10,
+            "pub fn redact_secret_patch() {\n    // target\n}",
+        );
+        let rival_fn = hit(
+            "src/rival.rs",
+            10,
+            "pub fn rival_handler() {\n    // rival\n}",
+        );
+        let sem = vec![fn_target.clone(), rival_fn.clone()];
+        let mut hybrid = vec![rival_fn.clone()];
+        for i in 0..=10 {
+            hybrid.push(hit(
+                &format!("src/other_{i}.rs"),
+                1,
+                &format!("pub fn other_{i}() {{}}"),
+            ));
+        }
+        hybrid.push(fn_target.clone());
+
+        let found = [asked_reranked(
+            "how secret patches are redacted",
+            vec![sem, hybrid],
+        )];
+        let merged = merge_hits(&found);
+        assert_eq!(
+            merged[0].path,
+            "src/redact.rs",
+            "reranked sem #1 must stay ahead of unreranked hybrid #1, got: {:?}",
+            paths(&merged)
+        );
+    }
+
+    #[test]
+    fn d3_compact_struct_yields_to_executable_function_unless_type_queried() {
+        let struct_body = (1..=15)
+            .map(|i| format!("    field_{i}: String,"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let struct_hit = SearchHit {
+            path: "src/patch.rs".into(),
+            start_line: 103,
+            end_line: 117,
+            symbol: Some("StagedRenameFile".into()),
+            kind: Some("struct".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(struct_body),
+        };
+        let fn_body = (1..=60)
+            .map(|i| format!("    let step_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fn_hit = SearchHit {
+            path: "src/patch.rs".into(),
+            start_line: 203,
+            end_line: 262,
+            symbol: Some("apply_edit".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.85,
+            match_pct: Some(85.0),
+            snippet: None,
+            content: Some(fn_body),
+        };
+
+        let behavioral = [asked(
+            "how multi-file rename rolls back writes",
+            vec![vec![struct_hit.clone(), fn_hit.clone()]],
+        )];
+        let merged_beh = merge_hits(&behavioral);
+        let syms_beh: Vec<_> = merged_beh.iter().map(|h| h.symbol.as_deref()).collect();
+        assert_eq!(
+            syms_beh[0],
+            Some("apply_edit"),
+            "executable function should outrank compact struct on behavioral query, got: {syms_beh:?}"
+        );
+        assert_eq!(syms_beh[1], Some("StagedRenameFile"));
+
+        let type_query = [asked(
+            "StagedRenameFile struct fields",
+            vec![vec![struct_hit, fn_hit]],
+        )];
+        let merged_type = merge_hits(&type_query);
+        let syms_type: Vec<_> = merged_type.iter().map(|h| h.symbol.as_deref()).collect();
+        assert_eq!(
+            syms_type[0],
+            Some("StagedRenameFile"),
+            "compact struct should stay ahead when query asks for struct/type/symbol, got: {syms_type:?}"
+        );
+        assert_eq!(syms_type[1], Some("apply_edit"));
+    }
+
+    #[test]
+    fn d4_tail_blocks_expand_with_headroom_and_stay_capped_when_tight() {
+        let short_body = (1..=5)
+            .map(|i| format!("let s_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_body = (1..=85)
+            .map(|i| format!("let tail_line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let found = [asked(
+            "tail block headroom",
+            vec![vec![
+                hit("src/b1.rs", 1, &short_body),
+                hit("src/b2.rs", 1, &short_body),
+                hit("src/b3.rs", 1, &long_body),
+            ]],
+        )];
+        let cfg = BriefMergeConfig::default();
+        assert!(!cfg.tail_excerpt_explicit);
+        let out = render_brief_inner(None, &found, cfg);
+        assert!(
+            out.contains("./src/b3.rs:1-85 (85L)"),
+            "expected b3.rs to render all 85 lines when headroom is plentiful:\n{out}"
+        );
+        assert!(
+            out.contains("85 | let tail_line_85 = 85;"),
+            "expected line 85 of b3.rs to be rendered:\n{out}"
+        );
+        assert!(
+            !out.contains("omitted"),
+            "expected no omitted note for b3.rs when headroom is plentiful:\n{out}"
+        );
+
+        let tight_cap = effective_tail_excerpt_lines(cfg, 2, 12_500);
+        assert!(
+            tight_cap <= 35,
+            "expected tight headroom cap <= 35, got {tight_cap}"
+        );
+
+        let explicit_cfg = BriefMergeConfig {
+            tail_excerpt_explicit: true,
+            tail_excerpt_lines: 30,
+            ..BriefMergeConfig::default()
+        };
+        assert_eq!(effective_tail_excerpt_lines(explicit_cfg, 2, 200), 30);
     }
 }

@@ -1703,18 +1703,45 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 const BM25_STOPWORDS: &[&str] = &[
-    // Portuguese
-    "a", "o", "as", "os", "e", "ou", "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos",
-    "para", "pra", "por", "com", "sem", "um", "uma", "uns", "umas", "que", "se", "ao", "aos",
-    "pelo", "pela", "como", "mais", "entre", "sobre", "quando", "onde", // English
-    "the", "and", "or", "of", "to", "in", "for", "with", "on", "at", "by", "from", "is", "are",
-    "was", "were", "be", "an", "as", "it", "this", "that", "how", "what", "where",
+    "a", "about", "after", "ainda", "ali", "all", "already", "also", "an", "and", "antes", "any",
+    "ao", "aos", "apos", "aquela", "aquele", "aqui", "aquilo", "are", "arquivo", "arquivos", "as",
+    "assim", "at", "ate", "be", "been", "before", "being", "bem", "by", "cada", "can", "caso",
+    "classe", "code", "codigo", "com", "como", "contra", "could", "da", "das", "de", "depois",
+    "desde", "deve", "devem", "do", "does", "dos", "dum", "duma", "durante", "e", "else", "em",
+    "entao", "entre", "era", "eram", "essa", "essas", "esse", "esses", "esta", "estao", "estas",
+    "este", "estes", "faz", "fazer", "feito", "file", "files", "foi", "for", "fora", "foram",
+    "from", "funcao", "function", "had", "has", "have", "how", "if", "in", "into", "is", "isso",
+    "isto", "it", "its", "ja", "logo", "mais", "mal", "mas", "mesma", "mesmo", "method", "metodo",
+    "muita", "muitas", "muito", "muitos", "na", "nao", "nas", "nem", "no", "nos", "not", "num",
+    "numa", "numas", "nunca", "nuns", "o", "of", "on", "onde", "only", "or", "os", "ou", "outra",
+    "outras", "outro", "outros", "para", "pela", "pelas", "pelo", "pelos", "pode", "podem", "pois",
+    "por", "porque", "pouco", "pra", "quais", "qual", "quando", "que", "quem", "sao", "se", "seja",
+    "sejam", "sem", "sempre", "ser", "should", "sido", "sob", "sobre", "tambem", "tem", "ter",
+    "than", "that", "the", "their", "them", "then", "they", "this", "to", "toda", "todas", "todo",
+    "todos", "tudo", "um", "uma", "umas", "uns", "usando", "usar", "vai", "vao", "was", "were",
+    "what", "when", "where", "which", "will", "with", "would",
 ];
 
+fn fold_pt_diacritics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 fn is_stopword(tok: &str) -> bool {
-    let lower = tok.to_lowercase();
-    BM25_STOPWORDS.binary_search(&lower.as_str()).is_ok()
-        || BM25_STOPWORDS.contains(&lower.as_str())
+    let folded = fold_pt_diacritics(tok);
+    BM25_STOPWORDS.binary_search(&folded.as_str()).is_ok()
 }
 
 /// Splits an identifier on `_`, `-`, `camelCase`, and letter/digit boundaries
@@ -2082,5 +2109,27 @@ mod tests {
             second.warnings
         );
         assert_eq!(second.files_skipped, 1, "unchanged sha256 skipped file");
+    }
+
+    #[test]
+    fn d2_bm25_stopwords_are_strictly_sorted_unique_and_filter_pt_noise() {
+        assert!(
+            BM25_STOPWORDS.windows(2).all(|w| w[0] < w[1]),
+            "BM25_STOPWORDS must be strictly sorted and unique"
+        );
+        assert_eq!(
+            sanitize_bm25_query(
+                "como detectar se um arquivo foi modificado por fora antes de salvar a edicao"
+            ),
+            "detectar modificado salvar edicao"
+        );
+        assert_eq!(
+            sanitize_bm25_query("não função código já está também validar token"),
+            "validar token"
+        );
+        assert!(
+            !sanitize_bm25_query("como para de").is_empty(),
+            "all-stopword query must preserve fallback tokens"
+        );
     }
 }

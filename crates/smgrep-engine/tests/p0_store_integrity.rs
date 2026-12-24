@@ -4,7 +4,17 @@ use smgrep_engine::embedder::{Embedder, MockEmbedder};
 use smgrep_engine::search::hybrid_search;
 use smgrep_engine::store::{index_status, index_workspace, IndexManifest, IndexOptions};
 use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
+
+fn wait_for_fresh_second_window() {
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        let millis = dur.subsec_millis();
+        if millis > 750 {
+            std::thread::sleep(Duration::from_millis((1010 - millis) as u64));
+        }
+    }
+}
 
 struct FailingEmbedder {
     model: String,
@@ -158,4 +168,150 @@ fn p0_05_ineligible_file_transitions_purge_stale_chunks() {
             "stale chunk for {marker} remained searchable: {hits:?}"
         );
     }
+}
+
+#[test]
+fn r1_same_second_same_size_edit_is_reindexed_and_detected_as_stale() {
+    wait_for_fresh_second_window();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let file_path = root.join("src/val.rs");
+    let before = "pub fn val() -> u32 { 111 }\n";
+    let after = "pub fn val() -> u32 { 999 }\n";
+    assert_eq!(before.len(), after.len());
+
+    fs::write(&file_path, before).unwrap();
+    let mut emb = MockEmbedder::new("mock-v1", 64);
+    index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+    // Immediately overwrite with exact same byte length within the same second.
+    fs::write(&file_path, after).unwrap();
+    assert_eq!(
+        index_status(root).unwrap().stale_files,
+        1,
+        "same-second same-size edit must be detected as stale"
+    );
+
+    index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+    index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+    let hits_999 = hybrid_search(
+        root,
+        "999",
+        &SearchOptions {
+            limit: 5,
+            mode: SearchMode::Lex,
+            ..Default::default()
+        },
+        &mut emb,
+        None,
+    )
+    .unwrap();
+    assert!(
+        hits_999.iter().any(|h| h.path == "src/val.rs"),
+        "expected Lex search for '999' to find src/val.rs, got: {hits_999:?}"
+    );
+
+    let hits_111 = hybrid_search(
+        root,
+        "111",
+        &SearchOptions {
+            limit: 5,
+            mode: SearchMode::Lex,
+            ..Default::default()
+        },
+        &mut emb,
+        None,
+    )
+    .unwrap();
+    assert!(
+        hits_111.is_empty(),
+        "expected Lex search for '111' to be empty after reindex, got: {hits_111:?}"
+    );
+}
+
+#[test]
+fn r1_legacy_manifest_without_mtime_nanos_deserializes_and_detects_edit() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let file_path = root.join("src/val.rs");
+    let before = "pub fn val() -> u32 { 111 }\n";
+    let after = "pub fn val() -> u32 { 999 }\n";
+    assert_eq!(before.len(), after.len());
+
+    fs::write(&file_path, before).unwrap();
+    let mut emb = MockEmbedder::new("mock-v1", 64);
+    index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+    // Strip any "mtime_nanos" field from manifest.json on disk to simulate a legacy manifest.
+    let manifest_path = root.join(".smgrep/manifest.json");
+    let raw = fs::read_to_string(&manifest_path).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    if let Some(files) = json.get_mut("files").and_then(|v| v.as_object_mut()) {
+        for rec in files.values_mut() {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.remove("mtime_nanos");
+            }
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+    // Overwrite with exact same length.
+    fs::write(&file_path, after).unwrap();
+
+    let manifest = IndexManifest::load(&root.join(".smgrep"))
+        .unwrap()
+        .expect("legacy manifest without mtime_nanos must load");
+    let rec = manifest
+        .files
+        .get("src/val.rs")
+        .expect("expected src/val.rs in legacy manifest");
+    assert_eq!(
+        rec.mtime_nanos, 0,
+        "legacy manifest without mtime_nanos must deserialize with mtime_nanos == 0"
+    );
+
+    assert_eq!(
+        index_status(root).unwrap().stale_files,
+        1,
+        "legacy manifest must detect same-size edit as stale"
+    );
+
+    index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+
+    let hits_999 = hybrid_search(
+        root,
+        "999",
+        &SearchOptions {
+            limit: 5,
+            mode: SearchMode::Lex,
+            ..Default::default()
+        },
+        &mut emb,
+        None,
+    )
+    .unwrap();
+    assert!(
+        hits_999.iter().any(|h| h.path == "src/val.rs"),
+        "expected Lex search for '999' to find src/val.rs, got: {hits_999:?}"
+    );
+
+    let hits_111 = hybrid_search(
+        root,
+        "111",
+        &SearchOptions {
+            limit: 5,
+            mode: SearchMode::Lex,
+            ..Default::default()
+        },
+        &mut emb,
+        None,
+    )
+    .unwrap();
+    assert!(
+        hits_111.is_empty(),
+        "expected Lex search for '111' to be empty after reindex, got: {hits_111:?}"
+    );
 }

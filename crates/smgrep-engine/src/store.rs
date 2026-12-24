@@ -81,8 +81,18 @@ fn map_lmdb_write_error(
 pub struct FileRecord {
     pub sha256: String,
     pub mtime_secs: u64,
+    #[serde(default)]
+    pub mtime_nanos: u32,
     pub size_bytes: u64,
     pub chunk_ids: Vec<u32>,
+}
+
+fn file_mtime_parts(meta: &fs::Metadata) -> (u64, u32) {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +574,7 @@ struct MediaQueues {
 struct MediaFileInput {
     sha: String,
     mtime_secs: u64,
+    mtime_nanos: u32,
     size_bytes: u64,
 }
 
@@ -645,12 +656,7 @@ fn inspect_media_file(
     if size_bytes == 0 || size_bytes > max_bytes {
         return None;
     }
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
     let raw_bytes = fs::read(abs_path).ok()?;
     let sha = sha256_hex(&raw_bytes);
     if let Some(prev) = manifest.files.get(rel) {
@@ -662,6 +668,7 @@ fn inspect_media_file(
     Some(MediaFileInput {
         sha,
         mtime_secs,
+        mtime_nanos,
         size_bytes,
     })
 }
@@ -910,7 +917,7 @@ fn sync_code_files(
     let mut sorted_paths: Vec<(String, PathBuf)> = current_files.into_iter().collect();
     sorted_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut files_to_process: Vec<(String, String, u64, u64, String)> = Vec::new();
+    let mut files_to_process: Vec<(String, String, u64, u32, u64, String)> = Vec::new();
     for (rel, abs_path) in sorted_paths {
         let Ok(meta) = fs::metadata(&abs_path) else {
             continue;
@@ -920,18 +927,7 @@ fn sync_code_files(
             remove_manifest_entry_if_present(manifest, &rel, batch);
             continue;
         }
-        let mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(prev) = manifest.files.get(&rel) {
-            if prev.size_bytes == size_bytes && prev.mtime_secs == mtime_secs {
-                batch.files_skipped += 1;
-                continue;
-            }
-        }
+        let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
         let Ok(bytes) = fs::read(&abs_path) else {
             continue;
         };
@@ -951,10 +947,10 @@ fn sync_code_files(
             }
             batch.ids_to_delete.extend(prev.chunk_ids.iter().copied());
         }
-        files_to_process.push((rel, sha, mtime_secs, size_bytes, content));
+        files_to_process.push((rel, sha, mtime_secs, mtime_nanos, size_bytes, content));
     }
 
-    for (rel, sha, mtime_secs, size_bytes, content) in &files_to_process {
+    for (rel, sha, mtime_secs, mtime_nanos, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
         let single_chunk_extras = if chunks.len() == 1 {
             let primary = chunks[0].symbol.as_deref();
@@ -994,6 +990,7 @@ fn sync_code_files(
             FileRecord {
                 sha256: sha.clone(),
                 mtime_secs: *mtime_secs,
+                mtime_nanos: *mtime_nanos,
                 size_bytes: *size_bytes,
                 chunk_ids,
             },
@@ -1142,6 +1139,7 @@ fn sync_visual_index(
                     FileRecord {
                         sha256: input.sha,
                         mtime_secs: input.mtime_secs,
+                        mtime_nanos: input.mtime_nanos,
                         size_bytes: input.size_bytes,
                         chunk_ids,
                     },
@@ -1279,6 +1277,7 @@ fn sync_audio_index(
                     FileRecord {
                         sha256: input.sha,
                         mtime_secs: input.mtime_secs,
+                        mtime_nanos: input.mtime_nanos,
                         size_bytes: input.size_bytes,
                         chunk_ids,
                     },
@@ -1562,13 +1561,16 @@ fn is_file_modified_since_record(abs_path: &Path, rec: &FileRecord) -> bool {
     if !meta.is_file() || meta.len() != rec.size_bytes {
         return true;
     }
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    let (mtime_secs, mtime_nanos) = file_mtime_parts(&meta);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if mtime_secs == rec.mtime_secs {
+    if mtime_secs == rec.mtime_secs
+        && mtime_nanos == rec.mtime_nanos
+        && rec.mtime_nanos != 0
+        && mtime_secs < now_secs
+    {
         return false;
     }
     let Ok(bytes) = fs::read(abs_path) else {
@@ -2079,6 +2081,6 @@ mod tests {
             "expected chunk_max_chars warning, got: {:?}",
             second.warnings
         );
-        assert_eq!(second.files_skipped, 1, "mtime+size fast-path skipped file");
+        assert_eq!(second.files_skipped, 1, "unchanged sha256 skipped file");
     }
 }

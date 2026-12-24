@@ -508,8 +508,11 @@ mod tests {
     use crate::trust::trust_workspace_at;
     use tempfile::TempDir;
 
+    static VERIFY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn verify_rejects_untrusted_workspace_and_runs_after_trust() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -583,6 +586,7 @@ mod tests {
 
     #[test]
     fn p1_18_verify_requires_trust_for_explicit_command_and_bounds_output() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -683,6 +687,7 @@ mod tests {
 
     #[test]
     fn r3_verify_timeout_defaults_to_300s_and_parses_env_override() {
+        let _env_lock = VERIFY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(DEFAULT_VERIFY_TIMEOUT, Duration::from_secs(300));
         assert_eq!(
             resolve_verify_timeout_from_str(None),

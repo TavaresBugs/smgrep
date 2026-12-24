@@ -68,6 +68,8 @@ const FUSED_EXCERPT_LINES: usize = EXCERPT_LINES * 2 + ADJACENT_MERGE_MAX_GAP;
 const WHOLE_SYMBOL_MAX_LINES: usize = 180;
 /// Small line gap below which stitched multi-window slices inside one symbol merge cleanly.
 const STITCH_MERGE_GAP_LINES: usize = 5;
+/// Maximum disjoint extra slices harvested into an already-selected `> WHOLE_SYMBOL_MAX_LINES` block.
+const MAX_HARVESTED_EXTRA_SLICES: usize = 2;
 /// Maximum unshown non-container functions listed per shown file in `# Other functions in shown files`.
 const MAX_OTHER_FUNCTIONS_PER_FILE: usize = 30;
 
@@ -361,8 +363,7 @@ struct BriefPlan<'a> {
     overflow: Vec<&'a SearchHit>,
 }
 
-fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) -> BriefPlan<'_> {
-    let scored = score_descriptions(descriptions);
+fn rank_scored_hits<'a>(scored: &ScoredHits<'a>) -> Vec<(HitKey<'a>, f32, &'a SearchHit)> {
     let mut ranked: Vec<(HitKey, f32, &SearchHit)> = scored
         .total
         .iter()
@@ -370,6 +371,12 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.sort_by_key(|(key, _, _)| !scored.leads.contains(key.0));
+    ranked
+}
+
+fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) -> BriefPlan<'_> {
+    let scored = score_descriptions(descriptions);
+    let ranked = rank_scored_hits(&scored);
 
     // Primary (best RRF) hit per file and count of distinct code candidate files.
     let mut primary_by_file: HashMap<&str, (HitKey, f32, &SearchHit)> = HashMap::new();
@@ -1529,11 +1536,17 @@ fn measure_single_chars(
         .unwrap_or(0)
 }
 
-fn measure_windows_chars(file_lines: &[String], windows: &[(usize, usize)]) -> usize {
+fn measure_windows_chars(
+    file_lines: &[String],
+    windows: &[(usize, usize)],
+    width_ref_end: usize,
+) -> usize {
     if file_lines.is_empty() || windows.is_empty() {
         return 0;
     }
-    let final_end = windows.last().unwrap().1.min(file_lines.len());
+    let final_end = width_ref_end
+        .max(windows.last().unwrap().1)
+        .min(file_lines.len());
     let max_width = final_end.to_string().len();
     let mut total = 0usize;
     for &(w_lo, w_hi) in windows {
@@ -1610,11 +1623,67 @@ impl<'a> PlannedCodeBlock<'a> {
             .is_some_and(|e| e.sym_start == sym.sym_start && e.sym_end == sym.sym_end)
     }
 
+    fn base_span(&self) -> (usize, usize) {
+        let (p_lo, p_hi) = hit_bounds(self.primary_hit);
+        if let Some(sec) = self.secondary_hit {
+            let (s_lo, s_hi) = hit_bounds(sec);
+            (p_lo.min(s_lo), p_hi.max(s_hi))
+        } else {
+            (p_lo, p_hi)
+        }
+    }
+
     fn push_extra_range(&mut self, lo: usize, hi: usize) {
         if !self.extra_match_ranges.contains(&(lo, hi)) {
             self.extra_match_ranges.push((lo, hi));
         }
     }
+}
+
+fn build_fused_stitched_windows(
+    open: (usize, usize),
+    extras: &[(usize, usize)],
+    file_len: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if file_len == 0 || extras.is_empty() {
+        return None;
+    }
+    let open_lo = open.0.clamp(1, file_len);
+    let open_hi = open.1.clamp(open_lo, file_len);
+    let min_open = (open_hi - open_lo + 1).min(MIN_WINDOW_LINES);
+    let mut cur_open_hi = open_hi;
+    let mut accepted_extras: Vec<(usize, usize)> = Vec::new();
+    let mut extras_total_lines = 0usize;
+
+    for &(raw_lo, raw_hi) in extras {
+        let e_lo = raw_lo.clamp(1, file_len);
+        let e_hi = raw_hi.clamp(e_lo, file_len);
+        let e_len = e_hi - e_lo + 1;
+        let max_open_with_e = TOP_FULL_EXCERPT_LINES.saturating_sub(extras_total_lines + e_len);
+        if max_open_with_e >= min_open {
+            let open_len = (cur_open_hi - open_lo + 1).min(max_open_with_e);
+            cur_open_hi = open_lo + open_len - 1;
+            accepted_extras.push((e_lo, e_hi));
+            extras_total_lines += e_len;
+        } else if accepted_extras.is_empty() {
+            cur_open_hi = open_lo + min_open - 1;
+            let rem = TOP_FULL_EXCERPT_LINES.saturating_sub(min_open);
+            if rem > 0 {
+                accepted_extras.push((e_lo, e_lo + e_len.min(rem) - 1));
+            }
+            break;
+        }
+    }
+    if accepted_extras.is_empty() {
+        return None;
+    }
+
+    let mut wins = Vec::with_capacity(1 + accepted_extras.len());
+    wins.push((open_lo, cur_open_hi));
+    wins.extend(accepted_extras);
+    let merged = merge_windows(wins, STITCH_MERGE_GAP_LINES);
+    let total_win: usize = merged.iter().map(|&(a, b)| b - a + 1).sum();
+    (merged.len() > 1 && total_win <= TOP_FULL_EXCERPT_LINES).then_some(merged)
 }
 
 fn build_block_body(
@@ -1651,6 +1720,43 @@ fn build_block_body(
             excerpt_with_budget(v0_active, stems, v0_max_lines, is_top_block, MAX_CODE_CHARS)
                 .map(|(s, e, _, _)| (s, e));
         let (fused, pre_omitted) = fuse_adjacent_hits(root, pb.primary_hit, secondary, v0_window);
+        if !tail_cap_explicit && !pb.extra_match_ranges.is_empty() {
+            if let (Some(sym), Some(lines)) = (
+                pb.enclosing
+                    .as_ref()
+                    .filter(|s| s.total_lines() > WHOLE_SYMBOL_MAX_LINES),
+                root.and_then(|r| lines_cache.get(r, pb.path))
+                    .filter(|l| !l.is_empty()),
+            ) {
+                let (f_lo, f_hi) = hit_bounds(&fused);
+                let open_lo = if f_lo < sym.sym_start && sym.sym_start - f_lo > 10 {
+                    sym.sym_start
+                } else {
+                    f_lo
+                };
+                if let Some(merged) = build_fused_stitched_windows(
+                    (open_lo, f_hi),
+                    &pb.extra_match_ranges,
+                    lines.len(),
+                ) {
+                    let floor_cap = if is_top_block {
+                        MIN_WINDOW_LINES
+                    } else {
+                        cfg.tail_excerpt_lines
+                    };
+                    let (p_lo, p_hi) = merged[0];
+                    let floor_hi = p_hi.min(p_lo.saturating_add(floor_cap.saturating_sub(1)));
+                    return BlockBody::Stitched {
+                        path: pb.path.to_string(),
+                        symbol: Some(sym.name.clone()),
+                        score: pb.primary_hit.score,
+                        match_pct: pb.primary_hit.match_pct,
+                        windows: merged,
+                        floor_windows: vec![(p_lo, floor_hi)],
+                    };
+                }
+            }
+        }
         let fused_lines = fused
             .content
             .as_deref()
@@ -2540,9 +2646,16 @@ fn render_planned_blocks(
                 floor_max_lines,
                 ..
             } => measure_single_chars(hit, stems, *floor_max_lines, *keep_preamble),
-            BlockBody::Stitched { floor_windows, .. } => root
+            BlockBody::Stitched {
+                windows,
+                floor_windows,
+                ..
+            } => root
                 .and_then(|r| lines_cache.get(r, pb.path))
-                .map(|fl| measure_windows_chars(fl, floor_windows))
+                .map(|fl| {
+                    let ref_end = windows.last().map_or(0, |w| w.1);
+                    measure_windows_chars(fl, floor_windows, ref_end)
+                })
                 .unwrap_or(0),
         };
         let remaining = MAX_CODE_CHARS.saturating_sub(reserved_total);
@@ -2567,7 +2680,10 @@ fn render_planned_blocks(
             } => measure_single_chars(hit, stems, *desired_max_lines, *keep_preamble),
             BlockBody::Stitched { windows, .. } => root
                 .and_then(|r| lines_cache.get(r, pb.path))
-                .map(|fl| measure_windows_chars(fl, windows))
+                .map(|fl| {
+                    let ref_end = windows.last().map_or(0, |w| w.1);
+                    measure_windows_chars(fl, windows, ref_end)
+                })
                 .unwrap_or(0),
         };
         let need = full_cost.saturating_sub(allocated[idx]);
@@ -2860,6 +2976,106 @@ fn try_push_single<'a>(
     false
 }
 
+fn harvest_extra_symbol_slices(
+    root: Option<&Path>,
+    descriptions: &[DescriptionHits],
+    selected: &mut [PlannedCodeBlock<'_>],
+    outline_cache: &mut OutlineCache,
+    lines_cache: &mut FileLinesCache,
+) {
+    if root.is_none()
+        || !selected.iter().any(|b| {
+            b.enclosing
+                .as_ref()
+                .is_some_and(|s| s.total_lines() > WHOLE_SYMBOL_MAX_LINES)
+        })
+    {
+        return;
+    }
+    let scored = score_descriptions(descriptions);
+    let ranked = rank_scored_hits(&scored);
+
+    for (_, _, hit) in ranked {
+        if is_visual_hit(hit) || hit.content.is_none() {
+            continue;
+        }
+        let path = hit.path.as_str();
+        let (h_lo, h_hi) = hit_bounds(hit);
+        if selected
+            .iter()
+            .any(|b| b.path == path && b.covers_range(h_lo, h_hi))
+        {
+            continue;
+        }
+        let has_large_on_path = selected.iter().any(|b| {
+            b.path == path
+                && b.enclosing
+                    .as_ref()
+                    .is_some_and(|s| s.total_lines() > WHOLE_SYMBOL_MAX_LINES)
+        });
+        if !has_large_on_path {
+            continue;
+        }
+
+        let target_idx = selected
+            .iter()
+            .position(|b| {
+                b.path == path
+                    && b.enclosing.as_ref().is_some_and(|sym| {
+                        sym.total_lines() > WHOLE_SYMBOL_MAX_LINES
+                            && sym.sym_start <= h_lo
+                            && h_hi <= sym.sym_end
+                    })
+            })
+            .or_else(|| {
+                let hit_sym =
+                    find_enclosing_symbol(root, outline_cache, lines_cache, path, h_lo, h_hi)?;
+                selected.iter().position(|b| {
+                    b.path == path
+                        && b.enclosing
+                            .as_ref()
+                            .is_some_and(|s| s.total_lines() > WHOLE_SYMBOL_MAX_LINES)
+                        && b.has_same_enclosing(&hit_sym)
+                })
+            });
+        let Some(idx) = target_idx else {
+            continue;
+        };
+
+        let pb = &mut selected[idx];
+        if pb.extra_match_ranges.len() >= MAX_HARVESTED_EXTRA_SLICES {
+            continue;
+        }
+        let (b_lo, b_hi) = pb.base_span();
+        if h_lo <= b_hi && b_lo <= h_hi {
+            continue;
+        }
+        if pb
+            .extra_match_ranges
+            .iter()
+            .any(|&(e_lo, e_hi)| h_lo <= e_hi && e_lo <= h_hi)
+        {
+            continue;
+        }
+        let Some(sym) = pb.enclosing.as_ref() else {
+            continue;
+        };
+        let lo = if h_lo < sym.sym_start && sym.sym_start - h_lo > 10 {
+            sym.sym_start
+        } else {
+            h_lo
+        };
+        let hi = if h_hi > sym.sym_end && h_hi - sym.sym_end > 10 {
+            sym.sym_end
+        } else {
+            h_hi
+        };
+        if hi >= lo {
+            pb.push_extra_range(lo, hi);
+        }
+    }
+}
+
 fn render_brief_inner(
     root: Option<&Path>,
     descriptions: &[DescriptionHits],
@@ -3000,6 +3216,16 @@ fn render_brief_inner(
                 }
             }
         }
+    }
+
+    if !cfg.is_single_per_file() {
+        harvest_extra_symbol_slices(
+            root,
+            descriptions,
+            &mut selected,
+            &mut outline_cache,
+            &mut lines_cache,
+        );
     }
 
     let query_project_symbols: HashSet<&str> = descriptions
@@ -5967,5 +6193,273 @@ mod tests {
         assert_header_matches_lines_and_omissions(&out_misaligned, &files);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fused_oversized_symbol_harvests_late_rank_slice_and_renders_stitched_within_150l() {
+        let dir = make_temp_dir("fused-harvest-stitch");
+        let mut big_lines: Vec<String> = (1..=9).map(|i| format!("// header pad {i}")).collect();
+        big_lines.push("pub fn giant_pipeline() {".to_string()); // line 10
+        for body_idx in 1..=258 {
+            if body_idx == 5 {
+                big_lines.push("    let open_stage_marker = 5;".to_string()); // line 15
+            } else if body_idx == 225 {
+                big_lines.push("    let late_rollback_marker = 225;".to_string());
+            // line 235
+            } else {
+                big_lines.push(format!("    let step_{body_idx} = {body_idx};"));
+            }
+        }
+        big_lines.push("}".to_string()); // line 269 (260L total)
+        assert_eq!(big_lines.len(), 269);
+        std::fs::write(dir.join("big.rs"), big_lines.join("\n")).unwrap();
+
+        let mut files: HashMap<&str, Vec<String>> = HashMap::new();
+        files.insert("big.rs", big_lines.clone());
+        let mut extra_owned: Vec<(String, Vec<String>)> = Vec::new();
+        for name in ["f2.rs", "f3.rs", "f4.rs", "f5.rs"] {
+            let fn_name = name.trim_end_matches(".rs");
+            let fl = make_rust_fn_file(0, fn_name, 12, None);
+            std::fs::write(dir.join(name), fl.join("\n")).unwrap();
+            extra_owned.push((name.to_string(), fl));
+        }
+        for (name, fl) in &extra_owned {
+            files.insert(name.as_str(), fl.clone());
+        }
+
+        let big_slice = |lo: usize, hi: usize| SearchHit {
+            path: "big.rs".into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some("giant_pipeline".into()),
+            kind: Some("function".into()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: Some(big_lines[lo - 1..hi].join("\n")),
+        };
+        let short_hit = |name: &str| {
+            let fl = &files[name];
+            SearchHit {
+                path: name.into(),
+                start_line: 1,
+                end_line: fl.len(),
+                symbol: Some(name.trim_end_matches(".rs").into()),
+                kind: Some("function".into()),
+                signature: None,
+                score: 0.8,
+                match_pct: Some(80.0),
+                snippet: None,
+                content: Some(fl.join("\n")),
+            }
+        };
+
+        // Rank #1 + #2 fuse (10..=129); #3..#6 fill all 5 slots; #7 is disjoint late slice (210..=269).
+        let search = vec![
+            big_slice(10, 69),
+            big_slice(70, 129),
+            short_hit("f2.rs"),
+            short_hit("f3.rs"),
+            short_hit("f4.rs"),
+            short_hit("f5.rs"),
+            big_slice(210, 269),
+        ];
+        let out = render_brief_with_root(&dir, &[asked("giant_pipeline rollback", vec![search])]);
+        let code_sec = out
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap()
+            .split("# Other functions in shown files")
+            .next()
+            .unwrap();
+
+        let p_big = code_sec.find("./big.rs:").expect("missing big.rs");
+        let p_f2 = code_sec.find("./f2.rs:").expect("missing f2.rs");
+        let p_f3 = code_sec.find("./f3.rs:").expect("missing f3.rs");
+        let p_f4 = code_sec.find("./f4.rs:").expect("missing f4.rs");
+        let p_f5 = code_sec.find("./f5.rs:").expect("missing f5.rs");
+        assert!(
+            p_big < p_f2 && p_f2 < p_f3 && p_f3 < p_f4 && p_f4 < p_f5,
+            "selection order must remain unchanged:\n{code_sec}"
+        );
+        assert_eq!(
+            code_sec.matches("./big.rs:").count(),
+            1,
+            "stitched fused block must emit ./big.rs: exactly once:\n{code_sec}"
+        );
+        assert!(
+            code_sec.contains("open_stage_marker"),
+            "opening marker missing:\n{code_sec}"
+        );
+        assert!(
+            code_sec.contains("late_rollback_marker"),
+            "late harvested slice marker missing:\n{code_sec}"
+        );
+        assert!(
+            code_sec.contains("... (") && code_sec.contains("lines omitted: lines "),
+            "expected explicit internal gap marker:\n{code_sec}"
+        );
+
+        let big_block = &code_sec[p_big..p_f2];
+        let big_printed_lines = big_block.lines().filter(|l| l.contains(" | ")).count();
+        assert!(
+            (MIN_WINDOW_LINES..=TOP_FULL_EXCERPT_LINES).contains(&big_printed_lines),
+            "big.rs printed lines ({big_printed_lines}) must be in {MIN_WINDOW_LINES}..={TOP_FULL_EXCERPT_LINES}:\n{big_block}"
+        );
+
+        let big_header = big_block.lines().next().unwrap();
+        assert!(
+            big_header.contains("[full symbol: giant_pipeline lines 10-269 (260L; shown ")
+                && big_header.contains(", "),
+            "expected multi-window [full symbol: ...] annotation on header: {big_header}"
+        );
+        assert!(
+            !big_header.contains("[match extra:"),
+            "covered stitched extra must not emit [match extra:]: {big_header}"
+        );
+
+        assert_header_matches_lines_and_omissions(&out, &files);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fused_stitched_b1_protects_b2_b5_floors_and_invariants_under_max_code_chars() {
+        let make_padded_fn = |prefix: usize, name: &str, total: usize, pad_len: usize| {
+            let mut lines: Vec<String> = (1..=prefix).map(|i| format!("// pad {i}")).collect();
+            lines.push(format!("pub fn {name}() {{"));
+            let pad = "p".repeat(pad_len);
+            for i in 1..=total.saturating_sub(2) {
+                lines.push(format!("    let v_{i:03} = \"{pad}_{i:03}\";"));
+            }
+            lines.push("}".to_string());
+            lines
+        };
+
+        let count_block_lines = |code_sec: &str, name: &str| -> usize {
+            let needle = format!("./{name}:");
+            let start = code_sec
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing block {needle}:\n{code_sec}"));
+            let rest = &code_sec[start + needle.len()..];
+            let end = rest.find("\n./").unwrap_or(rest.len());
+            rest[..end].lines().filter(|l| l.contains(" | ")).count()
+        };
+
+        for (tag, big_pad, expect_internal_gap_and_budget_cut) in
+            [("tight", 78, false), ("moderate", 30, true)]
+        {
+            let dir = make_temp_dir(&format!("fused-budget-{tag}"));
+            let big = make_padded_fn(9, "wide_giant", 260, big_pad);
+            let b2 = make_padded_fn(0, "fn_b2", 80, 21);
+            let b3 = make_padded_fn(0, "fn_b3", 50, 21);
+            let b4 = make_padded_fn(0, "fn_b4", 50, 21);
+            let b5 = make_padded_fn(0, "fn_b5", 50, 21);
+
+            let mut files: HashMap<&str, Vec<String>> = HashMap::new();
+            for (name, lines) in [
+                ("big.rs", &big),
+                ("b2.rs", &b2),
+                ("b3.rs", &b3),
+                ("b4.rs", &b4),
+                ("b5.rs", &b5),
+            ] {
+                std::fs::write(dir.join(name), lines.join("\n")).unwrap();
+                files.insert(name, lines.clone());
+            }
+
+            let big_slice = |lo: usize, hi: usize| SearchHit {
+                path: "big.rs".into(),
+                start_line: lo,
+                end_line: hi,
+                symbol: Some("wide_giant".into()),
+                kind: Some("function".into()),
+                signature: None,
+                score: 0.9,
+                match_pct: Some(90.0),
+                snippet: None,
+                content: Some(big[lo - 1..hi].join("\n")),
+            };
+            let full_hit = |name: &str, sym: &str, lines: &[String]| SearchHit {
+                path: name.into(),
+                start_line: 1,
+                end_line: lines.len(),
+                symbol: Some(sym.into()),
+                kind: Some("function".into()),
+                signature: None,
+                score: 0.8,
+                match_pct: Some(80.0),
+                snippet: None,
+                content: Some(lines.join("\n")),
+            };
+
+            let search = vec![
+                big_slice(10, 69),
+                big_slice(70, 129),
+                full_hit("b2.rs", "fn_b2", &b2),
+                full_hit("b3.rs", "fn_b3", &b3),
+                full_hit("b4.rs", "fn_b4", &b4),
+                full_hit("b5.rs", "fn_b5", &b5),
+                big_slice(210, 269),
+            ];
+            let out = render_brief_with_root(&dir, &[asked("wide_giant", vec![search])]);
+            let code_sec = out
+                .split("# More candidates, code not shown")
+                .next()
+                .unwrap()
+                .split("# Other functions in shown files")
+                .next()
+                .unwrap();
+
+            let rendered_code_chars: usize = code_sec
+                .lines()
+                .filter(|l| l.contains(" | "))
+                .map(|l| l.chars().count() + 1)
+                .sum();
+            assert!(
+                rendered_code_chars <= MAX_CODE_CHARS,
+                "scenario={tag}: rendered_code_chars={rendered_code_chars} exceeded MAX_CODE_CHARS={MAX_CODE_CHARS}"
+            );
+
+            let l1 = count_block_lines(code_sec, "big.rs");
+            let l2 = count_block_lines(code_sec, "b2.rs");
+            let l3 = count_block_lines(code_sec, "b3.rs");
+            let l4 = count_block_lines(code_sec, "b4.rs");
+            let l5 = count_block_lines(code_sec, "b5.rs");
+            assert!(
+                l1 >= MIN_WINDOW_LINES,
+                "scenario={tag}: B1 floor broken ({l1} < {MIN_WINDOW_LINES})"
+            );
+            assert!(
+                l2 >= MIN_WINDOW_LINES,
+                "scenario={tag}: B2 floor broken ({l2} < {MIN_WINDOW_LINES})"
+            );
+            assert!(
+                l3 >= TAIL_EXCERPT_LINES,
+                "scenario={tag}: B3 floor broken ({l3} < {TAIL_EXCERPT_LINES})"
+            );
+            assert!(
+                l4 >= TAIL_EXCERPT_LINES,
+                "scenario={tag}: B4 floor broken ({l4} < {TAIL_EXCERPT_LINES})"
+            );
+            assert!(
+                l5 >= TAIL_EXCERPT_LINES,
+                "scenario={tag}: B5 floor broken ({l5} < {TAIL_EXCERPT_LINES})"
+            );
+
+            if expect_internal_gap_and_budget_cut {
+                assert!(
+                    code_sec.contains("lines omitted: lines "),
+                    "scenario={tag}: expected internal gap marker in B1:\n{code_sec}"
+                );
+                assert!(
+                    code_sec.contains("omitted — budget)"),
+                    "scenario={tag}: expected budget cut marker in B1:\n{code_sec}"
+                );
+            }
+
+            assert_header_matches_lines_and_omissions(&out, &files);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

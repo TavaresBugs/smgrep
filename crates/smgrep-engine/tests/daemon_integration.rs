@@ -10,8 +10,11 @@ use common::{mock_model_pool, test_daemon_config};
 use smgrep_core::{DaemonDiscoveryInfo, FilesOptions, RegexOptions, SearchMode, SearchOptions};
 use smgrep_engine::daemon::{
     current_binary_fingerprint, discovery_file_path, is_daemon_binary_stale, start_daemon,
-    write_discovery_atomic, DaemonClient, IndexRequest, ModelPool,
+    write_discovery_atomic, DaemonClient, EmbedderFactory, IndexRequest, ModelPool,
+    RerankerFactory,
 };
+use smgrep_engine::embedder::{Embedder, MockEmbedder};
+use smgrep_engine::reranker::{MockReranker, Reranker};
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -214,7 +217,7 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
     let mut cfg = test_daemon_config(runtime.path());
     cfg.reranker_idle_secs = 1;
     cfg.workspace_idle_secs = 1;
-    cfg.daemon_idle_secs = 2;
+    cfg.daemon_idle_secs = 4;
 
     let daemon = start_daemon(cfg, mock_model_pool()).await.unwrap();
     let client = DaemonClient::from_info(&daemon.info);
@@ -243,8 +246,16 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
     assert_eq!(h_before.active_workspaces.len(), 1);
     assert!(discovery_file_path(runtime.path()).exists());
 
-    tokio::time::sleep(Duration::from_millis(1250)).await;
-    let h_mid = client.health().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_millis(2800);
+    let h_mid = loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let h = client.health().await.unwrap();
+        if (!h.reranker_loaded && h.active_workspaces.is_empty())
+            || std::time::Instant::now() >= deadline
+        {
+            break h;
+        }
+    };
     assert!(
         !h_mid.reranker_loaded,
         "reranker should unload after reranker_idle_secs"
@@ -254,11 +265,90 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
         "idle workspace and watcher should close after workspace_idle_secs"
     );
 
-    let join_res = tokio::time::timeout(Duration::from_secs(4), daemon.join_handle)
+    let join_res = tokio::time::timeout(Duration::from_secs(8), daemon.join_handle)
         .await
         .expect("daemon should shut down automatically after daemon_idle_secs");
     join_res.unwrap().unwrap();
 
+    assert!(
+        !discovery_file_path(runtime.path()).exists(),
+        "daemon.json should be removed on clean idle shutdown"
+    );
+}
+
+struct SlowEmbedder {
+    inner: MockEmbedder,
+    delay: Duration,
+}
+
+impl Embedder for SlowEmbedder {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+
+    fn embed_documents(&mut self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        std::thread::sleep(self.delay);
+        self.inner.embed_documents(texts)
+    }
+
+    fn embed_query(&mut self, query: &str) -> anyhow::Result<Vec<f32>> {
+        self.inner.embed_query(query)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_shutdown_waits_for_long_inflight_request_before_shutting_down() {
+    let runtime = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/inflight.rs"),
+        "pub fn inflight_probe() -> u32 { 42 }\n",
+    )
+    .unwrap();
+
+    let emb_factory: EmbedderFactory = Arc::new(|model_id: &str| {
+        Ok(Box::new(SlowEmbedder {
+            inner: MockEmbedder::new(model_id, 768),
+            delay: Duration::from_millis(1300),
+        }) as Box<dyn Embedder>)
+    });
+    let rerank_factory: RerankerFactory =
+        Arc::new(|| Ok(Box::new(MockReranker) as Box<dyn Reranker>));
+    let pool = Arc::new(ModelPool::with_factories(emb_factory, rerank_factory));
+
+    let mut cfg = test_daemon_config(runtime.path());
+    cfg.daemon_idle_secs = 1;
+    cfg.idle_check_interval_ms = 50;
+
+    let daemon = start_daemon(cfg, pool).await.unwrap();
+    let client = DaemonClient::from_info(&daemon.info);
+
+    client
+        .index(&IndexRequest {
+            root: ws.path().to_path_buf(),
+            model: Some("embeddinggemma-2-q8-768".into()),
+            force: false,
+            switch_model: false,
+        })
+        .await
+        .unwrap();
+
+    let hits = client
+        .search(ws.path(), "inflight_probe", SearchOptions::default())
+        .await
+        .expect("daemon must stay alive after a long in-flight index request");
+    assert!(!hits.is_empty());
+    assert!(client.health().await.unwrap().ok);
+
+    let join_res = tokio::time::timeout(Duration::from_secs(5), daemon.join_handle)
+        .await
+        .expect("daemon should shut down once idle after in-flight work finishes");
+    join_res.unwrap().unwrap();
     assert!(
         !discovery_file_path(runtime.path()).exists(),
         "daemon.json should be removed on clean idle shutdown"

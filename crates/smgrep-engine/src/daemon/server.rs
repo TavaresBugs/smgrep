@@ -45,7 +45,7 @@ use smgrep_core::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -123,6 +123,7 @@ pub struct DaemonState {
     started_instant: Instant,
     boot_binary_fingerprint: Option<String>,
     last_activity: StdMutex<Instant>,
+    active_requests: AtomicUsize,
     models: Arc<ModelPool>,
     lsp: Arc<LspManager>,
     workspaces: RwLock<HashMap<PathBuf, Arc<WorkspaceEntry>>>,
@@ -1142,6 +1143,26 @@ async fn handle_git_recent(
     Ok(Json(res))
 }
 
+struct InFlightRequestGuard {
+    state: Arc<DaemonState>,
+}
+
+impl InFlightRequestGuard {
+    fn enter(state: Arc<DaemonState>) -> Self {
+        state.active_requests.fetch_add(1, Ordering::AcqRel);
+        state.touch_global();
+        Self { state }
+    }
+}
+
+impl Drop for InFlightRequestGuard {
+    fn drop(&mut self) {
+        // Refresh last_activity BEFORE decrementing so idle_task observing 0 never sees a stale timestamp.
+        self.state.touch_global();
+        self.state.active_requests.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Security middleware applied to all `/v1/*` endpoints:
 /// 1. Validates the `Host` header against a strict loopback allowlist (blocks DNS rebinding with `403`);
 /// 2. Requires constant-time `Authorization: Bearer <token>` (blocks unauthenticated requests with `401`).
@@ -1191,6 +1212,11 @@ async fn auth_and_host_middleware(
             .into_response();
     }
 
+    let _in_flight = if matches!(req.uri().path(), "/v1/health" | "/v1/shutdown") {
+        None
+    } else {
+        Some(InFlightRequestGuard::enter(Arc::clone(&state)))
+    };
     next.run(req).await
 }
 
@@ -1287,6 +1313,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
         started_instant: Instant::now(),
         boot_binary_fingerprint: info.binary_fingerprint.clone(),
         last_activity: StdMutex::new(Instant::now()),
+        active_requests: AtomicUsize::new(0),
         models,
         lsp: Arc::new(LspManager::new(config.lsp.clone())),
         workspaces: RwLock::new(HashMap::new()),
@@ -1332,6 +1359,7 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
                             .await;
                     }
                     if idle_state.config.daemon_idle_secs > 0
+                        && idle_state.active_requests.load(Ordering::Acquire) == 0
                         && idle_state.global_idle_elapsed()
                             >= Duration::from_secs(idle_state.config.daemon_idle_secs)
                     {

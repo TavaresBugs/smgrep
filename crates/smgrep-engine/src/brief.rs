@@ -1870,6 +1870,43 @@ fn prepare_block<'a>(
     }
 }
 
+fn matched_ranges_in_symbol(
+    pb: &PlannedCodeBlock<'_>,
+    s_lo: usize,
+    s_hi: usize,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::with_capacity(2 + pb.extra_match_ranges.len());
+    let mut push_clamped = |(lo, hi): (usize, usize)| {
+        let c_lo = lo.max(s_lo);
+        let c_hi = hi.min(s_hi);
+        if c_hi >= c_lo {
+            spans.push((c_lo, c_hi));
+        }
+    };
+    push_clamped(hit_bounds(pb.primary_hit));
+    if let Some(sec) = pb.secondary_hit {
+        push_clamped(hit_bounds(sec));
+    }
+    for &extra in &pb.extra_match_ranges {
+        push_clamped(extra);
+    }
+    merge_windows(spans, 0)
+}
+
+fn format_line_ranges(ranges: &[(usize, usize)]) -> String {
+    ranges
+        .iter()
+        .map(|&(lo, hi)| {
+            if lo == hi {
+                lo.to_string()
+            } else {
+                format!("{lo}-{hi}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn demoted_ref_line(pb: &PlannedCodeBlock<'_>, file_lines: Option<&[String]>) -> String {
     if let Some(ref sym) = pb.enclosing {
         let (s_lo, s_hi) = (sym.sym_start, sym.sym_end);
@@ -1878,11 +1915,15 @@ fn demoted_ref_line(pb: &PlannedCodeBlock<'_>, file_lines: Option<&[String]>) ->
         } else {
             format!("./{}", pb.path)
         };
-        let hdr = format!(
+        let mut hdr = format!(
             "{display_path}:{s_lo}-{s_hi} ({}L) [{}]",
             s_hi.saturating_sub(s_lo) + 1,
             sym.name
         );
+        let m_ranges = matched_ranges_in_symbol(pb, s_lo, s_hi);
+        if !m_ranges.is_empty() && !range_covered_by_windows(s_lo, s_hi, &m_ranges) {
+            let _ = write!(hdr, " [matched {}]", format_line_ranges(&m_ranges));
+        }
         let sig = file_lines.and_then(|fl| {
             (s_lo >= 1 && s_lo <= fl.len()).then(|| clip(fl[s_lo - 1].trim(), MAX_SIGNATURE_CHARS))
         });
@@ -6846,11 +6887,73 @@ mod tests {
         ];
         let out_s4 =
             render_brief_with_root(&dir, &[asked("third target logic", vec![s.clone(), s])]);
-        assert_eq!(out_s4.len(), 16424);
+        assert_eq!(out_s4.len(), 16439);
         assert!(out_s4.contains(
-            "# More candidates, code not shown\n./src/right3.rs:1-100 (100L) [right_third]"
+            "# More candidates, code not shown\n./src/right3.rs:1-100 (100L) [right_third] [matched 1-60]"
         ));
         assert_header_matches_lines_and_omissions(&out_s4, &files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue25_demoted_ref_line_includes_clamped_matched_ranges() {
+        let sym = PartialSymbolInfo {
+            name: "handle".to_string(),
+            kind: "function".to_string(),
+            sym_start: 50,
+            sym_end: 200,
+        };
+        let mut fl = vec![String::new(); 220];
+        fl[49] = "pub fn handle(req: Req) -> Res {".to_string();
+
+        let h_single = SearchHit {
+            path: "src/svc.rs".to_string(),
+            start_line: 30,
+            end_line: 90,
+            symbol: Some("handle".to_string()),
+            kind: Some("function".to_string()),
+            signature: None,
+            score: 0.9,
+            match_pct: Some(90.0),
+            snippet: None,
+            content: None,
+        };
+        let pb_single = PlannedCodeBlock {
+            path: "src/svc.rs",
+            primary_hit: &h_single,
+            secondary_hit: None,
+            is_fused: false,
+            enclosing: Some(sym.clone()),
+            extra_match_ranges: Vec::new(),
+        };
+        assert_eq!(
+            demoted_ref_line(&pb_single, Some(&fl)),
+            "./src/svc.rs:50-200 (151L) [handle] [matched 50-90]  pub fn handle(req: Req) -> Res {"
+        );
+
+        let mut pb_multi = pb_single;
+        pb_multi.extra_match_ranges = vec![(140, 230)];
+        assert_eq!(
+            demoted_ref_line(&pb_multi, Some(&fl)),
+            "./src/svc.rs:50-200 (151L) [handle] [matched 50-90, 140-200]  pub fn handle(req: Req) -> Res {"
+        );
+
+        let h_full = SearchHit {
+            start_line: 50,
+            end_line: 200,
+            ..h_single
+        };
+        let pb_full = PlannedCodeBlock {
+            path: "src/svc.rs",
+            primary_hit: &h_full,
+            secondary_hit: None,
+            is_fused: false,
+            enclosing: Some(sym),
+            extra_match_ranges: Vec::new(),
+        };
+        assert_eq!(
+            demoted_ref_line(&pb_full, Some(&fl)),
+            "./src/svc.rs:50-200 (151L) [handle]  pub fn handle(req: Req) -> Res {"
+        );
     }
 }

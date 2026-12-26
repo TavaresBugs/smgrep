@@ -8,17 +8,17 @@ Reusable protocol for evaluating `smgrep` against real `/usr/bin/grep` on a publ
 
 ## 1. Frozen Parameters (fill before the first search)
 
-| Parameter                  | Value                                                                                                                           |
-| :------------------------- | :------------------------------------------------------------------------------------------------------------------------------ |
-| Tool & commit              | `smgrep 1.2.1 (<sha>, --release --locked --features cuda)`                                                                      |
-| Repository & commit        | `fastapi/fastapi@<full_sha>` (disposable clone only; MIT license)                                                               |
-| Declared ignore scope      | `.smgrepignore`: `docs/`, `docs_src/` (non-library docs; declare explicitly if `tests/` is also excluded)                       |
-| Layer A (script, zero LLM) | `40` frozen queries (`10` exact + `20` semantic EN/PT + `10` multi-part = `30` non-exact)                                       |
-| Layer B (real agent)       | **`12` runs total: `6` Control (`grep`) + `6` Treatment (`smgrep`)** (`6` tasks × `2` arms × `1` rep; start with `2`-run pilot) |
-| Layer B reranker mode      | **`Qwen3 ON`** (co-resident VRAM verified: `4,911–4,927 MiB` / `7,863 MiB`, `~2.9 GiB` free on RTX 3070 Laptop)                 |
-| Agent, model & effort      | `<agent> / <model> / <effort>`                                                                                                  |
-| Token / cost ceiling       | `<ceiling>` (pause immediately if the 2-run pilot projection exceeds it)                                                        |
-| Random seed                | Fixed (`42`) for alternating / shuffled run order                                                                               |
+| Parameter                  | Value                                                                                                                                                       |
+| :------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool & commit              | `smgrep 1.2.1 (<sha>, --release --locked --features cuda)`                                                                                                  |
+| Repository & commit        | `fastapi/fastapi@<full_sha>` (disposable clone only; MIT license)                                                                                           |
+| Declared ignore scope      | `.smgrepignore`: `docs/`, `docs_src/` (non-library docs; declare explicitly if `tests/` is also excluded)                                                   |
+| Layer A (script, zero LLM) | `40` frozen queries (`10` exact + `20` semantic EN/PT + `10` multi-part = `30` non-exact)                                                                   |
+| Layer B (real agent)       | **`12` runs total: `6` Control (`grep`) + `6` Treatment (`smgrep`)** (`6` tasks × `2` arms × `1` rep; start with `2`-run pilot)                             |
+| Layer B reranker mode      | **`Qwen3 ON` (opt-in via `--rerank` / `SMGREP_RERANK=1`)** (co-resident VRAM verified: `4,911–4,927 MiB` / `7,863 MiB`, `~2.9 GiB` free on RTX 3070 Laptop) |
+| Agent, model & effort      | `<agent> / <model> / <effort>`                                                                                                                              |
+| Token / cost ceiling       | `<ceiling>` (pause immediately if the 2-run pilot projection exceeds it)                                                                                    |
+| Random seed                | Fixed (`42`) for alternating / shuffled run order                                                                                                           |
 
 ## 2. Hard Rules
 
@@ -63,8 +63,8 @@ Reusable protocol for evaluating `smgrep` against real `/usr/bin/grep` on a publ
 
 Never run the embedding daemon and the reranker `llama-server` concurrently during Layer A timing on an `8 GiB` laptop GPU:
 
-1. **Phase 1 (embedder only):** confirm `nvidia-smi` is healthy, run `smgrep --no-rerank --sem -m 20 -c --json` (and `--hybrid`; **`--no-rerank` is mandatory** because Qwen3 auto-enables when cached), save candidates to JSON, then run **`smgrep daemon stop`**.
-2. **Phase 2 (reranker only):** re-check `nvidia-smi` free VRAM, launch `llama-server -m qwen3-reranker-0.6b-q8_0.gguf --reranking --pooling rank --embedding` **alone** with stdout/stderr redirected to a log file (never an unread `subprocess.PIPE`), score candidates in batches of `<= 10` docs (truncated to **`1500 chars`**, timeout `60 s`), save scores, terminate the server, and re-check `nvidia-smi`.
+1. **Phase 1 (embedder only):** confirm `nvidia-smi` is healthy, run `smgrep --no-rerank --sem -m 20 -c --json` (and `--hybrid`; `--no-rerank` guarantees stage-1 only even if `SMGREP_RERANK=1` is set), save candidates to JSON, then run **`smgrep daemon stop`**.
+2. **Phase 2 (reranker only):** re-check `nvidia-smi` free VRAM, launch `llama-server -m qwen3-reranker-0.6b-q8_0.gguf --reranking --pooling rank --embedding` **alone** with stdout/stderr redirected to a log file (never an unread `subprocess.PIPE`), score candidates in batches of `<= 10` docs (truncated to **`4096 chars`**, `RERANK_MAX_DOC_CHARS`, timeout `60 s`), save scores, terminate the server, and re-check `nvidia-smi`.
 
 ---
 
@@ -120,11 +120,11 @@ Never run the embedding daemon and the reranker `llama-server` concurrently duri
 - **Reranker (implemented, opt-in):** **`ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF`** (`Apache-2.0`) is **opt-in** even when cached (`~/.cache/smgrep/qwen3_reranker_0.6b_gguf/qwen3-reranker-0.6b-q8_0.gguf`): pass `--rerank` or set `SMGREP_RERANK=1` / `SMGREP_FUNNEL_RERANK=1` (`RERANK_MAX_DOC_CHARS = 4096`), with `--no-rerank` / `SMGREP_NO_RERANK=1`, daemon idle auto-unload (`300 s`), `smgrep doctor` SHA-256 check, and Stage-1 RRF fallback on missing model/GPU/CUDA failure. Legacy `jina-reranker-v2` (`CC-BY-NC-4.0`) is removed; `jinaai/jina-reranker-v3.5` (`CC-BY-NC-4.0`) is out of scope.
 - **Chunking default (`ChunkMode::Ast`):** promoted to default in `chunker.rs` (`SMGREP_CHUNK_MODE=lines65` opts back into `Lines65`) after passing the real Rust binary check on `fastapi/fastapi@48f3584d` (`30/30` non-exact: `R@1 100%` vs `83.3%`, `R@5 100%` vs `93.3%`, `SpH5 100%` vs `83.3%`, `MRR 1.0000` vs `0.8833`, `B_top2 4,050` vs `3,914` [`+3.5%`], `B_top5 6,433` vs `9,665` [`-33.4%`], `BothFiles@5 10/10` vs `8/10`).
 - **Display window (`minWin65 top-2`):** kept as default in `brief.rs` (`25% up / 75% down`, smart clamp, `[anchor start-end]`, no stacking).
-- **Real Rust binary verification (done):** `embeddinggemma-2-q8-768` + `Qwen3-Reranker-0.6B-Q8_0` co-reside inside the `8 GiB` RTX 3070 (`4,911–4,927 MiB` used, `2,936 MiB` free, `0` faults). Note: `brief` currently invokes the reranker twice per description (once for `--sem`, once for `--hybrid`); optimizing that is deferred.
+- **Real Rust binary verification (done):** `embeddinggemma-2-q8-768` + `Qwen3-Reranker-0.6B-Q8_0` co-reside inside the `8 GiB` RTX 3070 (`4,911–4,927 MiB` used, `2,936 MiB` free, `0` faults).
 
 ### Checklist
 
-1. **Done (`TradeJournal@d3efd478`):** isolated `Lines65` vs `AST v2` + `Qwen3`, simulated `minWin65` (`top-2` vs `all-5`, `B_until`/`B_top2`/`B_top5`, `AnchorHit@5`).
+1. **Done (private TypeScript repository):** isolated `Lines65` vs `AST v2` + `Qwen3`, simulated `minWin65` (`top-2` vs `all-5`, `B_until`/`B_top2`/`B_top5`, `AnchorHit@5`).
 2. **Done (`fastapi/fastapi@48f3584d`, real Rust binary):** verified `AST v2` + `Qwen3` + `post_rerank_multiplier` + `minWin65 top-2` (`30/30` non-exact, `10/10` multi-part BothFiles@5).
 3. **Done (implementation):** `ChunkMode::Ast` default (`SMGREP_CHUNK_MODE=lines65` opt-out), `minWin65 top-2` + `[anchor]`, `Qwen3` opt-in (`SMGREP_RERANK=1`, `4,096c` cap) with Stage-1 fallback, `jina-v2` removed.
 4. **Next — `fastapi/fastapi` Layer B (`2`-run pilot, then remaining `10` runs = `12` total `6×2×1`):** close the benchmark after updating `docs/BENCHMARK.md`.

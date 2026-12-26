@@ -292,10 +292,10 @@ fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
         bail!("`{head}` is not exposed in `cli`; use git/host shell or `search`/`regex`/`outline`/`symbol`.");
     }
     if head == "read" {
-        bail!("`read` is disabled in `cli`: use `symbol path:sym1,sym2` for complete AST symbols (<=150L) or host `read_file` for arbitrary ranges.");
+        bail!("`read` is disabled in `cli`: use `symbol path:sym1,sym2` for complete AST symbols (byte-bounded) or host `read_file` for arbitrary ranges.");
     }
     if BLOCKED_READ_CMDS.contains(&head) {
-        bail!("Use `symbol path:sym1,sym2` in `cli` for complete AST symbols (<=150L), or host `read_file`.");
+        bail!("Use `symbol path:sym1,sym2` in `cli` for complete AST symbols (byte-bounded), or host `read_file`.");
     }
 
     match head {

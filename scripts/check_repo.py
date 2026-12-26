@@ -14,7 +14,7 @@ import tomllib
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKIP_DIRS = {".git", "target", "dist", ".smgrep", ".closeout", "__pycache__", "node_modules"}
+SKIP_DIRS = {".git", "target", "dist", ".smgrep", ".closeout", ".workbench", "__pycache__", "node_modules"}
 FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")

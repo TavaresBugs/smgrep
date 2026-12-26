@@ -2,5 +2,6 @@ target/
 dist/
 .smgrep/
 .closeout/
+.workbench/
 benchmarks/results.json
 assets/*.svg

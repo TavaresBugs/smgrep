@@ -508,7 +508,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             continue;
         }
 
-        if file_has_disjoint_second.contains(path) || file_has_fused.contains(path) {
+        if file_has_disjoint_second.contains(path) {
             continue;
         }
 
@@ -6954,6 +6954,127 @@ mod tests {
         assert_eq!(
             demoted_ref_line(&pb_full, Some(&fl)),
             "./src/svc.rs:50-200 (151L) [handle]  pub fn handle(req: Req) -> Res {"
+        );
+    }
+
+    #[test]
+    fn issue22_fused_primary_still_allows_disjoint_second_block_order_independently() {
+        let make_hit = |path: &str, sym: &str, lo: usize, hi: usize, score: f32| SearchHit {
+            path: path.into(),
+            start_line: lo,
+            end_line: hi,
+            symbol: Some(sym.into()),
+            kind: Some("function".into()),
+            signature: None,
+            score,
+            match_pct: Some(score * 100.0),
+            snippet: None,
+            content: Some(
+                (lo..=hi)
+                    .map(|ln| format!("fn {sym}_line_{ln}() {{}}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+
+        let primary = make_hit("src/target.rs", "primary_helper", 10, 30, 0.99);
+        let adjacent = make_hit("src/target.rs", "adjacent_helper", 32, 50, 0.95);
+        let disjoint = make_hit("src/target.rs", "real_target", 200, 240, 0.91);
+        let disjoint_third = make_hit("src/target.rs", "extra_fourth_chunk", 400, 430, 0.70);
+        let r1 = make_hit("src/r1.rs", "rival_one", 1, 20, 0.88);
+        let r2 = make_hit("src/r2.rs", "rival_two", 1, 20, 0.84);
+        let r3 = make_hit("src/r3.rs", "rival_three", 1, 20, 0.80);
+        let r4 = make_hit("src/r4.rs", "rival_four", 1, 20, 0.65);
+
+        let assert_plan_has_fused_and_single = |label: &str, order: Vec<SearchHit>| {
+            let found = [asked("real target logic", vec![order.clone(), order])];
+            let plan = select_brief_plan(&found, BriefMergeConfig::default());
+            let has_fused = plan.entries.iter().any(|entry| match entry {
+                PlannedEntry::Fused { primary, secondary } => {
+                    primary.path == "src/target.rs"
+                        && primary.start_line.min(secondary.start_line) == 10
+                        && primary.end_line.max(secondary.end_line) == 50
+                }
+                _ => false,
+            });
+            let has_real_target = plan.entries.iter().any(|entry| match entry {
+                PlannedEntry::Single(h) => {
+                    h.path == "src/target.rs"
+                        && h.symbol.as_deref() == Some("real_target")
+                        && h.start_line == 200
+                        && h.end_line == 240
+                }
+                _ => false,
+            });
+            let has_fourth = plan.entries.iter().any(|entry| match entry {
+                PlannedEntry::Single(h) => h.symbol.as_deref() == Some("extra_fourth_chunk"),
+                PlannedEntry::Fused { primary, secondary } => {
+                    primary.symbol.as_deref() == Some("extra_fourth_chunk")
+                        || secondary.symbol.as_deref() == Some("extra_fourth_chunk")
+                }
+                PlannedEntry::Visual(_) => false,
+            });
+            let distinct_files: HashSet<&str> = plan
+                .entries
+                .iter()
+                .map(|entry| match entry {
+                    PlannedEntry::Visual(h) | PlannedEntry::Single(h) => h.path.as_str(),
+                    PlannedEntry::Fused { primary, .. } => primary.path.as_str(),
+                })
+                .collect();
+            assert!(
+                has_fused,
+                "{label}: expected fused entry covering 10-50 on src/target.rs"
+            );
+            assert!(
+                has_real_target,
+                "{label}: expected disjoint Single entry for real_target (200-240) on src/target.rs"
+            );
+            assert!(
+                !has_fourth,
+                "{label}: second disjoint chunk extra_fourth_chunk (400-430) must stay capped"
+            );
+            assert_eq!(plan.entries.len(), 5, "{label}: expected 5 total entries");
+            assert_eq!(
+                distinct_files.len(),
+                4,
+                "{label}: expected 4 distinct files (target, r1, r2, r3)"
+            );
+            found
+        };
+
+        // Case A: P -> A -> D (previously blocked by file_has_fused).
+        let found_pad = assert_plan_has_fused_and_single(
+            "P->A->D",
+            vec![
+                primary.clone(),
+                adjacent.clone(),
+                disjoint.clone(),
+                r1.clone(),
+                r2.clone(),
+                r3.clone(),
+                disjoint_third.clone(),
+                r4.clone(),
+            ],
+        );
+        let rendered = render_brief_inner(None, &found_pad, BriefMergeConfig::default());
+        let code_section = rendered
+            .split("# More candidates, code not shown")
+            .next()
+            .unwrap();
+        assert!(
+            code_section.contains("10-50"),
+            "expected fused range 10-50 in code section:\n{code_section}"
+        );
+        assert!(
+            code_section.contains("200-240") && code_section.contains("[real_target]"),
+            "expected real_target (200-240) in code section:\n{code_section}"
+        );
+
+        // Case B: P -> D -> A (order-symmetry check).
+        let _ = assert_plan_has_fused_and_single(
+            "P->D->A",
+            vec![primary, disjoint, adjacent, r1, r2, r3, disjoint_third, r4],
         );
     }
 }

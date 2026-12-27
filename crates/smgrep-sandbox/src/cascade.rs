@@ -1026,7 +1026,7 @@ async fn resolve_match_to_hit(
     })
 }
 
-fn is_unindexed_error(err: &anyhow::Error) -> bool {
+pub(super) fn is_unindexed_error(err: &anyhow::Error) -> bool {
     let low = err.to_string().to_lowercase();
     low.contains("not yet indexed") || low.contains("no semantic index")
 }

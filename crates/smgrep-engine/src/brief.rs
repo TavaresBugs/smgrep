@@ -7,7 +7,7 @@ use crate::language::Language;
 use crate::outline::extract_outline_from_str;
 use smgrep_core::{
     format_search_hit_header, format_visual_hit_header, path_search_tier,
-    resolve_workspace_path_checked, SearchHit, SymbolOutline,
+    resolve_workspace_path_checked, SearchHit, SearchMode, SearchOptions, SymbolOutline,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -1336,15 +1336,94 @@ fn fuse_adjacent_hits(
     fused
 }
 
+/// Optional rendering constraints for [`render_brief_with_options`] and [`execute_brief_search`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BriefRenderOptions {
+    /// Optional hard UTF-8 byte cap on the complete rendered output.
+    ///
+    /// When `None`, output matches [`render_brief_with_root`]. When `Some(cap)`, the standard
+    /// brief output is returned verbatim whenever it already fits (`<= cap`); trimming or P2b
+    /// re-allocation runs only when the output exceeds `cap`.
+    pub max_output_bytes: Option<usize>,
+}
+
+/// Builds the paired `Sem` + `Hybrid` search options used by brief search.
+pub fn build_brief_pair_options(base_opts: &SearchOptions) -> (SearchOptions, SearchOptions) {
+    let brief_per_file = if base_opts.per_file == 0 {
+        BRIEF_HITS_PER_FILE
+    } else {
+        base_opts.per_file
+    };
+    let sem_opts = SearchOptions {
+        mode: SearchMode::Sem,
+        // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
+        // for lexical recall without invoking Qwen3 twice per description.
+        rerank: base_opts.rerank,
+        content: true,
+        per_file: brief_per_file,
+        limit: HITS_PER_SEARCH,
+        ..base_opts.clone()
+    };
+    let hyb_opts = SearchOptions {
+        mode: SearchMode::Hybrid,
+        rerank: false,
+        content: true,
+        per_file: brief_per_file,
+        limit: HITS_PER_SEARCH,
+        ..base_opts.clone()
+    };
+    (sem_opts, hyb_opts)
+}
+
+/// Shared brief execution path for both `smgrep "..."` and flagless MCP/CLI `cli search`.
+pub async fn execute_brief_search<F, Fut>(
+    root: &Path,
+    queries: &[String],
+    base_opts: &SearchOptions,
+    render_opts: BriefRenderOptions,
+    mut fetch_pair: F,
+) -> anyhow::Result<String>
+where
+    F: FnMut(String, SearchOptions, SearchOptions) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Vec<SearchHit>, Vec<SearchHit>)>>,
+{
+    let capped_queries = if queries.len() > MAX_DESCRIPTIONS {
+        &queries[..MAX_DESCRIPTIONS]
+    } else {
+        queries
+    };
+    let (sem_opts, hyb_opts) = build_brief_pair_options(base_opts);
+    let mut found = Vec::with_capacity(capped_queries.len());
+    for text in capped_queries {
+        let (sem_hits, hyb_hits) =
+            fetch_pair(text.clone(), sem_opts.clone(), hyb_opts.clone()).await?;
+        found.push(DescriptionHits {
+            text: text.clone(),
+            searches: vec![sem_hits, hyb_hits],
+            reranked: sem_opts.rerank,
+        });
+    }
+    Ok(render_brief_with_options(Some(root), &found, render_opts))
+}
+
 /// Renders the merged hits. Hits need `content`; those without it (images, audio) are only listed.
 pub fn render_brief(descriptions: &[DescriptionHits]) -> String {
-    render_brief_inner(None, descriptions, BriefMergeConfig::from_env())
+    render_brief_with_options(None, descriptions, BriefRenderOptions::default())
 }
 
 /// Renders the merged hits, expanding only the top-`MIN_WINDOW_TOP_N` short hits to `MIN_WINDOW_LINES`
 /// (provisional forward-biased default) and preserving the original match anchor when `root` is provided.
 pub fn render_brief_with_root(root: &Path, descriptions: &[DescriptionHits]) -> String {
-    render_brief_inner(Some(root), descriptions, BriefMergeConfig::from_env())
+    render_brief_with_options(Some(root), descriptions, BriefRenderOptions::default())
+}
+
+/// Renders the merged hits with optional hard UTF-8 byte capping (exact fast-path when within cap).
+pub fn render_brief_with_options(
+    root: Option<&Path>,
+    descriptions: &[DescriptionHits],
+    opts: BriefRenderOptions,
+) -> String {
+    render_brief_inner_with_options(root, descriptions, BriefMergeConfig::from_env(), opts)
 }
 
 fn merge_windows(mut windows: Vec<(usize, usize)>, max_gap: usize) -> Vec<(usize, usize)> {
@@ -1532,6 +1611,7 @@ fn measure_windows_chars(
     total
 }
 
+#[derive(Clone)]
 struct PlannedCodeBlock<'a> {
     path: &'a str,
     primary_hit: &'a SearchHit,
@@ -1620,9 +1700,9 @@ struct PreparedBlock<'a> {
 }
 
 impl<'a> PreparedBlock<'a> {
-    fn unit_spec(&self) -> (bool, usize) {
+    fn unit_spec(&self, max_code_chars: usize) -> (bool, usize) {
         if let (Some(_), Some(wc)) = (&self.whole_hit, self.whole_cost) {
-            if wc <= MAX_CODE_CHARS {
+            if wc <= max_code_chars {
                 return (true, wc);
             }
         }
@@ -1718,6 +1798,7 @@ fn prepare_block<'a>(
     idx: usize,
     cfg: BriefMergeConfig,
     stems: &HashSet<String>,
+    max_code_chars: usize,
 ) -> PreparedBlock<'a> {
     let is_top_block = idx < MIN_WINDOW_TOP_N;
     let tail_cap_explicit = cfg.tail_excerpt_explicit && !is_top_block;
@@ -1747,7 +1828,7 @@ fn prepare_block<'a>(
         };
         let v0_active = v0_hit.as_ref().map(|(h, _, _)| h).unwrap_or(pb.primary_hit);
         let v0_window =
-            excerpt_with_budget(v0_active, stems, v0_max_lines, is_top_block, MAX_CODE_CHARS)
+            excerpt_with_budget(v0_active, stems, v0_max_lines, is_top_block, max_code_chars)
                 .map(|(s, e, _, _)| (s, e));
         let fused = fuse_adjacent_hits(root, pb.primary_hit, secondary, v0_window);
         (fused, true, None)
@@ -2645,6 +2726,7 @@ type RenderedBriefBlocks = (
     Vec<String>,
 );
 
+#[allow(clippy::too_many_arguments)]
 fn render_planned_blocks(
     root: Option<&Path>,
     selected: Vec<PlannedCodeBlock<'_>>,
@@ -2653,33 +2735,34 @@ fn render_planned_blocks(
     query_project_symbols: &HashSet<&str>,
     outline_cache: &mut OutlineCache,
     lines_cache: &mut FileLinesCache,
+    max_code_chars: usize,
 ) -> RenderedBriefBlocks {
     let preps: Vec<PreparedBlock<'_>> = selected
         .into_iter()
         .enumerate()
-        .map(|(idx, pb)| prepare_block(root, lines_cache, pb, idx, cfg, stems))
+        .map(|(idx, pb)| prepare_block(root, lines_cache, pb, idx, cfg, stems, max_code_chars))
         .collect();
     let n = preps.len();
     let mut admitted = vec![false; n];
     let mut use_whole = vec![false; n];
     let mut budgets = vec![0usize; n];
-    let mut rem = MAX_CODE_CHARS;
+    let mut rem = max_code_chars;
 
     // P2b whole-or-reference allocation in rank order:
-    // B1 enters whole only when whole(B1) + unit(B2) fits in MAX_CODE_CHARS; otherwise B1 falls back
+    // B1 enters whole only when whole(B1) + unit(B2) fits in max_code_chars; otherwise B1 falls back
     // to its matched/stitched windows if that lets B2 enter cleanly.
     for i in 0..n {
-        let (uw, ucost) = preps[i].unit_spec();
+        let (uw, ucost) = preps[i].unit_spec(max_code_chars);
         if i == 0 && n >= 2 && uw {
-            let (_, ucost1) = preps[1].unit_spec();
-            if ucost.saturating_add(ucost1) <= MAX_CODE_CHARS {
+            let (_, ucost1) = preps[1].unit_spec(max_code_chars);
+            if ucost.saturating_add(ucost1) <= max_code_chars {
                 admitted[0] = true;
                 use_whole[0] = true;
                 budgets[0] = ucost;
                 rem = rem.saturating_sub(ucost);
                 continue;
             }
-            if preps[0].matched_cost.saturating_add(ucost1) <= MAX_CODE_CHARS {
+            if preps[0].matched_cost.saturating_add(ucost1) <= max_code_chars {
                 admitted[0] = true;
                 use_whole[0] = false;
                 budgets[0] = preps[0].matched_cost;
@@ -3032,10 +3115,167 @@ fn harvest_extra_symbol_slices(
     }
 }
 
+fn truncate_utf8_bytes(out: &mut String, max_bytes: usize) {
+    if out.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !out.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.truncate(cut);
+}
+
+fn assemble_brief_standard(block_strs: &[String], all_listed: &[String], others: &str) -> String {
+    let mut code = String::new();
+    for block in block_strs {
+        code.push_str(block);
+    }
+    if !all_listed.is_empty() {
+        let mut listed = String::new();
+        for line in all_listed {
+            let _ = writeln!(listed, "{line}");
+        }
+        let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
+    }
+    if !others.is_empty() {
+        let _ = writeln!(code, "{others}");
+    }
+    let _ = writeln!(code, "{CHECK_NOTE}");
+    code
+}
+
+fn assemble_brief_bounded(
+    block_strs: &[String],
+    all_listed: &[String],
+    others: &str,
+    cap: usize,
+    reserve_check: usize,
+) -> String {
+    let body_cap = cap.saturating_sub(reserve_check);
+    let mut out = String::new();
+    let mut emitted_blocks = 0usize;
+
+    for block in block_strs {
+        if out.len() + block.len() <= body_cap {
+            out.push_str(block);
+            emitted_blocks += 1;
+        } else {
+            break;
+        }
+    }
+
+    if emitted_blocks == 0 && !block_strs.is_empty() {
+        let first = &block_strs[0];
+        let marker = "... (truncated to byte limit)\n\n";
+        let mut lines = first.lines();
+        if let Some(header) = lines.next() {
+            if header.len() + 1 + marker.len() <= body_cap {
+                out.push_str(header);
+                out.push('\n');
+                for line in lines {
+                    if out.len() + line.len() + 1 + marker.len() <= body_cap {
+                        out.push_str(line);
+                        out.push('\n');
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str(marker);
+            } else {
+                out.push_str(first);
+                truncate_utf8_bytes(&mut out, body_cap);
+            }
+        }
+    }
+
+    if !all_listed.is_empty() {
+        let hdr = "# More candidates, code not shown\n";
+        let mut started = false;
+        for line in all_listed {
+            let extra = if started {
+                line.len() + 2
+            } else {
+                hdr.len() + line.len() + 2
+            };
+            if out.len() + extra > body_cap {
+                break;
+            }
+            if !started {
+                out.push_str(hdr);
+                started = true;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if started {
+            out.push('\n');
+        }
+    }
+
+    if let Some(rest) = others.strip_prefix("# Other functions in shown files\n") {
+        let sec_hdr = "# Other functions in shown files\n";
+        let mut sec_started = false;
+        let mut pending_file: Option<&str> = None;
+        let mut file_started = false;
+        for line in rest.lines() {
+            if !line.starts_with(' ') && line.ends_with(':') {
+                pending_file = Some(line);
+                file_started = false;
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let prefix_len = (if sec_started { 0 } else { sec_hdr.len() })
+                + (if file_started {
+                    0
+                } else {
+                    pending_file.map_or(0, |f| f.len() + 1)
+                });
+            if out.len() + prefix_len + line.len() + 2 > body_cap {
+                break;
+            }
+            if !sec_started {
+                out.push_str(sec_hdr);
+                sec_started = true;
+            }
+            if !file_started {
+                if let Some(f) = pending_file {
+                    out.push_str(f);
+                    out.push('\n');
+                    file_started = true;
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if sec_started {
+            out.push('\n');
+        }
+    }
+
+    if reserve_check > 0 && out.len() + CHECK_NOTE.len() < cap {
+        let _ = writeln!(out, "{CHECK_NOTE}");
+    }
+    truncate_utf8_bytes(&mut out, cap);
+    out
+}
+
+#[cfg(test)]
 fn render_brief_inner(
     root: Option<&Path>,
     descriptions: &[DescriptionHits],
     cfg: BriefMergeConfig,
+) -> String {
+    render_brief_inner_with_options(root, descriptions, cfg, BriefRenderOptions::default())
+}
+
+fn render_brief_inner_with_options(
+    root: Option<&Path>,
+    descriptions: &[DescriptionHits],
+    cfg: BriefMergeConfig,
+    opts: BriefRenderOptions,
 ) -> String {
     let mut outline_cache = OutlineCache::default();
     let mut lines_cache = FileLinesCache::default();
@@ -3193,44 +3433,96 @@ fn render_brief_inner(
         .filter(|s| !s.trim().is_empty() && !is_test_symbol_name(s))
         .collect();
 
-    let (blocks, shown_file_order, printed_ranges, demoted_refs) = render_planned_blocks(
-        root,
+    let selected_backup = opts.max_output_bytes.map(|_| selected.clone());
+    let render_pass = |sel: Vec<PlannedCodeBlock<'_>>,
+                       budget: usize,
+                       outline_cache: &mut OutlineCache,
+                       lines_cache: &mut FileLinesCache| {
+        let (blocks, shown_file_order, printed_ranges, demoted_refs) = render_planned_blocks(
+            root,
+            sel,
+            cfg,
+            &stems,
+            &query_project_symbols,
+            outline_cache,
+            lines_cache,
+            budget,
+        );
+        let block_strs: Vec<String> = blocks.into_iter().map(RenderedBlock::into_string).collect();
+        let keep_overflow = LISTED_FILES.saturating_sub(demoted_refs.len());
+        let mut all_listed = demoted_refs;
+        all_listed.extend(listed_lines.iter().take(keep_overflow).cloned());
+        let others = if let Some(r) = root {
+            let shown_refs: Vec<&str> = shown_file_order.iter().map(String::as_str).collect();
+            let printed_refs: HashMap<&str, Vec<(usize, usize)>> = printed_ranges
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
+            format_other_functions_section(r, &shown_refs, &printed_refs, outline_cache)
+        } else {
+            String::new()
+        };
+        (block_strs, all_listed, others)
+    };
+
+    let (block_strs, all_listed, others) = render_pass(
         selected,
-        cfg,
-        &stems,
-        &query_project_symbols,
+        MAX_CODE_CHARS,
         &mut outline_cache,
         &mut lines_cache,
     );
-    let shown_refs: Vec<&str> = shown_file_order.iter().map(String::as_str).collect();
-    let printed_refs: HashMap<&str, Vec<(usize, usize)>> = printed_ranges
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
+    let standard = assemble_brief_standard(&block_strs, &all_listed, &others);
+    let Some(cap) = opts.max_output_bytes else {
+        return standard;
+    };
+    if standard.len() <= cap {
+        return standard;
+    }
 
-    let mut code = String::new();
-    for block in blocks {
-        code.push_str(&block.into_string());
+    let reserve_check = if cap >= CHECK_NOTE.len() + 256 {
+        CHECK_NOTE.len() + 1
+    } else {
+        0
+    };
+    let body_cap = cap.saturating_sub(reserve_check);
+    let std_blocks_bytes: usize = block_strs.iter().map(String::len).sum();
+    if std_blocks_bytes <= body_cap {
+        return assemble_brief_bounded(&block_strs, &all_listed, &others, cap, reserve_check);
     }
-    let keep_overflow = LISTED_FILES.saturating_sub(demoted_refs.len());
-    let mut all_listed = demoted_refs;
-    all_listed.extend(listed_lines.into_iter().take(keep_overflow));
-    if !all_listed.is_empty() {
-        let mut listed = String::new();
-        for line in all_listed {
-            let _ = writeln!(listed, "{line}");
+
+    let selected_backup = selected_backup.unwrap_or_default();
+    let overhead = if cap <= 1200 {
+        reserve_check + 200
+    } else {
+        (cap / 6).clamp(600, 1800)
+    };
+    let mut code_budget = cap.saturating_sub(overhead).clamp(200, MAX_CODE_CHARS);
+    let mut final_pass = (block_strs, all_listed, others);
+    for attempt in 0..3 {
+        let pass = render_pass(
+            selected_backup.clone(),
+            code_budget,
+            &mut outline_cache,
+            &mut lines_cache,
+        );
+        let pass_blocks_bytes: usize = pass.0.iter().map(String::len).sum();
+        final_pass = pass;
+        if pass_blocks_bytes <= body_cap || code_budget <= 128 || attempt == 2 {
+            break;
         }
-        let _ = writeln!(code, "# More candidates, code not shown\n{listed}");
+        let excess = pass_blocks_bytes
+            .saturating_sub(body_cap)
+            .saturating_add(256);
+        code_budget = code_budget.saturating_sub(excess).max(128);
     }
-    if let Some(r) = root {
-        let others =
-            format_other_functions_section(r, &shown_refs, &printed_refs, &mut outline_cache);
-        if !others.is_empty() {
-            let _ = writeln!(code, "{others}");
-        }
-    }
-    let _ = writeln!(code, "{CHECK_NOTE}");
-    code
+
+    assemble_brief_bounded(
+        &final_pass.0,
+        &final_pass.1,
+        &final_pass.2,
+        cap,
+        reserve_check,
+    )
 }
 
 #[cfg(test)]
@@ -6569,6 +6861,7 @@ mod tests {
                 &known_syms,
                 &mut outline_cache,
                 &mut lines_cache,
+                MAX_CODE_CHARS,
             );
             assert_eq!(blocks.len(), 2);
             for b in &blocks {
@@ -6598,6 +6891,7 @@ mod tests {
             &known_syms,
             &mut outline_cache,
             &mut lines_cache,
+            MAX_CODE_CHARS,
         );
         assert_eq!(blocks.len(), 1);
         assert!(
@@ -7076,5 +7370,95 @@ mod tests {
             "P->D->A",
             vec![primary, disjoint, adjacent, r1, r2, r3, disjoint_third, r4],
         );
+    }
+
+    #[test]
+    fn render_brief_with_options_fast_path_and_byte_caps() {
+        let dir = std::env::temp_dir().join(format!("smgrep-brief-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let small_src = "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n";
+        std::fs::write(dir.join("src/small.rs"), small_src).unwrap();
+        let small_desc = vec![asked(
+            "alpha increment",
+            vec![vec![SearchHit {
+                symbol: Some("alpha".into()),
+                kind: Some("function".into()),
+                ..hit("src/small.rs", 1, small_src)
+            }]],
+        )];
+        let std_out = render_brief_with_root(&dir, &small_desc);
+        let none_out =
+            render_brief_with_options(Some(&dir), &small_desc, BriefRenderOptions::default());
+        let cap24_out = render_brief_with_options(
+            Some(&dir),
+            &small_desc,
+            BriefRenderOptions {
+                max_output_bytes: Some(24_576),
+            },
+        );
+        assert_eq!(std_out, none_out);
+        assert_eq!(std_out, cap24_out);
+
+        let mut big_descs = Vec::new();
+        let mut hits = Vec::new();
+        for idx in 0..5 {
+            let rel = format!("src/big_{idx}.rs");
+            let mut lines = vec![format!("pub fn worker_{idx}() {{")];
+            for ln in 1..=90 {
+                lines.push(format!(
+                    "    let val_{ln:02} = \"payload_{idx}_{ln:02}_é_{}\";",
+                    "x".repeat(120)
+                ));
+            }
+            lines.push("}".into());
+            let content = lines.join("\n");
+            std::fs::write(dir.join(&rel), &content).unwrap();
+            hits.push(SearchHit {
+                symbol: Some(format!("worker_{idx}")),
+                kind: Some("function".into()),
+                score: 0.1 + idx as f32 * 0.05,
+                ..hit(&rel, 1, &content)
+            });
+        }
+        big_descs.push(asked("worker payload", vec![hits]));
+        let full_big = render_brief_with_root(&dir, &big_descs);
+        assert!(
+            full_big.len() > 9_500,
+            "expected oversized fixture > 9500 bytes, got {}",
+            full_big.len()
+        );
+
+        let capped_9500 = render_brief_with_options(
+            Some(&dir),
+            &big_descs,
+            BriefRenderOptions {
+                max_output_bytes: Some(9_500),
+            },
+        );
+        assert!(
+            capped_9500.len() <= 9_500,
+            "9500 cap exceeded: {}",
+            capped_9500.len()
+        );
+        assert!(capped_9500.contains("src/big_0.rs:"));
+        assert!(capped_9500.contains("Check: ranking is a guess."));
+
+        let capped_1500 = render_brief_with_options(
+            Some(&dir),
+            &big_descs,
+            BriefRenderOptions {
+                max_output_bytes: Some(1_500),
+            },
+        );
+        assert!(
+            capped_1500.len() <= 1_500,
+            "1500 cap exceeded: {}",
+            capped_1500.len()
+        );
+        assert!(capped_1500.contains("src/big_0.rs:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

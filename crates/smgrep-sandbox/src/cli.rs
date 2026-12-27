@@ -4,13 +4,17 @@
 //! [`SandboxRunner`], preventing OS shell injection, unbounded content dumps, and cross-root escapes.
 
 use crate::{
-    cascade::execute_read_symbols_partial_with_budget,
+    cascade::{execute_lookup, execute_read_symbols_partial_with_budget, is_unindexed_error},
     execute_outline_flat_with_warning, execute_status_flat,
     render::{enforce_byte_budget, render_compact_output},
-    resolve_target_root, DirectGrepOpts, DirectSearchOpts, SandboxRunner, UNAUTHORIZED_ROOT_ERR,
+    resolve_target_root, DirectGrepOpts, DirectSearchOpts, JsLookupOpts, SandboxRunner,
+    UNAUTHORIZED_ROOT_ERR,
 };
 use anyhow::{bail, Result};
-use smgrep_core::{PathFilter, SearchMode, DEFAULT_MAX_OUTPUT_BYTES, WORKSPACE_ESCAPE_ERR};
+use smgrep_core::{
+    PathFilter, SearchMode, SearchOptions, DEFAULT_MAX_OUTPUT_BYTES, WORKSPACE_ESCAPE_ERR,
+};
+use smgrep_engine::brief::{execute_brief_search, BriefRenderOptions};
 
 pub const MAX_CLI_BATCH_CMDS: usize = 8;
 
@@ -22,12 +26,18 @@ pub struct DirectCliOpts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct CliToken {
+    value: String,
+    quoted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedCliCmd {
     Search {
-        query: String,
+        queries: Vec<String>,
         root: Option<String>,
         paths: Vec<String>,
-        mode: SearchMode,
+        mode: Option<SearchMode>,
         limit: Option<usize>,
         snippet_lines: Option<usize>,
         files_only: bool,
@@ -85,33 +95,44 @@ const KNOWN_SHELL_BINARIES: &[&str] = &[
     "npm", "pnpm", "yarn", "python", "python3", "bash", "sh", "zsh", "tsc", "vitest", "pytest",
 ];
 
-fn split_and_tokenize_cli(input: &str) -> Result<Vec<(String, Vec<String>)>> {
+fn split_and_tokenize_cli(input: &str) -> Result<Vec<(String, Vec<CliToken>)>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         bail!("cli: `command` cannot be empty");
     }
 
-    let mut commands: Vec<(String, Vec<String>)> = Vec::new();
-    let mut cur_tokens: Vec<String> = Vec::new();
+    let mut commands: Vec<(String, Vec<CliToken>)> = Vec::new();
+    let mut cur_tokens: Vec<CliToken> = Vec::new();
     let mut cur_raw = String::new();
     let mut tok = String::new();
     let mut has_tok = false;
+    let mut tok_quoted = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = trimmed.chars().peekable();
 
-    let flush_tok = |tok: &mut String, has_tok: &mut bool, cur_tokens: &mut Vec<String>| {
+    let flush_tok = |tok: &mut String,
+                     has_tok: &mut bool,
+                     tok_quoted: &mut bool,
+                     cur_tokens: &mut Vec<CliToken>| {
         if *has_tok || !tok.is_empty() {
-            cur_tokens.push(std::mem::take(tok));
+            cur_tokens.push(CliToken {
+                value: std::mem::take(tok),
+                quoted: *tok_quoted,
+            });
             *has_tok = false;
+            *tok_quoted = false;
         }
     };
 
-    let flush_cmd = |cur_tokens: &mut Vec<String>,
+    let flush_cmd = |cur_tokens: &mut Vec<CliToken>,
                      cur_raw: &mut String,
-                     commands: &mut Vec<(String, Vec<String>)>| {
+                     commands: &mut Vec<(String, Vec<CliToken>)>| {
         if !cur_tokens.is_empty() {
-            if cur_tokens.first().is_some_and(|t| t == "smgrep") {
+            if cur_tokens
+                .first()
+                .is_some_and(|t| !t.quoted && t.value == "smgrep")
+            {
                 cur_tokens.remove(0);
             }
             if !cur_tokens.is_empty() {
@@ -161,11 +182,13 @@ fn split_and_tokenize_cli(input: &str) -> Result<Vec<(String, Vec<String>)>> {
             '\'' => {
                 in_single = true;
                 has_tok = true;
+                tok_quoted = true;
                 cur_raw.push(c);
             }
             '"' => {
                 in_double = true;
                 has_tok = true;
+                tok_quoted = true;
                 cur_raw.push(c);
             }
             '\\' => {
@@ -187,20 +210,20 @@ fn split_and_tokenize_cli(input: &str) -> Result<Vec<(String, Vec<String>)>> {
                 bail!("Command substitution `$(...)` is not allowed in MCP cli.");
             }
             '\n' | ';' => {
-                flush_tok(&mut tok, &mut has_tok, &mut cur_tokens);
+                flush_tok(&mut tok, &mut has_tok, &mut tok_quoted, &mut cur_tokens);
                 flush_cmd(&mut cur_tokens, &mut cur_raw, &mut commands);
             }
             '&' => {
                 if chars.peek() == Some(&'&') {
                     chars.next();
-                    flush_tok(&mut tok, &mut has_tok, &mut cur_tokens);
+                    flush_tok(&mut tok, &mut has_tok, &mut tok_quoted, &mut cur_tokens);
                     flush_cmd(&mut cur_tokens, &mut cur_raw, &mut commands);
                 } else {
                     bail!("Background operator `&` is not allowed in MCP cli; use `&&` or newlines to sequence commands.");
                 }
             }
             w if w.is_ascii_whitespace() => {
-                flush_tok(&mut tok, &mut has_tok, &mut cur_tokens);
+                flush_tok(&mut tok, &mut has_tok, &mut tok_quoted, &mut cur_tokens);
                 cur_raw.push(' ');
             }
             other => {
@@ -214,7 +237,7 @@ fn split_and_tokenize_cli(input: &str) -> Result<Vec<(String, Vec<String>)>> {
     if in_single || in_double {
         bail!("Unclosed quote in cli command.");
     }
-    flush_tok(&mut tok, &mut has_tok, &mut cur_tokens);
+    flush_tok(&mut tok, &mut has_tok, &mut tok_quoted, &mut cur_tokens);
     flush_cmd(&mut cur_tokens, &mut cur_raw, &mut commands);
 
     if commands.is_empty() {
@@ -263,16 +286,19 @@ fn next_flag_usize(
         .map_err(|_| anyhow::anyhow!("cli: `{flag}` expected integer, got `{raw}`"))
 }
 
-fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
+fn parse_cli_tokens(tokens: &[CliToken]) -> Result<ParsedCliCmd> {
+    let raw_vals: Vec<String> = tokens.iter().map(|t| t.value.clone()).collect();
     let mut global_root: Option<String> = None;
-    let mut cleaned: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut cleaned: Vec<CliToken> = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        let (flag, inline) = split_flag_eq(&tokens[i]);
-        if flag == "--root" {
-            let val = next_flag_val(flag, inline, tokens, &mut i)?;
+        let (flag, inline) = split_flag_eq(&tokens[i].value);
+        if !tokens[i].quoted && flag == "--root" {
+            let val = next_flag_val(flag, inline, &raw_vals, &mut i)?;
             global_root = Some(val.to_string());
-        } else if flag == "--no-daemon" || flag == "--json" || flag == "--jsonl" {
+        } else if !tokens[i].quoted
+            && (flag == "--no-daemon" || flag == "--json" || flag == "--jsonl")
+        {
             // Ignored harmlessly: MCP cli runs against the warm daemon and emits compact Markdown.
         } else {
             cleaned.push(tokens[i].clone());
@@ -284,55 +310,69 @@ fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
         bail!("cli: missing subcommand or query");
     }
 
-    let head = cleaned[0].as_str();
-    if BLOCKED_LSP_OR_WRITE_CMDS.contains(&head) {
-        bail!("`{head}` requires AST/LSP or code mutation: use the `execute` tool instead.");
+    let cleaned_vals: Vec<String> = cleaned.iter().map(|t| t.value.clone()).collect();
+    let head = cleaned[0].value.as_str();
+    if !cleaned[0].quoted {
+        if BLOCKED_LSP_OR_WRITE_CMDS.contains(&head) {
+            bail!("`{head}` requires AST/LSP or code mutation: use the `execute` tool instead.");
+        }
+        if BLOCKED_HOST_ONLY_CMDS.contains(&head) {
+            bail!("`{head}` is not exposed in `cli`; use git/host shell or `search`/`regex`/`outline`/`symbol`.");
+        }
+        if head == "read" {
+            bail!("`read` is disabled in `cli`: use `symbol path:sym1,sym2` for complete AST symbols (byte-bounded) or host `read_file` for arbitrary ranges.");
+        }
+        if BLOCKED_READ_CMDS.contains(&head) {
+            bail!("Use `symbol path:sym1,sym2` in `cli` for complete AST symbols (byte-bounded), or host `read_file`.");
+        }
     }
-    if BLOCKED_HOST_ONLY_CMDS.contains(&head) {
-        bail!("`{head}` is not exposed in `cli`; use git/host shell or `search`/`regex`/`outline`/`symbol`.");
-    }
-    if head == "read" {
-        bail!("`read` is disabled in `cli`: use `symbol path:sym1,sym2` for complete AST symbols (byte-bounded) or host `read_file` for arbitrary ranges.");
-    }
-    if BLOCKED_READ_CMDS.contains(&head) {
-        bail!("Use `symbol path:sym1,sym2` in `cli` for complete AST symbols (byte-bounded), or host `read_file`.");
+
+    if cleaned[0].quoted {
+        return parse_search_args(&cleaned, global_root);
     }
 
     match head {
         "search" => parse_search_args(&cleaned[1..], global_root),
-        "regex" | "grep" => parse_regex_args(&cleaned[1..], global_root),
-        "files" => parse_files_args(&cleaned[1..], global_root),
-        "outline" => parse_outline_args(&cleaned[1..], global_root),
-        "symbol" => parse_symbol_args(&cleaned[1..], global_root),
+        "regex" | "grep" => parse_regex_args(&cleaned_vals[1..], global_root),
+        "files" => parse_files_args(&cleaned_vals[1..], global_root),
+        "outline" => parse_outline_args(&cleaned_vals[1..], global_root),
+        "symbol" => parse_symbol_args(&cleaned_vals[1..], global_root),
         "status" => {
-            if cleaned.len() > 1 {
+            if cleaned_vals.len() > 1 {
                 bail!(
                     "cli status: unexpected arguments `{}`",
-                    cleaned[1..].join(" ")
+                    cleaned_vals[1..].join(" ")
                 );
             }
             Ok(ParsedCliCmd::Status { root: global_root })
         }
         tok if tok.starts_with('-') => {
             let has_rx = cleaned.iter().any(|t| {
-                t == "-r"
-                    || t == "--regex"
-                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('r'))
+                !t.quoted
+                    && (t.value == "-r"
+                        || t.value == "--regex"
+                        || (t.value.starts_with('-')
+                            && !t.value.starts_with("--")
+                            && t.value.contains('r')))
             });
             if has_rx {
                 let mut stripped = Vec::with_capacity(cleaned.len());
                 for t in &cleaned {
-                    if t == "-r" || t == "--regex" {
+                    if !t.quoted && (t.value == "-r" || t.value == "--regex") {
                         continue;
                     }
-                    if t.starts_with('-') && !t.starts_with("--") && t.contains('r') {
-                        let rest: String = t.chars().filter(|&ch| ch != 'r').collect();
+                    if !t.quoted
+                        && t.value.starts_with('-')
+                        && !t.value.starts_with("--")
+                        && t.value.contains('r')
+                    {
+                        let rest: String = t.value.chars().filter(|&ch| ch != 'r').collect();
                         if rest.len() > 1 {
                             stripped.push(rest);
                         }
                         continue;
                     }
-                    stripped.push(t.clone());
+                    stripped.push(t.value.clone());
                 }
                 parse_regex_args(&stripped, global_root)
             } else {
@@ -348,10 +388,12 @@ fn parse_cli_tokens(tokens: &[String]) -> Result<ParsedCliCmd> {
     }
 }
 
-fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<ParsedCliCmd> {
-    let mut query_parts = Vec::new();
+fn parse_search_args(args: &[CliToken], mut root: Option<String>) -> Result<ParsedCliCmd> {
+    let raw_vals: Vec<String> = args.iter().map(|t| t.value.clone()).collect();
+    let mut queries = Vec::new();
+    let mut unquoted_buf: Vec<String> = Vec::new();
     let mut paths = Vec::new();
-    let mut mode = SearchMode::Hybrid;
+    let mut mode: Option<SearchMode> = None;
     let mut limit = None;
     let mut snippet_lines = None;
     let mut content = false;
@@ -363,52 +405,75 @@ fn parse_search_args(args: &[String], mut root: Option<String>) -> Result<Parsed
     let mut rerank_top = None;
     let mut per_file = None;
 
+    let flush_unquoted = |buf: &mut Vec<String>, queries: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let joined = buf.join(" ");
+            let trimmed = joined.trim();
+            if !trimmed.is_empty() {
+                queries.push(trimmed.to_string());
+            }
+            buf.clear();
+        }
+    };
+
     let mut i = 0;
     while i < args.len() {
-        let (flag, inline) = split_flag_eq(&args[i]);
+        if args[i].quoted {
+            flush_unquoted(&mut unquoted_buf, &mut queries);
+            let trimmed = args[i].value.trim();
+            if !trimmed.is_empty() {
+                queries.push(trimmed.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = split_flag_eq(&args[i].value);
         match flag {
-            "--root" => root = Some(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "--path" => paths.push(next_flag_val(flag, inline, args, &mut i)?.to_string()),
-            "-m" | "--limit" => limit = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            "--snippet" => snippet_lines = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            "--inline-max" => inline_max_lines = Some(next_flag_usize(flag, inline, args, &mut i)?),
+            "--root" => root = Some(next_flag_val(flag, inline, &raw_vals, &mut i)?.to_string()),
+            "--path" => paths.push(next_flag_val(flag, inline, &raw_vals, &mut i)?.to_string()),
+            "-m" | "--limit" => limit = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?),
+            "--snippet" => snippet_lines = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?),
+            "--inline-max" => {
+                inline_max_lines = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?)
+            }
             "--no-inline" => inline_max_lines = Some(0),
             "--mode" => {
-                let v = next_flag_val(flag, inline, args, &mut i)?;
-                mode = match v {
+                let v = next_flag_val(flag, inline, &raw_vals, &mut i)?;
+                mode = Some(match v {
                     "hybrid" => SearchMode::Hybrid,
                     "sem" => SearchMode::Sem,
                     "lex" => SearchMode::Lex,
                     other => {
                         bail!("cli search: invalid --mode `{other}` (expected hybrid|sem|lex)")
                     }
-                };
+                });
             }
-            "--sem" => mode = SearchMode::Sem,
-            "--lex" => mode = SearchMode::Lex,
+            "--hybrid" => mode = Some(SearchMode::Hybrid),
+            "--sem" => mode = Some(SearchMode::Sem),
+            "--lex" => mode = Some(SearchMode::Lex),
             "-o" | "--files-only" => files_only = true,
             "-c" | "--content" => content = true,
             "--lookup" => lookup = true,
             "--strict" => strict = true,
             "--rerank" => rerank = true,
-            "--rerank-top" => rerank_top = Some(next_flag_usize(flag, inline, args, &mut i)?),
-            "--per-file" => per_file = Some(next_flag_usize(flag, inline, args, &mut i)?),
+            "--rerank-top" => rerank_top = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?),
+            "--per-file" => per_file = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?),
             "--json" | "--jsonl" => {}
             unknown if unknown.starts_with('-') => {
                 bail!("cli search: unsupported option `{unknown}`");
             }
-            pos => query_parts.push(pos.to_string()),
+            pos => unquoted_buf.push(pos.to_string()),
         }
         i += 1;
     }
+    flush_unquoted(&mut unquoted_buf, &mut queries);
 
-    let query = query_parts.join(" ").trim().to_string();
-    if query.is_empty() {
+    if queries.is_empty() {
         bail!("cli search: query cannot be empty");
     }
 
     Ok(ParsedCliCmd::Search {
-        query,
+        queries,
         root,
         paths,
         mode,
@@ -629,7 +694,7 @@ async fn execute_parsed_cli_cmd(
 ) -> Result<String> {
     match cmd {
         ParsedCliCmd::Search {
-            query,
+            queries,
             root,
             paths,
             mode,
@@ -645,6 +710,65 @@ async fn execute_parsed_cli_cmd(
             per_file,
         } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
+            let uses_brief_mode = mode.is_none()
+                && limit.is_none()
+                && snippet_lines.is_none()
+                && !files_only
+                && !content
+                && !lookup
+                && !strict
+                && inline_max_lines.is_none()
+                && !rerank
+                && rerank_top.is_none()
+                && per_file.is_none();
+            if uses_brief_mode {
+                let base_opts = SearchOptions {
+                    path: PathFilter::from_vec(paths.clone()),
+                    rerank: smgrep_engine::reranker::is_rerank_env_enabled(),
+                    ..SearchOptions::default()
+                };
+                match execute_brief_search(
+                    &eff_root,
+                    &queries,
+                    &base_opts,
+                    BriefRenderOptions {
+                        max_output_bytes: Some(section_budget),
+                    },
+                    |text, sem_opts, hyb_opts| {
+                        let root_ref = &eff_root;
+                        async move {
+                            runner
+                                .backend
+                                .search_pair(root_ref, &text, sem_opts, hyb_opts)
+                                .await
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(rendered) => return Ok(rendered),
+                    Err(err) if is_unindexed_error(&err) => {
+                        let flat = execute_lookup(
+                            runner.backend.as_ref(),
+                            &eff_root,
+                            &queries.join(" "),
+                            JsLookupOpts {
+                                limit: Some(5),
+                                path: PathFilter::from_vec(paths),
+                                root: None,
+                            },
+                        )
+                        .await?;
+                        return Ok(render_compact_output(
+                            &serde_json::to_value(flat)?,
+                            &[],
+                            section_budget,
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
             let eff_limit = if lookup {
                 limit.unwrap_or(3).clamp(1, 6)
             } else if files_only {
@@ -663,10 +787,10 @@ async fn execute_parsed_cli_cmd(
             runner
                 .search_direct_with_budget(
                     DirectSearchOpts {
-                        query,
+                        query: queries.join(" "),
                         root: Some(eff_root.to_string_lossy().into_owned()),
                         path: PathFilter::from_vec(paths),
-                        mode,
+                        mode: mode.unwrap_or(SearchMode::Hybrid),
                         limit: Some(eff_limit),
                         content,
                         snippet_lines: eff_snippet,
@@ -981,11 +1105,11 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
         assert!(matches!(
             p0,
             ParsedCliCmd::Search {
-                query,
+                queries,
                 limit: Some(4),
                 snippet_lines: Some(3),
                 ..
-            } if query == "how auth works"
+            } if queries == vec!["how auth works"]
         ));
         let p1 = parse_cli_tokens(&cmds[1].1).unwrap();
         assert!(matches!(
@@ -1063,9 +1187,9 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
             ParsedCliCmd::Search {
                 files_only: true,
                 snippet_lines: None,
-                query,
+                queries,
                 ..
-            } if query == "auth flow"
+            } if queries == vec!["auth flow"]
         ));
         let default_search_cmds = split_and_tokenize_cli("search \"auth flow\"").unwrap();
         assert!(matches!(
@@ -1073,9 +1197,10 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
             ParsedCliCmd::Search {
                 snippet_lines: None,
                 inline_max_lines: None,
-                query,
+                mode: None,
+                queries,
                 ..
-            } if query == "auth flow"
+            } if queries == vec!["auth flow"]
         ));
 
         let rm_cmds = split_and_tokenize_cli("repo-map").unwrap();
@@ -1310,5 +1435,309 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
         );
         assert!(rendered.contains("src/a.rs:1-1 [function sym1]"));
         assert!(!rendered.contains("src/b.rs:1-1"));
+    }
+
+    #[tokio::test]
+    async fn search_brief_parity_dispatch_and_mode_flag_gating() {
+        use crate::{SandboxBackend, SandboxConfig};
+        use async_trait::async_trait;
+        use smgrep_core::{
+            DiagOptions, DiagnosticItem, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions,
+            GitDiffResult, GitRecentOptions, IndexStatus, LspEditResult, LspRenameResult,
+            PatchOptions, PatchResult, ReadSymbolResult, RegexMatch, RegexOptions, SearchHit,
+            SearchOptions, SymbolOutline,
+        };
+        use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
+        use smgrep_engine::verify::{VerifyOptions, VerifyResult};
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        fn is_brief_cmd(raw: &str) -> bool {
+            let cmds = split_and_tokenize_cli(raw).unwrap();
+            match parse_cli_tokens(&cmds[0].1).unwrap() {
+                ParsedCliCmd::Search {
+                    mode,
+                    limit,
+                    snippet_lines,
+                    files_only,
+                    content,
+                    lookup,
+                    strict,
+                    inline_max_lines,
+                    rerank,
+                    rerank_top,
+                    per_file,
+                    ..
+                } => {
+                    mode.is_none()
+                        && limit.is_none()
+                        && snippet_lines.is_none()
+                        && !files_only
+                        && !content
+                        && !lookup
+                        && !strict
+                        && inline_max_lines.is_none()
+                        && !rerank
+                        && rerank_top.is_none()
+                        && per_file.is_none()
+                }
+                other => panic!("expected Search for {raw}, got {other:?}"),
+            }
+        }
+
+        // Quoted multi-description and unquoted queries preserve brief semantics.
+        let multi = split_and_tokenize_cli("search \"auth flow\" \"token refresh\"").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&multi[0].1).unwrap(),
+            ParsedCliCmd::Search { queries, mode: None, .. }
+                if queries == vec!["auth flow", "token refresh"]
+        ));
+        let unq = split_and_tokenize_cli("search how auth works").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&unq[0].1).unwrap(),
+            ParsedCliCmd::Search { queries, mode: None, .. }
+                if queries == vec!["how auth works"]
+        ));
+        let quoted_dash = split_and_tokenize_cli("search \"--literal\"").unwrap();
+        assert!(matches!(
+            parse_cli_tokens(&quoted_dash[0].1).unwrap(),
+            ParsedCliCmd::Search { queries, mode: None, .. }
+                if queries == vec!["--literal"]
+        ));
+
+        assert!(is_brief_cmd("search \"auth flow\""));
+        assert!(is_brief_cmd("search \"auth flow\" --path src/"));
+        assert!(is_brief_cmd("\"auth flow\""));
+        for flagged in [
+            "search \"auth\" -o",
+            "search \"auth\" -c",
+            "search \"auth\" -m 3",
+            "search \"auth\" --snippet 2",
+            "search \"auth\" --lex",
+            "search \"auth\" --sem",
+            "search \"auth\" --hybrid",
+            "search \"auth\" --mode hybrid",
+            "search \"auth\" --no-inline",
+            "search \"auth\" --inline-max 20",
+            "search \"auth\" --lookup",
+            "search \"auth\" --strict",
+            "search \"auth\" --rerank",
+            "search \"auth\" --rerank-top 10",
+            "search \"auth\" --per-file 1",
+        ] {
+            assert!(!is_brief_cmd(flagged), "expected non-brief for: {flagged}");
+        }
+
+        struct PairSpyBackend {
+            search_calls: AtomicUsize,
+            pair_calls: AtomicUsize,
+            hit_content: String,
+        }
+
+        #[async_trait]
+        impl SandboxBackend for PairSpyBackend {
+            async fn search(&self, _: &Path, _: &str, _: SearchOptions) -> Result<Vec<SearchHit>> {
+                self.search_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SearchHit {
+                    path: "src/auth.rs".into(),
+                    start_line: 1,
+                    end_line: 3,
+                    symbol: Some("verify".into()),
+                    kind: Some("function".into()),
+                    signature: None,
+                    score: 0.1,
+                    match_pct: Some(92.0),
+                    snippet: None,
+                    content: Some(self.hit_content.clone()),
+                }])
+            }
+            async fn search_pair(
+                &self,
+                _: &Path,
+                _: &str,
+                _: SearchOptions,
+                _: SearchOptions,
+            ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+                self.pair_calls.fetch_add(1, Ordering::SeqCst);
+                let h = SearchHit {
+                    path: "src/auth.rs".into(),
+                    start_line: 1,
+                    end_line: 3,
+                    symbol: Some("verify".into()),
+                    kind: Some("function".into()),
+                    signature: None,
+                    score: 0.1,
+                    match_pct: Some(92.0),
+                    snippet: None,
+                    content: Some(self.hit_content.clone()),
+                };
+                Ok((vec![h.clone()], vec![h]))
+            }
+            async fn regex(&self, _: &Path, _: &str, _: RegexOptions) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn files(&self, _: &Path, _: FilesOptions) -> Result<Vec<FileEntry>> {
+                Ok(Vec::new())
+            }
+            async fn outline(&self, _: &Path, _: &str) -> Result<Vec<SymbolOutline>> {
+                Ok(Vec::new())
+            }
+            async fn read(&self, _: &Path, _: &str, _: usize, _: usize) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn read_symbol(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: Option<usize>,
+                _: Option<usize>,
+            ) -> Result<ReadSymbolResult> {
+                unimplemented!()
+            }
+            async fn status(&self, _: &Path) -> Result<IndexStatus> {
+                unimplemented!()
+            }
+            async fn lsp_refs(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<RegexMatch>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_def(&self, _: &Path, _: &str, _: &str) -> Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            async fn edit_symbol(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<usize>,
+            ) -> Result<LspEditResult> {
+                unimplemented!()
+            }
+            async fn lsp_diag(
+                &self,
+                _: &Path,
+                _: Vec<String>,
+                _: DiagOptions,
+            ) -> Result<Vec<DiagnosticItem>> {
+                Ok(Vec::new())
+            }
+            async fn lsp_rename(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<usize>,
+            ) -> Result<LspRenameResult> {
+                unimplemented!()
+            }
+            async fn lsp_hover(&self, _: &Path, _: &str, _: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            async fn repo_map(&self, _: &Path, _: RepoMapOptions) -> Result<RepoMapResult> {
+                unimplemented!()
+            }
+            async fn verify(&self, _: &Path, _: VerifyOptions) -> Result<VerifyResult> {
+                unimplemented!()
+            }
+            async fn patch(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: PatchOptions,
+            ) -> Result<PatchResult> {
+                unimplemented!()
+            }
+            async fn git_diff(&self, _: &Path, _: GitDiffOptions) -> Result<GitDiffResult> {
+                unimplemented!()
+            }
+            async fn git_recent(
+                &self,
+                _: &Path,
+                _: GitRecentOptions,
+            ) -> Result<Vec<GitCommitEntry>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let src = "pub fn verify(tok: &str) -> bool {\n    tok.len() >= 8\n}\n";
+        std::fs::write(dir.path().join("src/auth.rs"), src).unwrap();
+
+        let backend = Arc::new(PairSpyBackend {
+            search_calls: AtomicUsize::new(0),
+            pair_calls: AtomicUsize::new(0),
+            hit_content: src.to_string(),
+        });
+        let runner = SandboxRunner::new(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            SandboxConfig {
+                max_output_bytes: 24_576,
+                ..SandboxConfig::default()
+            },
+        );
+
+        let brief_out = runner
+            .cli_direct(DirectCliOpts {
+                command: "search \"verify token\"".into(),
+                root: None,
+            })
+            .await
+            .unwrap();
+        let expected_brief = execute_brief_search(
+            dir.path(),
+            &["verify token".to_string()],
+            &SearchOptions::default(),
+            BriefRenderOptions {
+                max_output_bytes: Some(24_576),
+            },
+            |text, sem_opts, hyb_opts| {
+                let b = backend.clone();
+                let r = dir.path().to_path_buf();
+                async move { b.search_pair(&r, &text, sem_opts, hyb_opts).await }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(brief_out, expected_brief);
+        assert!(brief_out.contains("Check: ranking is a guess."));
+        assert!(!brief_out.contains("```"));
+        assert_eq!(backend.pair_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.search_calls.load(Ordering::SeqCst), 0);
+
+        let files_only_out = runner
+            .cli_direct(DirectCliOpts {
+                command: "search \"verify token\" -o".into(),
+                root: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            files_only_out.contains("src/auth.rs")
+                && !files_only_out.contains("Check: ranking is a guess."),
+            "unexpected -o output: {files_only_out}"
+        );
+        assert_eq!(backend.search_calls.load(Ordering::SeqCst), 1);
+
+        let _ = runner
+            .cli_direct(DirectCliOpts {
+                command: "search \"verify token\" -m 3".into(),
+                root: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(backend.search_calls.load(Ordering::SeqCst), 2);
     }
 }

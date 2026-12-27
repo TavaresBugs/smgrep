@@ -94,6 +94,17 @@ impl Default for SandboxConfig {
 pub trait SandboxBackend: Send + Sync {
     async fn search(&self, root: &Path, query: &str, opts: SearchOptions)
         -> Result<Vec<SearchHit>>;
+    async fn search_pair(
+        &self,
+        root: &Path,
+        query: &str,
+        sem_opts: SearchOptions,
+        hybrid_opts: SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        let sem_hits = self.search(root, query, sem_opts).await?;
+        let hyb_hits = self.search(root, query, hybrid_opts).await?;
+        Ok((sem_hits, hyb_hits))
+    }
     async fn regex(
         &self,
         root: &Path,

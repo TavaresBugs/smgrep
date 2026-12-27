@@ -24,10 +24,12 @@ Run through the `cli` tool (shell: `smgrep cli "..."`). Chain up to 8 with `&&`.
 | Need                                                 | Command                                     |
 | ---------------------------------------------------- | ------------------------------------------- |
 | Only file paths, by meaning                          | `search -o "concept"`                       |
-| Search by meaning (no shell)                         | `search "concept"`                          |
+| Search by meaning (no shell)                         | `search "concept" ["part 2"]`               |
 | Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r`) |
 | File structure without bodies                        | `outline path1 path2`                       |
 | Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                       |
+
+Flagless `cli` `search` uses the same brief output as `smgrep "..."` (code of top files + more candidates + `# Other functions`, bounded by `SMGREP_MAX_OUTPUT_BYTES`; `--path` and `--root` stay on brief). Passing `-o`, `-c`, `-m`/`--limit`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switches `cli search` to the legacy locator/150L-inline list.
 
 Known name: use `regex`, not semantic search.
 

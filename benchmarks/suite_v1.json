@@ -1,0 +1,2197 @@
+{
+  "schema": "smgrep-bench-suite-v1",
+  "name": "Phase 1 mechanical benchmark suite v1 (typeorm + cli)",
+  "created_at": "2026-12-27T21:37:25Z",
+  "notes": "Frozen suite authored from source code and AST outline only (0 index, 0 search prior to freeze). behavior <= 20 words (single idea), bug_symptom <= 25 words (single symptom), keywords 4-7 words.",
+  "repos": {
+    "typeorm": {
+      "url": "https://github.com/typeorm/typeorm.git",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "language": "typescript",
+      "ignore": []
+    },
+    "cli": {
+      "url": "https://github.com/cli/cli.git",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "language": "go",
+      "ignore": []
+    }
+  },
+  "targets": [
+    {
+      "id": "TO-01",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/metadata/EntityMetadata.ts",
+      "symbol": "findInheritanceMetadata",
+      "kind": "method",
+      "start_line": 906,
+      "end_line": 931,
+      "critical_lines": [[911, 929]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM resolve the concrete child class descriptor for an instance under single-table inheritance?",
+        "behavior": "Resolves the matching child entity descriptor under single-table inheritance by discriminator or constructor.",
+        "keywords": "single table inheritance discriminator child constructor",
+        "bug_symptom": "A base-class instance with a manually set discriminator still uses the parent descriptor instead of the subtype."
+      }
+    },
+    {
+      "id": "TO-02",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/repository/Repository.ts",
+      "symbol": "extend",
+      "kind": "method",
+      "start_line": 815,
+      "end_line": 836,
+      "critical_lines": [[822, 835]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM attach custom helper methods to an entity data-access instance by dynamically subclassing it?",
+        "behavior": "Dynamically subclasses an entity data-access instance to attach custom methods without mutating the base prototype.",
+        "keywords": "custom methods dynamic subclass prototype binding",
+        "bug_symptom": "Adding custom repository helpers mutates the shared prototype across other instances."
+      }
+    },
+    {
+      "id": "TO-03",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/entity-manager/MongoEntityManager.ts",
+      "symbol": "applyEntityTransformationToCursor",
+      "kind": "method",
+      "start_line": 1303,
+      "end_line": 1341,
+      "critical_lines": [
+        [1313, 1330],
+        [1333, 1340]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM hydrate MongoDB cursor documents into entities and prevent duplicate load events during batch fetches?",
+        "behavior": "Transforms MongoDB cursor documents into entities while suppressing duplicate load events during batch fetches.",
+        "keywords": "mongodb cursor document hydration batch broadcast",
+        "bug_symptom": "After-load subscribers fire both per document and for the entire array during MongoDB batch fetches."
+      }
+    },
+    {
+      "id": "TO-04",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/mongodb/MongoDriver.ts",
+      "symbol": "buildConnectionOptions",
+      "kind": "method",
+      "start_line": 592,
+      "end_line": 612,
+      "critical_lines": [[595, 609]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the TypeORM MongoDB driver translate its configuration object into native MongoDB client settings?",
+        "behavior": "Translates driver configuration into native MongoDB client options using an allowlist and extra overrides.",
+        "keywords": "mongodb client settings whitelist pool extra",
+        "bug_symptom": "A configured MongoDB pool size fails to take effect as the native maximum pool size."
+      }
+    },
+    {
+      "id": "TO-05",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/util/DateUtils.ts",
+      "symbol": "mixedTimeToString",
+      "kind": "method",
+      "start_line": 168,
+      "end_line": 187,
+      "critical_lines": [[172, 184]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM format a date instance or raw time string into a zero-padded colon-separated clock string?",
+        "behavior": "Formats a date object or time string into a zero-padded colon-separated clock string.",
+        "keywords": "time formatting zero pad hours seconds",
+        "bug_symptom": "Single-digit hours or minutes serialize as clock strings without leading zeros."
+      }
+    },
+    {
+      "id": "TO-06",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-runner/BaseQueryRunner.ts",
+      "symbol": "isDefaultColumnLength",
+      "kind": "method",
+      "start_line": 670,
+      "end_line": 698,
+      "critical_lines": [
+        [676, 687],
+        [689, 695]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM decide whether a database column's length simply matches the driver's implicit default?",
+        "behavior": "Checks whether a column length matches the driver's default when no explicit length is declared.",
+        "keywords": "column length default driver metadata comparison",
+        "bug_symptom": "Schema synchronization flags a driver's implicit default column length as mismatched due to string formatting differences."
+      }
+    },
+    {
+      "id": "TO-07",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/platform/PlatformTools.ts",
+      "symbol": "formatSql",
+      "kind": "method",
+      "start_line": 197,
+      "end_line": 213,
+      "critical_lines": [[198, 212]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM pretty-print SQL strings for console output with special handling for Oracle?",
+        "behavior": "Pretty-prints SQL strings with four-space indentation using the PL/SQL dialect for Oracle.",
+        "keywords": "pretty print sql oracle dialect indentation",
+        "bug_symptom": "Logged Oracle SQL queries fail formatting because standard SQL dialect rules are applied instead of PL/SQL."
+      }
+    },
+    {
+      "id": "TO-08",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/metadata/EmbeddedMetadata.ts",
+      "symbol": "buildPartialPrefix",
+      "kind": "method",
+      "start_line": 230,
+      "end_line": 249,
+      "critical_lines": [[232, 248]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM turn an embedded object's prefix setting into column-name prefix segments?",
+        "behavior": "Converts an embedded object's prefix option into validated column-name prefix segments.",
+        "keywords": "embedded column prefix option validation segments",
+        "bug_symptom": "Setting an embedded prefix option to false still prepends the property name to child columns."
+      }
+    },
+    {
+      "id": "TO-09",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/schema-builder/table/Table.ts",
+      "symbol": "create",
+      "kind": "method",
+      "start_line": 422,
+      "end_line": 463,
+      "critical_lines": [[423, 460]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM convert an entity descriptor and driver into a relational schema definition object?",
+        "behavior": "Builds a relational schema definition from an entity descriptor while omitting virtual columns and unsynchronized indices.",
+        "keywords": "schema definition entity descriptor virtual columns indices",
+        "bug_symptom": "Generated schema table definitions unexpectedly include virtual entity properties as database columns."
+      }
+    },
+    {
+      "id": "TO-10",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts",
+      "symbol": "transformRawResultsGroup",
+      "kind": "method",
+      "start_line": 186,
+      "end_line": 267,
+      "critical_lines": [
+        [193, 215],
+        [243, 264]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM hydrate a grouped set of raw SQL rows into one entity while telling an all-null row apart from a missing join?",
+        "behavior": "Hydrates a grouped raw SQL result into one entity while distinguishing all-null rows from missing joins.",
+        "keywords": "raw rows hydration discriminator null primary key",
+        "bug_symptom": "An unmatched left join materializes an empty entity shell instead of returning undefined."
+      }
+    },
+    {
+      "id": "TO-11",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/subscriber/Broadcaster.ts",
+      "symbol": "broadcastLoadEvent",
+      "kind": "method",
+      "start_line": 917,
+      "end_line": 991,
+      "critical_lines": [
+        [941, 960],
+        [962, 989]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM recursively fire post-load listeners and subscribers across loaded relations without triggering lazy-relation queries?",
+        "behavior": "Recursively dispatches post-load hooks across loaded entity relations without invoking lazy-relation getters.",
+        "keywords": "post load event recursive lazy relation subscribers",
+        "bug_symptom": "Dispatching post-load hooks triggers unexpected database queries by touching unloaded lazy-relation getters."
+      }
+    },
+    {
+      "id": "TO-12",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/schema-builder/RdbmsSchemaBuilder.ts",
+      "symbol": "createTypeormMetadataTable",
+      "kind": "method",
+      "start_line": 1368,
+      "end_line": 1445,
+      "critical_lines": [[1380, 1444]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM provision its internal service metadata table for views and generated columns, including its primary-key workaround on Spanner?",
+        "behavior": "Provisions the internal metadata service table with all six columns marked primary on Spanner.",
+        "keywords": "internal metadata table spanner primary key columns",
+        "bug_symptom": "Creating the internal metadata service table fails on Spanner because no primary key is defined."
+      }
+    },
+    {
+      "id": "TO-13",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts",
+      "symbol": "transformJoins",
+      "kind": "method",
+      "start_line": 304,
+      "end_line": 365,
+      "critical_lines": [
+        [327, 345],
+        [348, 360]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM map joined SQL query rows onto an entity's relation or custom property while avoiding properties that belong to a different single-table inheritance subtype?",
+        "behavior": "Hydrates joined SQL rows onto matching relation or mapped fields while turning empty single joins into null.",
+        "keywords": "joined row relation hydration inheritance null",
+        "bug_symptom": "A left-joined single relation stays undefined instead of null when no matching rows exist."
+      }
+    },
+    {
+      "id": "TO-14",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/util/OrmUtils.ts",
+      "symbol": "parseSqlCheckExpression",
+      "kind": "method",
+      "start_line": 318,
+      "end_line": 384,
+      "critical_lines": [
+        [322, 329],
+        [342, 381]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM extract enum literal values from a SQL varchar check constraint with an IN list?",
+        "behavior": "Parses quoted enum literal values from a SQL varchar check constraint while respecting escaped quotes.",
+        "keywords": "sql check constraint enum parser escaped quotes",
+        "bug_symptom": "Enum values containing escaped apostrophes inside a SQL check constraint are split incorrectly during reflection."
+      }
+    },
+    {
+      "id": "TO-15",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/data-source/DataSource.ts",
+      "symbol": "buildMetadatas",
+      "kind": "method",
+      "start_line": 738,
+      "end_line": 791,
+      "critical_lines": [[743, 789]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM initialize subscribers, entity descriptors, and migrations, validate them, and bind active-record classes to a database connection?",
+        "behavior": "Builds connection subscribers, entity descriptors, and migrations, validates non-view entities, and binds active-record classes.",
+        "keywords": "connection initialization subscribers entities migrations validation",
+        "bug_symptom": "View entities fail strict schema validation while initializing a database connection."
+      }
+    },
+    {
+      "id": "TO-16",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/SoftDeleteQueryBuilder.ts",
+      "symbol": "execute",
+      "kind": "method",
+      "start_line": 58,
+      "end_line": 157,
+      "critical_lines": [
+        [64, 108],
+        [116, 155]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM run a soft-deletion or restoration query with optional transaction scoping, returning-column updates, and lifecycle broadcasts?",
+        "behavior": "Executes a soft-delete or restore query inside an optional transaction with lifecycle broadcasts and returning updates.",
+        "keywords": "soft delete restore transaction returning hooks",
+        "bug_symptom": "Soft-deleting entities leaks an internally created query runner when query execution throws an error."
+      }
+    },
+    {
+      "id": "TO-17",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/entity-manager/MongoEntityManager.ts",
+      "symbol": "findByIds",
+      "kind": "method",
+      "start_line": 191,
+      "end_line": 244,
+      "critical_lines": [
+        [201, 220],
+        [226, 243]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM fetch multiple MongoDB documents from a list of string, object-identifier, or entity inputs?",
+        "behavior": "Fetches multiple MongoDB documents matching normalized string, object-identifier, or entity inputs.",
+        "keywords": "mongodb lookup identifiers filter cursor projection",
+        "bug_symptom": "Passing string hex identifiers into a batch MongoDB lookup returns no matching documents."
+      }
+    },
+    {
+      "id": "TO-18",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/metadata/ColumnMetadata.ts",
+      "symbol": "getEntityValueMap",
+      "kind": "method",
+      "start_line": 602,
+      "end_line": 723,
+      "critical_lines": [
+        [620, 675],
+        [684, 718]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM extract a column's value into a nested object shape across embedded objects, embedded arrays, and non-lazy relations?",
+        "behavior": "Extracts a column value into nested objects across embedded fields, embedded arrays, and non-lazy relations.",
+        "keywords": "nested embedded array value map relation",
+        "bug_symptom": "Reading a column inside a nested embedded array drops the outer object structure."
+      }
+    },
+    {
+      "id": "TO-19",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/metadata/RelationMetadata.ts",
+      "symbol": "getEntityValue",
+      "kind": "method",
+      "start_line": 413,
+      "end_line": 483,
+      "critical_lines": [[428, 469]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM read a relation property from an entity, supporting nested embedded parents and cached lazy-relation values?",
+        "behavior": "Reads a relation value across nested embedded parents while preferring cached lazy backing fields.",
+        "keywords": "embedded relation value lazy backing field",
+        "bug_symptom": "Reading an already loaded lazy relation returns undefined instead of the cached backing value."
+      }
+    },
+    {
+      "id": "TO-20",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "symbol": "executeEntitiesAndRawResults",
+      "kind": "method",
+      "start_line": 3470,
+      "end_line": 3766,
+      "critical_lines": [
+        [3510, 3636],
+        [3752, 3760]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM combine two-query distinct-identifier pagination, raw-to-entity hydration, load events, and cycle-safe query-strategy relation loading?",
+        "behavior": "Executes joined pagination via a distinct-key subquery before hydrating entities and loading query-strategy relations.",
+        "keywords": "pagination distinct subquery hydration eager cycle sequential",
+        "bug_symptom": "Paginating a joined select query returns fewer entities than the requested limit."
+      }
+    },
+    {
+      "id": "TO-21",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/persistence/SubjectExecutor.ts",
+      "symbol": "executeInsertOperations",
+      "kind": "method",
+      "start_line": 353,
+      "end_line": 514,
+      "critical_lines": [
+        [367, 414],
+        [434, 491]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM partition persistence inserts into bulk versus single-row runs across MongoDB, Oracle, SAP, and tree entities?",
+        "behavior": "Partitions pending persistence inserts into bulk writes or single-row runs for special drivers and trees.",
+        "keywords": "bulk insert single row tree oracle sap",
+        "bug_symptom": "Inserting multiple default-only entities fails with invalid multi-row SQL insert syntax."
+      }
+    },
+    {
+      "id": "TO-22",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/metadata-builder/EntityMetadataBuilder.ts",
+      "symbol": "build",
+      "kind": "method",
+      "start_line": 75,
+      "end_line": 435,
+      "critical_lines": [
+        [165, 283],
+        [393, 432]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM orchestrate the full entity metadata assembly pipeline including inheritance order, join-column unique constraints, junction tables, and generated columns?",
+        "behavior": "Orchestrates full entity metadata assembly across inheritance, relations, junction tables, and dialect-specific constraints.",
+        "keywords": "metadata pipeline inheritance unique index junction closure",
+        "bug_symptom": "Single-table inheritance child descriptors miss inherited parent columns during metadata assembly."
+      }
+    },
+    {
+      "id": "TO-23",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/UpdateQueryBuilder.ts",
+      "symbol": "createUpdateExpression",
+      "kind": "method",
+      "start_line": 517,
+      "end_line": 763,
+      "critical_lines": [
+        [548, 673],
+        [730, 762]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM assemble the SQL UPDATE statement with dialect-specific nulls, spatial expressions, SQLite JSON wrapping, version bumps, and returning clauses?",
+        "behavior": "Builds SQL UPDATE statements with dialect-specific null, spatial, JSON, version, and returning clauses.",
+        "keywords": "update statement spatial json version returning dialects",
+        "bug_symptom": "Updating a spatial column emits invalid SQL syntax for the active database dialect."
+      }
+    },
+    {
+      "id": "TO-24",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/migration/MigrationExecutor.ts",
+      "symbol": "executePendingMigrations",
+      "kind": "method",
+      "start_line": 197,
+      "end_line": 393,
+      "critical_lines": [
+        [267, 314],
+        [325, 387]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM run unapplied migrations while enforcing transaction modes, fake recording, lifecycle hooks, and rollback safety?",
+        "behavior": "Runs pending database migrations while enforcing transaction mode rules, fake recording, and rollback safety.",
+        "keywords": "pending migrations transaction mode fake hooks rollback",
+        "bug_symptom": "A rollback failure hides the original migration error when a pending migration throws."
+      }
+    },
+    {
+      "id": "TO-25",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/InsertQueryBuilder.ts",
+      "symbol": "createInsertExpression",
+      "kind": "method",
+      "start_line": 432,
+      "end_line": 768,
+      "critical_lines": [
+        [525, 715],
+        [740, 765]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM generate SQL INSERT statements covering dialect upsert clauses, default values, returning syntax, and SQL Server identity insertion?",
+        "behavior": "Generates SQL INSERT statements covering dialect upserts, default rows, returning clauses, and SQL Server identity toggles.",
+        "keywords": "insert upsert conflict duplicate key identity spanner",
+        "bug_symptom": "Upserting with an empty overwrite list fails on MySQL instead of ignoring duplicate rows."
+      }
+    },
+    {
+      "id": "TO-26",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/JoinAttribute.ts",
+      "symbol": "metadata",
+      "kind": "method",
+      "start_line": 201,
+      "end_line": 215,
+      "critical_lines": [[203, 212]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM resolve the target entity definition for a join clause when it could be a relation path, a raw entity class, or a custom mapped entity override?",
+        "behavior": "Resolves a join clause's target entity descriptor from its relation, joined class, or mapping override.",
+        "keywords": "join target entity definition fallback",
+        "bug_symptom": "A custom join to a non-relation entity class loses its column mappings because no descriptor is resolved."
+      }
+    },
+    {
+      "id": "TO-27",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/cache/RedisQueryResultCache.ts",
+      "symbol": "connect",
+      "kind": "method",
+      "start_line": 50,
+      "end_line": 98,
+      "critical_lines": [
+        [52, 68],
+        [84, 96]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM initialize its Redis query cache client across standard redis, ioredis, and ioredis cluster configurations?",
+        "behavior": "Initializes the Redis query cache client for standalone, ioredis, or cluster configurations.",
+        "keywords": "redis cluster cache client initialization",
+        "bug_symptom": "Transient Redis socket errors crash the process even when cache error ignoring is enabled."
+      }
+    },
+    {
+      "id": "TO-28",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/DeleteQueryBuilder.ts",
+      "symbol": "createDeleteExpression",
+      "kind": "method",
+      "start_line": 303,
+      "end_line": 318,
+      "critical_lines": [[308, 317]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "Where does TypeORM format the SQL DELETE statement with driver-specific returning clauses for SQL Server, Spanner, and other dialects?",
+        "behavior": "Formats a SQL DELETE statement placing returning clauses appropriately for SQL Server, Spanner, or other dialects.",
+        "keywords": "delete sql returning output dialect",
+        "bug_symptom": "A delete query with returning columns fails because OUTPUT is placed after WHERE on SQL Server."
+      }
+    },
+    {
+      "id": "TO-29",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/util/DepGraph.ts",
+      "symbol": "removeNode",
+      "kind": "method",
+      "start_line": 78,
+      "end_line": 94,
+      "critical_lines": [[79, 93]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM's dependency graph utility delete a vertex along with every reference to it in other vertices' edge lists?",
+        "behavior": "Removes a vertex from the dependency graph and strips its references from surviving adjacency lists.",
+        "keywords": "dependency graph delete vertex edges",
+        "bug_symptom": "Topological sorting encounters dangling references after deleting a vertex from the dependency graph."
+      }
+    },
+    {
+      "id": "TO-30",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/naming-strategy/DefaultNamingStrategy.ts",
+      "symbol": "relationConstraintName",
+      "kind": "method",
+      "start_line": 63,
+      "end_line": 77,
+      "critical_lines": [[69, 76]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM generate a deterministic default constraint name for a relation regardless of the order in which column names are passed?",
+        "behavior": "Computes a deterministic hashed relation constraint name independent of input column ordering.",
+        "keywords": "default naming relation constraint hash",
+        "bug_symptom": "Schema sync keeps recreating a relation constraint because equivalent columns passed in another order hash differently."
+      }
+    },
+    {
+      "id": "TO-31",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/metadata-args/MetadataArgsStorage.ts",
+      "symbol": "filterByTargetAndWithoutDuplicateRelationProperties",
+      "kind": "method",
+      "start_line": 368,
+      "end_line": 395,
+      "critical_lines": [[373, 391]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM deduplicate inherited relation property declarations across an ordered list of target classes while preserving subclass type overrides?",
+        "behavior": "Deduplicates inherited relation declarations across target classes while keeping higher-precedence subclass type overrides.",
+        "keywords": "inherited relation deduplicate target precedence",
+        "bug_symptom": "A subclass overriding an inherited relation property type still resolves to the parent class's type."
+      }
+    },
+    {
+      "id": "TO-32",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteDriver.ts",
+      "symbol": "normalizeDefault",
+      "kind": "method",
+      "start_line": 688,
+      "end_line": 730,
+      "critical_lines": [
+        [699, 701],
+        [711, 727]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM format column default values for SQLite, including booleans, simple enumerations, and JSON objects?",
+        "behavior": "Converts SQLite column defaults to SQL literals, wrapping object defaults in jsonb when typed accordingly.",
+        "keywords": "sqlite default value boolean enum jsonb",
+        "bug_symptom": "A SQLite jsonb column with an object default emits raw quoted text instead of a jsonb call."
+      }
+    },
+    {
+      "id": "TO-33",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/sqljs/SqljsDriver.ts",
+      "symbol": "save",
+      "kind": "method",
+      "start_line": 159,
+      "end_line": 202,
+      "critical_lines": [
+        [173, 180],
+        [184, 200]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "Where does TypeORM persist an exported sql.js database snapshot differently in Node.js versus browser storage?",
+        "behavior": "Persists an exported sql.js database snapshot to disk in Node.js or browser storage.",
+        "keywords": "sql.js export persist node browser storage",
+        "bug_symptom": "Saving a sql.js database throws in the browser when configured local forage storage is missing."
+      }
+    },
+    {
+      "id": "TO-34",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/better-sqlite3/BetterSqlite3Driver.ts",
+      "symbol": "buildTableName",
+      "kind": "method",
+      "start_line": 90,
+      "end_line": 117,
+      "critical_lines": [
+        [96, 101],
+        [104, 116]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does TypeORM qualify table names across attached database files in the better-sqlite3 driver?",
+        "behavior": "Qualifies better-sqlite3 table names with a hashed handle when referencing attached database files.",
+        "keywords": "better-sqlite3 attached database prefix handle",
+        "bug_symptom": "Queries against an attached better-sqlite3 database file emit unqualified table names."
+      }
+    },
+    {
+      "id": "TO-35",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/entity-manager/EntityManager.ts",
+      "symbol": "upsert",
+      "kind": "method",
+      "start_line": 752,
+      "end_line": 820,
+      "critical_lines": [
+        [778, 796],
+        [799, 819]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM decide which columns to overwrite during an insert-or-update operation on conflict?",
+        "behavior": "Determines non-conflict updatable columns and executes an insert-or-update conflict query with returning options.",
+        "keywords": "insert conflict overwrite columns update strategy",
+        "bug_symptom": "An insert-or-update operation tries to overwrite a generated column on conflict."
+      }
+    },
+    {
+      "id": "TO-36",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "symbol": "createLockExpression",
+      "kind": "method",
+      "start_line": 2792,
+      "end_line": 2887,
+      "critical_lines": [
+        [2797, 2818],
+        [2819, 2886]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM translate pessimistic read, write, and row-lock options into dialect-specific SQL locking clauses?",
+        "behavior": "Generates dialect-specific pessimistic SQL locking clauses with nowait or skip-locked modifiers.",
+        "keywords": "pessimistic row lock sql dialect clause",
+        "bug_symptom": "A pessimistic read query generates incompatible locking syntax on older MySQL or MariaDB versions."
+      }
+    },
+    {
+      "id": "TO-37",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/mysql/MysqlQueryRunner.ts",
+      "symbol": "dropTable",
+      "kind": "method",
+      "start_line": 561,
+      "end_line": 624,
+      "critical_lines": [
+        [580, 590],
+        [593, 621]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM remove a MySQL table while cleaning up its foreign keys, indices, and generated column metadata entries?",
+        "behavior": "Drops a MySQL table along with its foreign keys, indices, and generated column metadata rows.",
+        "keywords": "mysql remove table generated column metadata",
+        "bug_symptom": "Dropping a MySQL table leaves stale generated column expression rows in the internal metadata table."
+      }
+    },
+    {
+      "id": "TO-38",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/persistence/SubjectExecutor.ts",
+      "symbol": "executeSoftRemoveOperations",
+      "kind": "method",
+      "start_line": 730,
+      "end_line": 836,
+      "critical_lines": [
+        [738, 793],
+        [828, 835]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM execute soft-removal persistence operations across MongoDB and SQL drivers without issuing concurrent queries on a single PostgreSQL client?",
+        "behavior": "Executes persistence soft-removal across MongoDB and SQL, running PostgreSQL and CockroachDB subjects sequentially.",
+        "keywords": "soft delete persistence sequential postgres mongodb",
+        "bug_symptom": "Bulk soft-removal triggers concurrent query warnings on a single PostgreSQL connection."
+      }
+    },
+    {
+      "id": "TO-39",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/react-native/ReactNativeDriver.ts",
+      "symbol": "prepareHydratedValue",
+      "kind": "method",
+      "start_line": 401,
+      "end_line": 472,
+      "critical_lines": [
+        [428, 447],
+        [454, 463]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM convert raw SQLite column values in React Native SQLite, especially fixing datetime strings for Safari and iOS web views?",
+        "behavior": "Hydrates raw React Native SQLite values, rewriting datetime strings with T and UTC Z for Safari.",
+        "keywords": "react native sqlite hydrate datetime safari",
+        "bug_symptom": "Datetime values loaded through React Native SQLite become invalid dates on Safari or iOS web views."
+      }
+    },
+    {
+      "id": "TO-40",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/RelationLoader.ts",
+      "symbol": "loadOneToManyOrOneToOneNotOwner",
+      "kind": "method",
+      "start_line": 212,
+      "end_line": 283,
+      "critical_lines": [
+        [235, 246],
+        [248, 280]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM fetch inverse one-to-many or non-owning one-to-one related entities for both single and composite foreign keys?",
+        "behavior": "Loads inverse one-to-many or non-owning one-to-one entities using single or composite join predicates.",
+        "keywords": "inverse relation loader composite join columns",
+        "bug_symptom": "Loading inverse relations for entities with composite primary keys generates wrong filter predicates."
+      }
+    },
+    {
+      "id": "TO-41",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/cache/DbQueryResultCache.ts",
+      "symbol": "storeInCache",
+      "kind": "method",
+      "start_line": 235,
+      "end_line": 312,
+      "critical_lines": [
+        [248, 258],
+        [261, 306]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM write or update database-backed query result cache entries safely under replication, SQL Server, Oracle, and Spanner?",
+        "behavior": "Stores database-backed query cache entries on a master runner with dialect-specific parameter and LOB handling.",
+        "keywords": "database query cache replication oracle spanner",
+        "bug_symptom": "Updating a database query cache entry by SQL text fails with an Oracle LOB comparison error."
+      }
+    },
+    {
+      "id": "TO-42",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/QueryBuilder.ts",
+      "symbol": "createWhereExpression",
+      "kind": "method",
+      "start_line": 871,
+      "end_line": 949,
+      "critical_lines": [
+        [884, 897],
+        [902, 926]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "Where does TypeORM prevent empty filter criteria on write queries and automatically append soft-delete and inheritance discriminator predicates?",
+        "behavior": "Builds SQL WHERE clauses while rejecting empty write filters and applying soft-delete and inheritance filters.",
+        "keywords": "where clause empty guard soft delete discriminator",
+        "bug_symptom": "Passing an empty nested filter object to an update query would modify every table row."
+      }
+    },
+    {
+      "id": "TO-43",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/repository/TreeRepository.ts",
+      "symbol": "createAncestorsQueryBuilder",
+      "kind": "method",
+      "start_line": 326,
+      "end_line": 437,
+      "critical_lines": [
+        [334, 373],
+        [408, 434]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM build the query for fetching ancestor nodes across closure-table, nested-set, and materialized-path trees?",
+        "behavior": "Constructs ancestor queries for closure-table, nested-set, and materialized-path tree entities.",
+        "keywords": "tree ancestors closure nested set materialized path",
+        "bug_symptom": "Fetching materialized-path tree ancestors fails on SQLite because CONCAT is emitted instead of pipe concatenation."
+      }
+    },
+    {
+      "id": "TO-44",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/QueryExpressionMap.ts",
+      "symbol": "clone",
+      "kind": "method",
+      "start_line": 483,
+      "end_line": 549,
+      "critical_lines": [
+        [497, 505],
+        [529, 547]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does TypeORM duplicate internal query state including aliases, joins, filters, common table expressions, and insert-from-select subqueries?",
+        "behavior": "Duplicates internal query builder state including aliases, joins, filters, and nested subquery builders.",
+        "keywords": "duplicate query state expressions joins cte",
+        "bug_symptom": "Mutating a forked query builder leaks filter changes back into the original query state."
+      }
+    },
+    {
+      "id": "TO-45",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/cockroachdb/CockroachQueryRunner.ts",
+      "symbol": "dropColumn",
+      "kind": "method",
+      "start_line": 2244,
+      "end_line": 2453,
+      "critical_lines": [
+        [2268, 2326],
+        [2366, 2447]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM drop a column in CockroachDB when it belongs to a primary key, unique index, sequence, generated column, or enum type?",
+        "behavior": "Drops a CockroachDB column after removing dependent keys, backing unique indices, sequences, and enum metadata.",
+        "keywords": "cockroachdb remove column unique index sequence enum",
+        "bug_symptom": "Dropping a CockroachDB column fails because unique constraints must be dropped as backing indices."
+      }
+    },
+    {
+      "id": "TO-46",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/sap/SapQueryRunner.ts",
+      "symbol": "renameTable",
+      "kind": "method",
+      "start_line": 845,
+      "end_line": 1071,
+      "critical_lines": [
+        [910, 964],
+        [975, 1020]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM rename a table in SAP HANA without hitting errors from foreign keys referencing its primary key?",
+        "behavior": "Renames a SAP HANA table by temporarily dropping inbound foreign keys before renaming the primary key.",
+        "keywords": "sap hana rename table referential foreign keys",
+        "bug_symptom": "Renaming a SAP HANA table fails when renaming its primary key because inbound foreign keys still reference it."
+      }
+    },
+    {
+      "id": "TO-47",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts",
+      "symbol": "recreateTable",
+      "kind": "method",
+      "start_line": 2224,
+      "end_line": 2452,
+      "critical_lines": [
+        [2239, 2247],
+        [2250, 2324]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM rebuild a SQLite table through a temporary copy while migrating data, indices, and generated column metadata?",
+        "behavior": "Rebuilds a SQLite table using a temporary copy to migrate non-generated rows and swap names.",
+        "keywords": "sqlite temporary table copy migration indices",
+        "bug_symptom": "Altering a SQLite table tries to copy generated columns into the temporary table insert statement and fails."
+      }
+    },
+    {
+      "id": "TO-48",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/aurora-mysql/AuroraMysqlQueryRunner.ts",
+      "symbol": "addColumn",
+      "kind": "method",
+      "start_line": 645,
+      "end_line": 810,
+      "critical_lines": [
+        [679, 764],
+        [774, 804]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM add a new column in Aurora MySQL when modifying an existing composite primary key that already has an auto-increment column?",
+        "behavior": "Adds an Aurora MySQL column, temporarily clearing auto-increment when modifying an existing composite primary key.",
+        "keywords": "aurora mysql composite primary key auto-increment",
+        "bug_symptom": "Adding a primary column in Aurora MySQL fails to drop the key while auto-increment remains enabled."
+      }
+    },
+    {
+      "id": "TO-49",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts",
+      "symbol": "loadTables",
+      "kind": "method",
+      "start_line": 1885,
+      "end_line": 2190,
+      "critical_lines": [
+        [1934, 1966],
+        [2032, 2088]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM introspect tables, array column types, null-filtered indices, and generated expressions from Google Cloud Spanner's information schema?",
+        "behavior": "Introspects Spanner table schemas, array column types, null-filtered indices, and stored generated column expressions.",
+        "keywords": "spanner introspect information schema array null-filtered index",
+        "bug_symptom": "Loading Spanner tables misparses array column types from information schema metadata."
+      }
+    },
+    {
+      "id": "TO-50",
+      "repo": "typeorm",
+      "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+      "file": "packages/typeorm/src/query-builder/RelationIdLoader.ts",
+      "symbol": "loadForManyToOneAndOneToOneOwner",
+      "kind": "method",
+      "start_line": 409,
+      "end_line": 582,
+      "critical_lines": [
+        [424, 486],
+        [527, 572]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does TypeORM resolve foreign key identifiers for many-to-one and owning one-to-one relations using an in-memory fast path before falling back to SQL?",
+        "behavior": "Resolves owning relation foreign key IDs in memory before falling back to a SQL query.",
+        "keywords": "relation identifier owning foreign key fast path",
+        "bug_symptom": "Resolving owning relation IDs runs an extra SQL query even when related entities are already loaded."
+      }
+    },
+    {
+      "id": "CLI-01",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "git/client.go",
+      "symbol": "UncommittedChangeCount",
+      "kind": "method",
+      "start_line": 340,
+      "end_line": 358,
+      "critical_lines": [[341, 356]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the GitHub CLI count uncommitted changes in a local git working tree?",
+        "behavior": "Counts uncommitted working-tree entries by running git status in porcelain mode.",
+        "keywords": "git status uncommitted working tree line count",
+        "bug_symptom": "Blank trailing lines from porcelain git status inflate the reported uncommitted change count."
+      }
+    },
+    {
+      "id": "CLI-02",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/config/config.go",
+      "symbol": "LogoutWithCredential",
+      "kind": "method",
+      "start_line": 652,
+      "end_line": 679,
+      "critical_lines": [[656, 678]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does authentication coordinate credential cleanup and token renewal with concurrent refreshes while logging out an account?",
+        "behavior": "Coordinates account logout under the refresh lock, invoking a pre-logout callback before removing credentials.",
+        "keywords": "logout credential refresh lock revocation callback persistence",
+        "bug_symptom": "Signing out wipes local session credentials even when the pre-logout cleanup callback fails."
+      }
+    },
+    {
+      "id": "CLI-03",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/config/refreshable.go",
+      "symbol": "refreshableFromConfig",
+      "kind": "method",
+      "start_line": 282,
+      "end_line": 305,
+      "critical_lines": [[285, 304]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "Where does authentication config load a refreshable OAuth credential and its optional expiration fields from a config path?",
+        "behavior": "Loads and validates a refreshable OAuth credential and its expiration fields from configuration.",
+        "keywords": "config refreshable oauth token expiration fields validation",
+        "bug_symptom": "Loading a stored refreshable OAuth credential omits its expiration timestamp fields from config."
+      }
+    },
+    {
+      "id": "CLI-04",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/extension/manager.go",
+      "symbol": "InstallLocal",
+      "kind": "method",
+      "start_line": 217,
+      "end_line": 245,
+      "critical_lines": [
+        [218, 229],
+        [235, 243]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does GitHub CLI extension installation link a local directory and verify that its executable exists?",
+        "behavior": "Installs a local CLI extension via symlink after checking its expected executable exists.",
+        "keywords": "local extension install symlink executable validation",
+        "bug_symptom": "Installing a local extension succeeds even when its expected executable file is missing."
+      }
+    },
+    {
+      "id": "CLI-05",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/attachments/references.go",
+      "symbol": "attachmentArgsByPath",
+      "kind": "function",
+      "start_line": 340,
+      "end_line": 356,
+      "critical_lines": [[341, 355]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the attachment helper map uploaded or pending file arguments by their resolved absolute path?",
+        "behavior": "Maps attachment arguments by resolved absolute path while keeping only the first duplicate index.",
+        "keywords": "attachment absolute path index map deduplication",
+        "bug_symptom": "Duplicate attachment arguments overwrite the earlier entry index instead of keeping the first one."
+      }
+    },
+    {
+      "id": "CLI-06",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/iostreams/iostreams.go",
+      "symbol": "StartProgressIndicatorWithLabel",
+      "kind": "method",
+      "start_line": 304,
+      "end_line": 341,
+      "critical_lines": [
+        [305, 316],
+        [321, 340]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How do terminal I/O streams display or update a labeled spinner while falling back to text when spinners are disabled?",
+        "behavior": "Displays or updates a labeled stderr spinner, falling back to text when spinners are disabled.",
+        "keywords": "progress indicator spinner label prefix stderr fallback",
+        "bug_symptom": "Updating the progress indicator label while running spawns a duplicate spinner on stderr."
+      }
+    },
+    {
+      "id": "CLI-07",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/skills/install/install.go",
+      "symbol": "filterHiddenDirSkills",
+      "kind": "function",
+      "start_line": 1349,
+      "end_line": 1373,
+      "critical_lines": [[1352, 1372]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the skills install command exclude skills inside dot-prefixed directories unless explicitly allowed?",
+        "behavior": "Filters dot-prefixed skill directories during installation, warning or failing when none remain.",
+        "keywords": "skills install hidden directory filtering warning provenance",
+        "bug_symptom": "Installing skills silently accepts dot-prefixed directories without emitting a provenance warning."
+      }
+    },
+    {
+      "id": "CLI-08",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/agent-task/shared/log.go",
+      "symbol": "Follow",
+      "kind": "method",
+      "start_line": 31,
+      "end_line": 54,
+      "critical_lines": [[33, 53]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the agent task log renderer continuously poll log output and print only newly appended bytes?",
+        "behavior": "Polls raw agent task logs and renders only newly appended bytes on each update.",
+        "keywords": "agent task logs polling incremental diff stream",
+        "bug_symptom": "Following live agent task logs reprints the entire buffer on every poll instead of new bytes."
+      }
+    },
+    {
+      "id": "CLI-09",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/project/item-edit/item_edit.go",
+      "symbol": "runEditItem",
+      "kind": "function",
+      "start_line": 225,
+      "end_line": 255,
+      "critical_lines": [[228, 254]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the project item edit command resolve name-based identifiers and dispatch between clearing, draft updates, and field edits?",
+        "behavior": "Resolves project item identifiers and dispatches clearing, draft edits, or typed field updates.",
+        "keywords": "project item edit field resolution dispatch draft",
+        "bug_symptom": "Editing a project item exits with success when no edit flags were supplied."
+      }
+    },
+    {
+      "id": "CLI-10",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/discussion/view/view.go",
+      "symbol": "viewRun",
+      "kind": "function",
+      "start_line": 239,
+      "end_line": 341,
+      "critical_lines": [
+        [252, 276],
+        [281, 340]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the discussion view command route between browser opening, comment reply threads, and full discussion rendering?",
+        "behavior": "Routes discussion viewing between browser opening, comment reply threads, and pager-backed rendering.",
+        "keywords": "discussion view comment replies browser pager output",
+        "bug_symptom": "Opening a discussion comment thread in web mode launches the top-level discussion URL instead."
+      }
+    },
+    {
+      "id": "CLI-11",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/skills/discovery/discovery.go",
+      "symbol": "matchSkillConventions",
+      "kind": "function",
+      "start_line": 468,
+      "end_line": 525,
+      "critical_lines": [[481, 522]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does skill discovery classify a repository file path into standard, namespaced, plugin, or root skill layouts?",
+        "behavior": "Classifies repository skill markdown paths into standard, namespaced, plugin, or root conventions.",
+        "keywords": "skill discovery path convention namespace plugin nested",
+        "bug_symptom": "Repository skill discovery misclassifies a skill inside a nested plugins folder as a generic nested skill."
+      }
+    },
+    {
+      "id": "CLI-12",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/auth/status/status.go",
+      "symbol": "statusRun",
+      "kind": "function",
+      "start_line": 274,
+      "end_line": 414,
+      "critical_lines": [
+        [316, 367],
+        [369, 413]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the auth status command inspect active and inactive accounts across hosts and decide how to mask tokens and choose output streams?",
+        "behavior": "Checks auth status across hosts, masks tokens, and prints failing hosts to stderr.",
+        "keywords": "auth status hosts accounts token masking stderr",
+        "bug_symptom": "Running auth status exposes unmasked credential tokens in structured output when reveal is off."
+      }
+    },
+    {
+      "id": "CLI-13",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "api/queries_repo.go",
+      "symbol": "RepoAssignableActors",
+      "kind": "function",
+      "start_line": 1288,
+      "end_line": 1350,
+      "critical_lines": [[1319, 1349]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the API client paginate all users and bots that can be assigned in a GitHub repository?",
+        "behavior": "Paginates assignable user and bot accounts for a repository via GraphQL.",
+        "keywords": "repository assignable actors pagination users bots graphql",
+        "bug_symptom": "Repository assignee listings stop after the first hundred entries instead of fetching remaining pages."
+      }
+    },
+    {
+      "id": "CLI-14",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/discussion/client/client.go",
+      "symbol": "GetCommentReplies",
+      "kind": "method",
+      "start_line": 643,
+      "end_line": 776,
+      "critical_lines": [
+        [683, 707],
+        [742, 755]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the discussion GraphQL client paginate replies to a specific comment in either oldest-first or newest-first order?",
+        "behavior": "Paginates replies to a discussion comment node in oldest-first or newest-first order.",
+        "keywords": "discussion comment replies cursor pagination newest reverse",
+        "bug_symptom": "Fetching newest-first replies to a discussion comment returns them in oldest-first chronological order."
+      }
+    },
+    {
+      "id": "CLI-15",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/telemetry/telemetry.go",
+      "symbol": "SpawnSendTelemetry",
+      "kind": "function",
+      "start_line": 435,
+      "end_line": 488,
+      "critical_lines": [
+        [448, 467],
+        [470, 487]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does telemetry dispatch an event payload to a detached background child process without blocking on its completion?",
+        "behavior": "Dispatches a JSON telemetry payload over stdin to a detached background subprocess.",
+        "keywords": "telemetry detached subprocess stdin pipe payload background",
+        "bug_symptom": "Spawning background telemetry fails after changing working directory to temp with a relative executable path."
+      }
+    },
+    {
+      "id": "CLI-16",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/event/listen/listen.go",
+      "symbol": "listen",
+      "kind": "method",
+      "start_line": 291,
+      "end_line": 401,
+      "critical_lines": [
+        [304, 335],
+        [362, 399]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the event subscription streaming command recover from dropped connections, expired subscriptions, and transient failures?",
+        "behavior": "Maintains a live event stream with bounded recreation and backoff reset after real traffic.",
+        "keywords": "event stream subscription reconnect backoff expiration recovery",
+        "bug_symptom": "Event stream reconnection resets backoff immediately on servers that drop connections without traffic."
+      }
+    },
+    {
+      "id": "CLI-17",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "api/queries_pr_review.go",
+      "symbol": "SuggestedReviewerActorsForRepo",
+      "kind": "function",
+      "start_line": 567,
+      "end_line": 687,
+      "critical_lines": [[630, 684]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the pull request review API rank and cap suggested reviewers across Copilot, collaborators, and organization teams?",
+        "behavior": "Ranks and caps pull request reviewer candidates across Copilot, collaborators, and teams.",
+        "keywords": "pull request reviewer candidates quota teams collaborators",
+        "bug_symptom": "Pull request reviewer suggestions include the author themselves as a self-review candidate."
+      }
+    },
+    {
+      "id": "CLI-18",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/codespace/ssh.go",
+      "symbol": "selectSSHKeys",
+      "kind": "function",
+      "start_line": 323,
+      "end_line": 380,
+      "critical_lines": [
+        [330, 359],
+        [361, 379]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does codespace SSH choose between an explicit identity file, an existing automatic keypair, SSH config keys, and generating a new key?",
+        "behavior": "Selects codespace SSH identity keys across explicit flags, existing automatic keys, config, or generation.",
+        "keywords": "codespace ssh keypair identity config fallback generation",
+        "bug_symptom": "Connecting to a codespace via SSH generates a new keypair despite a valid key in SSH config."
+      }
+    },
+    {
+      "id": "CLI-19",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/release/download/download.go",
+      "symbol": "downloadAsset",
+      "kind": "function",
+      "start_line": 303,
+      "end_line": 360,
+      "critical_lines": [
+        [313, 329],
+        [345, 359]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does release download fetch binary assets and source archives while stripping legacy Codeload prefixes during redirects?",
+        "behavior": "Downloads release assets and archives while stripping legacy Codeload prefixes on redirect.",
+        "keywords": "release download archive redirect codeload filename disposition",
+        "bug_symptom": "Downloading a release source archive mutates redirect handling on the shared HTTP client."
+      }
+    },
+    {
+      "id": "CLI-20",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/pr/edit/edit.go",
+      "symbol": "editRun",
+      "kind": "function",
+      "start_line": 285,
+      "end_line": 449,
+      "critical_lines": [
+        [389, 405],
+        [409, 444]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the pull request edit command handle reviewer filtering, attachment uploads, and partial failure reporting before updating a PR?",
+        "behavior": "Updates a pull request after filtering self-reviewers and uploading body attachments.",
+        "keywords": "pull request edit reviewer author attachment upload",
+        "bug_symptom": "Interactive pull request editing leaves the pull request author selectable as a reviewer."
+      }
+    },
+    {
+      "id": "CLI-21",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/release/create/create.go",
+      "symbol": "createRun",
+      "kind": "function",
+      "start_line": 231,
+      "end_line": 571,
+      "critical_lines": [
+        [500, 515],
+        [536, 566]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the release create command safely upload assets by creating a temporary draft release and cleaning it up on failure?",
+        "behavior": "Creates a release with assets via a temporary draft, rolling back if upload fails.",
+        "keywords": "release create draft asset upload publish rollback",
+        "bug_symptom": "Creating a release with assets leaves an orphaned draft behind when asset upload fails."
+      }
+    },
+    {
+      "id": "CLI-22",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/issue/edit/edit.go",
+      "symbol": "NewCmdEdit",
+      "kind": "function",
+      "start_line": 62,
+      "end_line": 277,
+      "critical_lines": [
+        [146, 188],
+        [222, 249]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the issue edit command definition validate conflicting flags, interactive fallback, and multi-issue restrictions before executing?",
+        "behavior": "Configures issue edit flags and enforces conflict, interactive fallback, and multi-issue rules.",
+        "keywords": "issue edit flags validation interactive multiple issues",
+        "bug_symptom": "Running issue edit permits incompatible flag combinations like setting and removing a milestone together."
+      }
+    },
+    {
+      "id": "CLI-23",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/repo/create/create.go",
+      "symbol": "createFromLocal",
+      "kind": "function",
+      "start_line": 558,
+      "end_line": 752,
+      "critical_lines": [
+        [609, 658],
+        [726, 749]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does repository creation from a local git directory validate object formats, configure the remote, and push working versus bare repositories?",
+        "behavior": "Validates local git object format, creates the remote repository, and pushes or mirrors refs.",
+        "keywords": "repository create local format remote push mirror",
+        "bug_symptom": "Creating a repository from a bare local directory pushes only HEAD instead of mirroring all refs."
+      }
+    },
+    {
+      "id": "CLI-24",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/pr/create/create.go",
+      "symbol": "NewCmdCreate",
+      "kind": "function",
+      "start_line": 205,
+      "end_line": 425,
+      "critical_lines": [[296, 376]],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the pull request create command validate conflicting options like draft, web, fill modes, templates, dry runs, and attachments?",
+        "behavior": "Configures pull request creation flags, enforcing mutual exclusions, non-interactive requirements, and completions.",
+        "keywords": "pull request create flags conflict validation completion",
+        "bug_symptom": "Pull request creation accepts incompatible flag pairs such as combining draft with web mode."
+      }
+    },
+    {
+      "id": "CLI-25",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/skills/installer/installer.go",
+      "symbol": "streamInstallSkills",
+      "kind": "function",
+      "start_line": 359,
+      "end_line": 519,
+      "critical_lines": [
+        [403, 434],
+        [479, 518]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the skills installer deduplicate blob downloads, block path traversal, inject metadata, and stream files to disk?",
+        "behavior": "Streams deduplicated skill blob downloads safely to disk while injecting provenance frontmatter.",
+        "keywords": "skills installer streaming blob deduplication traversal frontmatter",
+        "bug_symptom": "Installing multiple skills downloads identical blob SHAs multiple times instead of deduplicating them."
+      }
+    },
+    {
+      "id": "CLI-26",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/featuredetection/feature_detection.go",
+      "symbol": "IssueFeatures",
+      "kind": "method",
+      "start_line": 228,
+      "end_line": 262,
+      "critical_lines": [
+        [229, 231],
+        [254, 259]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the GitHub CLI detect whether issue relationship support is available on a GitHub Enterprise Server host?",
+        "behavior": "Checks issue relationship feature support using GraphQL type introspection on Enterprise Server hosts.",
+        "keywords": "github cli enterprise issue feature detection introspection",
+        "bug_symptom": "Issue relationship commands report unsupported on Enterprise Server 3.19 or later hosts."
+      }
+    },
+    {
+      "id": "CLI-27",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/repo/create/create.go",
+      "symbol": "localInit",
+      "kind": "function",
+      "start_line": 877,
+      "end_line": 907,
+      "critical_lines": [
+        [879, 891],
+        [894, 904]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "During GitHub CLI repository creation, where is a new local git directory initialized with an optional object format and wired to an origin remote?",
+        "behavior": "Initializes a local git repository with optional object format and adds the origin remote.",
+        "keywords": "repository creation local git init origin remote",
+        "bug_symptom": "Initializing a new local repository mutates the caller's git client working directory handle."
+      }
+    },
+    {
+      "id": "CLI-28",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/codespace/ssh.go",
+      "symbol": "prepareSCPArgs",
+      "kind": "function",
+      "start_line": 786,
+      "end_line": 832,
+      "critical_lines": [
+        [798, 825],
+        [828, 830]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does codespace file copying sanitize remote paths, local filenames with leading dashes, and relative paths containing colons before invoking SCP?",
+        "behavior": "Validates and escapes remote paths, dash-prefixed names, and colon paths before running SCP.",
+        "keywords": "codespace scp copy remote escaping dash colon",
+        "bug_symptom": "Copying a local file containing a colon to a codespace is misparsed as a remote hostname."
+      }
+    },
+    {
+      "id": "CLI-29",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "api/queries_pr.go",
+      "symbol": "ReplaceActorsForAssignableByLogin",
+      "kind": "function",
+      "start_line": 619,
+      "end_line": 650,
+      "critical_lines": [
+        [625, 634],
+        [643, 649]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "Where does the GitHub CLI append the bot suffix when replacing assignees on a pull request or issue via GraphQL?",
+        "behavior": "Builds a GraphQL assignee-replacement mutation that appends the bot suffix for Copilot logins.",
+        "keywords": "graphql replace assignees bot suffix copilot login",
+        "bug_symptom": "Assigning Copilot to a pull request fails because its login lacks the required bot suffix."
+      }
+    },
+    {
+      "id": "CLI-30",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/workflow/run/run.go",
+      "symbol": "collectInputs",
+      "kind": "function",
+      "start_line": 213,
+      "end_line": 256,
+      "critical_lines": [[228, 247]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does triggering a GitHub Actions workflow run interactively prompt for choice, required, and optional dispatch inputs from YAML?",
+        "behavior": "Prompts interactively for choice, required, and optional GitHub Actions workflow dispatch inputs.",
+        "keywords": "workflow run dispatch yaml interactive input prompts",
+        "bug_symptom": "Running a workflow interactively accepts a blank value for a required text dispatch input."
+      }
+    },
+    {
+      "id": "CLI-31",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/ghcmd/cmd.go",
+      "symbol": "executable",
+      "kind": "function",
+      "start_line": 484,
+      "end_line": 520,
+      "critical_lines": [[492, 517]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the GitHub CLI resolve the path to its own running binary while preferring a matching symlink entry found on the system PATH?",
+        "behavior": "Resolves the running CLI binary path while preferring a matching symlink on system PATH.",
+        "keywords": "cli binary path lookup symlink resolution fallback",
+        "bug_symptom": "The CLI re-invokes a versioned binary path instead of the matching symlink entry on PATH."
+      }
+    },
+    {
+      "id": "CLI-32",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/skills/list/list.go",
+      "symbol": "parseInstalledSkill",
+      "kind": "function",
+      "start_line": 391,
+      "end_line": 439,
+      "critical_lines": [
+        [399, 408],
+        [416, 436]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does listing installed agent skills extract the display name, source repository, version ref, and pinned status from frontmatter metadata?",
+        "behavior": "Parses installed skill YAML frontmatter to extract name, source repository, version, and pinned status.",
+        "keywords": "skills list installed frontmatter metadata pinned version",
+        "bug_symptom": "Listing installed skills drops the pinned indicator when no separate version ref is recorded."
+      }
+    },
+    {
+      "id": "CLI-33",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/alias/list/list.go",
+      "symbol": "listRun",
+      "kind": "function",
+      "start_line": 42,
+      "end_line": 58,
+      "critical_lines": [[52, 57]],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "Where does the GitHub CLI alias listing command output all configured aliases as YAML and return a no-results error when none exist?",
+        "behavior": "Outputs all configured CLI command aliases as YAML or returns a no-results error.",
+        "keywords": "alias list configured yaml output empty error",
+        "bug_symptom": "Listing configured CLI aliases prints an empty map instead of reporting no aliases exist."
+      }
+    },
+    {
+      "id": "CLI-34",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/ruleset/shared/shared.go",
+      "symbol": "ParseRulesForDisplay",
+      "kind": "function",
+      "start_line": 70,
+      "end_line": 112,
+      "critical_lines": [
+        [74, 93],
+        [97, 105]
+      ],
+      "size_bucket": "short",
+      "queries": {
+        "conversational": "How does the GitHub CLI ruleset display helper sort rules and their parameters and format the originating ruleset source line?",
+        "behavior": "Sorts repository ruleset rules and parameters deterministically with originating source attribution.",
+        "keywords": "ruleset display sort rules parameters source branch",
+        "bug_symptom": "Displayed repository ruleset output changes rule ordering nondeterministically between consecutive runs."
+      }
+    },
+    {
+      "id": "CLI-35",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/api/api.go",
+      "symbol": "parseErrorResponse",
+      "kind": "function",
+      "start_line": 666,
+      "end_line": 737,
+      "critical_lines": [
+        [682, 701],
+        [712, 734]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the GitHub CLI api subcommand extract human-readable error text from JSON responses while preserving the response body reader?",
+        "behavior": "Extracts readable JSON error text from api responses while preserving the raw body reader.",
+        "keywords": "api command error response json body buffer",
+        "bug_symptom": "Failed api command requests consume and discard the original HTTP error response body."
+      }
+    },
+    {
+      "id": "CLI-36",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/pr/shared/editable.go",
+      "symbol": "EditFieldsSurvey",
+      "kind": "function",
+      "start_line": 372,
+      "end_line": 472,
+      "critical_lines": [
+        [386, 439],
+        [463, 469]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "Where does the GitHub CLI interactively prompt to edit pull request or issue metadata like reviewers, assignees, label additions and removals, projects, milestone, and issue type before asking to confirm submission?",
+        "behavior": "Prompts interactively to edit pull request or issue metadata fields before confirming submission.",
+        "keywords": "interactive pull request edit labels reviewer confirm",
+        "bug_symptom": "Unchecked default labels are never scheduled for removal when editing metadata interactively."
+      }
+    },
+    {
+      "id": "CLI-37",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/codespaces/api/api.go",
+      "symbol": "startCreate",
+      "kind": "method",
+      "start_line": 959,
+      "end_line": 1048,
+      "critical_lines": [
+        [998, 1009],
+        [1010, 1031]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the codespaces API client handle HTTP 202 accepted and HTTP 401 unauthorized permission-approval responses when provisioning a new codespace?",
+        "behavior": "Posts codespace creation requests and handles HTTP 202 progress and 401 permission-approval responses.",
+        "keywords": "codespaces api provisioning accepted unauthorized permissions url",
+        "bug_symptom": "Provisioning a codespace treats an HTTP 202 accepted response as a completed launch."
+      }
+    },
+    {
+      "id": "CLI-38",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/agent-task/capi/sessions.go",
+      "symbol": "ListLatestSessionsForViewer",
+      "kind": "method",
+      "start_line": 212,
+      "end_line": 291,
+      "critical_lines": [[258, 277]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does fetching the viewer's recent agent task sessions paginate results and deduplicate older sessions without hiding sessions that lack a resource ID?",
+        "behavior": "Paginates recent agent task sessions while deduplicating non-zero resource IDs without collapsing unattached ones.",
+        "keywords": "agent task sessions pagination deduplicate resource zero",
+        "bug_symptom": "Listing recent agent task sessions collapses distinct unattached sessions sharing a zero resource ID."
+      }
+    },
+    {
+      "id": "CLI-39",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/skills/preview/preview.go",
+      "symbol": "previewRun",
+      "kind": "function",
+      "start_line": 128,
+      "end_line": 256,
+      "critical_lines": [
+        [166, 230],
+        [235, 250]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does previewing a repository skill decide between interactive file selection and dumping all files, while collecting repository visibility telemetry without blocking?",
+        "behavior": "Previews a repository skill interactively or raw while recording visibility telemetry without blocking.",
+        "keywords": "skill preview interactive picker visibility telemetry timeout",
+        "bug_symptom": "Previewing a skill hangs waiting for repository visibility telemetry instead of timing out."
+      }
+    },
+    {
+      "id": "CLI-40",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/project/shared/queries/queries.go",
+      "symbol": "Projects",
+      "kind": "method",
+      "start_line": 1545,
+      "end_line": 1625,
+      "critical_lines": [
+        [1580, 1613],
+        [1615, 1623]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the GitHub CLI project board listing query paginate GraphQL results across user, organization, and authenticated viewer owners without over-fetching?",
+        "behavior": "Paginates GraphQL project board listings across user, org, or viewer owners up to the limit.",
+        "keywords": "project board listing graphql pagination owner limit",
+        "bug_symptom": "Listing project boards over-fetches past the requested limit on the final GraphQL page."
+      }
+    },
+    {
+      "id": "CLI-41",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/run/shared/shared.go",
+      "symbol": "ExportData",
+      "kind": "method",
+      "start_line": 164,
+      "end_line": 222,
+      "critical_lines": [
+        [174, 214],
+        [215, 218]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does structured JSON export for workflow runs serialize database IDs, workflow names, nested jobs and steps, and arbitrary fields?",
+        "behavior": "Exports workflow run fields, nested jobs and steps, and reflected struct fields to structured output.",
+        "keywords": "workflow run export json jobs steps reflection",
+        "bug_symptom": "Exporting workflow runs to JSON drops nested step completion timestamps on jobs."
+      }
+    },
+    {
+      "id": "CLI-42",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "api/query_builder.go",
+      "symbol": "RepositoryGraphQL",
+      "kind": "function",
+      "start_line": 555,
+      "end_line": 610,
+      "critical_lines": [[557, 608]],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "Where does the GitHub CLI expand requested repository metadata field names into a comma-separated GraphQL selection string?",
+        "behavior": "Expands requested repository metadata field names into GraphQL selection strings with nested subfields.",
+        "keywords": "repository graphql query builder field selection expansion",
+        "bug_symptom": "Requesting a composite repository field emits an invalid bare GraphQL selection without subfields."
+      }
+    },
+    {
+      "id": "CLI-43",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "internal/prompter/prompter.go",
+      "symbol": "multiSelectWithSearch",
+      "kind": "function",
+      "start_line": 372,
+      "end_line": 513,
+      "critical_lines": [
+        [396, 447],
+        [458, 509]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does the interactive multi-select prompt preserve existing selections and deduplicate options when users trigger repeated search queries?",
+        "behavior": "Runs a searchable multi-select prompt that preserves prior selections and deduplicates refreshed results.",
+        "keywords": "interactive multi select prompt search sentinel deduplicate",
+        "bug_symptom": "Running a new search inside a multi-select prompt clears previously selected entries."
+      }
+    },
+    {
+      "id": "CLI-44",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/issue/artifact/create/create.go",
+      "symbol": "readSource",
+      "kind": "function",
+      "start_line": 359,
+      "end_line": 412,
+      "critical_lines": [
+        [370, 383],
+        [384, 409]
+      ],
+      "size_bucket": "medium",
+      "queries": {
+        "conversational": "How does creating an issue artifact load content from body text, standard input, links, or local shortcut files and derive a fallback name?",
+        "behavior": "Loads issue artifact content from text, stdin, URL, or shortcut file with fallback naming.",
+        "keywords": "issue artifact creation source url shortcut filename",
+        "bug_symptom": "Creating a URL issue artifact includes colons or slashes in the auto-derived name."
+      }
+    },
+    {
+      "id": "CLI-45",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/skills/install/install.go",
+      "symbol": "installRun",
+      "kind": "function",
+      "start_line": 254,
+      "end_line": 512,
+      "critical_lines": [
+        [342, 361],
+        [394, 417]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does remote agent skill installation speculatively prefetch the HEAD tree in parallel and redirect when upstream provenance metadata points to another repository?",
+        "behavior": "Installs remote skills with speculative HEAD tree prefetching and upstream provenance redirection.",
+        "keywords": "skill installation speculative head tree upstream redirect",
+        "bug_symptom": "Installing a remote skill discards a valid prefetched HEAD tree when its root OID differs from the commit SHA."
+      }
+    },
+    {
+      "id": "CLI-46",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/agent-task/shared/log.go",
+      "symbol": "renderLogEntry",
+      "kind": "function",
+      "start_line": 91,
+      "end_line": 269,
+      "critical_lines": [
+        [110, 112],
+        [128, 164]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the GitHub CLI render coding agent task log chunks, skipping unfinished tool calls and formatting file views, shell commands, edits, and unknown tools?",
+        "behavior": "Renders streaming coding agent task log chunks across assistant text and completed tool calls.",
+        "keywords": "agent task log rendering tool calls markdown",
+        "bug_symptom": "Viewing agent task logs prints duplicate incomplete tool calls mid-stream before arguments finish."
+      }
+    },
+    {
+      "id": "CLI-47",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/extension/browse/model.go",
+      "symbol": "Update",
+      "kind": "method",
+      "start_line": 145,
+      "end_line": 362,
+      "critical_lines": [
+        [156, 174],
+        [319, 353]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does the interactive GitHub extension browser state machine handle stale README loads, live filtering, and blocking quit or overlapping install and remove actions?",
+        "behavior": "Handles extension browser TUI events for resizing, stale README loads, filtering, and busy locks.",
+        "keywords": "extension browser tui stale readme filter busy",
+        "bug_symptom": "The extension browser overwrites the preview pane with a stale README from a previously selected item."
+      }
+    },
+    {
+      "id": "CLI-48",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/codespace/create.go",
+      "symbol": "Create",
+      "kind": "method",
+      "start_line": 129,
+      "end_line": 352,
+      "critical_lines": [
+        [248, 272],
+        [324, 335]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does provisioning a new GitHub Codespace handle devcontainer selection, web mode shortcuts, machine picking, and extra-permissions authorization errors?",
+        "behavior": "Drives interactive codespace creation across repo, branch, devcontainer, machine selection, and permission approvals.",
+        "keywords": "codespace provisioning devcontainer machine permissions web mode",
+        "bug_symptom": "Provisioning a codespace prompts for a devcontainer even when only one default configuration exists."
+      }
+    },
+    {
+      "id": "CLI-49",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/run/view/view.go",
+      "symbol": "runView",
+      "kind": "function",
+      "start_line": 220,
+      "end_line": 476,
+      "critical_lines": [
+        [336, 355],
+        [404, 415]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does viewing a GitHub Actions workflow run choose between structured export, browser opening, zipped log display, and the summary view with annotations and artifacts?",
+        "behavior": "Coordinates workflow run viewing across export, browser opening, zip logs, and summary annotations.",
+        "keywords": "workflow run viewing logs artifacts annotations exit",
+        "bug_symptom": "Viewing a workflow run hides fine-grained token guidance when fetching annotations returns HTTP 403."
+      }
+    },
+    {
+      "id": "CLI-50",
+      "repo": "cli",
+      "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+      "file": "pkg/cmd/repo/edit/edit.go",
+      "symbol": "interactiveRepoEdit",
+      "kind": "function",
+      "start_line": 392,
+      "end_line": 557,
+      "critical_lines": [
+        [466, 478],
+        [502, 524]
+      ],
+      "size_bucket": "long",
+      "queries": {
+        "conversational": "How does interactive repository editing prompt for topics, visibility change warnings, merge strategies, and squash commit message defaults?",
+        "behavior": "Prompts interactively for repository settings including topics, visibility warnings, and merge strategies.",
+        "keywords": "interactive repository edit visibility merge strategies topics",
+        "bug_symptom": "Interactive repository editing permits disabling every available merge strategy at the same time."
+      }
+    }
+  ],
+  "command_checks": [
+    {
+      "id": "CC-TO-01",
+      "repo": "typeorm",
+      "kind": "outline",
+      "command": "outline packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "expected_file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "expected_symbols": [
+        {
+          "name": "SelectQueryBuilder",
+          "start_line": 52,
+          "end_line": 4677
+        },
+        {
+          "name": "select",
+          "start_line": 157,
+          "end_line": 183
+        },
+        {
+          "name": "createOrderByExpression",
+          "start_line": 2615,
+          "end_line": 2679
+        },
+        {
+          "name": "createJoinTreeRecursively",
+          "start_line": 2369,
+          "end_line": 2573
+        }
+      ]
+    },
+    {
+      "id": "CC-TO-02",
+      "repo": "typeorm",
+      "kind": "symbol",
+      "command": "symbol packages/typeorm/src/query-builder/SelectQueryBuilder.ts:createOrderByExpression",
+      "expected_ranges": [["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 2615, 2679]],
+      "expected_substrings": ["Unsafe order-by value", "DriverUtils.buildAlias"]
+    },
+    {
+      "id": "CC-TO-03",
+      "repo": "typeorm",
+      "kind": "symbol",
+      "command": "symbol packages/typeorm/src/query-builder/SelectQueryBuilder.ts:createJoinTreeRecursively",
+      "expected_ranges": [["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 2369, 2573]],
+      "expected_substrings": ["nestChildJoins", "does not have join columns"]
+    },
+    {
+      "id": "CC-TO-04",
+      "repo": "typeorm",
+      "kind": "regex",
+      "command": "regex -F \"Unsafe order-by value\" packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "expected_file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "expected_lines": [2633],
+      "expected_ranges": [["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 2615, 2679]],
+      "expected_substrings": ["Unsafe order-by value"]
+    },
+    {
+      "id": "CC-TO-05",
+      "repo": "typeorm",
+      "kind": "regex",
+      "command": "regex \"Unsafe order-by value|does not have join columns\" packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "expected_file": "packages/typeorm/src/query-builder/SelectQueryBuilder.ts",
+      "expected_ranges": [
+        ["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 2615, 2679],
+        ["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 2369, 2573]
+      ],
+      "expected_substrings": ["Unsafe order-by value", "does not have join columns"]
+    },
+    {
+      "id": "CC-TO-06",
+      "repo": "typeorm",
+      "kind": "chain",
+      "command": "outline packages/typeorm/src/query-builder/SelectQueryBuilder.ts && regex -F \"Unsafe order-by value\" packages/typeorm/src/query-builder/SelectQueryBuilder.ts && symbol packages/typeorm/src/query-builder/SelectQueryBuilder.ts:select",
+      "expected_sections": 3,
+      "expected_symbols": ["SelectQueryBuilder", "createOrderByExpression", "select"],
+      "expected_ranges": [["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 157, 183]],
+      "expected_substrings": ["Unsafe order-by value", "queryType = \"select\""]
+    },
+    {
+      "id": "CC-TO-07",
+      "repo": "typeorm",
+      "kind": "chain",
+      "command": "outline packages/typeorm/src/query-builder/SelectQueryBuilder.ts && files packages/typeorm/src/__nonexistent_bench_dir__ && symbol packages/typeorm/src/query-builder/SelectQueryBuilder.ts:select",
+      "expected_sections": 3,
+      "expected_error_sections": [2],
+      "expected_symbols": ["SelectQueryBuilder", "select"],
+      "expected_ranges": [["packages/typeorm/src/query-builder/SelectQueryBuilder.ts", 157, 183]]
+    },
+    {
+      "id": "CC-CLI-01",
+      "repo": "cli",
+      "kind": "outline",
+      "command": "outline pkg/cmd/pr/create/create.go",
+      "expected_file": "pkg/cmd/pr/create/create.go",
+      "expected_symbols": [
+        {
+          "name": "NewCreateContext",
+          "start_line": 771,
+          "end_line": 1080
+        },
+        {
+          "name": "submitPR",
+          "start_line": 1095,
+          "end_line": 1160
+        },
+        {
+          "name": "renderPullRequestPlain",
+          "start_line": 1162,
+          "end_line": 1189
+        }
+      ]
+    },
+    {
+      "id": "CC-CLI-02",
+      "repo": "cli",
+      "kind": "symbol",
+      "command": "symbol pkg/cmd/pr/create/create.go:submitPR",
+      "expected_ranges": [["pkg/cmd/pr/create/create.go", 1095, 1160]],
+      "expected_substrings": ["pull request title must not be blank", "UploadAndAttach"]
+    },
+    {
+      "id": "CC-CLI-03",
+      "repo": "cli",
+      "kind": "symbol",
+      "command": "symbol pkg/cmd/pr/create/create.go:NewCreateContext",
+      "expected_ranges": [["pkg/cmd/pr/create/create.go", 771, 1080]],
+      "expected_substrings": ["TryDetermineDefaultPRHead", "Skip pushing the branch"]
+    },
+    {
+      "id": "CC-CLI-04",
+      "repo": "cli",
+      "kind": "regex",
+      "command": "regex -F \"pull request title must not be blank\" pkg/cmd/pr/create/create.go",
+      "expected_file": "pkg/cmd/pr/create/create.go",
+      "expected_lines": [1108],
+      "expected_ranges": [["pkg/cmd/pr/create/create.go", 1095, 1160]],
+      "expected_substrings": ["pull request title must not be blank"]
+    },
+    {
+      "id": "CC-CLI-05",
+      "repo": "cli",
+      "kind": "regex",
+      "command": "regex \"pull request title must not be blank|pull request create failed\" pkg/cmd/pr/create/create.go",
+      "expected_file": "pkg/cmd/pr/create/create.go",
+      "expected_ranges": [["pkg/cmd/pr/create/create.go", 1095, 1160]],
+      "expected_substrings": ["pull request title must not be blank", "pull request create failed"]
+    },
+    {
+      "id": "CC-CLI-06",
+      "repo": "cli",
+      "kind": "chain",
+      "command": "outline pkg/cmd/pr/create/create.go && regex -F \"pull request title must not be blank\" pkg/cmd/pr/create/create.go && symbol pkg/cmd/pr/create/create.go:renderPullRequestPlain",
+      "expected_sections": 3,
+      "expected_symbols": ["NewCreateContext", "submitPR", "renderPullRequestPlain"],
+      "expected_ranges": [["pkg/cmd/pr/create/create.go", 1162, 1189]],
+      "expected_substrings": ["Would have created a Pull Request", "maintainerCanModify"]
+    },
+    {
+      "id": "CC-CLI-07",
+      "repo": "cli",
+      "kind": "chain",
+      "command": "outline pkg/cmd/pr/create/create.go && files pkg/__nonexistent_bench_dir__ && symbol pkg/cmd/pr/create/create.go:renderPullRequestPlain",
+      "expected_sections": 3,
+      "expected_error_sections": [2],
+      "expected_symbols": ["NewCreateContext", "renderPullRequestPlain"],
+      "expected_ranges": [["pkg/cmd/pr/create/create.go", 1162, 1189]]
+    }
+  ]
+}

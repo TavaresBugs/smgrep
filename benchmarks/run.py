@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
 """
-Reproducible code-search benchmark on openai/whisper comparing local tools
-(rg, smgrep -r, ck --hybrid, smgrep CPU, smgrep GPU, smgrep --rerank --snippet 5)
-against cloud search (mgrep 1-shot, mgrep --agentic).
+Unified SMGrep benchmark runner in benchmarks/.
 
-Usage:
-  python3 benchmarks/run.py --corpus /tmp/bench_whisper --tools rg,smgrep-regex,smgrep-cpu,smgrep-gpu,smgrep-rerank
-  python3 benchmarks/run.py --corpus /tmp/bench_whisper --tools mgrep-1shot,mgrep-agentic --mgrep-index-sec 73.0
+Subcommands (Phase 1 mechanical harness — no agent runner):
+  density   Measure static file/function/container density (NO index, NO search).
+  setup     Clone/checkout pinned benchmark repos declared in a suite JSON.
+  validate  Validate suite schema, SHA-256, symbol leaks, and AST gold spans.
+  eval      Run mechanical eval across mcp-cli-9500, mcp-cli-24576, and brief.
+  compare   Diff a candidate summary JSON against a saved baseline JSON.
+  legacy    Run the original Whisper retrieval benchmark (--corpus/--tools).
+
+Legacy Whisper flags (e.g. --corpus ... --tools ...) remain supported directly.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import re
+import select
 import shutil
 import statistics
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,6 +36,80 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QUERIES = ROOT / "benchmarks" / "queries.json"
 DEFAULT_OUTPUT = ROOT / "benchmarks" / "results.json"
+DEFAULT_REPOS_DIR = Path("/tmp/smgrep-bench-repos")
+DEFAULT_CANDIDATES_DIR = Path("/tmp/smgrep-bench-candidates")
+
+SUITE_SCHEMA = "smgrep-bench-suite-v1"
+QUERY_STYLES = ("conversational", "behavior", "keywords", "bug_symptom")
+MAX_BEHAVIOR_WORDS = 20
+MAX_BUG_SYMPTOM_WORDS = 25
+KEYWORDS_WORD_RANGE = (4, 7)
+OUTCOME_ORDER = (
+    "ok_full",
+    "cut_partial",
+    "ref_only",
+    "wrong_span",
+    "retrieval_miss",
+    "tool_error",
+)
+DEFAULT_SURFACES = ("mcp-cli-9500", "mcp-cli-24576", "brief")
+COMMAND_CHECK_KINDS = ("outline", "symbol", "regex", "chain")
+MCP_CLI_BUDGETS = {"mcp-cli-9500": 9500, "mcp-cli-24576": 24576}
+
+CODE_EXTENSIONS = {
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".rs",
+    ".go",
+    ".java",
+    ".kt",
+    ".cs",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".rb",
+    ".php",
+}
+SKIP_WALK_DIRS = {
+    ".git",
+    ".smgrep",
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "target",
+    ".venv",
+    "__pycache__",
+    ".next",
+    "coverage",
+}
+TEST_OR_DOC_SEGMENTS = {
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+    "fixture",
+    "fixtures",
+    "testdata",
+    "examples",
+    "example",
+    "docs",
+    "docs_src",
+    "doc",
+    "benches",
+    "bench",
+    "benchmarks",
+    "migrations",
+    "generated",
+}
+MAX_INSPECT_FILE_BYTES = 2 * 1024 * 1024
+OUTLINE_BATCH_SIZE = 50
+SUBCOMMANDS = ("density", "setup", "validate", "eval", "compare", "legacy")
 
 MGREP_LINE_RE = re.compile(
     r"^\.?/?([^\s:(]+?)(?::(\d+)-(\d+))?\s+\(([0-9.]+)%\s+match\)\s*$"
@@ -37,6 +119,24 @@ SMGREP_PLAIN_RE = re.compile(
 )
 RG_LINE_RE = re.compile(r"^\.?/?([^:]+):(\d+):(.*)$")
 SNIPPET_LINE_NO_RE = re.compile(r"^\s*(\d+)\s*\|", re.MULTILINE)
+NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)\s*\|(.*)$")
+FENCE_RE = re.compile(r"^(`{3,})(.*)$")
+BLOCK_HEADER_RE = re.compile(r"^\.?/?([^\s:]+):(\d+)-(\d+)\b(.*)$")
+TAG_RE = re.compile(r"\[([^\]]+)\]")
+MATCHED_RANGE_RE = re.compile(r"\[matched\s+([^\]]+)\]")
+RANGE_PAIR_RE = re.compile(r"(\d+)-(\d+)")
+OTHER_FUNC_RE = re.compile(r"^\s+(\S+)\s+(\d+)-(\d+)\s*$")
+OUTLINE_HEADER_RE = re.compile(r"^\.?/?([^\s]+)\s+\((\d+)\s+symbols?\)\s*$")
+OUTLINE_ROW_RE = re.compile(r"^\s*(\d+)-(\d+)\s*\|\s*(.*)$")
+REGEX_FILE_HEADER_RE = re.compile(r"^\.?/?([^\s]+)\s+\((\d+)\s+match(?:es)?\)\s*$")
+CHAIN_SECTION_RE = re.compile(r"^\[(\d+)/(\d+)\]\s+(.*)$", re.MULTILINE)
+GO_RECEIVER_RE = re.compile(r"^func\s*\(\s*(?:\w+\s+)?\*?([A-Za-z_]\w*)")
+RUST_IMPL_FOR_RE = re.compile(r"\bimpl\b(?:<[^>]*>)?\s+.*?\bfor\s+([A-Za-z_][\w:]*)")
+RUST_IMPL_PLAIN_RE = re.compile(r"\bimpl\b(?:<[^>]*>)?\s+([A-Za-z_][\w:]*)")
+
+BRIEF_MORE_HDR = "# More candidates, code not shown"
+BRIEF_OTHER_HDR = "# Other functions in shown files"
+BRIEF_CHECK_NOTE = "Check: ranking is a guess."
 
 
 def normalize_rel_path(raw: str, corpus_dir: Path) -> str:
@@ -824,7 +924,7 @@ def benchmark_mgrep(
     )
 
 
-def main() -> None:
+def legacy_main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SMGrep benchmark runner on openai/whisper")
     parser.add_argument("--queries", type=Path, default=DEFAULT_QUERIES)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -838,7 +938,7 @@ def main() -> None:
     parser.add_argument("--ck-index-sec", type=float, default=None)
     parser.add_argument("--mgrep-index-sec", type=float, default=None)
     parser.add_argument("--sample-ids", type=str, default="q02,q17,q22,q38")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     payload = json.loads(args.queries.read_text(encoding="utf-8"))
     queries: list[dict[str, Any]] = payload["queries"]
@@ -914,6 +1014,1836 @@ def main() -> None:
 
     flush_results()
     print(f"Saved benchmark results ({list(tool_map.keys())}) -> {args.output}")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 unified mechanical benchmark (no agent runner)
+# ---------------------------------------------------------------------------
+
+
+def clean_smgrep_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SMGREP_")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cmd_env(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 180,
+) -> tuple[int, str, str, float]:
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=timeout,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+    except subprocess.TimeoutExpired:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return 124, "", f"timeout after {timeout}s", elapsed_ms
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def suite_sha_path(suite_path: Path) -> Path:
+    return suite_path.with_suffix(".sha256")
+
+
+def verify_suite_sha(suite_path: Path, required: bool = False) -> tuple[str, bool, str | None]:
+    actual = sha256_file(suite_path)
+    sha_file = suite_sha_path(suite_path)
+    if not sha_file.exists():
+        if required:
+            return actual, False, f"missing SHA-256 lock file: {sha_file}"
+        return actual, True, None
+    first = sha_file.read_text(encoding="utf-8").strip().split()
+    if not first:
+        return actual, False, f"empty SHA-256 lock file: {sha_file}"
+    expected = first[0]
+    if actual != expected:
+        return actual, False, f"SHA-256 mismatch for {suite_path.name}: {actual} != {expected}"
+    return actual, True, None
+
+
+def git_head(repo_dir: Path) -> str:
+    rc, out, _, _ = run_cmd_env(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], timeout=15)
+    return out.strip() if rc == 0 else ""
+
+
+def is_test_filename(name: str) -> bool:
+    low = name.lower()
+    if low.startswith("test_") and low.endswith(".py"):
+        return True
+    if low.endswith(("_test.py", "_test.go", "_test.rs", "_spec.rb")):
+        return True
+    if re.search(r"\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$", low):
+        return True
+    if re.search(r"(^test.*|.*tests?)\.(java|kt|cs)$", low):
+        return True
+    return False
+
+
+def is_prod_code_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    if any(part.lower() in TEST_OR_DOC_SEGMENTS for part in p.parts[:-1]):
+        return False
+    return not is_test_filename(p.name)
+
+
+def list_code_files(repo_dir: Path) -> list[str]:
+    rels: list[str] = []
+    rc, out, _, _ = run_cmd_env(["git", "-C", str(repo_dir), "ls-files"], timeout=30)
+    if rc == 0 and out.strip():
+        candidates = out.splitlines()
+    else:
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(repo_dir):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_WALK_DIRS)
+            for fname in sorted(filenames):
+                full = Path(dirpath) / fname
+                candidates.append(str(full.relative_to(repo_dir)).replace("\\", "/"))
+    for raw in candidates:
+        rel = raw.strip().replace("\\", "/")
+        if not rel:
+            continue
+        p = Path(rel)
+        if p.suffix.lower() not in CODE_EXTENSIONS:
+            continue
+        if any(part in SKIP_WALK_DIRS for part in p.parts[:-1]):
+            continue
+        full = repo_dir / rel
+        if not full.is_file() or full.is_symlink():
+            continue
+        try:
+            if full.stat().st_size > MAX_INSPECT_FILE_BYTES:
+                continue
+        except OSError:
+            continue
+        rels.append(rel)
+    return sorted(set(rels))
+
+
+def read_file_lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def extract_outlines_no_daemon(
+    binary: str, repo_dir: Path, rel_paths: list[str], batch_size: int = OUTLINE_BATCH_SIZE
+) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
+    outlines: dict[str, list[dict[str, Any]]] = {}
+    warnings: list[str] = []
+    env = clean_smgrep_env()
+
+    def parse_outline_payload(raw: str, requested: list[str]) -> bool:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if isinstance(data, list):
+            if data and isinstance(data[0], dict) and "symbols" in data[0]:
+                for item in data:
+                    rel = normalize_rel_path(str(item.get("path", "")), repo_dir)
+                    syms = item.get("symbols")
+                    if rel and isinstance(syms, list):
+                        outlines[rel] = syms
+                return True
+            if len(requested) == 1 and (not data or "start_line" in data[0]):
+                outlines[requested[0]] = data
+                return True
+        elif isinstance(data, dict) and "symbols" in data:
+            rel = normalize_rel_path(str(data.get("path", requested[0])), repo_dir)
+            syms = data.get("symbols")
+            if rel and isinstance(syms, list):
+                outlines[rel] = syms
+            return True
+        return False
+
+    for i in range(0, len(rel_paths), batch_size):
+        batch = rel_paths[i : i + batch_size]
+        cmd = [binary, "--no-daemon", "--root", str(repo_dir), "outline", "--json", *batch]
+        rc, stdout, stderr, _ = run_cmd_env(cmd, cwd=repo_dir, env=env, timeout=120)
+        if rc == 0 and parse_outline_payload(stdout, batch):
+            continue
+        for rel in batch:
+            one_cmd = [binary, "--no-daemon", "--root", str(repo_dir), "outline", "--json", rel]
+            o_rc, o_out, o_err, _ = run_cmd_env(one_cmd, cwd=repo_dir, env=env, timeout=60)
+            if o_rc == 0 and parse_outline_payload(o_out, [rel]):
+                continue
+            warnings.append(f"outline failed for {rel}: {(o_err or o_out).strip()[:160]}")
+    return outlines, warnings
+
+
+def normalize_impl_target(sym: dict[str, Any]) -> str | None:
+    sig = str(sym.get("signature") or sym.get("name") or "").strip()
+    if not sig:
+        return None
+    first_line = sig.splitlines()[0].strip()
+    m = RUST_IMPL_FOR_RE.search(first_line)
+    if m:
+        return m.group(1).split("::")[-1]
+    m = RUST_IMPL_PLAIN_RE.search(first_line)
+    if m:
+        return m.group(1).split("::")[-1]
+    raw_name = str(sym.get("name") or "").strip()
+    return raw_name.split("::")[-1] if raw_name else None
+
+
+def extract_go_receiver(sym: dict[str, Any]) -> str | None:
+    sig = str(sym.get("signature") or "").strip()
+    if not sig:
+        return None
+    m = GO_RECEIVER_RE.match(sig)
+    return m.group(1) if m else None
+
+
+def inspect_repo_density(name: str, repo_dir: Path, binary: str) -> dict[str, Any]:
+    if not repo_dir.is_dir():
+        raise FileNotFoundError(f"candidate repo directory not found: {repo_dir}")
+    had_smgrep = (repo_dir / ".smgrep").exists()
+    commit = git_head(repo_dir)
+    all_code = list_code_files(repo_dir)
+    prod_code = [r for r in all_code if is_prod_code_path(r)]
+
+    prod_loc = 0
+    files_ge_500 = 0
+    files_ge_1000 = 0
+    max_file_lines = 0
+    max_file_path = ""
+    for rel in prod_code:
+        nlines = len(read_file_lines(repo_dir / rel))
+        prod_loc += nlines
+        if nlines >= 500:
+            files_ge_500 += 1
+        if nlines >= 1000:
+            files_ge_1000 += 1
+        if nlines > max_file_lines:
+            max_file_lines = nlines
+            max_file_path = rel
+
+    outlines, warnings = extract_outlines_no_daemon(binary, repo_dir, prod_code)
+    if not had_smgrep and (repo_dir / ".smgrep").exists():
+        raise RuntimeError(f"outline unexpectedly created .smgrep/ in {repo_dir}")
+
+    fns_total = 0
+    fns_le_50 = 0
+    fns_51_150 = 0
+    fns_gt_150 = 0
+    fns_gt_300 = 0
+    max_fn_lines = 0
+    max_fn_label = ""
+    containers: dict[tuple[str, str], set[tuple[int, int, str]]] = {}
+
+    for rel in prod_code:
+        syms = outlines.get(rel, [])
+        classes = [
+            s
+            for s in syms
+            if s.get("kind") == "class"
+            and isinstance(s.get("start_line"), int)
+            and isinstance(s.get("end_line"), int)
+        ]
+        impls = [
+            s
+            for s in syms
+            if s.get("kind") == "impl"
+            and isinstance(s.get("start_line"), int)
+            and isinstance(s.get("end_line"), int)
+        ]
+        is_go = rel.endswith(".go")
+
+        for s in syms:
+            kind = s.get("kind")
+            ss = s.get("start_line")
+            se = s.get("end_line")
+            sname = str(s.get("name") or "")
+            if not isinstance(ss, int) or not isinstance(se, int) or se < ss or ss < 1:
+                continue
+            if kind in ("function", "method"):
+                span = se - ss + 1
+                fns_total += 1
+                if span <= 50:
+                    fns_le_50 += 1
+                elif span <= 150:
+                    fns_51_150 += 1
+                else:
+                    fns_gt_150 += 1
+                if span > 300:
+                    fns_gt_300 += 1
+                if span > max_fn_lines:
+                    max_fn_lines = span
+                    max_fn_label = f"{rel}:{sname}"
+
+            if kind == "method":
+                enc_classes = [
+                    c for c in classes if c["start_line"] <= ss and se <= c["end_line"]
+                ]
+                if enc_classes:
+                    owner = min(enc_classes, key=lambda c: c["end_line"] - c["start_line"])
+                    key = (rel, f"class {owner.get('name', '?')}")
+                    containers.setdefault(key, set()).add((ss, se, sname))
+                    continue
+                enc_impls = [
+                    im for im in impls if im["start_line"] <= ss and se <= im["end_line"]
+                ]
+                if enc_impls:
+                    owner = min(enc_impls, key=lambda im: im["end_line"] - im["start_line"])
+                    target = normalize_impl_target(owner)
+                    if target:
+                        key = (rel, f"impl {target}")
+                        containers.setdefault(key, set()).add((ss, se, sname))
+                        continue
+                if is_go:
+                    recv = extract_go_receiver(s)
+                    if recv:
+                        parent = str(Path(rel).parent).replace("\\", "/")
+                        key = (parent, f"type {recv}")
+                        containers.setdefault(key, set()).add((ss, se, sname))
+
+    c_ge_10 = sum(1 for methods in containers.values() if len(methods) >= 10)
+    c_ge_20 = sum(1 for methods in containers.values() if len(methods) >= 20)
+    max_methods = 0
+    max_methods_label = ""
+    for (loc, label), methods in containers.items():
+        if len(methods) > max_methods:
+            max_methods = len(methods)
+            max_methods_label = f"{loc} ({label})"
+
+    return {
+        "name": name,
+        "path": str(repo_dir),
+        "commit": commit,
+        "total_code_files": len(all_code),
+        "prod_code_files": len(prod_code),
+        "prod_loc": prod_loc,
+        "files_ge_500": files_ge_500,
+        "files_ge_1000": files_ge_1000,
+        "max_file_lines": max_file_lines,
+        "max_file_path": max_file_path,
+        "fns_total": fns_total,
+        "fns_le_50": fns_le_50,
+        "fns_51_150": fns_51_150,
+        "fns_gt_150": fns_gt_150,
+        "fns_gt_300": fns_gt_300,
+        "max_fn_lines": max_fn_lines,
+        "max_fn_label": max_fn_label,
+        "containers_total": len(containers),
+        "containers_ge_10_methods": c_ge_10,
+        "containers_ge_20_methods": c_ge_20,
+        "max_methods": max_methods,
+        "max_methods_label": max_methods_label,
+        "outline_warnings": len(warnings),
+    }
+
+
+def cmd_density(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py density",
+        description="Inspect candidate repo density using static line counts + --no-daemon outline only.",
+    )
+    parser.add_argument("--candidates-dir", type=Path, default=None)
+    parser.add_argument(
+        "--repo",
+        action="append",
+        default=[],
+        help="Explicit repo spec NAME=PATH (repeatable).",
+    )
+    parser.add_argument("--binary", type=str, default="smgrep")
+    parser.add_argument("--out", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    targets: list[tuple[str, Path]] = []
+    for spec in args.repo:
+        if "=" not in spec:
+            parser.error(f"--repo expects NAME=PATH, got: {spec}")
+        name, raw_path = spec.split("=", 1)
+        targets.append((name.strip(), Path(raw_path.strip())))
+
+    if args.candidates_dir is not None:
+        if not args.candidates_dir.is_dir():
+            print(f"Error: candidates dir not found: {args.candidates_dir}", file=sys.stderr)
+            return 1
+        for child in sorted(args.candidates_dir.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                targets.append((child.name, child))
+
+    if not targets:
+        if DEFAULT_CANDIDATES_DIR.is_dir():
+            for child in sorted(DEFAULT_CANDIDATES_DIR.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    targets.append((child.name, child))
+        if not targets:
+            print("Error: no candidate repos supplied (use --candidates-dir or --repo NAME=PATH)", file=sys.stderr)
+            return 1
+
+    rows = [inspect_repo_density(name, path, args.binary) for name, path in targets]
+
+    print(
+        "| Repo | Commit | Total Files | Prod Files | Prod LOC | Files >=500L | Files >=1000L | Fns Total | Fns <=50L | Fns 51-150L | Fns >150L | Fns >300L | Containers >=10m | Containers >=20m | Max File | Max Fn | Max Methods |"
+    )
+    print(
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |"
+    )
+    for r in rows:
+        print(
+            f"| `{r['name']}` | `{r['commit'][:8]}` | {r['total_code_files']} | {r['prod_code_files']} "
+            f"| {r['prod_loc']} | {r['files_ge_500']} | {r['files_ge_1000']} | {r['fns_total']} "
+            f"| {r['fns_le_50']} | {r['fns_51_150']} | {r['fns_gt_150']} | {r['fns_gt_300']} "
+            f"| {r['containers_ge_10_methods']} | {r['containers_ge_20_methods']} "
+            f"| {r['max_file_lines']}L (`{r['max_file_path']}`) "
+            f"| {r['max_fn_lines']}L (`{r['max_fn_label']}`) "
+            f"| {r['max_methods']} (`{r['max_methods_label']}`) |"
+        )
+    warn_total = sum(r["outline_warnings"] for r in rows)
+    if warn_total:
+        print(f"\nOutline warnings: {warn_total} file(s) skipped across candidates.", file=sys.stderr)
+
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps({"candidates": rows}, indent=2), encoding="utf-8")
+        print(f"\nSaved density report -> {args.out}")
+    return 0
+
+
+def cmd_setup(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py setup",
+        description="Clone and checkout pinned benchmark repositories declared in a suite JSON.",
+    )
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--repos-dir", type=Path, default=DEFAULT_REPOS_DIR)
+    args = parser.parse_args(argv)
+
+    suite = json.loads(args.suite.read_text(encoding="utf-8"))
+    repos: dict[str, dict[str, Any]] = suite.get("repos", {})
+    if not repos:
+        print("Error: suite has no repos entries", file=sys.stderr)
+        return 1
+
+    args.repos_dir.mkdir(parents=True, exist_ok=True)
+    for name, info in repos.items():
+        url = info["url"]
+        commit = info["commit"]
+        dest = args.repos_dir / name
+        if not dest.exists():
+            print(f"Cloning {name} from {url}...")
+            rc, _, err, _ = run_cmd_env(["git", "clone", "--no-checkout", url, str(dest)], timeout=600)
+            if rc != 0:
+                print(f"Error cloning {name}: {err}", file=sys.stderr)
+                return 1
+        head = git_head(dest)
+        if head != commit:
+            print(f"Fetching/checking out {name} @ {commit[:12]}...")
+            rc, _, err, _ = run_cmd_env(
+                ["git", "-C", str(dest), "fetch", "--depth", "1", "origin", commit],
+                timeout=300,
+            )
+            if rc != 0:
+                rc2, _, err2, _ = run_cmd_env(["git", "-C", str(dest), "fetch", "origin"], timeout=600)
+                if rc2 != 0:
+                    print(f"Error fetching {name}: {err}\n{err2}", file=sys.stderr)
+                    return 1
+            rc, _, err, _ = run_cmd_env(
+                ["git", "-C", str(dest), "checkout", "--detach", "--force", commit],
+                timeout=120,
+            )
+            if rc != 0:
+                print(f"Error checking out {name}@{commit}: {err}", file=sys.stderr)
+                return 1
+            rc, _, err, _ = run_cmd_env(["git", "-C", str(dest), "reset", "--hard", commit], timeout=60)
+            if rc != 0:
+                print(f"Error resetting {name}@{commit}: {err}", file=sys.stderr)
+                return 1
+        if (dest / ".smgrep").exists():
+            print(f"Error: source repo {dest} contains .smgrep/ — keep source repos clean", file=sys.stderr)
+            return 1
+        print(f"Ready: {name} @ {git_head(dest)[:12]} ({dest})")
+    return 0
+
+
+def symbol_leak_patterns(symbol: str) -> list[str]:
+    candidates: list[str] = []
+    parts = [symbol]
+    if "." in symbol:
+        parts.append(symbol.rsplit(".", 1)[-1])
+    if "::" in symbol:
+        parts.append(symbol.rsplit("::", 1)[-1])
+    for part in parts:
+        clean = part.strip()
+        if len(clean) >= 3 and clean not in candidates:
+            candidates.append(clean)
+        stripped = clean.lstrip("_")
+        if len(stripped) >= 3 and stripped not in candidates:
+            candidates.append(stripped)
+    return candidates
+
+
+def check_symbol_leak(symbol: str, query_text: str) -> list[str]:
+    leaks: list[str] = []
+    for cand in symbol_leak_patterns(symbol):
+        if re.search(rf"\b{re.escape(cand)}\b", query_text, re.IGNORECASE):
+            leaks.append(cand)
+    return leaks
+
+
+def validate_suite_data(
+    suite_path: Path,
+    suite: dict[str, Any],
+    repos_dir: Path | None,
+    binary: str,
+    verify_sha: bool = True,
+) -> list[str]:
+    errors: list[str] = []
+    if verify_sha:
+        _, sha_ok, sha_msg = verify_suite_sha(suite_path, required=False)
+        if not sha_ok and sha_msg:
+            errors.append(sha_msg)
+
+    if suite.get("schema") != SUITE_SCHEMA:
+        errors.append(f"invalid schema: expected {SUITE_SCHEMA!r}, got {suite.get('schema')!r}")
+
+    repos = suite.get("repos")
+    targets = suite.get("targets")
+    checks = suite.get("command_checks")
+    if not isinstance(repos, dict) or not repos:
+        errors.append("suite.repos must be a non-empty object")
+        return errors
+    if not isinstance(targets, list) or not targets:
+        errors.append("suite.targets must be a non-empty list")
+        return errors
+    if not isinstance(checks, list):
+        errors.append("suite.command_checks must be a list")
+        return errors
+
+    seen_ids: set[str] = set()
+    outline_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    repo_on_disk: dict[str, Path] = {}
+
+    if repos_dir is not None:
+        for rname, rinfo in repos.items():
+            rdir = repos_dir / rname
+            if not rdir.is_dir():
+                continue
+            repo_on_disk[rname] = rdir
+            head = git_head(rdir)
+            if head and head != rinfo.get("commit"):
+                errors.append(f"repo {rname}: HEAD {head} != pinned {rinfo.get('commit')}")
+            if (rdir / ".smgrep").exists():
+                errors.append(f"repo {rname}: unexpected .smgrep/ present in {rdir}")
+
+    # Group files needing outline validation per repo
+    files_by_repo: dict[str, set[str]] = {}
+    for t in targets:
+        rname = t.get("repo")
+        rel = t.get("file")
+        if rname in repo_on_disk and isinstance(rel, str):
+            files_by_repo.setdefault(rname, set()).add(rel)
+
+    for rname, rels in files_by_repo.items():
+        rdir = repo_on_disk[rname]
+        existing = [r for r in sorted(rels) if (rdir / r).is_file()]
+        if existing:
+            outlines, warns = extract_outlines_no_daemon(binary, rdir, existing)
+            for w in warns:
+                errors.append(f"repo {rname}: {w}")
+            for r, syms in outlines.items():
+                outline_cache[(rname, r)] = syms
+
+    for idx, t in enumerate(targets):
+        tid = t.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            errors.append(f"target[{idx}]: missing id")
+            tid = f"target[{idx}]"
+        elif tid in seen_ids:
+            errors.append(f"{tid}: duplicate target id")
+        seen_ids.add(tid)
+
+        rname = t.get("repo")
+        if rname not in repos:
+            errors.append(f"{tid}: unknown repo {rname!r}")
+        rel = t.get("file")
+        sym = t.get("symbol")
+        sl = t.get("start_line")
+        el = t.get("end_line")
+        if not isinstance(rel, str) or not rel:
+            errors.append(f"{tid}: missing file")
+        if not isinstance(sym, str) or not sym:
+            errors.append(f"{tid}: missing symbol")
+        if not isinstance(sl, int) or not isinstance(el, int) or sl < 1 or el < sl:
+            errors.append(f"{tid}: invalid start_line/end_line ({sl}, {el})")
+
+        queries = t.get("queries")
+        if not isinstance(queries, dict):
+            errors.append(f"{tid}: missing queries dict")
+        else:
+            for style in QUERY_STYLES:
+                qval = queries.get(style)
+                if not isinstance(qval, str) or not qval.strip():
+                    errors.append(f"{tid}: missing/empty query style {style!r}")
+                else:
+                    wc = len(qval.split())
+                    if style == "behavior" and wc > MAX_BEHAVIOR_WORDS:
+                        errors.append(
+                            f"{tid} [behavior]: {wc} words exceeds max {MAX_BEHAVIOR_WORDS}: {qval!r}"
+                        )
+                    elif style == "bug_symptom" and wc > MAX_BUG_SYMPTOM_WORDS:
+                        errors.append(
+                            f"{tid} [bug_symptom]: {wc} words exceeds max {MAX_BUG_SYMPTOM_WORDS}: {qval!r}"
+                        )
+                    elif style == "keywords" and not (
+                        KEYWORDS_WORD_RANGE[0] <= wc <= KEYWORDS_WORD_RANGE[1]
+                    ):
+                        errors.append(
+                            f"{tid} [keywords]: {wc} words outside {KEYWORDS_WORD_RANGE[0]}..{KEYWORDS_WORD_RANGE[1]}: {qval!r}"
+                        )
+                    if isinstance(sym, str) and sym:
+                        leaks = check_symbol_leak(sym, qval)
+                        if leaks:
+                            errors.append(
+                                f"{tid} [{style}]: symbol leak {leaks} in query {qval!r}"
+                            )
+
+        if rname in repo_on_disk and isinstance(rel, str) and isinstance(sl, int) and isinstance(el, int):
+            fpath = repo_on_disk[rname] / rel
+            if not fpath.is_file():
+                errors.append(f"{tid}: target file missing: {rname}/{rel}")
+            else:
+                total_lines = len(read_file_lines(fpath))
+                if el > total_lines:
+                    errors.append(f"{tid}: end_line {el} > file total_lines {total_lines}")
+                crit = t.get("critical_lines")
+                if crit is not None:
+                    for span in crit:
+                        if (
+                            not isinstance(span, list)
+                            or len(span) != 2
+                            or not all(isinstance(x, int) for x in span)
+                            or span[0] < sl
+                            or span[1] > el
+                            or span[1] < span[0]
+                        ):
+                            errors.append(f"{tid}: invalid critical_lines span {span} (outside {sl}-{el})")
+                if isinstance(sym, str) and sym:
+                    syms = outline_cache.get((rname, rel), [])
+                    matched = any(
+                        s.get("name") == sym
+                        and s.get("start_line") == sl
+                        and s.get("end_line") == el
+                        for s in syms
+                    )
+                    if not matched:
+                        near = [
+                            f"{s.get('name')}@{s.get('start_line')}-{s.get('end_line')}"
+                            for s in syms
+                            if s.get("name") == sym
+                            or (
+                                isinstance(s.get("start_line"), int)
+                                and isinstance(s.get("end_line"), int)
+                                and s["start_line"] <= el
+                                and s["end_line"] >= sl
+                            )
+                        ][:5]
+                        errors.append(
+                            f"{tid}: outline mismatch for {sym} at {rel}:{sl}-{el} (found: {near})"
+                        )
+
+    kinds_by_repo: dict[str, set[str]] = {r: set() for r in repos}
+    check_ids: set[str] = set()
+    for idx, chk in enumerate(checks):
+        cid = chk.get("id")
+        if not isinstance(cid, str) or not cid.strip():
+            errors.append(f"command_checks[{idx}]: missing id")
+            cid = f"check[{idx}]"
+        elif cid in check_ids:
+            errors.append(f"command_check {cid}: duplicate id")
+        check_ids.add(cid)
+
+        rname = chk.get("repo")
+        kind = chk.get("kind")
+        command = chk.get("command")
+        if rname not in repos:
+            errors.append(f"command_check {cid}: unknown repo {rname!r}")
+        if kind not in COMMAND_CHECK_KINDS:
+            errors.append(f"command_check {cid}: invalid kind {kind!r}")
+        else:
+            if rname in kinds_by_repo:
+                kinds_by_repo[rname].add(kind)
+        if not isinstance(command, str) or not command.strip():
+            errors.append(f"command_check {cid}: missing command")
+        elif kind == "chain" and "&&" not in command:
+            errors.append(f"command_check {cid}: kind 'chain' must contain '&&'")
+
+    for rname, seen_kinds in kinds_by_repo.items():
+        missing = [k for k in COMMAND_CHECK_KINDS if k not in seen_kinds]
+        if missing:
+            errors.append(f"repo {rname}: missing command_check kinds {missing}")
+
+    return errors
+
+
+def cmd_validate(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py validate",
+        description="Validate suite schema, SHA-256 lock, symbol leaks, command checks, and AST gold spans.",
+    )
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--repos-dir", type=Path, default=DEFAULT_REPOS_DIR)
+    parser.add_argument("--binary", type=str, default="smgrep")
+    parser.add_argument("--write-sha", action="store_true")
+    args = parser.parse_args(argv)
+
+    suite = json.loads(args.suite.read_text(encoding="utf-8"))
+    errors = validate_suite_data(
+        args.suite,
+        suite,
+        args.repos_dir if args.repos_dir.is_dir() else None,
+        args.binary,
+        verify_sha=not args.write_sha,
+    )
+    if errors:
+        print(f"VALIDATION FAILED ({len(errors)} error(s)):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    if args.write_sha:
+        digest = sha256_file(args.suite)
+        sha_path = suite_sha_path(args.suite)
+        sha_path.write_text(f"{digest}  {args.suite.name}\n", encoding="utf-8")
+        print(f"Wrote {sha_path} ({digest[:12]})")
+
+    repos_n = len(suite.get("repos", {}))
+    targets_n = len(suite.get("targets", []))
+    checks_n = len(suite.get("command_checks", []))
+    print(f"OK: {args.suite} valid ({repos_n} repos, {targets_n} targets, {targets_n * len(QUERY_STYLES)} queries, {checks_n} command checks)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Output parsers & scorers (exact match with brief.rs and render.rs)
+# ---------------------------------------------------------------------------
+
+
+def non_blank_line_set(lines: list[str], start: int, end: int) -> set[int]:
+    if not lines or start < 1 or end < start:
+        return set()
+    hi = min(end, len(lines))
+    nb = {ln for ln in range(start, hi + 1) if lines[ln - 1].strip()}
+    if nb:
+        return nb
+    return set(range(start, hi + 1))
+
+
+def _norm_path(raw: str) -> str:
+    return raw.strip().replace("\\", "/").removeprefix("./").lstrip("/")
+
+
+def parse_brief_output(text: str) -> dict[str, Any]:
+    printed_lines: dict[str, set[int]] = {}
+    ref_ranges: dict[str, list[tuple[int, int]]] = {}
+    ref_symbols: dict[str, set[str]] = {}
+
+    stripped = text.split(BRIEF_CHECK_NOTE, 1)[0]
+    if BRIEF_OTHER_HDR in stripped:
+        before_other, other_sec = stripped.split(BRIEF_OTHER_HDR, 1)
+    else:
+        before_other, other_sec = stripped, ""
+    if BRIEF_MORE_HDR in before_other:
+        code_sec, more_sec = before_other.split(BRIEF_MORE_HDR, 1)
+    else:
+        code_sec, more_sec = before_other, ""
+
+    cur_path: str | None = None
+    for raw in code_sec.splitlines():
+        if not raw.strip():
+            continue
+        m_num = NUMBERED_LINE_RE.match(raw)
+        if m_num and cur_path is not None:
+            printed_lines.setdefault(cur_path, set()).add(int(m_num.group(1)))
+            continue
+        if raw.startswith((" ", "\t", "...")):
+            continue
+        m_hdr = BLOCK_HEADER_RE.match(raw)
+        if m_hdr:
+            cur_path = _norm_path(m_hdr.group(1))
+            printed_lines.setdefault(cur_path, set())
+
+    for raw in more_sec.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m_hdr = BLOCK_HEADER_RE.match(line)
+        if not m_hdr:
+            continue
+        path = _norm_path(m_hdr.group(1))
+        lo, hi = int(m_hdr.group(2)), int(m_hdr.group(3))
+        rest = m_hdr.group(4)
+        ref_ranges.setdefault(path, []).append((lo, hi))
+        for matched_txt in MATCHED_RANGE_RE.findall(rest):
+            for rs, re_s in RANGE_PAIR_RE.findall(matched_txt):
+                ref_ranges.setdefault(path, []).append((int(rs), int(re_s)))
+        for tag in TAG_RE.findall(rest):
+            tclean = tag.strip()
+            if tclean.startswith(("matched ", "full symbol:", "possible forwarder")):
+                continue
+            ref_symbols.setdefault(path, set()).add(tclean.split()[-1])
+
+    cur_other_file: str | None = None
+    for raw in other_sec.splitlines():
+        if not raw.strip():
+            continue
+        if not raw.startswith(" ") and raw.rstrip().endswith(":"):
+            cur_other_file = _norm_path(raw.rstrip()[:-1])
+        elif cur_other_file is not None:
+            m_sym = OTHER_FUNC_RE.match(raw)
+            if m_sym:
+                ref_symbols.setdefault(cur_other_file, set()).add(m_sym.group(1))
+                ref_ranges.setdefault(cur_other_file, []).append(
+                    (int(m_sym.group(2)), int(m_sym.group(3)))
+                )
+
+    return {
+        "printed_lines": printed_lines,
+        "ref_ranges": ref_ranges,
+        "ref_symbols": ref_symbols,
+        "truncated": "[truncated" in text,
+    }
+
+
+def parse_mcp_cli_search_output(text: str) -> dict[str, Any]:
+    printed_lines: dict[str, set[int]] = {}
+    ref_ranges: dict[str, list[tuple[int, int]]] = {}
+    ref_symbols: dict[str, set[str]] = {}
+
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        m_hdr = BLOCK_HEADER_RE.match(raw.strip())
+        if not m_hdr or raw.startswith((" ", "\t")):
+            i += 1
+            continue
+        path = _norm_path(m_hdr.group(1))
+        lo, hi = int(m_hdr.group(2)), int(m_hdr.group(3))
+        rest = m_hdr.group(4)
+
+        tags = [t.strip() for t in TAG_RE.findall(rest)]
+        sym_name: str | None = None
+        for tag in tags:
+            if not tag.startswith(("full symbol:", "possible forwarder", "matched ")):
+                sym_name = tag.split()[-1]
+                break
+
+        # Inspect any immediately following fenced blocks (skipping sig-only fences).
+        found_numbered = False
+        j = i + 1
+        while j < len(lines):
+            nxt = lines[j].strip()
+            if not nxt:
+                j += 1
+                continue
+            m_fence = FENCE_RE.match(nxt)
+            if not m_fence:
+                break
+            fence_len = len(m_fence.group(1))
+            close_pat = re.compile(rf"^`{{{fence_len},}}\s*$")
+            j += 1
+            while j < len(lines) and not close_pat.match(lines[j].strip()):
+                m_num = NUMBERED_LINE_RE.match(lines[j])
+                if m_num:
+                    printed_lines.setdefault(path, set()).add(int(m_num.group(1)))
+                    found_numbered = True
+                j += 1
+            j += 1
+
+        if not found_numbered:
+            ref_ranges.setdefault(path, []).append((lo, hi))
+            if sym_name:
+                ref_symbols.setdefault(path, set()).add(sym_name)
+        i = j
+
+    return {
+        "printed_lines": printed_lines,
+        "ref_ranges": ref_ranges,
+        "ref_symbols": ref_symbols,
+        "truncated": ("[truncated" in text) or ("(truncated at line" in text),
+    }
+
+
+def _ranges_overlap(a1: int, a2: int, b1: int, b2: int) -> bool:
+    return a1 <= b2 and b1 <= a2
+
+
+def size_bucket(start_line: int, end_line: int) -> str:
+    span = end_line - start_line + 1
+    if span <= 50:
+        return "short"
+    if span <= 150:
+        return "medium"
+    return "long"
+
+
+def classify_search_outcome(
+    parsed: dict[str, Any],
+    target: dict[str, Any],
+    file_lines: list[str],
+    is_error: bool,
+) -> dict[str, Any]:
+    if is_error:
+        return {
+            "outcome": "tool_error",
+            "critical_ok": False,
+            "coverage_pct": 0.0,
+            "truncated": bool(parsed.get("truncated", False)),
+        }
+
+    path = _norm_path(target["file"])
+    sl, el = int(target["start_line"]), int(target["end_line"])
+    sym = str(target["symbol"])
+    req = non_blank_line_set(file_lines, sl, el)
+    shown = parsed.get("printed_lines", {}).get(path, set())
+    covered = req & shown
+    coverage_pct = round(100.0 * len(covered) / len(req), 2) if req else 0.0
+
+    crit_spans = target.get("critical_lines")
+    if crit_spans:
+        crit_req: set[int] = set()
+        for cs, ce in crit_spans:
+            crit_req |= non_blank_line_set(file_lines, int(cs), int(ce))
+        critical_ok = bool(crit_req) and crit_req.issubset(shown)
+    else:
+        critical_ok = bool(req) and covered == req
+
+    if req and covered == req:
+        outcome = "ok_full"
+    elif len(covered) > 0:
+        outcome = "cut_partial"
+    else:
+        rr = parsed.get("ref_ranges", {}).get(path, [])
+        rsyms = parsed.get("ref_symbols", {}).get(path, set())
+        sym_tail = sym.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        if any(_ranges_overlap(a, b, sl, el) for a, b in rr) or sym in rsyms or sym_tail in rsyms:
+            outcome = "ref_only"
+        elif bool(shown) or bool(rr):
+            outcome = "wrong_span"
+        else:
+            outcome = "retrieval_miss"
+
+    return {
+        "outcome": outcome,
+        "critical_ok": critical_ok,
+        "coverage_pct": coverage_pct,
+        "truncated": bool(parsed.get("truncated", False)),
+    }
+
+
+def parse_outline_text(text: str) -> dict[str, list[dict[str, Any]]]:
+    result: dict[str, list[dict[str, Any]]] = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m_hdr = OUTLINE_HEADER_RE.match(lines[i].strip())
+        if not m_hdr:
+            i += 1
+            continue
+        path = _norm_path(m_hdr.group(1))
+        rows = result.setdefault(path, [])
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines):
+            m_fence = FENCE_RE.match(lines[j].strip())
+            if m_fence:
+                fence_len = len(m_fence.group(1))
+                close_pat = re.compile(rf"^`{{{fence_len},}}\s*$")
+                j += 1
+                while j < len(lines) and not close_pat.match(lines[j].strip()):
+                    m_row = OUTLINE_ROW_RE.match(lines[j])
+                    if m_row:
+                        rows.append(
+                            {
+                                "start_line": int(m_row.group(1)),
+                                "end_line": int(m_row.group(2)),
+                                "text": m_row.group(3),
+                            }
+                        )
+                    j += 1
+                j += 1
+        i = j
+    return result
+
+
+def parse_chain_sections(text: str) -> list[tuple[int, int, str, str]]:
+    matches = list(CHAIN_SECTION_RE.finditer(text))
+    sections: list[tuple[int, int, str, str]] = []
+    for idx, m in enumerate(matches):
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        body = text[start:end].strip()
+        sections.append((int(m.group(1)), int(m.group(2)), m.group(3).strip(), body))
+    return sections
+
+
+def _norm_expected_range(entry: Any) -> tuple[str, int, int]:
+    if isinstance(entry, dict):
+        return _norm_path(entry["file"]), int(entry["start_line"]), int(entry["end_line"])
+    return _norm_path(str(entry[0])), int(entry[1]), int(entry[2])
+
+
+def evaluate_command_check(
+    check: dict[str, Any],
+    text: str,
+    is_error: bool,
+    cap_bytes: int,
+    repo_dir: Path | None,
+    elapsed_ms: float = 0.0,
+) -> dict[str, Any]:
+    kind = check["kind"]
+    bytes_len = len(text.encode("utf-8"))
+    budget_ok = bytes_len <= cap_bytes
+    truncated = ("[truncated" in text) or ("(truncated at line" in text)
+    failures: list[str] = []
+
+    if is_error:
+        failures.append("tool returned error")
+    if not budget_ok:
+        failures.append(f"output {bytes_len} bytes exceeds cap {cap_bytes}")
+
+    ok_full = True
+    exp_file = _norm_path(check["expected_file"]) if check.get("expected_file") else None
+
+    if not is_error:
+        if kind == "outline":
+            parsed = parse_outline_text(text)
+            if exp_file and exp_file not in parsed:
+                failures.append(f"outline missing expected file {exp_file}")
+            rows = parsed.get(exp_file, []) if exp_file else [r for rs in parsed.values() for r in rs]
+            for entry in check.get("expected_symbols", []):
+                if isinstance(entry, str):
+                    if not any(re.search(rf"\b{re.escape(entry)}\b", r["text"]) for r in rows):
+                        failures.append(f"outline missing symbol {entry}")
+                elif isinstance(entry, dict):
+                    ename = entry["name"]
+                    esl = entry.get("start_line")
+                    eel = entry.get("end_line")
+                    found = any(
+                        re.search(rf"\b{re.escape(ename)}\b", r["text"])
+                        and (esl is None or r["start_line"] == esl)
+                        and (eel is None or r["end_line"] == eel)
+                        for r in rows
+                    )
+                    if not found:
+                        failures.append(f"outline missing symbol {ename} ({esl}-{eel})")
+
+        elif kind == "symbol":
+            parsed = parse_mcp_cli_search_output(text)
+            ok_full = True
+            for raw_rng in check.get("expected_ranges", []):
+                rpath, sl, el = _norm_expected_range(raw_rng)
+                if repo_dir is not None and (repo_dir / rpath).is_file():
+                    req = non_blank_line_set(read_file_lines(repo_dir / rpath), sl, el)
+                else:
+                    req = set(range(sl, el + 1))
+                shown = parsed["printed_lines"].get(rpath, set())
+                if not req or not req.issubset(shown):
+                    ok_full = False
+                    missing_cnt = len(req - shown)
+                    failures.append(f"symbol {rpath}:{sl}-{el} incomplete ({missing_cnt} non-blank lines missing)")
+            for sub in check.get("expected_substrings", []):
+                if sub not in text:
+                    failures.append(f"symbol missing substring {sub!r}")
+
+        elif kind == "regex":
+            if check.get("expect_zero_hit_fallback"):
+                if "0 exact matches for" not in text:
+                    failures.append("regex missing zero-hit fallback banner")
+                if exp_file and exp_file not in text:
+                    failures.append(f"regex zero-hit fallback missing file {exp_file}")
+            else:
+                parsed = parse_mcp_cli_search_output(text)
+                if exp_file:
+                    has_file = (
+                        exp_file in parsed["printed_lines"]
+                        or exp_file in parsed["ref_ranges"]
+                        or any(
+                            _norm_path(m.group(1)) == exp_file
+                            for m in REGEX_FILE_HEADER_RE.finditer(text)
+                        )
+                    )
+                    if not has_file:
+                        failures.append(f"regex missing expected file {exp_file}")
+                for ln in check.get("expected_lines", []):
+                    shown = parsed["printed_lines"].get(exp_file, set()) if exp_file else {
+                        x for s in parsed["printed_lines"].values() for x in s
+                    }
+                    if int(ln) not in shown:
+                        failures.append(f"regex missing expected line {ln}")
+                for raw_rng in check.get("expected_ranges", []):
+                    rpath, sl, el = _norm_expected_range(raw_rng)
+                    shown = parsed["printed_lines"].get(rpath, set())
+                    if not any(sl <= ln <= el for ln in shown):
+                        failures.append(f"regex missing hit in {rpath}:{sl}-{el}")
+            for sub in check.get("expected_substrings", []):
+                if sub not in text:
+                    failures.append(f"regex missing substring {sub!r}")
+
+        elif kind == "chain":
+            sections = parse_chain_sections(text)
+            expected_n = check.get("expected_sections")
+            if expected_n is not None and len(sections) != int(expected_n):
+                failures.append(f"chain expected {expected_n} sections, got {len(sections)}")
+            allowed_errs = {int(x) for x in check.get("expected_error_sections", [])}
+            for sec_idx, _, _, sec_body in sections:
+                if sec_body.lstrip().startswith("[error]") and sec_idx not in allowed_errs:
+                    failures.append(f"chain section {sec_idx} had unexpected error: {sec_body[:120]}")
+            for sym_name in check.get("expected_symbols", []):
+                if isinstance(sym_name, str) and sym_name not in text:
+                    failures.append(f"chain missing symbol {sym_name!r}")
+            parsed_code = parse_mcp_cli_search_output(text)
+            for raw_rng in check.get("expected_ranges", []):
+                rpath, sl, el = _norm_expected_range(raw_rng)
+                if repo_dir is not None and (repo_dir / rpath).is_file():
+                    req = non_blank_line_set(read_file_lines(repo_dir / rpath), sl, el)
+                else:
+                    req = set(range(sl, el + 1))
+                shown = parsed_code["printed_lines"].get(rpath, set())
+                if not req or not req.issubset(shown):
+                    ok_full = False
+                    failures.append(f"chain missing full range {rpath}:{sl}-{el}")
+            for sub in check.get("expected_substrings", []):
+                if sub not in text:
+                    failures.append(f"chain missing substring {sub!r}")
+    else:
+        ok_full = False
+
+    return {
+        "id": check["id"],
+        "repo": check["repo"],
+        "kind": kind,
+        "ok": len(failures) == 0,
+        "ok_full": (not is_error) and ok_full,
+        "budget_ok": budget_ok,
+        "truncated": truncated,
+        "is_error": is_error,
+        "bytes": bytes_len,
+        "elapsed_ms": round(elapsed_ms, 2),
+        "failures": failures,
+    }
+
+
+class McpCliSession:
+    """Newline-delimited stdio JSON-RPC client for `smgrep mcp --toolset cli-hybrid`."""
+
+    def __init__(self, binary: str, runtime_dir: Path, work_dir: Path, max_bytes: int) -> None:
+        self.binary = binary
+        self.runtime_dir = runtime_dir
+        self.work_dir = work_dir
+        self.max_bytes = max_bytes
+        self._proc: subprocess.Popen[str] | None = None
+        self._stderr_file: Any = None
+        self._next_id = 1
+
+    def __enter__(self) -> "McpCliSession":
+        self._stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+        env = clean_smgrep_env({"SMGREP_MAX_OUTPUT_BYTES": str(self.max_bytes)})
+        self._proc = subprocess.Popen(
+            [
+                self.binary,
+                "--runtime-dir",
+                str(self.runtime_dir),
+                "--root",
+                str(self.work_dir),
+                "mcp",
+                "--toolset",
+                "cli-hybrid",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_file,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        init_resp = self._request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "smgrep-bench", "version": "1.0"},
+            },
+        )
+        if "error" in init_resp:
+            raise RuntimeError(f"MCP initialize failed: {init_resp['error']}")
+        self._notify("notifications/initialized", {})
+        list_resp = self._request("tools/list", {})
+        tools = list_resp.get("result", {}).get("tools", [])
+        names = sorted(str(t.get("name", "")) for t in tools)
+        if names != ["cli", "execute"]:
+            raise RuntimeError(f"Expected cli-hybrid tools ['cli', 'execute'], got {names}")
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+            self._proc = None
+        if self._stderr_file is not None:
+            self._stderr_file.close()
+            self._stderr_file = None
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.flush()
+
+    def _notify(self, method: str, params: dict[str, Any]) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _read_response(self, req_id: int, timeout: float = 120.0) -> dict[str, Any]:
+        assert self._proc is not None and self._proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        fd = self._proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"error": {"message": f"timeout waiting for MCP response id={req_id}"}}
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                return {"error": {"message": f"timeout waiting for MCP response id={req_id}"}}
+            line = self._proc.stdout.readline()
+            if not line:
+                return {"error": {"message": "MCP server closed stdout unexpectedly"}}
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("id") == req_id:
+                return msg
+
+    def _request(self, method: str, params: dict[str, Any], timeout: float = 120.0) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        return self._read_response(req_id, timeout=timeout)
+
+    def call_cli(self, command: str, timeout: float = 120.0) -> tuple[str, bool, float]:
+        t0 = time.perf_counter()
+        resp = self._request(
+            "tools/call",
+            {"name": "cli", "arguments": {"command": command, "root": str(self.work_dir)}},
+            timeout=timeout,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if "error" in resp:
+            return json.dumps(resp["error"]), True, elapsed_ms
+        result = resp.get("result", {})
+        is_error = bool(result.get("isError"))
+        content = result.get("content", [])
+        text = "\n".join(
+            str(item.get("text", "")) for item in content if item.get("type") == "text"
+        )
+        return text, is_error, elapsed_ms
+
+
+def _escape_dq(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def summarize_search_records(
+    records: list[dict[str, Any]], cap_bytes: int | None = None
+) -> dict[str, Any]:
+    n = len(records)
+    counts = {k: 0 for k in OUTCOME_ORDER}
+    for r in records:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    pcts = {k: (round(100.0 * counts[k] / n, 2) if n else 0.0) for k in OUTCOME_ORDER}
+    byte_vals = [float(r["bytes"]) for r in records]
+    lat_vals = [float(r["elapsed_ms"]) for r in records]
+    crit_ok = sum(1 for r in records if r.get("critical_ok"))
+    truncated_n = sum(1 for r in records if r.get("truncated"))
+    budget_viol = (
+        sum(1 for r in records if r["bytes"] > cap_bytes) if cap_bytes is not None else 0
+    )
+    return {
+        "n": n,
+        "counts": counts,
+        "pcts": pcts,
+        "critical_ok_pct": round(100.0 * crit_ok / n, 2) if n else 0.0,
+        "truncated_count": truncated_n,
+        "budget_violations": budget_viol,
+        "bytes": {
+            "p50": round(percentile(byte_vals, 0.50), 1),
+            "p95": round(percentile(byte_vals, 0.95), 1),
+            "max": int(max(byte_vals)) if byte_vals else 0,
+            "total": int(sum(byte_vals)),
+        },
+        "latency_ms": {
+            "p50": round(percentile(lat_vals, 0.50), 2),
+            "p95": round(percentile(lat_vals, 0.95), 2),
+            "max": round(max(lat_vals), 2) if lat_vals else 0.0,
+        },
+    }
+
+
+def summarize_command_checks(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
+        n = len(sub)
+        passed = sum(1 for c in sub if c["ok"])
+        ok_full = sum(1 for c in sub if c.get("ok_full"))
+        bvals = [float(c["bytes"]) for c in sub]
+        lvals = [float(c["elapsed_ms"]) for c in sub]
+        return {
+            "n": n,
+            "passed": passed,
+            "pass_pct": round(100.0 * passed / n, 2) if n else 0.0,
+            "ok_full": ok_full,
+            "ok_full_pct": round(100.0 * ok_full / n, 2) if n else 0.0,
+            "budget_violations": sum(1 for c in sub if not c.get("budget_ok", True)),
+            "bytes": {
+                "p50": round(percentile(bvals, 0.50), 1),
+                "max": int(max(bvals)) if bvals else 0,
+            },
+            "latency_ms": {
+                "p50": round(percentile(lvals, 0.50), 2),
+                "p95": round(percentile(lvals, 0.95), 2),
+            },
+        }
+
+    return {
+        "overall": _agg(checks),
+        "by_kind": {k: _agg([c for c in checks if c["kind"] == k]) for k in COMMAND_CHECK_KINDS},
+    }
+
+
+def build_surface_summary(
+    records: list[dict[str, Any]],
+    checks: list[dict[str, Any]],
+    styles: list[str],
+    repos: list[str],
+    cap_bytes: int | None,
+) -> dict[str, Any]:
+    return {
+        "cap_bytes": cap_bytes,
+        "overall": summarize_search_records(records, cap_bytes),
+        "by_style": {
+            st: summarize_search_records([r for r in records if r["style"] == st], cap_bytes)
+            for st in styles
+        },
+        "by_size": {
+            sz: summarize_search_records([r for r in records if r["size_bucket"] == sz], cap_bytes)
+            for sz in ("short", "medium", "long")
+        },
+        "by_repo": {
+            rn: summarize_search_records([r for r in records if r["repo"] == rn], cap_bytes)
+            for rn in repos
+        },
+        "command_checks": summarize_command_checks(checks) if checks else None,
+        "records": records,
+        "command_check_records": checks,
+    }
+
+
+def cmd_eval(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py eval",
+        description="Run Phase 1 mechanical benchmark across mcp-cli-9500, mcp-cli-24576, and brief.",
+    )
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--repos-dir", type=Path, default=DEFAULT_REPOS_DIR)
+    parser.add_argument("--binary", type=str, default="smgrep")
+    parser.add_argument("--surfaces", type=str, default=",".join(DEFAULT_SURFACES))
+    parser.add_argument("--styles", type=str, default=",".join(QUERY_STYLES))
+    parser.add_argument("--repos", type=str, default="")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--raw-out", type=Path, default=None)
+    parser.add_argument("--save-baseline", type=Path, default=None)
+    parser.add_argument("--baseline", type=Path, default=None)
+    parser.add_argument("--fail-on-regression", action="store_true")
+    parser.add_argument("--allow-unfrozen", action="store_true")
+    parser.add_argument("--keep-worktrees", action="store_true")
+    parser.add_argument(
+        "--limit-targets",
+        type=int,
+        default=None,
+        help="Evaluate only the first N targets per repo (smoke test only; disallowed with --save-baseline).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.limit_targets is not None:
+        if args.limit_targets < 1:
+            print("Error: --limit-targets must be >= 1", file=sys.stderr)
+            return 1
+        if args.save_baseline is not None:
+            print("Error: --limit-targets cannot be combined with --save-baseline", file=sys.stderr)
+            return 1
+
+    suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
+    if not sha_ok and not args.allow_unfrozen:
+        print(f"Error: {sha_msg} (pass --allow-unfrozen to override)", file=sys.stderr)
+        return 1
+
+    suite = json.loads(args.suite.read_text(encoding="utf-8"))
+    surfaces = [s.strip() for s in args.surfaces.split(",") if s.strip()]
+    for s in surfaces:
+        if s not in DEFAULT_SURFACES:
+            print(f"Error: unknown surface {s!r} (valid: {DEFAULT_SURFACES})", file=sys.stderr)
+            return 1
+    styles = [s.strip() for s in args.styles.split(",") if s.strip()]
+    for s in styles:
+        if s not in QUERY_STYLES:
+            print(f"Error: unknown style {s!r} (valid: {QUERY_STYLES})", file=sys.stderr)
+            return 1
+
+    all_repo_names = list(suite.get("repos", {}).keys())
+    selected_repos = (
+        [r.strip() for r in args.repos.split(",") if r.strip()]
+        if args.repos.strip()
+        else all_repo_names
+    )
+
+    records_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
+    checks_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
+    raw_store: dict[str, Any] = {"suite_sha256": suite_sha, "surfaces": {s: {} for s in surfaces}}
+    index_meta: dict[str, dict[str, Any]] = {}
+
+    for repo_name in selected_repos:
+        repo_info = suite["repos"][repo_name]
+        src_dir = args.repos_dir / repo_name
+        if not src_dir.is_dir():
+            print(f"Error: repo {repo_name} missing at {src_dir}; run setup first", file=sys.stderr)
+            return 1
+        repo_targets = [t for t in suite["targets"] if t["repo"] == repo_name]
+        if args.limit_targets is not None:
+            repo_targets = repo_targets[: args.limit_targets]
+        repo_checks = [c for c in suite.get("command_checks", []) if c["repo"] == repo_name]
+        if not repo_targets:
+            continue
+
+        work_dir = Path(tempfile.mkdtemp(prefix=f"smgrep-bench-{repo_name}-"))
+        rt_dir = Path(tempfile.mkdtemp(prefix=f"smgrep-rt-{repo_name}-"))
+        try:
+            shutil.copytree(
+                src_dir,
+                work_dir,
+                dirs_exist_ok=True,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(".git", ".smgrep"),
+            )
+            ignores = repo_info.get("ignore") or []
+            if ignores:
+                ign_path = work_dir / ".smgrepignore"
+                existing = ign_path.read_text(encoding="utf-8") if ign_path.exists() else ""
+                sep = "\n" if existing and not existing.endswith("\n") else ""
+                ign_path.write_text(existing + sep + "\n".join(ignores) + "\n", encoding="utf-8")
+
+            env = clean_smgrep_env()
+            idx_rc, idx_out, idx_err, idx_ms = run_cmd_env(
+                [
+                    args.binary,
+                    "--runtime-dir",
+                    str(rt_dir),
+                    "--root",
+                    str(work_dir),
+                    "index",
+                    "--force",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                timeout=900,
+            )
+            if idx_rc != 0:
+                raise RuntimeError(f"smgrep index failed on {repo_name}: {idx_err}\n{idx_out}")
+            idx_info = json.loads(idx_out)
+            manifest_path = work_dir / ".smgrep" / "manifest.json"
+            manifest_sha = sha256_file(manifest_path) if manifest_path.exists() else ""
+            index_meta[repo_name] = {
+                "commit": repo_info["commit"],
+                "index_sec": round(idx_ms / 1000.0, 2),
+                "total_files": idx_info.get("total_files"),
+                "total_chunks": idx_info.get("total_chunks"),
+                "model": idx_info.get("model"),
+                "dimensions": idx_info.get("dimensions"),
+            }
+
+            d_rc, _, d_err, _ = run_cmd_env(
+                [args.binary, "--runtime-dir", str(rt_dir), "--root", str(work_dir), "daemon", "start"],
+                cwd=work_dir,
+                env=env,
+                timeout=120,
+            )
+            if d_rc != 0:
+                raise RuntimeError(f"daemon start failed on {repo_name}: {d_err}")
+
+            file_lines_cache: dict[str, list[str]] = {}
+            for t in repo_targets:
+                rel = _norm_path(t["file"])
+                if rel not in file_lines_cache and (work_dir / rel).is_file():
+                    file_lines_cache[rel] = read_file_lines(work_dir / rel)
+
+            first_query = repo_targets[0]["queries"][styles[0]]
+
+            for surface in surfaces:
+                if surface in MCP_CLI_BUDGETS:
+                    cap = MCP_CLI_BUDGETS[surface]
+                    with McpCliSession(args.binary, rt_dir, work_dir, cap) as session:
+                        for _ in range(2):
+                            session.call_cli(f'search "{_escape_dq(first_query)}"')
+                        for t in repo_targets:
+                            flines = file_lines_cache.get(_norm_path(t["file"]), [])
+                            sb = size_bucket(t["start_line"], t["end_line"])
+                            for st in styles:
+                                qtext = t["queries"][st]
+                                text, is_err, ms = session.call_cli(f'search "{_escape_dq(qtext)}"')
+                                parsed = parse_mcp_cli_search_output(text)
+                                scored = classify_search_outcome(parsed, t, flines, is_err)
+                                rec = {
+                                    "id": t["id"],
+                                    "repo": repo_name,
+                                    "style": st,
+                                    "size_bucket": sb,
+                                    "outcome": scored["outcome"],
+                                    "critical_ok": scored["critical_ok"],
+                                    "coverage_pct": scored["coverage_pct"],
+                                    "bytes": len(text.encode("utf-8")),
+                                    "elapsed_ms": round(ms, 2),
+                                    "truncated": scored["truncated"],
+                                }
+                                records_by_surface[surface].append(rec)
+                                if args.raw_out:
+                                    raw_store["surfaces"][surface][f"{t['id']}:{st}"] = {
+                                        "command": f'search "{qtext}"',
+                                        "is_error": is_err,
+                                        "stdout": text,
+                                    }
+                        for chk in repo_checks:
+                            text, is_err, ms = session.call_cli(chk["command"])
+                            ev = evaluate_command_check(chk, text, is_err, cap, work_dir, ms)
+                            checks_by_surface[surface].append(ev)
+                            if args.raw_out:
+                                raw_store["surfaces"][surface][f"check:{chk['id']}"] = {
+                                    "command": chk["command"],
+                                    "is_error": is_err,
+                                    "stdout": text,
+                                }
+                else:
+                    for _ in range(2):
+                        run_cmd_env(
+                            [args.binary, "--runtime-dir", str(rt_dir), "--root", str(work_dir), first_query],
+                            cwd=work_dir,
+                            env=env,
+                            timeout=120,
+                        )
+                    for t in repo_targets:
+                        flines = file_lines_cache.get(_norm_path(t["file"]), [])
+                        sb = size_bucket(t["start_line"], t["end_line"])
+                        for st in styles:
+                            qval = t["queries"][st]
+                            qargs = qval if isinstance(qval, list) else [str(qval)]
+                            rc, stdout, stderr, ms = run_cmd_env(
+                                [args.binary, "--runtime-dir", str(rt_dir), "--root", str(work_dir), *qargs],
+                                cwd=work_dir,
+                                env=env,
+                                timeout=120,
+                            )
+                            is_err = rc != 0
+                            parsed = (
+                                parse_brief_output(stdout)
+                                if not is_err
+                                else {
+                                    "printed_lines": {},
+                                    "ref_ranges": {},
+                                    "ref_symbols": {},
+                                    "truncated": False,
+                                }
+                            )
+                            scored = classify_search_outcome(parsed, t, flines, is_err)
+                            rec = {
+                                "id": t["id"],
+                                "repo": repo_name,
+                                "style": st,
+                                "size_bucket": sb,
+                                "outcome": scored["outcome"],
+                                "critical_ok": scored["critical_ok"],
+                                "coverage_pct": scored["coverage_pct"],
+                                "bytes": len(stdout.encode("utf-8")),
+                                "elapsed_ms": round(ms, 2),
+                                "truncated": scored["truncated"],
+                            }
+                            records_by_surface[surface].append(rec)
+                            if args.raw_out:
+                                raw_store["surfaces"][surface][f"{t['id']}:{st}"] = {
+                                    "query": qargs,
+                                    "is_error": is_err,
+                                    "stderr": stderr,
+                                    "stdout": stdout,
+                                }
+
+            if manifest_sha and manifest_path.exists():
+                after_sha = sha256_file(manifest_path)
+                if after_sha != manifest_sha:
+                    raise RuntimeError(f"manifest.json drifted during eval on {repo_name}: {after_sha} != {manifest_sha}")
+        finally:
+            run_cmd_env(
+                [args.binary, "--runtime-dir", str(rt_dir), "daemon", "stop"],
+                cwd=work_dir,
+                env=clean_smgrep_env(),
+                timeout=30,
+            )
+            shutil.rmtree(rt_dir, ignore_errors=True)
+            if not args.keep_worktrees:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    summary = {
+        "schema": "smgrep-bench-summary-v1",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "suite": args.suite.name,
+        "suite_sha256": suite_sha,
+        "styles": styles,
+        "repos": selected_repos,
+        **({"limit_targets": args.limit_targets} if args.limit_targets is not None else {}),
+        "index": index_meta,
+        "hardware": {
+            "platform": platform.platform(),
+            "cpu": platform.processor() or os.uname().machine,
+            "cpu_cores": os.cpu_count(),
+            **read_gpu_info(),
+        },
+        "surfaces": {
+            s: build_surface_summary(
+                records_by_surface[s],
+                checks_by_surface[s],
+                styles,
+                selected_repos,
+                MCP_CLI_BUDGETS.get(s),
+            )
+            for s in surfaces
+        },
+    }
+
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"Saved summary -> {args.out}")
+    if args.save_baseline:
+        args.save_baseline.parent.mkdir(parents=True, exist_ok=True)
+        args.save_baseline.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"Saved baseline -> {args.save_baseline}")
+    if args.raw_out:
+        args.raw_out.parent.mkdir(parents=True, exist_ok=True)
+        args.raw_out.write_text(json.dumps(raw_store, indent=2), encoding="utf-8")
+        print(f"Saved raw output -> {args.raw_out}")
+
+    if args.baseline:
+        base_data = json.loads(args.baseline.read_text(encoding="utf-8"))
+        return compare_summaries(base_data, summary, fail_on_regression=args.fail_on_regression)
+    return 0
+
+
+def _pct_delta(old: float, new: float) -> str:
+    if old == 0:
+        return "n/a" if new else "0.0%"
+    return f"{((new - old) / old) * 100.0:+.1f}%"
+
+
+def compare_summaries(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    fail_on_regression: bool = False,
+) -> int:
+    b_surfs = baseline.get("surfaces", {})
+    c_surfs = candidate.get("surfaces", {})
+    common = [s for s in DEFAULT_SURFACES if s in b_surfs and s in c_surfs]
+    if not common:
+        print("No common surfaces to compare.", file=sys.stderr)
+        return 1
+
+    failed_gate = False
+    for surf in common:
+        bs, cs = b_surfs[surf], c_surfs[surf]
+        bo, co = bs["overall"], cs["overall"]
+        print(f"\n=== Surface: {surf} ===")
+        ok_delta = co["counts"]["ok_full"] - bo["counts"]["ok_full"]
+        pp_delta = co["pcts"]["ok_full"] - bo["pcts"]["ok_full"]
+        print(
+            f"Overall ok_full: {bo['counts']['ok_full']}/{bo['n']} ({bo['pcts']['ok_full']:.2f}%) "
+            f"-> {co['counts']['ok_full']}/{co['n']} ({co['pcts']['ok_full']:.2f}%) "
+            f"[{ok_delta:+d}, {pp_delta:+.2f} pp]"
+        )
+        err_parts = []
+        for k in OUTCOME_ORDER:
+            d = co["counts"].get(k, 0) - bo["counts"].get(k, 0)
+            err_parts.append(f"{k}:{bo['counts'].get(k, 0)}->{co['counts'].get(k, 0)}({d:+d})")
+        print("Outcomes: " + " | ".join(err_parts))
+        print(
+            f"Bytes p50: {bo['bytes']['p50']} -> {co['bytes']['p50']} ({_pct_delta(bo['bytes']['p50'], co['bytes']['p50'])}) | "
+            f"total: {bo['bytes']['total']} -> {co['bytes']['total']} ({_pct_delta(bo['bytes']['total'], co['bytes']['total'])})"
+        )
+        print(
+            f"Latency ms p50: {bo['latency_ms']['p50']} -> {co['latency_ms']['p50']} ({_pct_delta(bo['latency_ms']['p50'], co['latency_ms']['p50'])}) | "
+            f"p95: {bo['latency_ms']['p95']} -> {co['latency_ms']['p95']} ({_pct_delta(bo['latency_ms']['p95'], co['latency_ms']['p95'])})"
+        )
+
+        print("\nBy style:")
+        print("| Style | ok_full (base -> cand) | Delta | Bytes p50 | Latency p50 |")
+        print("| :--- | :--- | :--- | :--- | :--- |")
+        for st in QUERY_STYLES:
+            bst = bs.get("by_style", {}).get(st)
+            cst = cs.get("by_style", {}).get(st)
+            if not bst or not cst:
+                continue
+            sd = cst["counts"]["ok_full"] - bst["counts"]["ok_full"]
+            spp = cst["pcts"]["ok_full"] - bst["pcts"]["ok_full"]
+            print(
+                f"| `{st}` | {bst['counts']['ok_full']}/{bst['n']} -> {cst['counts']['ok_full']}/{cst['n']} "
+                f"| {sd:+d} ({spp:+.1f} pp) "
+                f"| {bst['bytes']['p50']} -> {cst['bytes']['p50']} ({_pct_delta(bst['bytes']['p50'], cst['bytes']['p50'])}) "
+                f"| {bst['latency_ms']['p50']} -> {cst['latency_ms']['p50']} ({_pct_delta(bst['latency_ms']['p50'], cst['latency_ms']['p50'])}) |"
+            )
+
+        bcc = bs.get("command_checks")
+        ccc = cs.get("command_checks")
+        if bcc and ccc:
+            print("\nCommand checks:")
+            print("| Kind | Passed (base -> cand) | Delta | Budget Violations |")
+            print("| :--- | :--- | :--- | ---: |")
+            for k in COMMAND_CHECK_KINDS:
+                bk = bcc["by_kind"].get(k, {"n": 0, "passed": 0, "pass_pct": 0.0})
+                ck = ccc["by_kind"].get(k, {"n": 0, "passed": 0, "pass_pct": 0.0, "budget_violations": 0})
+                print(
+                    f"| `{k}` | {bk['passed']}/{bk['n']} -> {ck['passed']}/{ck['n']} "
+                    f"| {ck['pass_pct'] - bk['pass_pct']:+.1f} pp | {ck.get('budget_violations', 0)} |"
+                )
+            b_chk_map = {c["id"]: c for c in bs.get("command_check_records", []) if "id" in c}
+            c_chk_map = {c["id"]: c for c in cs.get("command_check_records", []) if "id" in c}
+            chk_regressions = []
+            for cid in sorted(set(b_chk_map) | set(c_chk_map)):
+                if cid in b_chk_map and b_chk_map[cid].get("ok"):
+                    if cid not in c_chk_map:
+                        chk_regressions.append(f"{cid} (ok -> missing)")
+                    elif not c_chk_map[cid].get("ok"):
+                        chk_regressions.append(f"{cid} (ok -> fail)")
+            if chk_regressions:
+                print(
+                    f"Command check regressions ({len(chk_regressions)}): {', '.join(chk_regressions)}"
+                )
+            chk_budget_viol = ccc["overall"].get("budget_violations", 0)
+            if (
+                ccc["overall"]["pass_pct"] < bcc["overall"]["pass_pct"]
+                or chk_regressions
+                or chk_budget_viol > 0
+            ):
+                failed_gate = True
+
+        bmap = {(r["id"], r["style"]): r["outcome"] for r in bs.get("records", [])}
+        cmap = {(r["id"], r["style"]): r["outcome"] for r in cs.get("records", [])}
+        regressions = []
+        improvements = []
+        for key in sorted(set(bmap) | set(cmap)):
+            if key in bmap and bmap[key] == "ok_full":
+                if key not in cmap:
+                    regressions.append(f"{key[0]}:{key[1]} (ok_full -> missing)")
+                elif cmap[key] != "ok_full":
+                    regressions.append(f"{key[0]}:{key[1]} (ok_full -> {cmap[key]})")
+            elif key in bmap and key in cmap and bmap[key] != "ok_full" and cmap[key] == "ok_full":
+                improvements.append(f"{key[0]}:{key[1]} ({bmap[key]} -> ok_full)")
+        print(f"\nRegressions ({len(regressions)}): {', '.join(regressions) if regressions else 'none'}")
+        print(f"Improvements ({len(improvements)}): {', '.join(improvements) if improvements else 'none'}")
+
+        if (
+            len(regressions) > 0
+            or co["counts"]["ok_full"] < bo["counts"]["ok_full"]
+            or co["counts"].get("tool_error", 0) > 0
+            or co.get("budget_violations", 0) > 0
+        ):
+            failed_gate = True
+
+    if fail_on_regression and failed_gate:
+        print("\nGATE FAILED: regression, tool_error, budget violation, or command-check drop detected.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_compare(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py compare",
+        description="Compare a candidate summary JSON against a saved baseline JSON.",
+    )
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--fail-on-regression", action="store_true")
+    args = parser.parse_args(argv)
+
+    base = json.loads(args.baseline.read_text(encoding="utf-8"))
+    cand = json.loads(args.candidate.read_text(encoding="utf-8"))
+    return compare_summaries(base, cand, fail_on_regression=args.fail_on_regression)
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(
+            "Usage: python3 benchmarks/run.py <subcommand> [options]\n"
+            "\n"
+            "Subcommands:\n"
+            "  density   Inspect candidate repo static/AST density (no index, no search)\n"
+            "  setup     Clone and checkout pinned repos from a suite JSON\n"
+            "  validate  Validate suite schema, SHA-256, symbol leaks, and AST spans\n"
+            "  eval      Run mechanical Phase 1 benchmark (mcp-cli-9500, mcp-cli-24576, brief)\n"
+            "  compare   Diff candidate summary JSON against a saved baseline JSON\n"
+            "  legacy    Original Whisper benchmark (also invoked by passing --corpus/--tools directly)"
+        )
+        return
+
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == "density":
+        sys.exit(cmd_density(rest))
+    if cmd == "setup":
+        sys.exit(cmd_setup(rest))
+    if cmd == "validate":
+        sys.exit(cmd_validate(rest))
+    if cmd == "eval":
+        sys.exit(cmd_eval(rest))
+    if cmd == "compare":
+        sys.exit(cmd_compare(rest))
+    if cmd == "legacy":
+        legacy_main(rest)
+        return
+    if cmd.startswith("-"):
+        legacy_main(sys.argv[1:])
+        return
+    print(f"Error: unknown subcommand {cmd!r} (valid: {', '.join(SUBCOMMANDS)})", file=sys.stderr)
+    sys.exit(2)
 
 
 if __name__ == "__main__":

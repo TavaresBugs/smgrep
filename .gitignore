@@ -3,6 +3,7 @@
 /.smgrep
 /.closeout
 /.workbench/
+/benchmarks/runs/
 __pycache__/
 *.py[cod]
 **/*.rs.bk

@@ -42,6 +42,8 @@ def iter_repo_files() -> list[Path]:
         rel = path.relative_to(REPO_ROOT)
         if any(part in SKIP_DIRS for part in rel.parts):
             continue
+        if rel.parts[:2] == ("benchmarks", "runs"):
+            continue
         if path.is_file():
             files.append(path)
     return files

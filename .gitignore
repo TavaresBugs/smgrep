@@ -2,6 +2,7 @@
 /dist
 /.smgrep
 /.closeout
+/.workbench/
 __pycache__/
 *.py[cod]
 **/*.rs.bk

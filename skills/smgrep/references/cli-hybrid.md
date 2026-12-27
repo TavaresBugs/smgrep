@@ -11,7 +11,7 @@ description: 1-tool (`--toolset cli`) or 2-tool (`--with-lsp`) SMGrep MCP playbo
 | Locate code by meaning        | `cli`: `search "concept" [--no-inline]`                        | Full symbol (`<=150L`, border-completed) if it fits, else file + lines `[Lstart-end]`                        |
 | Exact text / strings / logs   | `cli`: `regex "A\|B" [paths...] [-o]`                          | `0` embeddings, replaces `rg`, AST bounds + `0`-hit fallback; use for literals, comments, logs, config       |
 | Map big files                 | `cli`: `outline path1 path2`                                   | `[Lstart-end]` symbol bounds before host `read_file`                                                         |
-| Read complete symbols         | `cli`: `symbol path fn1 fn2` _(multi: `&&` or `a:f1,f2 b:f3`)_ | Bounded complete AST symbol bodies (`<=150L` each) in 1 call                                                 |
+| Read complete symbols         | `cli`: `symbol path fn1 fn2` _(multi: `&&` or `a:f1,f2 b:f3`)_ | Complete AST symbol bodies (no 150-line cap; byte-bounded by `SMGREP_MAX_OUTPUT_BYTES`) in 1 call            |
 | Exact callers / types / edits | `execute` (LSP: `--with-lsp` / `--toolset cli-hybrid`)         | `smg.refs` / `def` / `diag` / `rename` / `edit` — use instead of `regex` for true refs, types, and refactors |
 
 ### Examples

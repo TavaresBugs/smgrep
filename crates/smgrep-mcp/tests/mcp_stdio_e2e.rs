@@ -862,3 +862,144 @@ async fn mcp_cli_only_toolset_exposes_one_tool_with_symbol_and_files_only_e2e() 
 
     mcp.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_cli_search_matches_brief_byte_for_byte_and_keeps_flagged_modes_e2e() {
+    use smgrep_core::SearchOptions;
+    use smgrep_engine::brief::{execute_brief_search, BriefRenderOptions};
+
+    let mut mcp =
+        TestMcpHarness::start_with_max_bytes(McpToolset::CliHybrid, true, true, Some(24_576)).await;
+    let _ = mcp.initialize().await;
+
+    let ws_root = mcp.ws.path().to_path_buf();
+    let mcp_single = mcp
+        .call_tool(2, "cli", json!({ "command": "search \"session token\"" }))
+        .await;
+    assert_ne!(mcp_single["result"]["isError"], json!(true));
+    let mcp_single_txt = mcp_single["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let direct_single = execute_brief_search(
+        &ws_root,
+        &["session token".to_string()],
+        &SearchOptions::default(),
+        BriefRenderOptions::default(),
+        |text, sem_opts, hyb_opts| {
+            let client = mcp.client.clone();
+            let root = ws_root.clone();
+            async move { client.search_pair(&root, &text, sem_opts, hyb_opts).await }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_single_txt, direct_single);
+    assert!(mcp_single_txt.contains("Check: ranking is a guess."));
+    assert!(!mcp_single_txt.contains("```"));
+
+    let mcp_multi = mcp
+        .call_tool(
+            3,
+            "cli",
+            json!({ "command": "search \"session token\" \"edge weights\"" }),
+        )
+        .await;
+    assert_ne!(mcp_multi["result"]["isError"], json!(true));
+    let mcp_multi_txt = mcp_multi["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let direct_multi = execute_brief_search(
+        &ws_root,
+        &["session token".to_string(), "edge weights".to_string()],
+        &SearchOptions::default(),
+        BriefRenderOptions::default(),
+        |text, sem_opts, hyb_opts| {
+            let client = mcp.client.clone();
+            let root = ws_root.clone();
+            async move { client.search_pair(&root, &text, sem_opts, hyb_opts).await }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_multi_txt, direct_multi);
+
+    // Flagged modes keep the legacy fenced/direct output path.
+    let files_only_resp = mcp
+        .call_tool(
+            4,
+            "cli",
+            json!({ "command": "search \"session token\" -o" }),
+        )
+        .await;
+    assert_ne!(files_only_resp["result"]["isError"], json!(true));
+    let files_only_txt = files_only_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(files_only_txt.contains("src/auth.rs"));
+    assert!(!files_only_txt.contains("Check: ranking is a guess."));
+
+    let snip_resp = mcp
+        .call_tool(
+            5,
+            "cli",
+            json!({ "command": "search \"session token\" --snippet 2 -m 3" }),
+        )
+        .await;
+    assert_ne!(snip_resp["result"]["isError"], json!(true));
+    let snip_txt = snip_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(snip_txt.contains("```"));
+    assert!(!snip_txt.contains("Check: ranking is a guess."));
+
+    mcp.shutdown().await;
+
+    // Oversized workspace strictly respects the 9500-byte cap.
+    let mut mcp_9500 =
+        TestMcpHarness::start_with_max_bytes(McpToolset::CliHybrid, true, true, Some(9_500)).await;
+    let _ = mcp_9500.initialize().await;
+    for idx in 0..5 {
+        let mut lines = vec![format!("pub fn big_worker_{idx}() {{")];
+        for ln in 1..=90 {
+            lines.push(format!(
+                "    let x_{ln:02} = \"session token payload {idx}_{ln:02} {}\";",
+                "z".repeat(48)
+            ));
+        }
+        lines.push("}".into());
+        fs::write(
+            mcp_9500.ws.path().join(format!("src/big_{idx}.rs")),
+            lines.join("\n"),
+        )
+        .unwrap();
+    }
+    let _ = mcp_9500
+        .client
+        .index(&IndexRequest {
+            root: mcp_9500.ws.path().to_path_buf(),
+            model: Some("embeddinggemma-2-q8-768".into()),
+            force: true,
+            switch_model: false,
+        })
+        .await
+        .unwrap();
+
+    let cap_resp = mcp_9500
+        .call_tool(
+            2,
+            "cli",
+            json!({ "command": "search \"session token payload\"" }),
+        )
+        .await;
+    assert_ne!(cap_resp["result"]["isError"], json!(true));
+    let cap_txt = cap_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        cap_txt.len() <= 9_500,
+        "expected <= 9500 bytes, got {}",
+        cap_txt.len()
+    );
+    assert!(!cap_txt.contains("```"));
+    mcp_9500.shutdown().await;
+}

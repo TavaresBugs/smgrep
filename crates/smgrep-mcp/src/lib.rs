@@ -72,15 +72,15 @@ pub const SERVER_INSTRUCTIONS: &str = "smgrep exposes three MCP tools for hybrid
 Use native read/edit directly when exact paths are known (or for `.smgrepignore`-excluded files), `search` for behavior without names, `grep` for exact symbols, and `execute` when batching AST/LSP calls or refactoring. Full guide: resource skill://smgrep/SKILL.md.";
 
 pub const SERVER_INSTRUCTIONS_CLI_HYBRID: &str = "smgrep exposes two warm-daemon MCP tools alongside native file tools (`read_file`/`edit_file`/`run_command`): \
-`cli` to locate code (`search \"behavior\" -m 4`, `regex \"symA|symB\" -m 25`, `outline a.ts b.ts`, `symbol a.ts:fnA,fnB`): each search hit returns either the complete symbol body (`<=150L` when it fits in budget) or a pointer line (`path:start-end [symbol]`) with zero partial snippet noise unless `--snippet N` is explicitly passed; \
+`cli` to locate code (`search \"behavior\"` or `search \"part 1\" \"part 2\"`, `regex \"symA|symB\" -m 25`, `outline a.ts b.ts`, `symbol a.ts:fnA,fnB`): flagless `search` returns the same brief code output as `smgrep \"...\"` (top files, more candidates, `# Other functions`, bounded by the MCP byte cap); passing `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switches to the legacy locator/150L-inline list; \
 `execute` ONLY for LSP (`refs`/`def`/`diag`/`rename`) and AST/literal `edit`. \
 Use host `read_file` directly whenever you need to read files or spans not returned inline. Guide: skill://smgrep/cli-hybrid.md.";
 
 pub const SERVER_INSTRUCTIONS_CLI_ONLY: &str = "smgrep exposes one warm-daemon tool (`cli`) alongside host `read_file`/`edit_file`/`run_command`: \
-chain up to 8 read-only commands via `&&`: `search \"<query>\" [-o | -c | --no-inline | --lex]`, \
-`regex \"<patA|patB>\" [paths...] [-o]`, `outline <paths...>`, `symbol <path:sym1,sym2...>`. Each search hit returns either the complete symbol (`<=150L` if it fits) or a clean pointer line (`path:start-end [symbol]`). Guide: skill://smgrep/cli-hybrid.md.";
+chain up to 8 read-only commands via `&&`: `search \"<query>\" [\"<part 2>\"]`, \
+`regex \"<patA|patB>\" [paths...] [-o]`, `outline <paths...>`, `symbol <path:sym1,sym2...>`. Flagless `search` returns the same brief output as `smgrep \"...\"` (top files, more candidates, `# Other functions`, byte-capped); `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switch to the legacy locator/150L-inline list. Guide: skill://smgrep/cli-hybrid.md.";
 
-pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [-o | -c | -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline | --snippet N]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Each search hit returns either the full symbol (`<=150L` if budget allows) or just file and lines (`path:start-end [symbol]`) with no loose snippet lines by default (`--no-inline` forces pointers only; `--snippet N` is opt-in). Use `symbol` for complete AST symbols (no 150-line cap; bounded by `SMGREP_MAX_OUTPUT_BYTES`) or host `read_file` for large spans.";
+pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [\"<part 2>\"] [--path P1,P2]` (flagless returns brief output matching `smgrep \"...\"`, byte-capped; `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, `--rerank`/`--rerank-top` switch to legacy locator/150L-inline), `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Use `symbol` for complete AST symbols (byte-bounded) or host `read_file` for large spans.";
 
 pub const CLI_HYBRID_EXECUTE_DTS: &str = r#"Limits: refs/diag limit=25 (0->50); diag<=25 paths (warns on cut).
 type O={root?:string};
@@ -182,6 +182,19 @@ impl SandboxBackend for DaemonSandboxBackend {
         opts: SearchOptions,
     ) -> Result<Vec<SearchHit>> {
         self.client().await?.search(root, query, opts).await
+    }
+
+    async fn search_pair(
+        &self,
+        root: &Path,
+        query: &str,
+        sem_opts: SearchOptions,
+        hybrid_opts: SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        self.client()
+            .await?
+            .search_pair(root, query, sem_opts, hybrid_opts)
+            .await
     }
 
     async fn regex(
@@ -368,6 +381,28 @@ impl SandboxBackend for CliHybridBackend {
             return LocalEngine::new(root)?.search_sync(query, &opts);
         }
         self.daemon.search(root, query, opts).await
+    }
+
+    async fn search_pair(
+        &self,
+        root: &Path,
+        query: &str,
+        sem_opts: SearchOptions,
+        hybrid_opts: SearchOptions,
+    ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
+        if let Some(client) = self.healthy_daemon().await {
+            return client.search_pair(root, query, sem_opts, hybrid_opts).await;
+        }
+        let status = LocalEngine::new(root)?.status_sync()?;
+        if !status.ready {
+            anyhow::bail!("Workspace not yet indexed");
+        }
+        if self.no_daemon {
+            return LocalEngine::new(root)?.search_brief_pair_sync(query, &sem_opts, &hybrid_opts);
+        }
+        self.daemon
+            .search_pair(root, query, sem_opts, hybrid_opts)
+            .await
     }
 
     async fn regex(
@@ -591,7 +626,7 @@ pub struct GrepToolRequest {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CliToolRequest {
-    /// One or more read-only `smgrep` commands separated by newlines or `&&` (e.g. `search "auth" -m 4 && regex "verify|check" -m 20`). Leading `smgrep ` is optional.
+    /// One or more read-only `smgrep` commands separated by newlines or `&&` (e.g. `search "auth" && regex "verify|check" -m 20`). Leading `smgrep ` is optional.
     pub command: String,
     /// Optional workspace root override.
     pub root: Option<String>,
@@ -766,7 +801,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "cli",
-        description = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [-o | -c | -m 4 | --lookup -m 3 | --lex | --path P1,P2 | --inline-max N | --no-inline | --snippet N]`, `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Each search hit returns either the full symbol (`<=150L` if budget allows) or just file and lines (`path:start-end [symbol]`) with no loose snippet lines by default. Use `symbol` for complete AST symbols (no 150-line cap; bounded by `SMGREP_MAX_OUTPUT_BYTES`) or host `read_file` for large spans. Use `execute` for LSP/edits only."
+        description = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<behavior>\" [\"<part 2>\"] [--path P1,P2]` (flagless returns brief output matching `smgrep \"...\"`, byte-capped; `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, `--rerank`/`--rerank-top` switch to legacy locator/150L-inline), `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Use `symbol` for complete AST symbols (byte-bounded) or host `read_file` for large spans. Use `execute` for LSP/edits only."
     )]
     async fn cli(
         &self,
@@ -1341,14 +1376,21 @@ mod tests {
         let instr = build_runtime_instructions(McpToolset::CliHybrid, 9500);
         assert!(instr.contains("9.3 KB (~182 lines)"));
         assert!(!instr.contains("read-symbol"));
+        assert!(!instr.contains("-m 4"));
+        assert!(instr.contains("brief") && instr.contains("legacy locator/150L-inline"));
         let cli_desc = build_cli_description(McpToolset::CliHybrid, 9500);
         assert!(cli_desc.contains("max 9.3 KB (~182 lines) total"));
         assert!(cli_desc.contains("read_file"));
         assert!(cli_desc.contains("symbol"));
+        assert!(!cli_desc.contains("-m 4"));
+        assert!(cli_desc.contains("brief") && cli_desc.contains("legacy locator/150L-inline"));
         assert!(!cli_desc.contains("repo-map"));
         assert!(!cli_desc.contains("`read <path>"));
         let only_desc = build_cli_description(McpToolset::CliOnly, 9500);
         assert!(!only_desc.contains("Use `execute`"));
+        let only_instr = build_runtime_instructions(McpToolset::CliOnly, 9500);
+        assert!(!only_instr.contains("-m 4"));
+        assert!(only_instr.contains("brief") && only_instr.contains("legacy locator/150L-inline"));
         let exec_desc = build_cli_hybrid_execute_description(9500);
         assert!(exec_desc.contains("max 9.3 KB (~182 lines)"));
         assert!(!exec_desc.contains("read("));

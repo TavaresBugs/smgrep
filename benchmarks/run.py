@@ -1832,9 +1832,77 @@ def parse_mcp_cli_search_output(text: str) -> dict[str, Any]:
 
     lines = text.splitlines()
     i = 0
+    section_mode = "code"
+    cur_other_file: str | None = None
+    chain_line_re = re.compile(r"^\[(\d+)/(\d+)\]\s+")
+
     while i < len(lines):
         raw = lines[i]
-        m_hdr = BLOCK_HEADER_RE.match(raw.strip())
+        stripped = raw.strip()
+
+        if chain_line_re.match(raw):
+            section_mode = "code"
+            cur_other_file = None
+            i += 1
+            continue
+        if stripped == BRIEF_MORE_HDR:
+            section_mode = "more"
+            cur_other_file = None
+            i += 1
+            continue
+        if stripped == BRIEF_OTHER_HDR:
+            section_mode = "other"
+            cur_other_file = None
+            i += 1
+            continue
+        if stripped.startswith(BRIEF_CHECK_NOTE):
+            section_mode = "done"
+            cur_other_file = None
+            i += 1
+            continue
+
+        if section_mode == "done":
+            i += 1
+            continue
+
+        if section_mode == "more":
+            if not stripped:
+                i += 1
+                continue
+            m_hdr = BLOCK_HEADER_RE.match(stripped)
+            if m_hdr:
+                path = _norm_path(m_hdr.group(1))
+                lo, hi = int(m_hdr.group(2)), int(m_hdr.group(3))
+                rest = m_hdr.group(4)
+                ref_ranges.setdefault(path, []).append((lo, hi))
+                for matched_txt in MATCHED_RANGE_RE.findall(rest):
+                    for rs, re_s in RANGE_PAIR_RE.findall(matched_txt):
+                        ref_ranges.setdefault(path, []).append((int(rs), int(re_s)))
+                for tag in TAG_RE.findall(rest):
+                    tclean = tag.strip()
+                    if tclean.startswith(("matched ", "full symbol:", "possible forwarder")):
+                        continue
+                    ref_symbols.setdefault(path, set()).add(tclean.split()[-1])
+            i += 1
+            continue
+
+        if section_mode == "other":
+            if not stripped:
+                i += 1
+                continue
+            if not raw.startswith(" ") and raw.rstrip().endswith(":"):
+                cur_other_file = _norm_path(raw.rstrip()[:-1])
+            elif cur_other_file is not None:
+                m_sym = OTHER_FUNC_RE.match(raw)
+                if m_sym:
+                    ref_symbols.setdefault(cur_other_file, set()).add(m_sym.group(1))
+                    ref_ranges.setdefault(cur_other_file, []).append(
+                        (int(m_sym.group(2)), int(m_sym.group(3)))
+                    )
+            i += 1
+            continue
+
+        m_hdr = BLOCK_HEADER_RE.match(stripped)
         if not m_hdr or raw.startswith((" ", "\t")):
             i += 1
             continue
@@ -1849,27 +1917,60 @@ def parse_mcp_cli_search_output(text: str) -> dict[str, Any]:
                 sym_name = tag.split()[-1]
                 break
 
-        # Inspect any immediately following fenced blocks (skipping sig-only fences).
         found_numbered = False
         j = i + 1
-        while j < len(lines):
-            nxt = lines[j].strip()
-            if not nxt:
-                j += 1
-                continue
-            m_fence = FENCE_RE.match(nxt)
-            if not m_fence:
-                break
-            fence_len = len(m_fence.group(1))
-            close_pat = re.compile(rf"^`{{{fence_len},}}\s*$")
+        while j < len(lines) and not lines[j].strip():
             j += 1
-            while j < len(lines) and not close_pat.match(lines[j].strip()):
-                m_num = NUMBERED_LINE_RE.match(lines[j])
+
+        if j < len(lines) and FENCE_RE.match(lines[j].strip()):
+            # Fenced Markdown blocks (symbol, regex, mode-flagged search; skipping sig-only fences).
+            while j < len(lines):
+                nxt = lines[j].strip()
+                if not nxt:
+                    j += 1
+                    continue
+                m_fence = FENCE_RE.match(nxt)
+                if not m_fence:
+                    break
+                fence_len = len(m_fence.group(1))
+                close_pat = re.compile(rf"^`{{{fence_len},}}\s*$")
+                j += 1
+                while j < len(lines) and not close_pat.match(lines[j].strip()):
+                    m_num = NUMBERED_LINE_RE.match(lines[j])
+                    if m_num:
+                        printed_lines.setdefault(path, set()).add(int(m_num.group(1)))
+                        found_numbered = True
+                    j += 1
+                j += 1
+        else:
+            # Unfenced brief-format lines (default flagless cli search, Option A).
+            k = j
+            while k < len(lines):
+                raw_k = lines[k]
+                strip_k = raw_k.strip()
+                if not strip_k:
+                    k += 1
+                    continue
+                if (
+                    chain_line_re.match(raw_k)
+                    or strip_k == BRIEF_MORE_HDR
+                    or strip_k == BRIEF_OTHER_HDR
+                    or strip_k.startswith(BRIEF_CHECK_NOTE)
+                    or FENCE_RE.match(strip_k)
+                ):
+                    break
+                m_num = NUMBERED_LINE_RE.match(raw_k)
                 if m_num:
                     printed_lines.setdefault(path, set()).add(int(m_num.group(1)))
                     found_numbered = True
-                j += 1
-            j += 1
+                    k += 1
+                    continue
+                if raw_k.startswith((" ", "\t", "...")):
+                    k += 1
+                    continue
+                break
+            if found_numbered:
+                j = k
 
         if not found_numbered:
             ref_ranges.setdefault(path, []).append((lo, hi))
@@ -1881,7 +1982,11 @@ def parse_mcp_cli_search_output(text: str) -> dict[str, Any]:
         "printed_lines": printed_lines,
         "ref_ranges": ref_ranges,
         "ref_symbols": ref_symbols,
-        "truncated": ("[truncated" in text) or ("(truncated at line" in text),
+        "truncated": (
+            ("[truncated" in text)
+            or ("(truncated at line" in text)
+            or ("(truncated to byte limit)" in text)
+        ),
     }
 
 

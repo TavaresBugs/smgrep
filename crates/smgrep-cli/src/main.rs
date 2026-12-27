@@ -14,9 +14,7 @@ use smgrep_core::{
     GitRecentOptions, IndexStatus, PathFilter, ReadSymbolResult, RegexOptions, SearchHit,
     SearchMode, SearchOptions, SymbolOutline,
 };
-use smgrep_engine::brief::{
-    render_brief_with_root, DescriptionHits, BRIEF_HITS_PER_FILE, HITS_PER_SEARCH, MAX_DESCRIPTIONS,
-};
+use smgrep_engine::brief::{execute_brief_search, BriefRenderOptions, MAX_DESCRIPTIONS};
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
@@ -587,40 +585,17 @@ async fn search_brief(
         queries.truncate(MAX_DESCRIPTIONS);
     }
     refresh_index(backend).await?;
-    let mut found = Vec::with_capacity(queries.len());
     let base_opts = build_search_options(args);
-    let brief_per_file = if base_opts.per_file == 0 {
-        BRIEF_HITS_PER_FILE
-    } else {
-        base_opts.per_file
-    };
-    for text in queries {
-        let sem_opts = SearchOptions {
-            mode: SearchMode::Sem,
-            // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
-            // for lexical recall without invoking Qwen3 twice per description.
-            rerank: base_opts.rerank,
-            content: true,
-            per_file: brief_per_file,
-            limit: HITS_PER_SEARCH,
-            ..base_opts.clone()
-        };
-        let hyb_opts = SearchOptions {
-            mode: SearchMode::Hybrid,
-            rerank: false,
-            content: true,
-            per_file: brief_per_file,
-            limit: HITS_PER_SEARCH,
-            ..base_opts.clone()
-        };
-        let (sem_hits, hyb_hits) = backend.search_pair(&text, &sem_opts, &hyb_opts).await?;
-        found.push(DescriptionHits {
-            text,
-            searches: vec![sem_hits, hyb_hits],
-            reranked: sem_opts.rerank,
-        });
-    }
-    Ok(render_brief_with_root(backend.root(), &found))
+    execute_brief_search(
+        backend.root(),
+        &queries,
+        &base_opts,
+        BriefRenderOptions::default(),
+        |text, sem_opts, hyb_opts| async move {
+            backend.search_pair(&text, &sem_opts, &hyb_opts).await
+        },
+    )
+    .await
 }
 
 fn init_tracing() {
@@ -1047,7 +1022,11 @@ async fn run_async_command(
             let cmd = join_cli_batch_args(&args);
             let out =
                 smgrep_mcp::run_cli_direct_command(root_arg, runtime_dir, no_daemon, cmd).await?;
-            println!("{out}");
+            if out.ends_with('\n') {
+                print!("{out}");
+            } else {
+                println!("{out}");
+            }
             Ok(())
         }
         Commands::Clean { json } => {

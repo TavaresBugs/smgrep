@@ -106,6 +106,9 @@ pub struct IndexManifest {
     pub model_id: String,
     pub dimensions: usize,
     pub chunk_max_chars: usize,
+    /// Whether split chunks were embedded with `SMGREP_EXP_CHUNK_HEADER` on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exp_chunk_header: bool,
     pub next_chunk_id: u32,
     pub files: BTreeMap<String, FileRecord>,
 }
@@ -117,6 +120,7 @@ impl IndexManifest {
             model_id: model_id.to_string(),
             dimensions,
             chunk_max_chars: DEFAULT_MAX_CHUNK_CHARS,
+            exp_chunk_header: false,
             next_chunk_id: 1,
             files: BTreeMap::new(),
         }
@@ -1070,6 +1074,23 @@ fn sync_code_files(
     if let Some(mode) = chunk_mode {
         chunker_cfg.mode = mode;
     }
+    let env_chunk_header = is_exp_chunk_header_enabled();
+    if manifest.files.is_empty() {
+        if manifest.exp_chunk_header != env_chunk_header {
+            manifest.exp_chunk_header = env_chunk_header;
+            batch.manifest_dirty = true;
+        }
+    } else if manifest.exp_chunk_header != env_chunk_header {
+        let state = |on: bool| if on { "on" } else { "off" };
+        push_warn(
+            &mut batch.warnings,
+            format!(
+                "Index was built with SMGREP_EXP_CHUNK_HEADER {} and stays that way (now {} in the environment); run `smgrep index --force` to rebuild it.",
+                state(manifest.exp_chunk_header),
+                state(env_chunk_header)
+            ),
+        );
+    }
     if manifest.files.is_empty() {
         if manifest.chunk_max_chars != chunker_cfg.max_chunk_chars {
             manifest.chunk_max_chars = chunker_cfg.max_chunk_chars;
@@ -1124,7 +1145,7 @@ fn sync_code_files(
         files_to_process.push((rel, sha, mtime_secs, mtime_nanos, size_bytes, content));
     }
 
-    let exp_chunk_header = is_exp_chunk_header_enabled();
+    let exp_chunk_header = manifest.exp_chunk_header;
     for (rel, sha, mtime_secs, mtime_nanos, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
         let embed_headers = if exp_chunk_header {
@@ -1728,6 +1749,7 @@ pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
             indexed_chunks: 0,
             index_size_bytes: 0,
             stale_files: 0,
+            unsupported_model: false,
         });
     };
 
@@ -1737,6 +1759,7 @@ pub fn index_status(workspace_root: &Path) -> Result<IndexStatus> {
 
     Ok(IndexStatus {
         ready: total_chunks > 0,
+        unsupported_model: resolve_model_spec(&manifest.model_id).is_err(),
         model: manifest.model_id,
         dimensions: manifest.dimensions,
         indexed_files: manifest.files.len(),
@@ -2232,6 +2255,35 @@ mod tests {
     }
 
     #[test]
+    fn index_from_a_removed_model_is_reported_with_the_rebuild_command() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        // `mxbai-xsmall` was the default model of the v1.2.1 release binaries.
+        let mut old = crate::embedder::MockEmbedder::new("mxbai-xsmall", 384);
+        index_workspace(root, &mut old, &IndexOptions::default()).unwrap();
+        fs::write(root.join("b.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+
+        let status = index_status(root).unwrap();
+        assert!(status.unsupported_model);
+        let line = smgrep_core::format_index_status(&status);
+        assert!(line.starts_with("not-ready | "), "{line}");
+        assert!(line.ends_with("smgrep index --switch-model)"), "{line}");
+
+        let model_id = resolve_index_model_id(root, None, false).unwrap();
+        let err = resolve_model_spec(&model_id).unwrap_err().to_string();
+        assert!(err.contains("`smgrep index --switch-model`"), "{err}");
+
+        let mut new = crate::embedder::MockEmbedder::new(DEFAULT_MODEL_ID, 768);
+        let switch = IndexOptions {
+            switch_model: true,
+            ..IndexOptions::default()
+        };
+        index_workspace(root, &mut new, &switch).unwrap();
+        assert!(!index_status(root).unwrap().unsupported_model);
+    }
+
+    #[test]
     fn p0_04_lmdb_failure_does_not_publish_tantivy_docs() {
         let dir = TempDir::new().unwrap();
         let index_dir = dir.path().join(".smgrep");
@@ -2632,6 +2684,63 @@ mod tests {
             assert!(text.contains("exponential backoff"), "header: {text}");
             assert!(text.contains("pub fn execute_with_retry"), "header: {text}");
             assert_eq!(chunks[idx].content, original_contents[idx]);
+        }
+    }
+
+    #[test]
+    fn index_keeps_the_chunk_header_setting_it_was_built_with() {
+        /// Keeps the texts it was asked to embed.
+        struct RecordingEmbedder(crate::embedder::MockEmbedder, Vec<String>);
+        impl Embedder for RecordingEmbedder {
+            fn model_id(&self) -> &str {
+                self.0.model_id()
+            }
+            fn dimensions(&self) -> usize {
+                self.0.dimensions()
+            }
+            fn embed_documents(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.1 = texts.to_vec();
+                self.0.embed_documents(texts)
+            }
+            fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
+                self.0.embed_query(query)
+            }
+        }
+
+        let long_fn = |name: &str| {
+            let steps: String = (0..200).map(|i| format!("    step({i});\n")).collect();
+            format!("pub fn {name}() {{\n{steps}}}\n")
+        };
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let index_dir = root.join(INDEX_DIR_NAME);
+        fs::write(root.join("a.rs"), long_fn("alpha")).unwrap();
+        let mut emb = RecordingEmbedder(
+            crate::embedder::MockEmbedder::new(DEFAULT_MODEL_ID, 768),
+            Vec::new(),
+        );
+        // Whatever the environment says, a new index records it.
+        let env = is_exp_chunk_header_enabled();
+        let first = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+        let mut manifest = IndexManifest::load(&index_dir).unwrap().unwrap();
+        assert_eq!(manifest.exp_chunk_header, env);
+
+        for built_with in [true, false] {
+            manifest.exp_chunk_header = built_with;
+            manifest.save(&index_dir).unwrap();
+            fs::write(root.join("b.rs"), long_fn(&format!("beta_{built_with}"))).unwrap();
+            let report = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+            assert_eq!(report.files_indexed, 1);
+            let has_header = emb.1.iter().any(|t| t.contains("title: b.rs :: beta_"));
+            assert_eq!(has_header, built_with, "index must not mix both settings");
+            let warned = report
+                .warnings
+                .iter()
+                .any(|w| w.contains("SMGREP_EXP_CHUNK_HEADER") && w.contains("--force"));
+            assert_eq!(warned, built_with != env, "{:?}", report.warnings);
+            manifest = IndexManifest::load(&index_dir).unwrap().unwrap();
+            assert_eq!(manifest.exp_chunk_header, built_with);
         }
     }
 }

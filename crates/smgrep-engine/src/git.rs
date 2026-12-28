@@ -598,8 +598,160 @@ fn diff_hunk_prefix_cols(line: &str) -> Option<usize> {
     }
 }
 
+const REDACTED_PRIVATE_KEY: &str = "[redacted private key]";
+const REDACTED_POSSIBLE_PRIVATE_KEY: &str = "[redacted possible private key]";
+/// Shortest unmarked line treated as a PEM body on its own (PEM wraps at 64 to 76 columns).
+const PEM_BODY_MIN_CHARS: usize = 48;
+/// Same for a hunk heading, which can be the short last line of a key.
+const PEM_HEADING_MIN_CHARS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PemState {
+    Outside,
+    PrivateKey,
+    OtherBlock,
+}
+
+/// PEM state right before `bodies`, inferred from the next marker: a hunk can open in the middle of
+/// a block, so an `END` that comes before any `BEGIN` closes a block these lines belong to.
+fn pem_state_before(bodies: &[&str]) -> PemState {
+    for body in bodies {
+        if body.contains("-----BEGIN ") {
+            return PemState::Outside;
+        }
+        if is_pem_private_key_end(body) {
+            return PemState::PrivateKey;
+        }
+        if body.contains("-----END ") {
+            return PemState::OtherBlock;
+        }
+    }
+    PemState::Outside
+}
+
+/// Base64 text of a line without the quoting, comments, and `\n` escapes source code adds around it.
+fn base64_token(line: &str) -> Option<&str> {
+    let is_wrapper = |c: char| c.is_whitespace() || "\"'`,;+()|#*\\".contains(c);
+    let mut token = line.trim_matches(is_wrapper);
+    for escape in ["\\n", "\\r"] {
+        token = token.strip_suffix(escape).unwrap_or(token);
+    }
+    let unpadded = token.trim_end_matches('=');
+    let is_base64 = !unpadded.is_empty()
+        && token.len() - unpadded.len() <= 2
+        && unpadded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    is_base64.then_some(token)
+}
+
+/// Whether an unmarked line looks like a PEM body. Mixed case plus digits leaves out hex digests,
+/// paths, and long identifiers.
+fn looks_like_pem_body(line: &str, min_chars: usize) -> bool {
+    base64_token(line).is_some_and(|token| {
+        token.len() >= min_chars
+            && token.bytes().filter(u8::is_ascii_digit).count() >= 2
+            && token.bytes().any(|b| b.is_ascii_uppercase())
+            && token.bytes().any(|b| b.is_ascii_lowercase())
+    })
+}
+
+/// Placeholder for each hunk line that belongs (or may belong) to a private key.
+fn private_key_placeholders(bodies: &[&str]) -> Vec<Option<&'static str>> {
+    let mut state = pem_state_before(bodies);
+    let mut in_possible_key = false;
+    let mut out = Vec::with_capacity(bodies.len());
+    for (i, body) in bodies.iter().enumerate() {
+        let placeholder = if state == PemState::PrivateKey || is_pem_private_key_begin(body) {
+            Some(REDACTED_PRIVATE_KEY)
+        } else if state == PemState::Outside
+            && (looks_like_pem_body(body, PEM_BODY_MIN_CHARS)
+                || (in_possible_key && base64_token(body).is_some()))
+        {
+            Some(REDACTED_POSSIBLE_PRIVATE_KEY)
+        } else {
+            None
+        };
+        in_possible_key = placeholder == Some(REDACTED_POSSIBLE_PRIVATE_KEY);
+        out.push(placeholder);
+
+        let closes = if state == PemState::PrivateKey {
+            is_pem_private_key_end(body)
+        } else {
+            body.contains("-----END ")
+        };
+        if closes {
+            state = pem_state_before(&bodies[i + 1..]);
+        } else if is_pem_private_key_begin(body) {
+            state = PemState::PrivateKey;
+        } else if state == PemState::Outside && body.contains("-----BEGIN ") {
+            state = PemState::OtherBlock;
+        }
+    }
+    out
+}
+
+/// One diff hunk, buffered so its key material can be judged with the lines around it.
+#[derive(Default)]
+struct DiffHunk<'a> {
+    header: Option<&'a str>,
+    /// `(diff prefix, body, line ending)`
+    lines: Vec<(&'a str, &'a str, &'a str)>,
+}
+
+impl DiffHunk<'_> {
+    fn flush_into(&mut self, out: &mut String) {
+        let bodies: Vec<&str> = self.lines.iter().map(|(_, body, _)| *body).collect();
+        if let Some(header) = self.header.take() {
+            push_redacted_hunk_header(header, pem_state_before(&bodies), out);
+        }
+        let placeholders = private_key_placeholders(&bodies);
+        let mut last_redacted: Option<(&str, &str)> = None;
+        for ((prefix, body, eol), placeholder) in self.lines.drain(..).zip(placeholders) {
+            let Some(placeholder) = placeholder else {
+                last_redacted = None;
+                out.push_str(prefix);
+                out.push_str(&redact_inline_credentials(body));
+                out.push_str(eol);
+                continue;
+            };
+            // One placeholder per run keeps the diff short and still shows which side changed.
+            if last_redacted.replace((prefix, placeholder)) != Some((prefix, placeholder)) {
+                out.push_str(prefix);
+                out.push_str(placeholder);
+                out.push_str(eol);
+            }
+        }
+    }
+}
+
+/// Git appends the closest preceding line to `@@ ... @@`, which may itself be part of a key.
+fn push_redacted_hunk_header(header: &str, state: PemState, out: &mut String) {
+    let at_signs = &header[..header.bytes().take_while(|&b| b == b'@').count()];
+    let Some(close) = header[at_signs.len()..].find(at_signs) else {
+        out.push_str(header);
+        return;
+    };
+    let (range, rest) = header.split_at(close + 2 * at_signs.len());
+    let (heading, eol) = split_eol(rest);
+    out.push_str(range);
+    let is_key_text = base64_token(heading).is_some_and(|token| {
+        state == PemState::PrivateKey
+            || token.ends_with('=')
+            || looks_like_pem_body(token, PEM_HEADING_MIN_CHARS)
+    });
+    if is_key_text {
+        out.push(' ');
+        out.push_str(REDACTED_POSSIBLE_PRIVATE_KEY);
+    } else {
+        out.push_str(&redact_inline_credentials(heading));
+    }
+    out.push_str(eol);
+}
+
 /// Redacts any diff hunk belonging to secret files (`.env*`, SSH private keys, key/keystore files),
-/// as well as inline PEM private key blocks and common credential tokens in non-secret diffs.
+/// as well as PEM private keys (even when a hunk shows only part of one) and common credential
+/// tokens in non-secret diffs.
 pub fn redact_secret_patch(raw_patch: &str) -> String {
     if raw_patch.is_empty() {
         return String::new();
@@ -607,8 +759,8 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
     let mut out = String::with_capacity(raw_patch.len());
     let mut current_secret = false;
     let mut in_file_header = false;
-    let mut in_private_key_block = false;
     let mut hunk_prefix_cols: usize = 1;
+    let mut hunk = DiffHunk::default();
 
     for line in raw_patch.split_inclusive('\n') {
         let header_secret = if line.starts_with("diff --git ") {
@@ -617,9 +769,9 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
             diff_combined_header_is_secret(line)
         };
         if let Some(is_secret) = header_secret {
+            hunk.flush_into(&mut out);
             current_secret = is_secret;
             in_file_header = true;
-            in_private_key_block = false;
             hunk_prefix_cols = 1;
             out.push_str(line);
             if current_secret {
@@ -630,29 +782,19 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
         if current_secret {
             continue;
         }
+        if let Some(cols) = diff_hunk_prefix_cols(line) {
+            hunk.flush_into(&mut out);
+            in_file_header = false;
+            hunk_prefix_cols = cols;
+            hunk.header = Some(line);
+            continue;
+        }
         if in_file_header {
-            if let Some(cols) = diff_hunk_prefix_cols(line) {
-                in_file_header = false;
-                hunk_prefix_cols = cols;
-                out.push_str(line);
-                continue;
-            }
+            out.push_str(line);
             if diff_sub_header_is_secret(line) {
                 current_secret = true;
-                out.push_str(line);
                 out.push_str("[redacted secret diff]\n");
-                continue;
             }
-            out.push_str(line);
-            continue;
-        }
-        if let Some(cols) = diff_hunk_prefix_cols(line) {
-            hunk_prefix_cols = cols;
-            out.push_str(line);
-            continue;
-        }
-        if line.starts_with("\\ No newline") {
-            out.push_str(line);
             continue;
         }
 
@@ -668,27 +810,9 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
         } else {
             ("", no_eol)
         };
-
-        if in_private_key_block {
-            if is_pem_private_key_end(body) {
-                in_private_key_block = false;
-            }
-            continue;
-        }
-        if is_pem_private_key_begin(body) {
-            out.push_str(prefix);
-            out.push_str("[redacted private key]");
-            out.push_str(eol);
-            if !is_pem_private_key_end(body) {
-                in_private_key_block = true;
-            }
-            continue;
-        }
-
-        out.push_str(prefix);
-        out.push_str(&redact_inline_credentials(body));
-        out.push_str(eol);
+        hunk.lines.push((prefix, body, eol));
     }
+    hunk.flush_into(&mut out);
     out
 }
 
@@ -1087,6 +1211,98 @@ mod tests {
         assert!(redacted.contains("let placeholder = \"API_KEY=your_key_here\";"));
         assert_eq!(redacted.matches("[redacted secret]").count(), 6);
         assert_eq!(redacted.matches("[redacted private key]").count(), 1);
+    }
+
+    fn fake_key_line(n: usize) -> String {
+        format!("MIIEfake{n:02}abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVwxyz0123")
+    }
+
+    #[test]
+    fn redacts_private_key_body_when_hunk_shows_neither_begin_nor_end() {
+        let patch = [
+            "diff --git a/src/creds.rs b/src/creds.rs".to_string(),
+            "--- a/src/creds.rs".to_string(),
+            "+++ b/src/creds.rs".to_string(),
+            format!("@@ -12,5 +12,5 @@ {}", fake_key_line(8)),
+            format!(" {}", fake_key_line(9)),
+            format!("-{}", fake_key_line(10)),
+            format!("+{}", fake_key_line(11)),
+            format!(" {}", fake_key_line(12)),
+            " c2hvcnQrdGFpbA==".to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let redacted = redact_secret_patch(&patch);
+        assert!(!redacted.contains("MIIEfake"), "key leaked:\n{redacted}");
+        assert!(
+            !redacted.contains("c2hvcnQ"),
+            "key tail leaked:\n{redacted}"
+        );
+        assert!(redacted.contains("@@ -12,5 +12,5 @@ [redacted possible private key]\n"));
+        assert!(redacted.contains("\n-[redacted possible private key]\n"));
+        assert!(redacted.contains("\n+[redacted possible private key]\n"));
+    }
+
+    #[test]
+    fn redacts_private_key_body_when_hunk_shows_only_the_end_marker() {
+        let pem_end = format!("{}RSA PRIVATE KEY-----", "-----END ");
+        let patch = format!(
+            "diff --git a/src/creds.rs b/src/creds.rs\n\
+             --- a/src/creds.rs\n\
+             +++ b/src/creds.rs\n\
+             @@ -20,5 +20,5 @@\n\
+             -shortOldTail\n\
+             +shortNewTail\n \
+             {pem_end}\n \
+             fn after_key() {{}}\n"
+        );
+        let redacted = redact_secret_patch(&patch);
+        assert!(!redacted.contains("Tail"), "key leaked:\n{redacted}");
+        assert!(!redacted.contains(&pem_end), "marker leaked:\n{redacted}");
+        assert!(redacted.contains("\n-[redacted private key]\n+[redacted private key]\n"));
+        assert!(redacted.contains("\n fn after_key() {}\n"), "{redacted}");
+    }
+
+    #[test]
+    fn unclosed_private_key_block_does_not_swallow_later_hunks() {
+        let pem_begin = format!("{}RSA PRIVATE KEY-----", "-----BEGIN ");
+        let patch = format!(
+            "diff --git a/src/creds.rs b/src/creds.rs\n\
+             --- a/src/creds.rs\n\
+             +++ b/src/creds.rs\n\
+             @@ -1,3 +1,3 @@\n \
+             {pem_begin}\n\
+             -shortOldBody\n\
+             +shortNewBody\n\
+             @@ -33,2 +33,2 @@\n\
+             -fn tail() -> u8 {{ 1 }}\n\
+             +fn tail() -> u8 {{ 2 }}\n"
+        );
+        let redacted = redact_secret_patch(&patch);
+        assert!(!redacted.contains("Body"), "key leaked:\n{redacted}");
+        assert!(redacted.contains("\n-fn tail() -> u8 { 1 }\n+fn tail() -> u8 { 2 }\n"));
+    }
+
+    #[test]
+    fn private_key_heuristic_keeps_hashes_certificates_and_code() {
+        let cert_begin = format!("{}CERTIFICATE-----", "-----BEGIN ");
+        let cert_end = format!("{}CERTIFICATE-----", "-----END ");
+        let kept = [
+            "\"06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439\",".to_string(),
+            "h1:abcDEF0123456789abcDEF0123456789abcDEF0123456789abcDEF01234=".to_string(),
+            "docs/images/benchmark/retrieval/phrases/by/size/and/more/paths".to_string(),
+            "assertThatAVeryLongMethodNameStaysReadableInTheRenderedDiff();".to_string(),
+            cert_begin,
+            fake_key_line(1),
+            cert_end,
+            "fn after() {}".to_string(),
+        ];
+        let body: String = kept.iter().map(|l| format!("+{l}\n")).collect();
+        let patch = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,9 @@ const HASHES =\n{body}@@ -40 +48 @@ impl PemBlock2 {{\n+x\n"
+        );
+        assert_eq!(redact_secret_patch(&patch), patch);
     }
 
     #[test]

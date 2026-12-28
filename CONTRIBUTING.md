@@ -27,7 +27,7 @@ All visual assets live under `docs/images/`:
   ```bash
   python3 benchmarks/render_svgs.py
   ```
-- **Terminal demos (`docs/images/demos/`):** all demo SVGs are generated deterministically from spec files in `docs/images/demos/specs/*.demo.txt`. Never type or edit captured output by hand; mark omissions explicitly.
+- **Terminal demos (`docs/images/demos/`):** all demo SVGs are generated deterministically from spec files in `docs/images/demos/specs/*.demo.txt`. Never type or edit captured output by hand; mark omissions explicitly. Capture with the default settings from an index built with them: `env -u SMGREP_EXP_CHUNK_HEADER -u SMGREP_EXP_LEFTOVER_FILL smgrep --no-daemon index --force`.
   ```bash
   python3 scripts/render_demos.py
   ```

@@ -789,9 +789,31 @@ pub fn format_status_line_with_stale(
     }
 }
 
+/// Formats the status line of an index built with a model this version does not ship. A plain
+/// `smgrep index` cannot refresh it, so only the command that rebuilds it is suggested.
+pub fn format_unsupported_model_status_line(
+    model: &str,
+    dims: usize,
+    files: usize,
+    chunks: usize,
+    size_mb: f64,
+) -> String {
+    let base = format_status_line(false, model, dims, files, chunks, size_mb);
+    format!("{base} | unsupported model (rebuild needed: smgrep index --switch-model)")
+}
+
 /// Formats an `IndexStatus` using the shared compact status line.
 pub fn format_index_status(status: &IndexStatus) -> String {
     let size_mb = ((status.index_size_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    if status.unsupported_model {
+        return format_unsupported_model_status_line(
+            &status.model,
+            status.dimensions,
+            status.indexed_files,
+            status.indexed_chunks,
+            size_mb,
+        );
+    }
     format_status_line_with_stale(
         status.ready,
         &status.model,
@@ -885,6 +907,9 @@ pub struct IndexStatus {
     pub index_size_bytes: u64,
     #[serde(default)]
     pub stale_files: usize,
+    /// The index was built with a model this version does not ship, so it must be rebuilt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_model: bool,
 }
 
 /// Primary workspace engine interface (in-process or via the multi-repo HTTP daemon).

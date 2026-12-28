@@ -439,6 +439,7 @@ pub(crate) async fn execute_status_flat(
         chunks: st.indexed_chunks,
         size_mb,
         stale_files: st.stale_files,
+        unsupported_model: st.unsupported_model,
     })
 }
 

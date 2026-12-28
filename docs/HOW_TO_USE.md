@@ -80,7 +80,7 @@ smgrep index
 
 - **Default (`embeddinggemma-2-q8-768`, GPU & CPU):** 768d GGUF (`296 MB`, `8k` context, `Apache-2.0`), bidirectional mean pooling + Flash Attention (`-fa on`) + native `title: {path} | text: ` formatting (`~550 MiB` VRAM on GPU; set `SMGREP_LLAMA_NGL=0` for CPU). Best multilingual accuracy and unified multimodal (`[visual]` + `[audio]`) support with zero reranker overhead.
 - **Compact (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (~56% smaller Whisper index on disk).
-- **Upgrading pre-`v2.0.0` indexes:** legacy presets (`nemotron-3.5-embed-*`, `qwen3-emb-0.6b-gguf`, `mxbai-xsmall`) were removed in `v2.0.0`; run `smgrep index --switch-model` to rebuild an older index with `embeddinggemma-2-q8-768`.
+- **Upgrading pre-`v2.0.0` indexes:** legacy presets (`nemotron-3.5-embed-*`, `qwen3-emb-0.6b-gguf`, `mxbai-xsmall`) were removed in `v2.0.0`; run `smgrep index --switch-model` to rebuild an older index with `embeddinggemma-2-q8-768`. Until then `smgrep status` reports `unsupported model`, and semantic search and `smgrep index` stop with an error that names this command.
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
 
@@ -270,7 +270,7 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 - `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path (used for both GPU and CPU)
 - `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ`: local `EmbeddingGemma 2` model / `mmproj-BF16.gguf` projector paths for air-gapped environments
 - `SMGREP_CHUNK_MODE`: `ast` (default symbol-aligned chunking) or `lines65` (opt-out fixed 65-line windows)
-- `SMGREP_EXP_CHUNK_HEADER`: opt-in experimental flag (default off pending `suite_v2` evaluation); prepends parent/section header to split chunks during indexing
+- `SMGREP_EXP_CHUNK_HEADER`: opt-in experimental flag (default off pending `suite_v2` evaluation); prepends parent/section header to split chunks during indexing. The index records the setting it was built with and keeps it; `smgrep index --force` rebuilds with the current one
 - `SMGREP_EXP_LEFTOVER_FILL`: opt-in experimental flag (default off pending `suite_v2` evaluation); fills leftover `MAX_CODE_CHARS` budget with up to 2 whole extra functions from top-5 chunks
 - `SMGREP_BRIEF_CODE_FILES`: max code blocks in brief output (`1..=5`, default `5`)
 - `SMGREP_VERIFY_TIMEOUT_SECS`: per-step timeout for `smgrep verify` (default `300` s)

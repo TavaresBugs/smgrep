@@ -9,6 +9,10 @@ description: Find and read code by meaning in this repository. Use before grep o
 
 Write queries in English. If the user asks in another language, translate the intent to English while keeping code identifiers and literal strings unchanged.
 
+- **If you have a shell:** search directly with `smgrep "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]` (and `smgrep -r "A|B"` for exact text).
+- **If you have no shell:** use the MCP `cli` tool (`search "<angle1>" ...`, `regex`, `outline`, `symbol`).
+- **For Code Mode / LSP:** use the MCP `execute` tool (`smg.*` — `refs`, `def`, `diag`, `rename`, `edit`, multi-step calls).
+
 One `search` call, no flags, up to 4 English descriptions of the SAME target, each from a different angle:
 
 1. Question: "how does the client decide when to retry a request?"
@@ -16,7 +20,7 @@ One `search` call, no flags, up to 4 English descriptions of the SAME target, ea
 3. Keywords: "retry backoff max attempts"
 4. Symptom, only when fixing a bug (max 25 words): "requests keep retrying forever after a 401"
 
-Do not repeat the same sentence with synonyms. Do not invent symbol names; if you know the exact name, use `symbol` or `regex`. Read the result before searching again.
+Do not repeat the same sentence with synonyms. Do not invent symbol names; if you know the exact name, use `symbol` or `regex`. Read the result before searching again. If the output is saved to a file, read the entire file before answering or searching again.
 
     smgrep "how does the client decide when to retry a request?" "retries failed requests with increasing delay" "retry backoff max attempts" "requests keep retrying forever after a 401"
 
@@ -28,7 +32,7 @@ It prints code for up to 5 results and lists more candidates.
 
 ## Other commands
 
-Run through the `cli` tool (shell: `smgrep cli "..."`). Chain up to 8 with `&&`.
+When you have a shell, run `smgrep` directly (`smgrep -r`, `smgrep cli "..."`). Without a shell, use the MCP `cli` tool (chain up to 8 commands with `&&`).
 
 | Need                                                 | Command                                                |
 | ---------------------------------------------------- | ------------------------------------------------------ |
@@ -74,3 +78,4 @@ Limits (warnings are printed when results are cut):
 
 - One search at a time, never in parallel (the machine heats up).
 - Do not reindex unless the index is missing or reports a model mismatch.
+- If `smgrep` output is saved to a file, read the entire file before answering or searching again.

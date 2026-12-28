@@ -52,7 +52,7 @@ python3 benchmarks/run.py eval --suite benchmarks/suite_v1.json --limit-targets 
 Pre-registered before running any `index`, `search`, or `eval` on `suite_v2`:
 
 - **Frozen suite:** [`suite_v2.json`](suite_v2.json) (`cargo`, `sqlalchemy`, `prometheus`; `300` targets: `102 short`, `102 medium`, `96 long`; `1,200` English queries; `21` `command_checks`).
-- **Frozen SHA-256 ([`suite_v2.sha256`](suite_v2.sha256)):** `b5f8f42581e33500812883d7e18651ae88f90dc97ec9cd3688dd6221886cf587`.
+- **Frozen SHA-256 ([`suite_v2.sha256`](suite_v2.sha256)):** `4351820d9548fc40d83ab042258ea0fd8643a7503904df0b8641ebe094c2cf38`.
 - **Primary decision criterion:** `1` phrase (`k=1`), surface `mcp-cli-24576`, paired 95% CI per function (`benchmarks/run.py compare`).
 - **`A` vs `base` (`SMGREP_EXP_CHUNK_HEADER=1`):**
   - `long` (`n=96`): paired 95% CI strictly above zero (`lower_bound > 0.0 pp`).

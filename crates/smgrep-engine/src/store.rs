@@ -2199,16 +2199,16 @@ mod tests {
             DEFAULT_MODEL_ID
         );
 
-        let mut emb = crate::embedder::MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
+        let mut emb = crate::embedder::MockEmbedder::new("embeddinggemma-2-q8-768", 768);
         index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
 
         assert_eq!(
             resolve_index_model_id(root, None, false).unwrap(),
-            "nemotron-3.5-embed-q6-1024"
+            "embeddinggemma-2-q8-768"
         );
         assert_eq!(
-            resolve_index_model_id(root, Some("bge-small"), false).unwrap(),
-            "bge-small"
+            resolve_index_model_id(root, Some("embeddinggemma-2-q8-512"), false).unwrap(),
+            "embeddinggemma-2-q8-512"
         );
         assert_eq!(
             resolve_index_model_id(root, None, true).unwrap(),

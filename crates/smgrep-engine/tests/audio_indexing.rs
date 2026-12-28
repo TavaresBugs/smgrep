@@ -84,7 +84,7 @@ fn audio_indexing_guards_missing_ffmpeg_non_audio_model_and_mmproj_failure() {
         .iter()
         .any(|w| w.contains(".smgrepignore") && w.contains("*.mp3")));
 
-    // 2. Non-audio model (`nemotron-3.5-embed-q6-1024`) emits actionable warning and preserves code
+    // 2. Non-audio model (`text-only-stub`) emits actionable warning and preserves code
     let dir2 = TempDir::new().unwrap();
     let r2_root = dir2.path();
     fs::create_dir_all(r2_root.join("src")).unwrap();
@@ -97,8 +97,7 @@ fn audio_indexing_guards_missing_ffmpeg_non_audio_model_and_mmproj_failure() {
     write_pcm_wav(&r2_root.join("calls/note.wav"), 16000, 5);
     fs::write(r2_root.join(".smgrep.toml"), "[audio]\nenabled = true\n").unwrap();
 
-    let mut non_audio =
-        StubMediaEmbedder::new("nemotron-3.5-embed-q6-1024", 1024).with_visual(true);
+    let mut non_audio = StubMediaEmbedder::new("text-only-stub", 768).with_visual(true);
     let rep2 = index_workspace(r2_root, &mut non_audio, &IndexOptions::default()).unwrap();
     assert_eq!(rep2.files_indexed, 1);
     assert!(rep2
@@ -182,7 +181,7 @@ fn audio_indexing_windows_truncation_corrupt_isolation_and_cleanup_with_ffmpeg()
         content: true,
         ..Default::default()
     };
-    let hits = hybrid_search(root, "calls briefing wav 0 5s", &opts, &mut embedder, None).unwrap();
+    let hits = hybrid_search(root, "calls briefing wav 0 5s", &opts, &mut embedder).unwrap();
     let audio_hit = hits
         .iter()
         .find(|h| h.path == "calls/briefing.wav")

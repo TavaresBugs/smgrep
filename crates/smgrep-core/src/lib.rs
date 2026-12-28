@@ -57,10 +57,8 @@ pub struct DaemonHealthResponse {
     pub uptime_secs: u64,
     pub active_workspaces: Vec<String>,
     pub loaded_embedders: Vec<String>,
-    pub reranker_loaded: bool,
     pub embedder_loads_total: u64,
     pub daemon_idle_secs: u64,
-    pub reranker_idle_secs: u64,
     pub workspace_idle_secs: u64,
     #[serde(default)]
     pub lsp_idle_secs: u64,
@@ -436,10 +434,6 @@ pub struct SearchOptions {
     pub path: Option<PathFilter>,
     #[serde(default)]
     pub mode: SearchMode,
-    #[serde(default)]
-    pub rerank: bool,
-    #[serde(default = "default_rerank_top")]
-    pub rerank_top: usize,
     /// Skim-first by default (`mgrep` style): omits full chunk bodies.
     #[serde(default)]
     pub content: bool,
@@ -463,8 +457,6 @@ impl Default for SearchOptions {
         Self {
             path: None,
             mode: SearchMode::Hybrid,
-            rerank: false,
-            rerank_top: default_rerank_top(),
             content: false,
             per_file: default_per_file(),
             limit: default_search_limit(),
@@ -473,10 +465,6 @@ impl Default for SearchOptions {
             snippet_terms: Vec::new(),
         }
     }
-}
-
-fn default_rerank_top() -> usize {
-    40
 }
 
 fn default_per_file() -> usize {

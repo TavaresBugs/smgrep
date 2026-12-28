@@ -267,7 +267,6 @@ fn search_path_prefilter_returns_subdir_hits_despite_60_stronger_external_files(
             ..SearchOptions::default()
         },
         &mut emb,
-        None,
     )
     .unwrap();
     assert!(global_hits.iter().all(|h| h.path.starts_with("other/")));
@@ -282,7 +281,6 @@ fn search_path_prefilter_returns_subdir_hits_despite_60_stronger_external_files(
             ..SearchOptions::default()
         },
         &mut emb,
-        None,
     )
     .unwrap();
     assert_eq!(
@@ -340,7 +338,6 @@ fn path_filter_supports_multiple_dirs_and_negation() {
             ..Default::default()
         },
         &mut embedder,
-        None,
     )
     .unwrap();
     assert!(!hits_multi.is_empty());
@@ -357,7 +354,6 @@ fn path_filter_supports_multiple_dirs_and_negation() {
             ..Default::default()
         },
         &mut embedder,
-        None,
     )
     .unwrap();
     assert!(!hits_excl.is_empty());
@@ -401,7 +397,6 @@ fn path_tokens_and_alphanumeric_splitting_prioritize_rare_segments() {
             ..Default::default()
         },
         &mut embedder,
-        None,
     )
     .unwrap();
     assert!(!hits.is_empty());

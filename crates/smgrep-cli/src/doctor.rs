@@ -6,19 +6,14 @@ use smgrep_engine::audio::detect_ffmpeg_bin;
 use smgrep_engine::daemon::{current_binary_fingerprint, is_daemon_binary_stale, DaemonClient};
 use smgrep_engine::embedder::{
     check_llama_server_capabilities, file_sha256_hex, inspect_mmproj_status_for_model,
-    resolve_llama_server_embed_bin, resolve_user_home_dir, MmprojCacheStatus, QWEN3_GGUF_SHA256,
+    resolve_llama_server_embed_bin, resolve_user_home_dir, MmprojCacheStatus,
 };
 use smgrep_engine::lsp::{detected_custom_lsp_servers, detected_native_lsp_servers};
 use smgrep_engine::models::{
     DEFAULT_MODEL_ID, GEMMA2_CACHE_DIR, GEMMA2_Q8_0_FILENAME, GEMMA2_Q8_0_SHA256,
-    GEMMA2_STAGING_CACHE_DIR, GEMMA2_TOKENIZER_SHA256, NEMOTRON_CACHE_DIR, NEMOTRON_Q6_K_FILENAME,
-    NEMOTRON_Q6_K_SHA256, NEMOTRON_TOKENIZER_SHA256,
+    GEMMA2_STAGING_CACHE_DIR, GEMMA2_TOKENIZER_SHA256,
 };
 use smgrep_engine::repo_config::{detect_stacks, CONFIG_FILENAME, IGNORE_FILENAME};
-use smgrep_engine::reranker::{
-    is_qwen_reranker_disabled, is_rerank_env_enabled, qwen_reranker_sha256_ok,
-    resolve_qwen_reranker_path, QWEN3_RERANKER_CACHE_DIR, QWEN3_RERANKER_FILENAME,
-};
 use smgrep_engine::trust::workspace_trust_status;
 use smgrep_engine::visual::detect_pdftoppm_bin;
 use std::path::{Path, PathBuf};
@@ -73,71 +68,13 @@ fn resolve_cached_sha(
     }
 }
 
-fn doctor_onnx_ep_label() -> &'static str {
-    if cfg!(feature = "cuda") {
-        "cuda (optional legacy FastEmbed presets; auto-fallback to CPU)"
-    } else if cfg!(feature = "coreml") {
-        "coreml (optional legacy FastEmbed presets)"
-    } else if cfg!(feature = "directml") {
-        "directml (optional legacy FastEmbed presets)"
-    } else {
-        "cpu (optional legacy FastEmbed presets)"
-    }
-}
-
 fn doctor_missing_llama_server_label() -> String {
     format!(
         "not found in PATH / ~/.cache/smgrep/bin (required for default {DEFAULT_MODEL_ID} preset; CPU/GPU)"
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct QwenEmbStatus {
-    #[cfg_attr(not(test), allow(dead_code))]
-    gguf_present: bool,
-    gguf_sha_ok: bool,
-    tokenizer_present: bool,
-    label: &'static str,
-}
-
-impl QwenEmbStatus {
-    fn is_ready(&self) -> bool {
-        self.gguf_sha_ok && self.tokenizer_present
-    }
-}
-
-fn resolve_qwen_emb_status_with_sha(cache_root: &Path, expected_sha: &str) -> QwenEmbStatus {
-    let (gguf_present, gguf_sha_ok) = resolve_cached_sha(
-        cache_root,
-        "qwen3_embedding_0.6b_gguf",
-        None,
-        "Qwen3-Embedding-0.6B-Q8_0.gguf",
-        expected_sha,
-    );
-    let tokenizer_present = cache_root
-        .join("qwen3_embedding_0.6b_gguf/tokenizer.json")
-        .is_file();
-    let label = if !gguf_present {
-        "not cached (optional legacy preset)"
-    } else if gguf_sha_ok {
-        "present (sha256 ok, legacy preset)"
-    } else {
-        "corrupted (sha256 mismatch, legacy preset)"
-    };
-    QwenEmbStatus {
-        gguf_present,
-        gguf_sha_ok,
-        tokenizer_present,
-        label,
-    }
-}
-
-fn resolve_qwen_emb_status(cache_root: &Path) -> QwenEmbStatus {
-    resolve_qwen_emb_status_with_sha(cache_root, QWEN3_GGUF_SHA256)
-}
-
 pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) -> Result<()> {
-    let gpu = doctor_onnx_ep_label();
     let (daemon_state, daemon_version_mismatch) =
         match DaemonClient::discover_healthy_readonly(runtime_dir).await {
             Some((info, _)) => {
@@ -161,7 +98,7 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
             }
             None => ("stopped (auto-start enabled)".to_string(), None),
         };
-    let (llama_state, llama_pooling_mean, llama_flash_attn, llama_mmproj, llama_reranking) =
+    let (llama_state, llama_pooling_mean, llama_flash_attn, llama_mmproj) =
         match resolve_llama_server_embed_bin() {
             Ok(p) => {
                 let caps = check_llama_server_capabilities(&p);
@@ -170,16 +107,9 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
                     caps.pooling_mean,
                     caps.flash_attn,
                     caps.mmproj,
-                    caps.reranking,
                 )
             }
-            Err(_) => (
-                doctor_missing_llama_server_label(),
-                false,
-                false,
-                false,
-                false,
-            ),
+            Err(_) => (doctor_missing_llama_server_label(), false, false, false),
         };
     let home_dir = resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     let cache_root = home_dir.join(".cache/smgrep");
@@ -200,42 +130,13 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
     );
     let gemma_ok = gemma_gguf_sha_ok && gemma_tok_sha_ok;
 
-    let (nemotron_gguf_present, nemotron_gguf_sha_ok) = resolve_cached_sha(
-        &cache_root,
-        NEMOTRON_CACHE_DIR,
-        None,
-        NEMOTRON_Q6_K_FILENAME,
-        NEMOTRON_Q6_K_SHA256,
-    );
-    let (nemotron_tok_present, nemotron_tok_sha_ok) = resolve_cached_sha(
-        &cache_root,
-        NEMOTRON_CACHE_DIR,
-        None,
-        "tokenizer.json",
-        NEMOTRON_TOKENIZER_SHA256,
-    );
-    let nemotron_ok = nemotron_gguf_sha_ok && nemotron_tok_sha_ok;
-
     let gemma_mmproj_status = inspect_mmproj_status_for_model("embeddinggemma-2-q8-768");
-    let nemotron_mmproj_status = inspect_mmproj_status_for_model("nemotron-3.5-embed-q6-1024");
     let active_mmproj_status = inspect_mmproj_status_for_model(DEFAULT_MODEL_ID);
     let (gemma_mmproj_json, gemma_mmproj_label) =
         format_mmproj(&gemma_mmproj_status, "[visual]/[audio]");
-    let (nemotron_mmproj_json, _) =
-        format_mmproj(&nemotron_mmproj_status, "[visual].enabled = true");
     let (active_mmproj_json, _) = format_mmproj(&active_mmproj_status, "[visual]/[audio]");
     let pdftoppm_bin = detect_pdftoppm_bin();
     let ffmpeg_bin = detect_ffmpeg_bin();
-
-    let qwen_status = resolve_qwen_emb_status(&cache_root);
-    let qwen_gguf_sha_ok = qwen_status.gguf_sha_ok;
-    let qwen_tok_ok = qwen_status.tokenizer_present;
-    let qwen_rr_path = resolve_qwen_reranker_path();
-    let qwen_rr_present = qwen_rr_path.is_some();
-    let qwen_rr_sha_ok = qwen_rr_path.as_deref().is_some_and(qwen_reranker_sha256_ok);
-    let qwen_rr_disabled = is_qwen_reranker_disabled();
-    let qwen_rr_env_enabled = is_rerank_env_enabled();
-    let qwen_rr_auto = false;
 
     let ws_canon = root_arg
         .canonicalize()
@@ -280,28 +181,17 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "defaultModel": DEFAULT_MODEL_ID,
-            "onnxEp": gpu,
             "llamaServer": llama_state,
             "llamaPoolingMean": llama_pooling_mean,
             "llamaFlashAttn": llama_flash_attn,
             "llamaMmproj": llama_mmproj,
-            "llamaReranking": llama_reranking,
             "daemon": daemon_state,
             "models": {
                 "embeddinggemma2Q8768": gemma_ok,
                 "embeddinggemma2Sha256Ok": gemma_gguf_sha_ok,
                 "embeddinggemma2TokenizerSha256Ok": gemma_tok_sha_ok,
                 "embeddinggemma2Mmproj": gemma_mmproj_json,
-                "mmproj": active_mmproj_json,
-                "nemotron35EmbedQ61024": nemotron_ok,
-                "nemotronSha256Ok": nemotron_gguf_sha_ok,
-                "nemotronTokenizerSha256Ok": nemotron_tok_sha_ok,
-                "nemotronMmproj": nemotron_mmproj_json,
-                "qwen3Emb06bGguf": qwen_status.is_ready(),
-                "qwen3Emb06bSha256Ok": qwen_gguf_sha_ok,
-                "qwen3Reranker06bGguf": qwen_rr_present,
-                "qwen3RerankerSha256Ok": qwen_rr_sha_ok,
-                "qwen3RerankerAutoEnabled": qwen_rr_auto
+                "mmproj": active_mmproj_json
             },
             "pdftoppm": pdftoppm_bin,
             "ffmpeg": ffmpeg_bin,
@@ -331,7 +221,6 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
         std::env::consts::ARCH
     );
     println!("  {:<15} {DEFAULT_MODEL_ID}", "default model:");
-    println!("  {:<15} {gpu}", "onnx ep:");
     println!("  {:<15} {llama_state}", "llama-server:");
     println!("  {:<15} {daemon_state}", "daemon:");
     println!("  models (~/.cache/smgrep):");
@@ -368,46 +257,6 @@ pub(crate) async fn run_doctor(root_arg: &Path, runtime_dir: &Path, json: bool) 
         match &ffmpeg_bin {
             Some(bin) => format!("ok ({bin})"),
             None => "missing (optional; install ffmpeg for [audio] indexing)".to_string(),
-        }
-    );
-    println!(
-        "    {:<28} {} (legacy GPU preset)",
-        "nemotron-3.5-embed-q6-1024:",
-        if nemotron_ok {
-            "present (sha256 ok)"
-        } else if nemotron_gguf_present || nemotron_tok_present {
-            "incomplete/corrupted"
-        } else {
-            "not cached"
-        }
-    );
-    println!(
-        "    {:<28} {} (tokenizer.json: {})",
-        "qwen3-emb-0.6b-gguf:",
-        qwen_status.label,
-        if qwen_tok_ok { "present" } else { "not cached" }
-    );
-    println!(
-        "    {:<28} {}",
-        "qwen3-reranker-0.6b-q8_0:",
-        if qwen_rr_present {
-            let sha = if qwen_rr_sha_ok {
-                "sha256 ok"
-            } else {
-                "sha256 mismatch"
-            };
-            let mode = if qwen_rr_disabled {
-                "opt-in disabled via SMGREP_NO_RERANK"
-            } else if qwen_rr_env_enabled {
-                "opt-in enabled via env (SMGREP_RERANK/SMGREP_FUNNEL_RERANK), Apache-2.0, ~+1.35 GiB VRAM"
-            } else {
-                "opt-in (default off; optional, no consistent gain over EmbeddingGemma-2 + V1; use --rerank or SMGREP_RERANK=1), Apache-2.0, ~+1.35 GiB VRAM"
-            };
-            format!("present ({sha}, {mode})")
-        } else {
-            format!(
-                "not cached (optional Apache-2.0 reranker; place in ~/.cache/smgrep/{QWEN3_RERANKER_CACHE_DIR}/{QWEN3_RERANKER_FILENAME})"
-            )
         }
     );
     println!("  lsp servers:");
@@ -531,52 +380,54 @@ mod tests {
     }
 
     #[test]
-    fn p2_35_doctor_qwen_sha256_detects_corruption_and_labels_are_accurate() {
+    fn p2_35_doctor_gemma2_sha256_detects_corruption_and_labels_are_accurate() {
         let base = std::env::temp_dir().join(format!(
-            "smgrep-cli-doctor-qwen-test-{}",
+            "smgrep-cli-doctor-gemma2-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
         // Missing file
-        let missing = resolve_qwen_emb_status(&base);
-        assert!(!missing.gguf_present);
-        assert!(!missing.gguf_sha_ok);
-        assert!(!missing.is_ready());
-        assert_eq!(missing.label, "not cached (optional legacy preset)");
+        let (missing_present, missing_sha_ok) = resolve_cached_sha(
+            &base,
+            GEMMA2_CACHE_DIR,
+            Some(GEMMA2_STAGING_CACHE_DIR),
+            GEMMA2_Q8_0_FILENAME,
+            GEMMA2_Q8_0_SHA256,
+        );
+        assert!(!missing_present);
+        assert!(!missing_sha_ok);
 
         // Corrupted file (wrong sha256)
-        let qwen_dir = base.join("qwen3_embedding_0.6b_gguf");
-        std::fs::create_dir_all(&qwen_dir).unwrap();
-        let gguf_path = qwen_dir.join("Qwen3-Embedding-0.6B-Q8_0.gguf");
+        let gemma_dir = base.join(GEMMA2_CACHE_DIR);
+        std::fs::create_dir_all(&gemma_dir).unwrap();
+        let gguf_path = gemma_dir.join(GEMMA2_Q8_0_FILENAME);
         std::fs::write(&gguf_path, b"corrupted-bytes").unwrap();
-        std::fs::write(qwen_dir.join("tokenizer.json"), b"{}").unwrap();
 
-        let corrupted = resolve_qwen_emb_status(&base);
-        assert!(corrupted.gguf_present);
-        assert!(!corrupted.gguf_sha_ok);
-        assert!(!corrupted.is_ready());
-        assert_eq!(
-            corrupted.label,
-            "corrupted (sha256 mismatch, legacy preset)"
+        let (corrupt_present, corrupt_sha_ok) = resolve_cached_sha(
+            &base,
+            GEMMA2_CACHE_DIR,
+            Some(GEMMA2_STAGING_CACHE_DIR),
+            GEMMA2_Q8_0_FILENAME,
+            GEMMA2_Q8_0_SHA256,
         );
+        assert!(corrupt_present);
+        assert!(!corrupt_sha_ok);
 
         // Valid file matching expected sha256
         let valid_sha = file_sha256_hex(&gguf_path).unwrap();
-        let valid = resolve_qwen_emb_status_with_sha(&base, &valid_sha);
-        assert!(valid.gguf_present);
-        assert!(valid.gguf_sha_ok);
-        assert!(valid.tokenizer_present);
-        assert!(valid.is_ready());
-        assert_eq!(valid.label, "present (sha256 ok, legacy preset)");
-
-        // Accurate ONNX EP and missing llama-server labels
-        let onnx_label = doctor_onnx_ep_label();
-        assert!(
-            onnx_label.contains("optional legacy FastEmbed presets"),
-            "unexpected ONNX EP label: {onnx_label}"
+        let (valid_present, valid_sha_ok) = resolve_cached_sha(
+            &base,
+            GEMMA2_CACHE_DIR,
+            Some(GEMMA2_STAGING_CACHE_DIR),
+            GEMMA2_Q8_0_FILENAME,
+            &valid_sha,
         );
+        assert!(valid_present);
+        assert!(valid_sha_ok);
+
+        // Accurate missing llama-server label
         let missing_llama = doctor_missing_llama_server_label();
         assert!(
             missing_llama.contains("preset; CPU/GPU)"),

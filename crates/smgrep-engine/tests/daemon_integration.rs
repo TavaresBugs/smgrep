@@ -1,7 +1,7 @@
 //! Multi-workspace daemon integration tests:
 //! 1. Shared model loading and per-workspace isolation on one daemon
 //! 2. Live incremental watch indexing of newly added files
-//! 3. Idle shutdown policy (reranker unload, watcher stop, discovery file cleanup)
+//! 3. Idle shutdown policy (watcher stop, workspace eviction, discovery file cleanup)
 //! 4. Orphan `daemon.json` recovery and binary fingerprint staleness replacement
 
 mod common;
@@ -11,10 +11,8 @@ use smgrep_core::{DaemonDiscoveryInfo, FilesOptions, RegexOptions, SearchMode, S
 use smgrep_engine::daemon::{
     current_binary_fingerprint, discovery_file_path, is_daemon_binary_stale, start_daemon,
     write_discovery_atomic, DaemonClient, EmbedderFactory, IndexRequest, ModelPool,
-    RerankerFactory,
 };
 use smgrep_engine::embedder::{Embedder, MockEmbedder};
-use smgrep_engine::reranker::{MockReranker, Reranker};
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -204,7 +202,7 @@ async fn live_incremental_watch_indexes_new_file_automatically() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
+async fn idle_shutdown_stops_watcher_and_removes_discovery() {
     let runtime = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
     fs::create_dir_all(ws.path().join("src")).unwrap();
@@ -215,7 +213,6 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
     .unwrap();
 
     let mut cfg = test_daemon_config(runtime.path());
-    cfg.reranker_idle_secs = 1;
     cfg.workspace_idle_secs = 1;
     cfg.daemon_idle_secs = 4;
 
@@ -232,17 +229,12 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
         .await
         .unwrap();
 
-    let opts = SearchOptions {
-        rerank: true,
-        ..SearchOptions::default()
-    };
     let _ = client
-        .search(ws.path(), "idle_lifecycle_probe", opts)
+        .search(ws.path(), "idle_lifecycle_probe", SearchOptions::default())
         .await
         .unwrap();
 
     let h_before = client.health().await.unwrap();
-    assert!(h_before.reranker_loaded, "reranker should be loaded");
     assert_eq!(h_before.active_workspaces.len(), 1);
     assert!(discovery_file_path(runtime.path()).exists());
 
@@ -250,16 +242,10 @@ async fn idle_shutdown_unloads_reranker_stops_watcher_and_removes_discovery() {
     let h_mid = loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let h = client.health().await.unwrap();
-        if (!h.reranker_loaded && h.active_workspaces.is_empty())
-            || std::time::Instant::now() >= deadline
-        {
+        if h.active_workspaces.is_empty() || std::time::Instant::now() >= deadline {
             break h;
         }
     };
-    assert!(
-        !h_mid.reranker_loaded,
-        "reranker should unload after reranker_idle_secs"
-    );
     assert!(
         h_mid.active_workspaces.is_empty(),
         "idle workspace and watcher should close after workspace_idle_secs"
@@ -317,9 +303,7 @@ async fn idle_shutdown_waits_for_long_inflight_request_before_shutting_down() {
             delay: Duration::from_millis(1300),
         }) as Box<dyn Embedder>)
     });
-    let rerank_factory: RerankerFactory =
-        Arc::new(|| Ok(Box::new(MockReranker) as Box<dyn Reranker>));
-    let pool = Arc::new(ModelPool::with_factories(emb_factory, rerank_factory));
+    let pool = Arc::new(ModelPool::with_factory(emb_factory));
 
     let mut cfg = test_daemon_config(runtime.path());
     cfg.daemon_idle_secs = 1;
@@ -472,13 +456,13 @@ async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_mode
     let r1 = c1
         .index(&IndexRequest {
             root: ws.path().to_path_buf(),
-            model: Some("nemotron-3.5-embed-q6-1024".into()),
+            model: Some("embeddinggemma-2-q8-768".into()),
             force: false,
             switch_model: false,
         })
         .await
         .unwrap();
-    assert_eq!(r1.model, "nemotron-3.5-embed-q6-1024");
+    assert_eq!(r1.model, "embeddinggemma-2-q8-768");
     c1.shutdown().await.unwrap();
     d1.join_handle.await.unwrap().unwrap();
 
@@ -494,7 +478,7 @@ async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_mode
         .unwrap();
     let c2 = DaemonClient::from_info(&d2.info);
     let initial_st = c2.status(ws.path()).await.unwrap();
-    assert_eq!(initial_st.model, "nemotron-3.5-embed-q6-1024");
+    assert_eq!(initial_st.model, "embeddinggemma-2-q8-768");
     assert!(
         initial_st.stale_files >= 1,
         "expected stale_files >= 1 after offline edit, got {:?}",
@@ -521,7 +505,7 @@ async fn status_detects_stale_and_catches_up_after_offline_edits_preserving_mode
         })
         .await
         .unwrap();
-    assert_eq!(bare_reindex.model, "nemotron-3.5-embed-q6-1024");
+    assert_eq!(bare_reindex.model, "embeddinggemma-2-q8-768");
 
     c2.shutdown().await.unwrap();
     d2.join_handle.await.unwrap().unwrap();
@@ -593,10 +577,9 @@ async fn r2_unindexed_search_and_search_pair_return_error_without_loading_embedd
     )
     .unwrap();
 
-    let pool = Arc::new(ModelPool::with_factories(
-        Arc::new(|_| anyhow::bail!("embedder must not load on unindexed workspace")),
-        Arc::new(|| anyhow::bail!("reranker must not load on unindexed workspace")),
-    ));
+    let pool = Arc::new(ModelPool::with_factory(Arc::new(|_| {
+        anyhow::bail!("embedder must not load on unindexed workspace")
+    })));
     let daemon = start_daemon(test_daemon_config(runtime.path()), Arc::clone(&pool))
         .await
         .unwrap();

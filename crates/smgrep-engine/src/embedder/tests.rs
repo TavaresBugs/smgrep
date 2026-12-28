@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn llama_server_args_match_validated_flags() {
-    let args = llama_server_embed_args(Path::new("models/Qwen3-Embedding-0.6B-Q8_0.gguf"), 8099);
-    assert!(args.windows(2).any(|w| w == ["--pooling", "last"]));
+    let args = llama_server_embed_args(Path::new("models/embeddinggemma-2-Q8_0.gguf"), 8099);
+    assert!(args.windows(2).any(|w| w == ["--pooling", "mean"]));
+    assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
     assert!(args.contains(&"--embedding".to_string()));
     assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
-    assert!(args.windows(2).any(|w| w == ["-c", "2048"]));
-    assert!(args.windows(2).any(|w| w == ["-b", "2048"]));
-    assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
-    assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
+    assert!(args.windows(2).any(|w| w == ["-c", "8192"]));
+    assert!(args.windows(2).any(|w| w == ["-b", "8192"]));
+    assert!(args.windows(2).any(|w| w == ["-ub", "2048"]));
+    assert!(args.windows(2).any(|w| w == ["--parallel", "4"]));
     assert!(args.windows(2).any(|w| w == ["--port", "8099"]));
 }
 
@@ -104,7 +105,7 @@ fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability(
     }
 
     let caps_full = parse_llama_server_capabilities(
-        "  --pooling mean|last\n  -fa, --flash-attn\n  -mm, --mmproj FNAME\n  --reranking",
+        "  --pooling mean|last\n  -fa, --flash-attn\n  -mm, --mmproj FNAME",
     );
     assert_eq!(
         caps_full,
@@ -112,14 +113,12 @@ fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability(
             pooling_mean: true,
             flash_attn: true,
             mmproj: true,
-            reranking: true,
         }
     );
 
     let caps_old = parse_llama_server_capabilities("  --pooling mean\n  -fa, --flash-attn\n");
     assert!(caps_old.pooling_mean && caps_old.flash_attn);
     assert!(!caps_old.mmproj);
-    assert!(!caps_old.reranking);
 }
 
 #[test]

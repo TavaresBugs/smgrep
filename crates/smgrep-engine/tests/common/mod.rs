@@ -2,10 +2,9 @@
 //! Shared test fixtures and lightweight mocks for `smgrep-engine` integration tests.
 
 use anyhow::Result;
-use smgrep_engine::daemon::{DaemonConfig, EmbedderFactory, ModelPool, RerankerFactory};
+use smgrep_engine::daemon::{DaemonConfig, EmbedderFactory, ModelPool};
 use smgrep_engine::embedder::{AudioEmbedRequest, Embedder, MockEmbedder, VisualEmbedRequest};
 use smgrep_engine::lsp::LspBridgeConfig;
-use smgrep_engine::reranker::{MockReranker, Reranker};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -152,9 +151,7 @@ pub fn mock_model_pool() -> Arc<ModelPool> {
     let emb_factory: EmbedderFactory = Arc::new(|model_id: &str| {
         Ok(Box::new(MockEmbedder::new(model_id, 64)) as Box<dyn Embedder>)
     });
-    let rerank_factory: RerankerFactory =
-        Arc::new(|| Ok(Box::new(MockReranker) as Box<dyn Reranker>));
-    Arc::new(ModelPool::with_factories(emb_factory, rerank_factory))
+    Arc::new(ModelPool::with_factory(emb_factory))
 }
 
 pub fn test_daemon_config(runtime_dir: &Path) -> DaemonConfig {
@@ -165,7 +162,6 @@ pub fn test_daemon_config(runtime_dir: &Path) -> DaemonConfig {
         runtime_dir: runtime_dir.to_path_buf(),
         debounce_ms: 80,
         daemon_idle_secs: 0,
-        reranker_idle_secs: 0,
         workspace_idle_secs: 0,
         idle_check_interval_ms: 100,
         lsp: LspBridgeConfig::default(),

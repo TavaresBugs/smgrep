@@ -1088,11 +1088,11 @@ mod tests {
             "ready | model=embeddinggemma-2-q8-768 (768d) | files=37 | chunks=468 | index=2.2MB"
         );
         let stale_status = json!({
-            "ready": true, "model": "nemotron", "dims": 1024, "files": 10, "chunks": 40, "sizeMb": 1.0, "staleFiles": 3
+            "ready": true, "model": "embeddinggemma-2-q8-768", "dims": 768, "files": 10, "chunks": 40, "sizeMb": 1.0, "staleFiles": 3
         });
         assert_eq!(
             render_compact_output(&stale_status, &[], 8192),
-            "ready | model=nemotron (1024d) | files=10 | chunks=40 | index=1.0MB | stale=3 (reindex needed: smgrep index)"
+            "ready | model=embeddinggemma-2-q8-768 (768d) | files=10 | chunks=40 | index=1.0MB | stale=3 (reindex needed: smgrep index)"
         );
     }
 
@@ -1158,7 +1158,7 @@ mod tests {
                 "end": 42,
                 "score": 1.15,
                 "matchPct": 72.8,
-                "snippet": "  10 | pub fn hybrid_search() {\n  ...\n  25 |   let score = 0.60 * z_rerank;"
+                "snippet": "  10 | pub fn hybrid_search() {\n  ...\n  25 |   let score = 0.60 * z_score;"
             },
             {
                 "path": "src/auth.rs",
@@ -1174,7 +1174,7 @@ mod tests {
         let rendered = render_compact_output(&hits, &[], 8192);
         assert!(rendered.starts_with("./src/search.rs:10-42 (33L) (72.8%)\n"));
         assert!(rendered.contains("./src/auth.rs:1-12 (12L) [verify_token] (68.4%)\n"));
-        assert!(rendered.contains("25 |   let score = 0.60 * z_rerank;"));
+        assert!(rendered.contains("25 |   let score = 0.60 * z_score;"));
         assert!(rendered.contains("```rs\n"));
     }
 

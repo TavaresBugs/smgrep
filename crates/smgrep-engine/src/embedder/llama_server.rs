@@ -7,8 +7,7 @@ use super::{
 use crate::models::{
     llama_gguf_config, LlamaGgufConfig, ModelSpec, GEMMA2_CACHE_DIR, GEMMA2_GGUF_REPO,
     GEMMA2_GGUF_REVISION, GEMMA2_MMPROJ_FILENAME, GEMMA2_MMPROJ_SHA256, GEMMA2_MMPROJ_URL,
-    GEMMA2_STAGING_CACHE_DIR, NEMOTRON_CACHE_DIR, NEMOTRON_GGUF_REPO, NEMOTRON_GGUF_REVISION,
-    NEMOTRON_MMPROJ_FILENAME, NEMOTRON_MMPROJ_SHA256, NEMOTRON_MMPROJ_URL,
+    GEMMA2_STAGING_CACHE_DIR,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use hf_hub::api::sync::ApiBuilder;
@@ -20,15 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
-
-const QWEN3_GGUF_CACHE_DIR: &str = "qwen3_embedding_0.6b_gguf";
-const QWEN3_GGUF_FILENAME: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
-const QWEN3_TOKENIZER_REPO: &str = "Qwen/Qwen3-Embedding-0.6B";
-pub const QWEN3_GGUF_SHA256: &str =
-    "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439";
-const QWEN3_MAX_DOC_TOKENS: usize = 500;
-const QWEN3_BATCH_TOKEN_BUDGET: usize = 1800;
-const QWEN3_MAX_BATCH_SIZE: usize = 16;
 
 struct LlamaServerProcess {
     port: u16,
@@ -144,9 +134,8 @@ impl LlamaServerProcess {
     }
 }
 
-/// Embedding provider backed by a managed `llama-server` child process
-/// supporting causal (`--pooling last`, e.g. Qwen3-Embedding-0.6B) and bidirectional mean-pooled
-/// (`--pooling mean`, e.g. Nemotron-3.5-Embed-1B) GGUF models on an ephemeral `127.0.0.1:0` port.
+/// Embedding provider backed by a managed `llama-server` child process serving
+/// EmbeddingGemma 2 bidirectional mean-pooled (`--pooling mean`) GGUF presets on an ephemeral `127.0.0.1:0` port.
 pub struct LlamaServerEmbedder {
     spec: &'static ModelSpec,
     gguf_cfg: LlamaGgufConfig,
@@ -168,24 +157,8 @@ impl LlamaServerEmbedder {
 
     /// Spawns `llama-server` with an optional `--mmproj` projector for multimodal visual indexing.
     pub fn new_with_mmproj(spec: &'static ModelSpec, mmproj_path: Option<&Path>) -> Result<Self> {
-        let gguf_cfg = llama_gguf_config(spec.id).unwrap_or(LlamaGgufConfig {
-            cache_dir: QWEN3_GGUF_CACHE_DIR,
-            gguf_filename: QWEN3_GGUF_FILENAME,
-            gguf_revision: None,
-            gguf_pinned_url: None,
-            tokenizer_repo: QWEN3_TOKENIZER_REPO,
-            tokenizer_revision: None,
-            tokenizer_pinned_url: None,
-            tokenizer_sha256: None,
-            expected_sha256: Some(QWEN3_GGUF_SHA256),
-            pooling: "last",
-            flash_attn: None,
-            ubatch_size: 512,
-            ctx_size: 2048,
-            parallel_slots: 1,
-            batch_token_budget: QWEN3_BATCH_TOKEN_BUDGET,
-            max_batch_size: QWEN3_MAX_BATCH_SIZE,
-        });
+        let gguf_cfg = llama_gguf_config(spec.id)
+            .ok_or_else(|| anyhow!("Unsupported GGUF model preset: {}", spec.id))?;
         let (gguf_path, tokenizer_path) = resolve_gguf_and_tokenizer(spec, &gguf_cfg)?;
         let bin = resolve_llama_server_embed_bin()?;
         let srv = LlamaServerProcess::spawn(&bin, &gguf_path, &gguf_cfg, spec, mmproj_path)?;
@@ -219,13 +192,9 @@ impl LlamaServerEmbedder {
     }
 
     fn max_doc_tokens(&self) -> usize {
-        if self.spec.id == "qwen3-emb-0.6b-gguf" {
-            QWEN3_MAX_DOC_TOKENS
-        } else {
-            // Reserve headroom for BOS/EOS special tokens & BPE decode roundtrip inside `-ub`.
-            let safe_ub = self.gguf_cfg.ubatch_size.saturating_sub(16).max(1);
-            self.spec.max_tokens.min(safe_ub)
-        }
+        // Reserve headroom for BOS/EOS special tokens & BPE decode roundtrip inside `-ub`.
+        let safe_ub = self.gguf_cfg.ubatch_size.saturating_sub(16).max(1);
+        self.spec.max_tokens.min(safe_ub)
     }
 
     fn prepare_doc_text(&self, text: &str) -> (String, usize) {
@@ -529,8 +498,7 @@ impl Embedder for LlamaServerEmbedder {
     }
 
     fn supports_visual(&self) -> bool {
-        self.spec.id.starts_with("nemotron-3.5-embed")
-            || self.spec.id.starts_with("embeddinggemma-2")
+        self.spec.id.starts_with("embeddinggemma-2")
     }
 
     fn embed_visual_items(&mut self, items: &[VisualEmbedRequest]) -> Result<Vec<Vec<f32>>> {
@@ -539,16 +507,13 @@ impl Embedder for LlamaServerEmbedder {
         }
         if !self.supports_visual() {
             bail!(
-                "Visual indexing via mmproj is supported only by embeddinggemma-2 or nemotron-3.5-embed presets (active: {})",
+                "Visual indexing via mmproj is supported only by embeddinggemma-2 presets (active: {})",
                 self.spec.id
             );
         }
-        let doc_prefix = self.spec.doc_prefix;
-        let gemma2 = self.spec.id.starts_with("embeddinggemma-2");
         // EmbeddingGemma 2 specifies passing images without any text prefix.
-        let visual_text = if gemma2 { None } else { Some(doc_prefix) };
         self.embed_mmproj_items("visual", items, |item| {
-            multimodal_embedding_input(visual_text, Some(&item.data_url))
+            multimodal_embedding_input(None, Some(&item.data_url))
         })
     }
 
@@ -728,8 +693,9 @@ pub fn llama_server_embed_args_for(
 }
 
 pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
-    let qwen_cfg = llama_gguf_config("qwen3-emb-0.6b-gguf").expect("qwen3 preset exists");
-    llama_server_embed_args_for(gguf_path, port, &qwen_cfg, None)
+    let cfg = llama_gguf_config(crate::models::DEFAULT_MODEL_ID)
+        .expect("default embeddinggemma-2 preset exists");
+    llama_server_embed_args_for(gguf_path, port, &cfg, None)
 }
 
 pub(super) fn pack_ubatch_indices(
@@ -820,7 +786,6 @@ pub struct LlamaServerCapabilities {
     pub pooling_mean: bool,
     pub flash_attn: bool,
     pub mmproj: bool,
-    pub reranking: bool,
 }
 
 pub(crate) fn read_stderr_tail(path: &Path, max_lines: usize) -> String {
@@ -857,7 +822,6 @@ pub fn parse_llama_server_capabilities(help_text: &str) -> LlamaServerCapabiliti
         mmproj: help_text.contains("-mm,")
             || help_text.contains("--mmproj")
             || help_text.contains("multimodal"),
-        reranking: help_text.contains("--reranking"),
     }
 }
 
@@ -880,7 +844,6 @@ pub fn check_llama_server_capabilities(bin: &str) -> LlamaServerCapabilities {
             pooling_mean: false,
             flash_attn: false,
             mmproj: false,
-            reranking: false,
         };
     };
     let text = format!(
@@ -1147,22 +1110,15 @@ pub fn inspect_mmproj_status_for_model(model_id: &str) -> MmprojCacheStatus {
     let Some(cache_root) = smgrep_cache_root() else {
         return MmprojCacheStatus::Missing;
     };
-    let (cache_dir, filename, expected_sha, staging_dirs): (&str, &str, &str, &[&str]) =
-        if model_id.starts_with("embeddinggemma-2") {
-            (
-                GEMMA2_CACHE_DIR,
-                GEMMA2_MMPROJ_FILENAME,
-                GEMMA2_MMPROJ_SHA256,
-                &[GEMMA2_STAGING_CACHE_DIR, "visual_staging"],
-            )
-        } else {
-            (
-                NEMOTRON_CACHE_DIR,
-                NEMOTRON_MMPROJ_FILENAME,
-                NEMOTRON_MMPROJ_SHA256,
-                &["visual_staging"],
-            )
-        };
+    if !model_id.starts_with("embeddinggemma-2") {
+        return MmprojCacheStatus::Missing;
+    }
+    let (cache_dir, filename, expected_sha, staging_dirs): (&str, &str, &str, &[&str]) = (
+        GEMMA2_CACHE_DIR,
+        GEMMA2_MMPROJ_FILENAME,
+        GEMMA2_MMPROJ_SHA256,
+        &[GEMMA2_STAGING_CACHE_DIR, "visual_staging"],
+    );
     let official = cache_root.join(cache_dir).join(filename);
     if official.is_file() {
         let sha_ok = file_sha256_hex(&official)
@@ -1188,25 +1144,6 @@ pub fn inspect_mmproj_status_for_model(model_id: &str) -> MmprojCacheStatus {
     MmprojCacheStatus::Missing
 }
 
-/// Inspects the cached status of the opt-in Nemotron-3.5 `mmproj` weight without downloading it.
-pub fn inspect_nemotron_mmproj_status() -> MmprojCacheStatus {
-    inspect_mmproj_status_for_model("nemotron-3.5-embed-q6-1024")
-}
-
-/// Resolves and SHA-256 validates `mmproj-Nemotron-3.5-Embed-1B-BF16.gguf` strictly on demand.
-/// Reuses `~/.cache/smgrep/visual_staging/` if already validated before fetching from Hugging Face.
-pub fn resolve_nemotron_mmproj_path() -> Result<PathBuf> {
-    resolve_mmproj_with_spec(
-        NEMOTRON_CACHE_DIR,
-        NEMOTRON_GGUF_REPO,
-        NEMOTRON_GGUF_REVISION,
-        NEMOTRON_MMPROJ_FILENAME,
-        NEMOTRON_MMPROJ_SHA256,
-        NEMOTRON_MMPROJ_URL,
-        &["visual_staging"],
-    )
-}
-
 pub fn resolve_gemma2_mmproj_path() -> Result<PathBuf> {
     resolve_mmproj_with_spec(
         GEMMA2_CACHE_DIR,
@@ -1222,8 +1159,6 @@ pub fn resolve_gemma2_mmproj_path() -> Result<PathBuf> {
 fn resolve_mmproj_for_model(model_id: &str) -> Result<PathBuf> {
     if model_id.starts_with("embeddinggemma-2") {
         resolve_gemma2_mmproj_path()
-    } else if model_id.starts_with("nemotron-3.5-embed") {
-        resolve_nemotron_mmproj_path()
     } else {
         bail!("Model '{model_id}' does not support visual/audio mmproj projection")
     }

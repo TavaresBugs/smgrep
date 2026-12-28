@@ -21,7 +21,6 @@ pub mod read;
 pub mod regex_search;
 pub mod repo_config;
 pub mod repo_map;
-pub mod reranker;
 pub mod search;
 pub mod store;
 pub mod suggest;
@@ -34,7 +33,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use embedder::{create_embedder, Embedder, LexOnlyEmbedder};
 use models::DEFAULT_MODEL_ID;
-use reranker::{QwenLlamaReranker, Reranker};
 use smgrep_core::{
     CleanReport, CodeEngine, FileEntry, FilesOptions, IndexStatus, RegexMatch, RegexOptions,
     SearchHit, SearchMode, SearchOptions, SymbolOutline,
@@ -150,8 +148,7 @@ impl LocalEngine {
         index_workspace(&self.root, embedder, opts)
     }
 
-    /// Runs hybrid search using the model recorded in the workspace manifest and lazy Qwen3 reranker
-    /// (falling back cleanly to stage-1 scores if model/GPU/llama-server is unavailable).
+    /// Runs hybrid search using the model recorded in the workspace manifest.
     pub fn search_sync(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchHit>> {
         let index_dir = self.root.join(INDEX_DIR_NAME);
         let manifest = IndexManifest::load(&index_dir)?;
@@ -164,32 +161,17 @@ impl LocalEngine {
         } else {
             create_embedder(&model_id)?
         };
-        if opts.rerank && opts.mode != SearchMode::Lex {
-            match QwenLlamaReranker::new() {
-                Ok(mut rr) => {
-                    search::hybrid_search(&self.root, query, opts, emb.as_mut(), Some(&mut rr))
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Qwen3 reranker unavailable ({err}); falling back without rerank"
-                    );
-                    search::hybrid_search(&self.root, query, opts, emb.as_mut(), None)
-                }
-            }
-        } else {
-            search::hybrid_search(&self.root, query, opts, emb.as_mut(), None)
-        }
+        search::hybrid_search(&self.root, query, opts, emb.as_mut())
     }
 
-    /// Runs hybrid search with injected embedder and reranker (deterministic tests or warm daemon).
+    /// Runs hybrid search with an injected embedder (deterministic tests or warm daemon).
     pub fn search_with_backends(
         &self,
         query: &str,
         opts: &SearchOptions,
         embedder: &mut dyn Embedder,
-        reranker: Option<&mut dyn Reranker>,
     ) -> Result<Vec<SearchHit>> {
-        search::hybrid_search(&self.root, query, opts, embedder, reranker)
+        search::hybrid_search(&self.root, query, opts, embedder)
     }
 
     /// Runs the paired `Sem` + `Hybrid` brief searches while embedding and scanning vectors once.
@@ -206,59 +188,24 @@ impl LocalEngine {
             .map(|m| (m.model_id.clone(), m.dimensions))
             .unwrap_or_else(|| (DEFAULT_MODEL_ID.to_string(), 0));
         let mut emb = create_embedder(&model_id)?;
-        if sem_opts.rerank {
-            match QwenLlamaReranker::new() {
-                Ok(mut rr) => search::hybrid_search_pair_with_backends(
-                    &self.root,
-                    query,
-                    sem_opts,
-                    hybrid_opts,
-                    emb.as_mut(),
-                    Some(&mut rr),
-                ),
-                Err(err) => {
-                    tracing::warn!(
-                        "Qwen3 reranker unavailable ({err}); falling back without rerank"
-                    );
-                    search::hybrid_search_pair_with_backends(
-                        &self.root,
-                        query,
-                        sem_opts,
-                        hybrid_opts,
-                        emb.as_mut(),
-                        None,
-                    )
-                }
-            }
-        } else {
-            search::hybrid_search_pair_with_backends(
-                &self.root,
-                query,
-                sem_opts,
-                hybrid_opts,
-                emb.as_mut(),
-                None,
-            )
-        }
+        search::hybrid_search_pair_with_backends(
+            &self.root,
+            query,
+            sem_opts,
+            hybrid_opts,
+            emb.as_mut(),
+        )
     }
 
-    /// Runs the paired `Sem` + `Hybrid` brief searches with injected warm backends.
+    /// Runs the paired `Sem` + `Hybrid` brief searches with an injected warm embedder.
     pub fn search_brief_pair_with_backends(
         &self,
         query: &str,
         sem_opts: &SearchOptions,
         hybrid_opts: &SearchOptions,
         embedder: &mut dyn Embedder,
-        reranker: Option<&mut dyn Reranker>,
     ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
-        search::hybrid_search_pair_with_backends(
-            &self.root,
-            query,
-            sem_opts,
-            hybrid_opts,
-            embedder,
-            reranker,
-        )
+        search::hybrid_search_pair_with_backends(&self.root, query, sem_opts, hybrid_opts, embedder)
     }
 }
 

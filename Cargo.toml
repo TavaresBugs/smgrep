@@ -24,7 +24,6 @@ async-trait = "0.1"
 axum = "0.8"
 bincode = "1.3"
 clap = { version = "4.5", features = ["derive", "env"] }
-fastembed = { version = "5", default-features = false, features = ["hf-hub-native-tls", "ort-download-binaries"] }
 globset = "0.4"
 grep-matcher = "0.1"
 grep-regex = "0.1"
@@ -36,7 +35,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 notify = "6.1"
 notify-debouncer-full = "0.3"
 num_cpus = "1.16"
-ort = { version = "2.0.0-rc.13", default-features = false, features = ["download-binaries", "tls-native", "std"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 rmcp = { version = "3.15", features = ["server", "transport-io", "macros"] }

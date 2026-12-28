@@ -642,11 +642,11 @@ async fn smg_defaults_read_cap_and_verify_filter() {
         .await
         .unwrap();
     runner
-        .execute(r#"return await smg.search("q2", { snippetLines: 0, rerank: false });"#)
+        .execute(r#"return await smg.search("q2", { snippetLines: 0 });"#)
         .await
         .unwrap();
     runner
-        .execute(r#"return await smg.search("q3", { snippetLines: 8, rerank: true });"#)
+        .execute(r#"return await smg.search("q3", { snippetLines: 8 });"#)
         .await
         .unwrap();
 
@@ -654,11 +654,8 @@ async fn smg_defaults_read_cap_and_verify_filter() {
         let seen = backend.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].snippet_lines, None);
-        assert!(!seen[0].rerank);
         assert_eq!(seen[1].snippet_lines, None);
-        assert!(!seen[1].rerank);
         assert_eq!(seen[2].snippet_lines, Some(8));
-        assert!(seen[2].rerank);
     }
 
     runner
@@ -731,12 +728,14 @@ async fn read_only_and_no_verify_flags_block_mutating_and_verify_calls() {
 }
 
 #[tokio::test]
-async fn legacy_rerank_options_still_accepted_without_error() {
+async fn unknown_optional_search_keys_are_ignored_without_error() {
     let dir = tempfile::TempDir::new().unwrap();
     let backend = Arc::new(MockBackend);
     let runner = SandboxRunner::new(backend, dir.path().to_path_buf(), SandboxConfig::default());
     let out = runner
-        .execute(r#"return await smg.search("session token", { rerank: true, rerankTop: 20 });"#)
+        .execute(
+            r#"return await smg.search("session token", { legacyFlag: true, legacyTop: 20 });"#,
+        )
         .await
         .unwrap();
     assert!(out.contains("src/read.rs"));

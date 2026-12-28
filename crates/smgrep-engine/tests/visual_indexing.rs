@@ -21,7 +21,7 @@ fn write_png(path: &Path, w: u32, h: u32) {
 }
 
 #[test]
-fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
+fn visual_indexing_preserves_768d_code_index_filters_icons_and_formats_hits() {
     let _guard = ENV_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -43,11 +43,11 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
     write_png(&root.join("assets/favicon.png"), 48, 48);
     fs::write(root.join("docs/manual.pdf"), b"%PDF-1.4\n%synthetic\n").unwrap();
 
-    let mut embedder = MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
+    let mut embedder = MockEmbedder::new("embeddinggemma-2-q8-768", 768);
 
     // 1. Text-only baseline index (`[visual]` disabled by default)
     let r1 = index_workspace(root, &mut embedder, &IndexOptions::default()).unwrap();
-    assert_eq!(r1.dimensions, 1024);
+    assert_eq!(r1.dimensions, 768);
     assert_eq!(r1.files_indexed, 1);
     let baseline_chunks = r1.total_chunks;
 
@@ -77,8 +77,8 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
         "text chunks stay intact while visual chunk is added"
     );
     let st = index_status(root).unwrap();
-    assert_eq!(st.model, "nemotron-3.5-embed-q6-1024");
-    assert_eq!(st.dimensions, 1024);
+    assert_eq!(st.model, "embeddinggemma-2-q8-768");
+    assert_eq!(st.dimensions, 768);
 
     // 3. Search hits include diagram.png without binary snippet, excluding small favicon.png
     let opts = SearchOptions {
@@ -88,14 +88,7 @@ fn visual_indexing_preserves_1024d_code_index_filters_icons_and_formats_hits() {
         content: true,
         ..Default::default()
     };
-    let hits = hybrid_search(
-        root,
-        "assets diagram png 1120 560",
-        &opts,
-        &mut embedder,
-        None,
-    )
-    .unwrap();
+    let hits = hybrid_search(root, "assets diagram png 1120 560", &opts, &mut embedder).unwrap();
 
     let diag_hit = hits
         .iter()
@@ -157,7 +150,7 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
     fs::write(root.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
 
     // 1. Valid code + valid PNG + corrupted PNG: corrupt PNG skips with warning, good files succeed
-    let mut good_emb = MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
+    let mut good_emb = MockEmbedder::new("embeddinggemma-2-q8-768", 768);
     let rep1 = index_workspace(root, &mut good_emb, &IndexOptions::default()).unwrap();
     assert_eq!(rep1.files_indexed, 2, "src/lib.rs + assets/good.png");
     assert!(rep1
@@ -169,7 +162,7 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
         .iter()
         .any(|w| w.contains(".smgrepignore") && w.contains("*.webp")));
 
-    // 2. Embedder without visual support (`supports_visual() == false`, e.g. bge-small)
+    // 2. Embedder without visual support (`supports_visual() == false`, e.g. text-only stub)
     let dir2 = TempDir::new().unwrap();
     let root2 = dir2.path();
     fs::create_dir_all(root2.join("src")).unwrap();
@@ -182,13 +175,13 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
     write_png(&root2.join("assets/pic.png"), 256, 256);
     fs::write(root2.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
 
-    let mut cpu_emb = StubMediaEmbedder::new("bge-small", 384);
+    let mut cpu_emb = StubMediaEmbedder::new("text-only-stub", 384);
     let rep2 = index_workspace(root2, &mut cpu_emb, &IndexOptions::default()).unwrap();
     assert_eq!(rep2.files_indexed, 1, "code file still indexed");
     assert!(rep2
         .warnings
         .iter()
-        .any(|w| w.contains("bge-small") && w.contains("does not support multimodal visual")));
+        .any(|w| w.contains("text-only-stub") && w.contains("does not support multimodal visual")));
 
     // 3. Failing mmproj / embed_visual_items preserves freshly indexed code chunks cleanly
     let dir3 = TempDir::new().unwrap();
@@ -203,7 +196,7 @@ fn corrupted_visual_files_non_visual_model_and_mmproj_failure_preserve_code_and_
     write_png(&root3.join("assets/pic.png"), 256, 256);
     fs::write(root3.join(".smgrep.toml"), "[visual]\nenabled = true\n").unwrap();
 
-    let mut failing_emb = StubMediaEmbedder::new("nemotron-3.5-embed-q6-1024", 1024)
+    let mut failing_emb = StubMediaEmbedder::new("embeddinggemma-2-q8-768", 768)
         .fail_visual("simulated mmproj offline failure");
     let rep3 = index_workspace(root3, &mut failing_emb, &IndexOptions::default()).unwrap();
     assert_eq!(

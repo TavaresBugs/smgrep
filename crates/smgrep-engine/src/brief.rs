@@ -44,11 +44,9 @@ const LEADS_PER_DESCRIPTION: usize = 2;
 /// Smaller than the usual 60: with lists this short, the first ranks should count for more.
 const RRF_K: f32 = 8.0;
 /// Dense semantic search (`searches[0]`) is weighted above hybrid (`searches[1]`) so BM25 noise
-/// does not bury cross-language PT->EN hits when no reranker is active.
+/// does not bury cross-language PT->EN hits.
 const SEM_SEARCH_WEIGHT: f32 = 1.6;
 const HYBRID_SEARCH_WEIGHT: f32 = 1.0;
-const RERANKED_SEM_WEIGHT: f32 = 4.0;
-const RERANKED_HYBRID_WEIGHT: f32 = 0.4;
 const COMPACT_TYPE_PENALTY: f32 = 1.55;
 /// Minimum displayed window (in lines) for top-ranked hits (provisional default, pending 2nd-repo validation).
 pub const MIN_WINDOW_LINES: usize = 65;
@@ -160,7 +158,6 @@ impl BriefMergeConfig {
 pub struct DescriptionHits {
     pub text: String,
     pub searches: Vec<Vec<SearchHit>>,
-    pub reranked: bool,
 }
 
 type HitKey<'a> = (&'a str, usize, usize);
@@ -249,11 +246,7 @@ fn score_descriptions(descriptions: &[DescriptionHits]) -> ScoredHits<'_> {
     let mut top1_anchors: HashSet<HitKey> = HashSet::new();
     for description in descriptions {
         let mut own: HashMap<HitKey, f32> = HashMap::new();
-        let (sem_w, hyb_w) = if description.reranked {
-            (RERANKED_SEM_WEIGHT, RERANKED_HYBRID_WEIGHT)
-        } else {
-            (SEM_SEARCH_WEIGHT, HYBRID_SEARCH_WEIGHT)
-        };
+        let (sem_w, hyb_w) = (SEM_SEARCH_WEIGHT, HYBRID_SEARCH_WEIGHT);
         for (search_idx, search) in description.searches.iter().enumerate() {
             let weight = if search_idx == 0 { sem_w } else { hyb_w };
             if search_idx <= 1 {
@@ -1364,9 +1357,6 @@ pub fn build_brief_pair_options(base_opts: &SearchOptions) -> (SearchOptions, Se
     };
     let sem_opts = SearchOptions {
         mode: SearchMode::Sem,
-        // Rerank only the primary dense pass (`SEM_SEARCH_WEIGHT = 1.6`); hybrid stays fast
-        // for lexical recall without invoking Qwen3 twice per description.
-        rerank: base_opts.rerank,
         content: true,
         per_file: brief_per_file,
         limit: HITS_PER_SEARCH,
@@ -1374,7 +1364,6 @@ pub fn build_brief_pair_options(base_opts: &SearchOptions) -> (SearchOptions, Se
     };
     let hyb_opts = SearchOptions {
         mode: SearchMode::Hybrid,
-        rerank: false,
         content: true,
         per_file: brief_per_file,
         limit: HITS_PER_SEARCH,
@@ -1408,7 +1397,6 @@ where
         found.push(DescriptionHits {
             text: text.clone(),
             searches: vec![sem_hits, hyb_hits],
-            reranked: sem_opts.rerank,
         });
     }
     Ok(render_brief_with_options(Some(root), &found, render_opts))
@@ -3747,15 +3735,6 @@ mod tests {
         DescriptionHits {
             text: text.into(),
             searches,
-            reranked: false,
-        }
-    }
-
-    fn asked_reranked(text: &str, searches: Vec<Vec<SearchHit>>) -> DescriptionHits {
-        DescriptionHits {
-            text: text.into(),
-            searches,
-            reranked: true,
         }
     }
 
@@ -5029,42 +5008,6 @@ mod tests {
             "{code_section}"
         );
         assert!(code_section.contains("60 | }"), "{code_section}");
-    }
-
-    #[test]
-    fn d3_reranked_sem_top1_is_not_overridden_by_unreranked_hybrid_top1() {
-        let fn_target = hit(
-            "src/redact.rs",
-            10,
-            "pub fn redact_secret_patch() {\n    // target\n}",
-        );
-        let rival_fn = hit(
-            "src/rival.rs",
-            10,
-            "pub fn rival_handler() {\n    // rival\n}",
-        );
-        let sem = vec![fn_target.clone(), rival_fn.clone()];
-        let mut hybrid = vec![rival_fn.clone()];
-        for i in 0..=10 {
-            hybrid.push(hit(
-                &format!("src/other_{i}.rs"),
-                1,
-                &format!("pub fn other_{i}() {{}}"),
-            ));
-        }
-        hybrid.push(fn_target.clone());
-
-        let found = [asked_reranked(
-            "how secret patches are redacted",
-            vec![sem, hybrid],
-        )];
-        let merged = merge_hits(&found);
-        assert_eq!(
-            merged[0].path,
-            "src/redact.rs",
-            "reranked sem #1 must stay ahead of unreranked hybrid #1, got: {:?}",
-            paths(&merged)
-        );
     }
 
     #[test]

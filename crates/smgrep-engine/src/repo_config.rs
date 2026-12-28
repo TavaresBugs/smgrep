@@ -464,7 +464,7 @@ fn render_smgreptoml(stacks: &[String], verify_cmds: &[String]) -> String {
          # command = \"kotlin-language-server\"\n\
          # args = []\n\
          # language_id = \"kotlin\"\n\n\
-         # Optional visual indexing (images & PDFs via EmbeddingGemma 2 mmproj, 768d, or legacy Nemotron-3.5, 1024d):\n\
+         # Optional visual indexing (images & PDFs via EmbeddingGemma 2 mmproj, 768d):\n\
          # [visual]\n\
          # enabled = false\n\
          # extensions = [\"png\", \"jpg\", \"jpeg\", \"webp\", \"pdf\"]\n\
@@ -824,7 +824,6 @@ mod tests {
         let toml = fs::read_to_string(root.join(".smgrep.toml")).unwrap();
         assert!(toml.contains("EmbeddingGemma 2 mmproj, 768d"));
         assert!(toml.contains("# [audio]"));
-        assert!(!toml.contains("Nemotron-3.5 mmproj, 1024d"));
 
         fs::write(
             root.join(".smgrep.toml"),

@@ -1,4 +1,4 @@
-.PHONY: check fmt fmt-check fmt-docs fmt-docs-check typos deny clippy test svgs svgs-check repo-check skill install-cuda audit
+.PHONY: check fmt fmt-check fmt-docs fmt-docs-check typos deny clippy test svgs svgs-check repo-check skill audit
 
 check: fmt-check fmt-docs-check typos deny clippy test svgs-check repo-check
 
@@ -38,9 +38,6 @@ repo-check:
 
 skill:
 	python3 scripts/package-skill.py
-
-install-cuda:
-	cargo install --locked --path crates/smgrep-cli --features cuda --force
 
 audit:
 	cargo audit

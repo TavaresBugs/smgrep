@@ -10,7 +10,6 @@ categories.workspace = true
 
 [features]
 default = []
-cuda = ["smgrep-engine/cuda", "smgrep-sandbox/cuda"]
 
 [dependencies]
 anyhow.workspace = true

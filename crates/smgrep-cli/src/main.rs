@@ -17,12 +17,10 @@ use smgrep_core::{
 use smgrep_engine::brief::{execute_brief_search, BriefRenderOptions, MAX_DESCRIPTIONS};
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
-    IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_RERANKER_IDLE_SECS,
-    DEFAULT_WORKSPACE_IDLE_SECS,
+    IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
-use smgrep_engine::reranker::is_rerank_env_enabled;
 use smgrep_engine::store::{IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME};
 use smgrep_engine::trust::{
     list_trusted_workspaces, trust_workspace, untrust_workspace, workspace_trust_status,
@@ -43,15 +41,6 @@ struct SearchArgs {
     /// Pure BM25 lexical search (no embedding model required at query time)
     #[arg(long, conflicts_with_all = ["hybrid", "sem"])]
     lex: bool,
-    /// Enable optional Qwen3-Reranker-0.6B-Q8_0 (Apache-2.0) reranking (opt-in via --rerank or SMGREP_RERANK=1; no consistent gain over EmbeddingGemma-2 + V1)
-    #[arg(long, conflicts_with = "no_rerank")]
-    rerank: bool,
-    /// Disable Qwen3-Reranker-0.6B-Q8_0 reranking (kept for backwards compatibility; now default off)
-    #[arg(long)]
-    no_rerank: bool,
-    /// Number of RRF candidates passed to the neural reranker
-    #[arg(long, default_value_t = 40)]
-    rerank_top: usize,
     /// Apply adaptive score cutoff (>= 48% match), preserving at least 1 hit
     #[arg(long)]
     strict: bool,
@@ -276,7 +265,7 @@ enum Commands {
         #[command(flatten)]
         args: SearchArgs,
     },
-    /// Inspect runtime environment (OS/arch, ONNX EP, llama-server, mmproj/pdftoppm/ffmpeg media tools, LSP servers, models)
+    /// Inspect runtime environment (OS/arch, llama-server, mmproj/pdftoppm/ffmpeg media tools, LSP servers, models)
     Doctor {
         /// Emit pretty-printed JSON diagnostics
         #[arg(long)]
@@ -428,9 +417,6 @@ enum DaemonAction {
         /// Global idle shutdown timeout in seconds (0 = disabled; default: 1800)
         #[arg(long, default_value_t = DEFAULT_DAEMON_IDLE_SECS)]
         idle_secs: u64,
-        /// Idle timeout before unloading Qwen3-Reranker-0.6B-Q8_0 when loaded (default: 300)
-        #[arg(long, default_value_t = DEFAULT_RERANKER_IDLE_SECS)]
-        reranker_idle_secs: u64,
         /// Idle timeout before closing inactive workspace watchers (default: 600)
         #[arg(long, default_value_t = DEFAULT_WORKSPACE_IDLE_SECS)]
         workspace_idle_secs: u64,
@@ -484,21 +470,6 @@ fn build_regex_options(
     }
 }
 
-fn resolve_rerank_flag(
-    mode: SearchMode,
-    cli_rerank: bool,
-    cli_no_rerank: bool,
-    env_enabled: bool,
-) -> bool {
-    if mode == SearchMode::Lex || cli_no_rerank {
-        false
-    } else if cli_rerank {
-        true
-    } else {
-        env_enabled
-    }
-}
-
 fn build_search_options(args: &SearchArgs) -> SearchOptions {
     let mode = if args.lex {
         SearchMode::Lex
@@ -507,12 +478,9 @@ fn build_search_options(args: &SearchArgs) -> SearchOptions {
     } else {
         SearchMode::Hybrid
     };
-    let rerank = resolve_rerank_flag(mode, args.rerank, args.no_rerank, is_rerank_env_enabled());
     SearchOptions {
         path: PathFilter::from_vec(args.path.clone()),
         mode,
-        rerank,
-        rerank_top: args.rerank_top,
         content: args.content,
         per_file: args.per_file.unwrap_or(0),
         limit: args.limit.unwrap_or(8),
@@ -528,7 +496,6 @@ fn wants_brief(args: &SearchArgs) -> bool {
     let plain_list = args.hybrid
         || args.sem
         || args.lex
-        || args.rerank
         || args.strict
         || args.files_only
         || args.content
@@ -626,58 +593,6 @@ fn block_on_server<F: std::future::Future<Output = Result<()>>>(fut: F) -> Resul
     res
 }
 
-#[cfg(all(unix, feature = "cuda"))]
-fn maybe_reexec_with_cuda_env() {
-    use std::os::unix::process::CommandExt;
-    if std::env::var_os("SMGREP_CUDA_ENV_APPLIED").is_some() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
-    };
-    let mut lib_dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.is_dir() {
-                lib_dirs.push(dir.to_path_buf());
-            }
-        }
-    }
-    for sub in [".cache/smgrep/bin", ".cache/smgrep/lib"] {
-        let p = home.join(sub);
-        if p.is_dir() {
-            lib_dirs.push(p);
-        }
-    }
-    if lib_dirs.is_empty() {
-        return;
-    }
-    let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    let needed: Vec<String> = lib_dirs
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .filter(|s| !existing.split(':').any(|e| e == s))
-        .collect();
-    if needed.is_empty() {
-        return;
-    }
-    let new_ld = if existing.is_empty() {
-        needed.join(":")
-    } else {
-        format!("{}:{existing}", needed.join(":"))
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(std::env::args_os().skip(1))
-            .env("LD_LIBRARY_PATH", new_ld)
-            .env("SMGREP_CUDA_ENV_APPLIED", "1");
-        let _ = cmd.exec();
-    }
-}
-
-#[cfg(not(all(unix, feature = "cuda")))]
-fn maybe_reexec_with_cuda_env() {}
-
 async fn resolve_daemon_client(runtime_dir: &Path) -> Result<DaemonClient> {
     let port = std::env::var("SMGREP_PORT")
         .ok()
@@ -687,7 +602,6 @@ async fn resolve_daemon_client(runtime_dir: &Path) -> Result<DaemonClient> {
         runtime_dir,
         port,
         DEFAULT_DAEMON_IDLE_SECS,
-        DEFAULT_RERANKER_IDLE_SECS,
         DEFAULT_WORKSPACE_IDLE_SECS,
     )
     .await?;
@@ -789,10 +703,7 @@ impl CliBackend {
 
     async fn index(&self, model: Option<String>, opts: &IndexOptions) -> Result<IndexReport> {
         match self {
-            Self::Local { engine, .. } => {
-                maybe_reexec_with_cuda_env();
-                engine.index_auto_sync(model.as_deref(), opts)
-            }
+            Self::Local { engine, .. } => engine.index_auto_sync(model.as_deref(), opts),
             Self::Daemon { client, canon_root } => {
                 client
                     .index(&IndexRequest {
@@ -836,12 +747,7 @@ impl CliBackend {
 
     async fn search(&self, query: &str, opts: &SearchOptions) -> Result<Vec<SearchHit>> {
         match self {
-            Self::Local { engine, .. } => {
-                if opts.rerank {
-                    maybe_reexec_with_cuda_env();
-                }
-                engine.search_sync(query, opts)
-            }
+            Self::Local { engine, .. } => engine.search_sync(query, opts),
             Self::Daemon { client, canon_root } => {
                 client.search(canon_root, query, opts.clone()).await
             }
@@ -856,9 +762,6 @@ impl CliBackend {
     ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
         match self {
             Self::Local { engine, .. } => {
-                if sem_opts.rerank {
-                    maybe_reexec_with_cuda_env();
-                }
                 engine.search_brief_pair_sync(query, sem_opts, hybrid_opts)
             }
             Self::Daemon { client, canon_root } => {
@@ -937,7 +840,6 @@ async fn run_daemon_lifecycle(runtime_dir: &Path, action: DaemonAction) -> Resul
         DaemonAction::Start {
             port,
             idle_secs,
-            reranker_idle_secs,
             workspace_idle_secs,
             lsp_idle_secs,
             foreground: _,
@@ -946,7 +848,6 @@ async fn run_daemon_lifecycle(runtime_dir: &Path, action: DaemonAction) -> Resul
                 runtime_dir,
                 port,
                 idle_secs,
-                reranker_idle_secs,
                 workspace_idle_secs,
                 lsp_idle_secs,
             )
@@ -1268,7 +1169,6 @@ fn main() -> Result<()> {
                 DaemonAction::Start {
                     port,
                     idle_secs,
-                    reranker_idle_secs,
                     workspace_idle_secs,
                     lsp_idle_secs,
                     foreground: true,
@@ -1278,7 +1178,6 @@ fn main() -> Result<()> {
                 port,
                 runtime_dir,
                 daemon_idle_secs: idle_secs,
-                reranker_idle_secs,
                 workspace_idle_secs,
                 ..DaemonConfig::default()
             };
@@ -1352,7 +1251,6 @@ mod tests {
             "smgrep",
             "-m",
             "5",
-            "--rerank",
             "--snippet",
             "5",
             "--path",
@@ -1363,22 +1261,6 @@ mod tests {
         assert!(direct.command.is_none());
         assert_eq!(direct.query, ["database connection"]);
         assert_eq!(direct.search.limit, Some(5));
-        assert!(direct.search.rerank);
-        assert!(!direct.search.no_rerank);
-
-        let no_rr = Cli::try_parse_from(["smgrep", "--no-rerank", "database connection"]).unwrap();
-        assert!(no_rr.search.no_rerank);
-        assert!(!build_search_options(&no_rr.search).rerank);
-        assert!(!resolve_rerank_flag(
-            SearchMode::Hybrid,
-            false,
-            false,
-            false
-        ));
-        assert!(resolve_rerank_flag(SearchMode::Hybrid, false, false, true));
-        assert!(resolve_rerank_flag(SearchMode::Hybrid, true, false, false));
-        assert!(!resolve_rerank_flag(SearchMode::Hybrid, false, true, true));
-        assert!(!resolve_rerank_flag(SearchMode::Lex, true, false, true));
         assert_eq!(direct.search.snippet, Some(5));
         assert_eq!(direct.search.path, vec!["src/"]);
 
@@ -1567,14 +1449,12 @@ mod tests {
             pooling_mean: true,
             flash_attn: true,
             mmproj: true,
-            reranking: true,
         };
         let formatted = format_doctor_llama_state("/usr/bin/llama-server", caps);
         assert!(formatted.contains("-mm: ok"));
-        assert!(formatted.contains("--reranking: ok"));
         let report = IndexReport {
-            model: "nemotron-3.5-embed-q6-1024".into(),
-            dimensions: 1024,
+            model: "embeddinggemma-2-q8-768".into(),
+            dimensions: 768,
             files_indexed: 1,
             files_skipped: 0,
             files_removed: 0,
@@ -1612,7 +1492,6 @@ mod tests {
             &["--sem"],
             &["--lex"],
             &["--hybrid"],
-            &["--rerank"],
             &["--json"],
             &["--jsonl"],
         ] {

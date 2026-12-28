@@ -149,7 +149,6 @@ impl DaemonClient {
         runtime_dir: &Path,
         port: u16,
         daemon_idle_secs: u64,
-        reranker_idle_secs: u64,
         workspace_idle_secs: u64,
     ) -> Result<(DaemonDiscoveryInfo, Self)> {
         let lsp_idle_secs = std::env::var("SMGREP_LSP_IDLE_SECS")
@@ -160,7 +159,6 @@ impl DaemonClient {
             runtime_dir,
             port,
             daemon_idle_secs,
-            reranker_idle_secs,
             workspace_idle_secs,
             lsp_idle_secs,
         )
@@ -172,7 +170,6 @@ impl DaemonClient {
         runtime_dir: &Path,
         port: u16,
         daemon_idle_secs: u64,
-        reranker_idle_secs: u64,
         workspace_idle_secs: u64,
         lsp_idle_secs: u64,
     ) -> Result<(DaemonDiscoveryInfo, Self)> {
@@ -215,8 +212,6 @@ impl DaemonClient {
                 &port.to_string(),
                 "--idle-secs",
                 &daemon_idle_secs.to_string(),
-                "--reranker-idle-secs",
-                &reranker_idle_secs.to_string(),
                 "--workspace-idle-secs",
                 &workspace_idle_secs.to_string(),
                 "--lsp-idle-secs",

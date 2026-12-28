@@ -6,7 +6,7 @@ Subcommands (Phase 1 mechanical harness — no agent runner):
   density   Measure static file/function/container density (NO index, NO search).
   setup     Clone/checkout pinned benchmark repos declared in a suite JSON.
   validate  Validate suite schema, SHA-256, symbol leaks, and AST gold spans.
-  eval      Run mechanical eval across mcp-cli-9500, mcp-cli-24576, and brief.
+  eval      Run mechanical eval across mcp-cli-24576 and brief.
   compare   Diff a candidate summary JSON against a saved baseline JSON.
   legacy    Run the original Whisper retrieval benchmark (--corpus/--tools).
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -52,9 +53,9 @@ OUTCOME_ORDER = (
     "retrieval_miss",
     "tool_error",
 )
-DEFAULT_SURFACES = ("mcp-cli-9500", "mcp-cli-24576", "brief")
+DEFAULT_SURFACES = ("mcp-cli-24576", "brief")
 COMMAND_CHECK_KINDS = ("outline", "symbol", "regex", "chain")
-MCP_CLI_BUDGETS = {"mcp-cli-9500": 9500, "mcp-cli-24576": 24576}
+MCP_CLI_BUDGETS = {"mcp-cli-24576": 24576}
 
 CODE_EXTENSIONS = {
     ".py",
@@ -109,7 +110,16 @@ TEST_OR_DOC_SEGMENTS = {
 }
 MAX_INSPECT_FILE_BYTES = 2 * 1024 * 1024
 OUTLINE_BATCH_SIZE = 50
-SUBCOMMANDS = ("density", "setup", "validate", "eval", "compare", "legacy")
+SUBCOMMANDS = (
+    "density",
+    "setup",
+    "validate",
+    "eval",
+    "dump-candidates",
+    "replay",
+    "compare",
+    "legacy",
+)
 
 MGREP_LINE_RE = re.compile(
     r"^\.?/?([^\s:(]+?)(?::(\d+)-(\d+))?\s+\(([0-9.]+)%\s+match\)\s*$"
@@ -1447,7 +1457,8 @@ def cmd_setup(argv: list[str]) -> int:
                 print(f"Error cloning {name}: {err}", file=sys.stderr)
                 return 1
         head = git_head(dest)
-        if head != commit:
+        has_worktree = any(p.name != ".git" for p in dest.iterdir())
+        if head != commit or not has_worktree:
             print(f"Fetching/checking out {name} @ {commit[:12]}...")
             rc, _, err, _ = run_cmd_env(
                 ["git", "-C", str(dest), "fetch", "--depth", "1", "origin", commit],
@@ -2042,7 +2053,9 @@ def classify_search_outcome(
         rr = parsed.get("ref_ranges", {}).get(path, [])
         rsyms = parsed.get("ref_symbols", {}).get(path, set())
         sym_tail = sym.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
-        if any(_ranges_overlap(a, b, sl, el) for a, b in rr) or sym in rsyms or sym_tail in rsyms:
+        if any(_ranges_overlap(a, b, sl, el) for a, b in rr) or (
+            not rr and (sym in rsyms or sym_tail in rsyms)
+        ):
             outcome = "ref_only"
         elif bool(shown) or bool(rr):
             outcome = "wrong_span"
@@ -2254,18 +2267,26 @@ def evaluate_command_check(
 class McpCliSession:
     """Newline-delimited stdio JSON-RPC client for `smgrep mcp --toolset cli-hybrid`."""
 
-    def __init__(self, binary: str, runtime_dir: Path, work_dir: Path, max_bytes: int) -> None:
+    def __init__(
+        self,
+        binary: str,
+        runtime_dir: Path,
+        work_dir: Path,
+        max_bytes: int,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
         self.binary = binary
         self.runtime_dir = runtime_dir
         self.work_dir = work_dir
         self.max_bytes = max_bytes
+        self.extra_env = dict(extra_env or {})
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_file: Any = None
         self._next_id = 1
 
     def __enter__(self) -> "McpCliSession":
         self._stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
-        env = clean_smgrep_env({"SMGREP_MAX_OUTPUT_BYTES": str(self.max_bytes)})
+        env = clean_smgrep_env({**self.extra_env, "SMGREP_MAX_OUTPUT_BYTES": str(self.max_bytes)})
         self._proc = subprocess.Popen(
             [
                 self.binary,
@@ -2482,7 +2503,7 @@ def build_surface_summary(
 def cmd_eval(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="benchmarks/run.py eval",
-        description="Run Phase 1 mechanical benchmark across mcp-cli-9500, mcp-cli-24576, and brief.",
+        description="Run Phase 1 mechanical benchmark across mcp-cli-24576 and brief.",
     )
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--repos-dir", type=Path, default=DEFAULT_REPOS_DIR)
@@ -2503,6 +2524,33 @@ def cmd_eval(argv: list[str]) -> int:
         default=None,
         help="Evaluate only the first N targets per repo (smoke test only; disallowed with --save-baseline).",
     )
+    parser.add_argument(
+        "--combine-styles",
+        action="store_true",
+        help="Send all selected --styles per target in one flagless call (e.g. 4 angles -> 100 searches; disallowed with --save-baseline).",
+    )
+    parser.add_argument(
+        "--skip-command-checks",
+        action="store_true",
+        help="Skip command_checks (outline/symbol/regex/chain) during eval.",
+    )
+    parser.add_argument(
+        "--eval-both",
+        action="store_true",
+        help="Run both single-phrase styles (400) and combined 4-phrase queries (100) on the same index/session.",
+    )
+    parser.add_argument(
+        "--all-combinations",
+        action="store_true",
+        help="Run all non-empty combinations of selected --styles (e.g. 4+6+4+1=15 per target) on the same index/session.",
+    )
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Extra environment variable passed through clean_smgrep_env (repeatable; e.g. SMGREP_EXP_FUNC_AGG=1).",
+    )
     args = parser.parse_args(argv)
 
     if args.limit_targets is not None:
@@ -2512,6 +2560,30 @@ def cmd_eval(argv: list[str]) -> int:
         if args.save_baseline is not None:
             print("Error: --limit-targets cannot be combined with --save-baseline", file=sys.stderr)
             return 1
+    if args.combine_styles and args.save_baseline is not None:
+        print("Error: --combine-styles cannot be combined with --save-baseline", file=sys.stderr)
+        return 1
+    if args.eval_both and (args.save_baseline is not None or args.combine_styles):
+        print("Error: --eval-both cannot be combined with --save-baseline or --combine-styles", file=sys.stderr)
+        return 1
+    if args.all_combinations and (
+        args.save_baseline is not None or args.combine_styles or args.eval_both
+    ):
+        print(
+            "Error: --all-combinations cannot be combined with --save-baseline, --combine-styles, or --eval-both",
+            file=sys.stderr,
+        )
+        return 1
+
+    extra_env: dict[str, str] = {}
+    for item in args.env:
+        if "=" not in item:
+            print(f"Error: --env expects KEY=VAL, got {item!r}", file=sys.stderr)
+            return 1
+        k, v = item.split("=", 1)
+        extra_env[k.strip()] = v
+
+    binary_cmd = str(Path(args.binary).resolve()) if Path(args.binary).exists() else args.binary
 
     suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
     if not sha_ok and not args.allow_unfrozen:
@@ -2529,6 +2601,16 @@ def cmd_eval(argv: list[str]) -> int:
         if s not in QUERY_STYLES:
             print(f"Error: unknown style {s!r} (valid: {QUERY_STYLES})", file=sys.stderr)
             return 1
+    combined_label = f"combined_{len(styles)}"
+    combo_specs: list[tuple[int, str, tuple[str, ...]]] = []
+    if args.all_combinations:
+        for k in range(1, len(styles) + 1):
+            for combo in itertools.combinations(styles, k):
+                label = combo[0] if k == 1 else "+".join(combo)
+                combo_specs.append((k, label, combo))
+        eval_styles = [label for _, label, _ in combo_specs]
+    else:
+        eval_styles = [combined_label] if args.combine_styles else styles
 
     all_repo_names = list(suite.get("repos", {}).keys())
     selected_repos = (
@@ -2538,8 +2620,14 @@ def cmd_eval(argv: list[str]) -> int:
     )
 
     records_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
+    combined_records_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
     checks_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
-    raw_store: dict[str, Any] = {"suite_sha256": suite_sha, "surfaces": {s: {} for s in surfaces}}
+    stdout_by_surface: dict[str, dict[str, str]] = {s: {} for s in surfaces}
+    raw_store: dict[str, Any] = {
+        "suite_sha256": suite_sha,
+        **({"env": extra_env} if extra_env else {}),
+        "surfaces": {s: {} for s in surfaces},
+    }
     index_meta: dict[str, dict[str, Any]] = {}
 
     for repo_name in selected_repos:
@@ -2572,10 +2660,10 @@ def cmd_eval(argv: list[str]) -> int:
                 sep = "\n" if existing and not existing.endswith("\n") else ""
                 ign_path.write_text(existing + sep + "\n".join(ignores) + "\n", encoding="utf-8")
 
-            env = clean_smgrep_env()
+            env = clean_smgrep_env(extra_env)
             idx_rc, idx_out, idx_err, idx_ms = run_cmd_env(
                 [
-                    args.binary,
+                    binary_cmd,
                     "--runtime-dir",
                     str(rt_dir),
                     "--root",
@@ -2591,6 +2679,11 @@ def cmd_eval(argv: list[str]) -> int:
             if idx_rc != 0:
                 raise RuntimeError(f"smgrep index failed on {repo_name}: {idx_err}\n{idx_out}")
             idx_info = json.loads(idx_out)
+            if not idx_info.get("total_files") or not idx_info.get("total_chunks"):
+                raise RuntimeError(
+                    f"Empty index on {repo_name}: total_files={idx_info.get('total_files')}, "
+                    f"total_chunks={idx_info.get('total_chunks')}"
+                )
             manifest_path = work_dir / ".smgrep" / "manifest.json"
             manifest_sha = sha256_file(manifest_path) if manifest_path.exists() else ""
             index_meta[repo_name] = {
@@ -2603,7 +2696,7 @@ def cmd_eval(argv: list[str]) -> int:
             }
 
             d_rc, _, d_err, _ = run_cmd_env(
-                [args.binary, "--runtime-dir", str(rt_dir), "--root", str(work_dir), "daemon", "start"],
+                [binary_cmd, "--runtime-dir", str(rt_dir), "--root", str(work_dir), "daemon", "start"],
                 cwd=work_dir,
                 env=env,
                 timeout=120,
@@ -2617,26 +2710,46 @@ def cmd_eval(argv: list[str]) -> int:
                 if rel not in file_lines_cache and (work_dir / rel).is_file():
                     file_lines_cache[rel] = read_file_lines(work_dir / rel)
 
-            first_query = repo_targets[0]["queries"][styles[0]]
+            warmup_qargs = (
+                [str(repo_targets[0]["queries"][st]) for st in styles]
+                if args.combine_styles
+                else [str(repo_targets[0]["queries"][styles[0]])]
+            )
+            warmup_cli_cmd = "search " + " ".join(f'"{_escape_dq(q)}"' for q in warmup_qargs)
 
             for surface in surfaces:
                 if surface in MCP_CLI_BUDGETS:
                     cap = MCP_CLI_BUDGETS[surface]
-                    with McpCliSession(args.binary, rt_dir, work_dir, cap) as session:
+                    with McpCliSession(binary_cmd, rt_dir, work_dir, cap, extra_env=extra_env) as session:
                         for _ in range(2):
-                            session.call_cli(f'search "{_escape_dq(first_query)}"')
+                            session.call_cli(warmup_cli_cmd)
                         for t in repo_targets:
                             flines = file_lines_cache.get(_norm_path(t["file"]), [])
                             sb = size_bucket(t["start_line"], t["end_line"])
-                            for st in styles:
-                                qtext = t["queries"][st]
-                                text, is_err, ms = session.call_cli(f'search "{_escape_dq(qtext)}"')
+                            batches = (
+                                [
+                                    (label, [str(t["queries"][st]) for st in combo])
+                                    for _, label, combo in combo_specs
+                                ]
+                                if args.all_combinations
+                                else (
+                                    [(combined_label, [str(t["queries"][st]) for st in styles])]
+                                    if args.combine_styles
+                                    else [(st, [str(t["queries"][st])]) for st in styles]
+                                )
+                            )
+                            if args.eval_both:
+                                batches.append((combined_label, [str(t["queries"][st]) for st in styles]))
+                            for st_label, qargs in batches:
+                                cmd_str = "search " + " ".join(f'"{_escape_dq(q)}"' for q in qargs)
+                                text, is_err, ms = session.call_cli(cmd_str)
                                 parsed = parse_mcp_cli_search_output(text)
                                 scored = classify_search_outcome(parsed, t, flines, is_err)
                                 rec = {
                                     "id": t["id"],
                                     "repo": repo_name,
-                                    "style": st,
+                                    "style": st_label,
+                                    **({"k": len(qargs)} if args.all_combinations else {}),
                                     "size_bucket": sb,
                                     "outcome": scored["outcome"],
                                     "critical_ok": scored["critical_ok"],
@@ -2645,27 +2758,34 @@ def cmd_eval(argv: list[str]) -> int:
                                     "elapsed_ms": round(ms, 2),
                                     "truncated": scored["truncated"],
                                 }
-                                records_by_surface[surface].append(rec)
+                                if args.eval_both and st_label == combined_label:
+                                    combined_records_by_surface[surface].append(rec)
+                                else:
+                                    records_by_surface[surface].append(rec)
+                                rec_key = f"{t['id']}:{st_label}"
+                                stdout_by_surface[surface][rec_key] = text
                                 if args.raw_out:
-                                    raw_store["surfaces"][surface][f"{t['id']}:{st}"] = {
-                                        "command": f'search "{qtext}"',
+                                    raw_store["surfaces"][surface][rec_key] = {
+                                        "command": cmd_str,
+                                        "queries": qargs,
                                         "is_error": is_err,
                                         "stdout": text,
                                     }
-                        for chk in repo_checks:
-                            text, is_err, ms = session.call_cli(chk["command"])
-                            ev = evaluate_command_check(chk, text, is_err, cap, work_dir, ms)
-                            checks_by_surface[surface].append(ev)
-                            if args.raw_out:
-                                raw_store["surfaces"][surface][f"check:{chk['id']}"] = {
-                                    "command": chk["command"],
-                                    "is_error": is_err,
-                                    "stdout": text,
-                                }
+                        if not args.skip_command_checks:
+                            for chk in repo_checks:
+                                text, is_err, ms = session.call_cli(chk["command"])
+                                ev = evaluate_command_check(chk, text, is_err, cap, work_dir, ms)
+                                checks_by_surface[surface].append(ev)
+                                if args.raw_out:
+                                    raw_store["surfaces"][surface][f"check:{chk['id']}"] = {
+                                        "command": chk["command"],
+                                        "is_error": is_err,
+                                        "stdout": text,
+                                    }
                 else:
                     for _ in range(2):
                         run_cmd_env(
-                            [args.binary, "--runtime-dir", str(rt_dir), "--root", str(work_dir), first_query],
+                            [binary_cmd, "--runtime-dir", str(rt_dir), "--root", str(work_dir), "--", *warmup_qargs],
                             cwd=work_dir,
                             env=env,
                             timeout=120,
@@ -2673,11 +2793,31 @@ def cmd_eval(argv: list[str]) -> int:
                     for t in repo_targets:
                         flines = file_lines_cache.get(_norm_path(t["file"]), [])
                         sb = size_bucket(t["start_line"], t["end_line"])
-                        for st in styles:
-                            qval = t["queries"][st]
-                            qargs = qval if isinstance(qval, list) else [str(qval)]
+                        batches = (
+                            [
+                                (label, [str(t["queries"][st]) for st in combo])
+                                for _, label, combo in combo_specs
+                            ]
+                            if args.all_combinations
+                            else (
+                                [(combined_label, [str(t["queries"][st]) for st in styles])]
+                                if args.combine_styles
+                                else [
+                                    (
+                                        st,
+                                        t["queries"][st]
+                                        if isinstance(t["queries"][st], list)
+                                        else [str(t["queries"][st])],
+                                    )
+                                    for st in styles
+                                ]
+                            )
+                        )
+                        if args.eval_both:
+                            batches.append((combined_label, [str(t["queries"][st]) for st in styles]))
+                        for st_label, qargs in batches:
                             rc, stdout, stderr, ms = run_cmd_env(
-                                [args.binary, "--runtime-dir", str(rt_dir), "--root", str(work_dir), *qargs],
+                                [binary_cmd, "--runtime-dir", str(rt_dir), "--root", str(work_dir), "--", *qargs],
                                 cwd=work_dir,
                                 env=env,
                                 timeout=120,
@@ -2697,7 +2837,8 @@ def cmd_eval(argv: list[str]) -> int:
                             rec = {
                                 "id": t["id"],
                                 "repo": repo_name,
-                                "style": st,
+                                "style": st_label,
+                                **({"k": len(qargs)} if args.all_combinations else {}),
                                 "size_bucket": sb,
                                 "outcome": scored["outcome"],
                                 "critical_ok": scored["critical_ok"],
@@ -2706,9 +2847,14 @@ def cmd_eval(argv: list[str]) -> int:
                                 "elapsed_ms": round(ms, 2),
                                 "truncated": scored["truncated"],
                             }
-                            records_by_surface[surface].append(rec)
+                            if args.eval_both and st_label == combined_label:
+                                combined_records_by_surface[surface].append(rec)
+                            else:
+                                records_by_surface[surface].append(rec)
+                            rec_key = f"{t['id']}:{st_label}"
+                            stdout_by_surface[surface][rec_key] = stdout
                             if args.raw_out:
-                                raw_store["surfaces"][surface][f"{t['id']}:{st}"] = {
+                                raw_store["surfaces"][surface][rec_key] = {
                                     "query": qargs,
                                     "is_error": is_err,
                                     "stderr": stderr,
@@ -2721,7 +2867,7 @@ def cmd_eval(argv: list[str]) -> int:
                     raise RuntimeError(f"manifest.json drifted during eval on {repo_name}: {after_sha} != {manifest_sha}")
         finally:
             run_cmd_env(
-                [args.binary, "--runtime-dir", str(rt_dir), "daemon", "stop"],
+                [binary_cmd, "--runtime-dir", str(rt_dir), "daemon", "stop"],
                 cwd=work_dir,
                 env=clean_smgrep_env(),
                 timeout=30,
@@ -2730,12 +2876,43 @@ def cmd_eval(argv: list[str]) -> int:
             if not args.keep_worktrees:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
-    summary = {
+    parity_vs_brief: dict[str, Any] = {}
+    if "brief" in stdout_by_surface:
+        br_map = stdout_by_surface["brief"]
+        for surface in surfaces:
+            if surface == "brief":
+                continue
+            s_map = stdout_by_surface[surface]
+            common_keys = sorted(set(br_map) & set(s_map))
+            diffs = [
+                {
+                    "key": k,
+                    "brief_bytes": len(br_map[k].encode("utf-8")),
+                    "mcp_bytes": len(s_map[k].encode("utf-8")),
+                }
+                for k in common_keys
+                if s_map[k] != br_map[k]
+            ]
+            parity_vs_brief[surface] = {
+                "total": len(common_keys),
+                "identical_byte_for_byte": len(common_keys) - len(diffs),
+                "diff_count": len(diffs),
+                "diff_keys": diffs,
+            }
+
+    summary: dict[str, Any] = {
         "schema": "smgrep-bench-summary-v1",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "suite": args.suite.name,
         "suite_sha256": suite_sha,
-        "styles": styles,
+        "styles": eval_styles,
+        **({"combined_from_styles": styles} if (args.combine_styles or args.eval_both) else {}),
+        **(
+            {"all_combinations": True, "combination_source_styles": styles}
+            if args.all_combinations
+            else {}
+        ),
+        **({"env": extra_env} if extra_env else {}),
         "repos": selected_repos,
         **({"limit_targets": args.limit_targets} if args.limit_targets is not None else {}),
         "index": index_meta,
@@ -2746,16 +2923,65 @@ def cmd_eval(argv: list[str]) -> int:
             **read_gpu_info(),
         },
         "surfaces": {
+            s: {
+                **build_surface_summary(
+                    records_by_surface[s],
+                    checks_by_surface[s],
+                    eval_styles,
+                    selected_repos,
+                    MCP_CLI_BUDGETS.get(s),
+                ),
+                **(
+                    {
+                        "by_k": {
+                            str(k): build_surface_summary(
+                                [r for r in records_by_surface[s] if r.get("k") == k],
+                                [],
+                                [lbl for ck, lbl, _ in combo_specs if ck == k],
+                                selected_repos,
+                                MCP_CLI_BUDGETS.get(s),
+                            )
+                            for k in range(1, len(styles) + 1)
+                        }
+                    }
+                    if args.all_combinations
+                    else {}
+                ),
+            }
+            for s in surfaces
+        },
+    }
+    if args.eval_both:
+        summary["combined_surfaces"] = {
             s: build_surface_summary(
-                records_by_surface[s],
-                checks_by_surface[s],
-                styles,
+                combined_records_by_surface[s],
+                [],
+                [combined_label],
                 selected_repos,
                 MCP_CLI_BUDGETS.get(s),
             )
             for s in surfaces
-        },
-    }
+        }
+    if parity_vs_brief:
+        summary["parity_vs_brief"] = parity_vs_brief
+        for surface, pinfo in parity_vs_brief.items():
+            print(
+                f"Parity {surface} vs brief: "
+                f"{pinfo['identical_byte_for_byte']}/{pinfo['total']} identical byte-for-byte "
+                f"(diffs={pinfo['diff_count']})"
+            )
+
+    exit_code = 0
+    if args.baseline:
+        base_data = json.loads(args.baseline.read_text(encoding="utf-8"))
+        if args.combine_styles:
+            summary["vs_single_phrase"] = compare_combined_vs_single(
+                base_data, summary, single_styles=styles
+            )
+        else:
+            exit_code = compare_summaries(
+                base_data, summary, fail_on_regression=args.fail_on_regression
+            )
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -2770,16 +2996,224 @@ def cmd_eval(argv: list[str]) -> int:
         args.raw_out.write_text(json.dumps(raw_store, indent=2), encoding="utf-8")
         print(f"Saved raw output -> {args.raw_out}")
 
-    if args.baseline:
-        base_data = json.loads(args.baseline.read_text(encoding="utf-8"))
-        return compare_summaries(base_data, summary, fail_on_regression=args.fail_on_regression)
-    return 0
+    return exit_code
+
+
+def compare_combined_vs_single(
+    single_summary: dict[str, Any],
+    combined_summary: dict[str, Any],
+    single_styles: list[str] | None = None,
+) -> dict[str, Any]:
+    styles = single_styles or list(QUERY_STYLES)
+    b_surfs = single_summary.get("surfaces", {})
+    c_surfs = combined_summary.get("surfaces", {})
+    common = [s for s in DEFAULT_SURFACES if s in b_surfs and s in c_surfs]
+    report: dict[str, Any] = {}
+
+    for surf in common:
+        bs, cs = b_surfs[surf], c_surfs[surf]
+        c_recs = cs.get("records", [])
+        b_recs = bs.get("records", [])
+        b_by_id: dict[str, dict[str, str]] = {}
+        for r in b_recs:
+            b_by_id.setdefault(r["id"], {})[r["style"]] = r["outcome"]
+
+        bvals = [float(r["bytes"]) for r in c_recs]
+        lvals = [float(r["elapsed_ms"]) for r in c_recs]
+        co = cs["overall"]
+        n = len(c_recs)
+        ok_n = co["counts"]["ok_full"]
+        mean_1_100 = 0.0
+
+        improved_targets = 0
+        regressed_targets = 0
+        tied_targets = 0
+        sum_gains = 0.0
+        sum_losses = 0.0
+        ok_when_none_k1_ok: list[str] = []
+        ok_when_some_k1_failed: list[str] = []
+        fail_when_some_k1_ok: list[dict[str, Any]] = []
+        fail_when_all_k1_ok: list[str] = []
+        non_ok_targets: list[dict[str, Any]] = []
+
+        for r in c_recs:
+            tid = r["id"]
+            st_map = b_by_id.get(tid, {})
+            ind_ok = [st for st in styles if st_map.get(st) == "ok_full"]
+            ind_fail = [st for st in styles if st_map.get(st) != "ok_full"]
+            rate_1 = len(ind_ok) / len(styles) if styles else 0.0
+            mean_1_100 += rate_1
+            ok_comb = r["outcome"] == "ok_full"
+            delta = (1.0 if ok_comb else 0.0) - rate_1
+            if delta > 1e-9:
+                improved_targets += 1
+                sum_gains += delta
+            elif delta < -1e-9:
+                regressed_targets += 1
+                sum_losses += -delta
+            else:
+                tied_targets += 1
+
+            if ok_comb:
+                if not ind_ok:
+                    ok_when_none_k1_ok.append(tid)
+                elif ind_fail:
+                    ok_when_some_k1_failed.append(tid)
+            else:
+                non_ok_targets.append(
+                    {
+                        "id": tid,
+                        "repo": r["repo"],
+                        "size_bucket": r["size_bucket"],
+                        "outcome": r["outcome"],
+                        "critical_ok": r["critical_ok"],
+                        "coverage_pct": r["coverage_pct"],
+                        "bytes": r["bytes"],
+                    }
+                )
+                if len(ind_ok) == len(styles):
+                    fail_when_all_k1_ok.append(tid)
+                elif ind_ok:
+                    fail_when_some_k1_ok.append(
+                        {
+                            "id": tid,
+                            "outcome": r["outcome"],
+                            "ok_styles": ind_ok,
+                            "failed_styles": ind_fail,
+                        }
+                    )
+
+        vs_each_style: dict[str, Any] = {}
+        for st in styles:
+            gained_ids = []
+            lost_ids = []
+            base_ok = 0
+            for r in c_recs:
+                tid = r["id"]
+                b_ok = b_by_id.get(tid, {}).get(st) == "ok_full"
+                c_ok = r["outcome"] == "ok_full"
+                if b_ok:
+                    base_ok += 1
+                if c_ok and not b_ok:
+                    gained_ids.append(tid)
+                elif b_ok and not c_ok:
+                    lost_ids.append(tid)
+            vs_each_style[st] = {
+                "base_ok": base_ok,
+                "comb_ok": ok_n,
+                "gained": len(gained_ids),
+                "lost": len(lost_ids),
+                "net": len(gained_ids) - len(lost_ids),
+                "gained_ids": gained_ids,
+                "lost_ids": lost_ids,
+            }
+
+        surf_report = {
+            "n_targets": n,
+            "ok_full": ok_n,
+            "mean_single_phrase_ok_100": round(mean_1_100, 2),
+            "outcomes": co["counts"],
+            "critical_ok_pct": co["critical_ok_pct"],
+            "budget_violations": co.get("budget_violations", 0),
+            "by_repo": {k: f"{v['counts']['ok_full']}/{v['n']}" for k, v in cs["by_repo"].items()},
+            "by_size": {k: f"{v['counts']['ok_full']}/{v['n']}" for k, v in cs["by_size"].items()},
+            "bytes": {
+                "mean": round(sum(bvals) / n, 1) if n else 0.0,
+                **co["bytes"],
+            },
+            "latency_ms": {
+                "mean": round(sum(lvals) / n, 2) if n else 0.0,
+                **co["latency_ms"],
+            },
+            "vs_mean_single_per_function": {
+                "improved_targets": improved_targets,
+                "regressed_targets": regressed_targets,
+                "tied_targets": tied_targets,
+                "sum_gains_100": round(sum_gains, 2),
+                "sum_losses_100": round(sum_losses, 2),
+                "net_100": round(sum_gains - sum_losses, 2),
+                "ok_when_none_k1_ok": ok_when_none_k1_ok,
+                "ok_when_some_k1_failed_count": len(ok_when_some_k1_failed),
+                "fail_when_some_k1_ok": fail_when_some_k1_ok,
+                "fail_when_all_k1_ok": fail_when_all_k1_ok,
+            },
+            "vs_each_style": vs_each_style,
+            "non_ok_targets": non_ok_targets,
+        }
+        report[surf] = surf_report
+
+        print(f"\n=== Combined ({len(styles)} phrases) Surface: {surf} ===")
+        print(
+            f"ok_full: {ok_n}/{n} (mean 1-phrase: {mean_1_100:.2f}/100, net: {sum_gains - sum_losses:+.2f}/100) | "
+            f"crit_ok: {co['critical_ok_pct']:.2f}% | budget_viol: {co.get('budget_violations', 0)}"
+        )
+        print("Outcomes:", ", ".join(f"{k}={co['counts'][k]}" for k in OUTCOME_ORDER))
+        print(f"By repo: {surf_report['by_repo']} | By size: {surf_report['by_size']}")
+        print(
+            f"Bytes: mean={surf_report['bytes']['mean']} p50={co['bytes']['p50']} "
+            f"p95={co['bytes']['p95']} max={co['bytes']['max']} total={co['bytes']['total']}"
+        )
+        print(
+            f"Latency ms: mean={surf_report['latency_ms']['mean']} p50={co['latency_ms']['p50']} "
+            f"p95={co['latency_ms']['p95']} max={co['latency_ms']['max']}"
+        )
+        print(
+            f"Vs 1-phrase mean: improved={improved_targets} (+{sum_gains:.2f}), "
+            f"regressed={regressed_targets} (-{sum_losses:.2f}), tied={tied_targets}, "
+            f"ok_when_none_k1={ok_when_none_k1_ok}, fail_when_all_k1={fail_when_all_k1_ok}"
+        )
+        for st in styles:
+            vs = vs_each_style[st]
+            print(f"  vs {st:14s}: {vs['base_ok']}/100 -> {vs['comb_ok']}/100 (+{vs['gained']} / -{vs['lost']}, net {vs['net']:+d})")
+
+    return report
 
 
 def _pct_delta(old: float, new: float) -> str:
     if old == 0:
         return "n/a" if new else "0.0%"
     return f"{((new - old) / old) * 100.0:+.1f}%"
+
+
+def print_paired_function_ci(base_surf: dict[str, Any], cand_surf: dict[str, Any]) -> None:
+    """Paired 95% interval of the candidate - base ok_full difference, one sample per function.
+
+    For each k, a function scores the fraction of its k-phrase combinations returned in full,
+    so the 4 styles of one function are never counted as 4 independent samples.
+    """
+    bmap = {(r["id"], r["style"]): r for r in base_surf.get("records", [])}
+    cmap = {(r["id"], r["style"]): r for r in cand_surf.get("records", [])}
+    if set(bmap) != set(cmap):
+        print(f"\nPaired CI skipped: record keys differ ({len(set(bmap) ^ set(cmap))} unmatched).")
+        return
+
+    groups: dict[tuple[int, str, str], list[tuple[bool, bool]]] = {}
+    for (tid, style), rec in bmap.items():
+        k = rec.get("k") or (int(style.rsplit("_", 1)[1]) if style.startswith("combined_") else 1)
+        groups.setdefault((k, rec["size_bucket"], tid), []).append(
+            (rec["outcome"] == "ok_full", cmap[(tid, style)]["outcome"] == "ok_full")
+        )
+
+    print("\nPaired by function (ok_full, percentage points, 95% normal approximation):")
+    print("| k | Size | n | base | cand | diff | 95% interval | up / down |")
+    print("| ---: | :--- | ---: | ---: | ---: | ---: | :---: | :---: |")
+    for k in sorted({g[0] for g in groups}):
+        for size in ("short", "medium", "long", "all"):
+            pairs = [v for g, v in groups.items() if g[0] == k and size in (g[1], "all")]
+            n = len(pairs)
+            if n < 2:
+                continue
+            base = [sum(b for b, _ in v) / len(v) for v in pairs]
+            cand = [sum(c for _, c in v) / len(v) for v in pairs]
+            diffs = [c - b for b, c in zip(base, cand)]
+            mean = sum(diffs) / n
+            var = sum((d - mean) ** 2 for d in diffs) / (n - 1)
+            half = 1.96 * (var / n) ** 0.5
+            print(
+                f"| {k} | {size} | {n} | {100 * sum(base) / n:.1f} | {100 * sum(cand) / n:.1f} "
+                f"| {100 * mean:+.1f} | [{100 * (mean - half):+.1f}, {100 * (mean + half):+.1f}] "
+                f"| {sum(d > 0 for d in diffs)} / {sum(d < 0 for d in diffs)} |"
+            )
 
 
 def compare_summaries(
@@ -2885,6 +3319,7 @@ def compare_summaries(
                 improvements.append(f"{key[0]}:{key[1]} ({bmap[key]} -> ok_full)")
         print(f"\nRegressions ({len(regressions)}): {', '.join(regressions) if regressions else 'none'}")
         print(f"Improvements ({len(improvements)}): {', '.join(improvements) if improvements else 'none'}")
+        print_paired_function_ci(bs, cs)
 
         if (
             len(regressions) > 0
@@ -2896,6 +3331,556 @@ def compare_summaries(
 
     if fail_on_regression and failed_gate:
         print("\nGATE FAILED: regression, tool_error, budget violation, or command-check drop detected.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_dump_candidates(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py dump-candidates",
+        description="Index each repo once and dump raw k=1 brief candidates per (target, style) for offline CPU replay.",
+    )
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--repos-dir", type=Path, default=DEFAULT_REPOS_DIR)
+    parser.add_argument("--binary", type=str, default="smgrep")
+    parser.add_argument("--surface", type=str, default="mcp-cli-24576")
+    parser.add_argument("--styles", type=str, default=",".join(QUERY_STYLES))
+    parser.add_argument("--repos", type=str, default="")
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Extra environment variable passed through clean_smgrep_env (repeatable).",
+    )
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--allow-unfrozen", action="store_true")
+    parser.add_argument("--keep-worktrees", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.surface not in MCP_CLI_BUDGETS:
+        print(
+            f"Error: dump-candidates supports MCP CLI surfaces {tuple(MCP_CLI_BUDGETS)}, got {args.surface!r}",
+            file=sys.stderr,
+        )
+        return 1
+    styles = [s.strip() for s in args.styles.split(",") if s.strip()]
+    for s in styles:
+        if s not in QUERY_STYLES:
+            print(f"Error: unknown style {s!r} (valid: {QUERY_STYLES})", file=sys.stderr)
+            return 1
+
+    extra_env: dict[str, str] = {}
+    for item in args.env:
+        if "=" not in item:
+            print(f"Error: --env expects KEY=VAL, got {item!r}", file=sys.stderr)
+            return 1
+        k, v = item.split("=", 1)
+        extra_env[k.strip()] = v
+
+    binary_cmd = str(Path(args.binary).resolve()) if Path(args.binary).exists() else args.binary
+    suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
+    if not sha_ok and not args.allow_unfrozen:
+        print(f"Error: {sha_msg} (pass --allow-unfrozen to override)", file=sys.stderr)
+        return 1
+
+    suite = json.loads(args.suite.read_text(encoding="utf-8"))
+    all_repo_names = list(suite.get("repos", {}).keys())
+    selected_repos = (
+        [r.strip() for r in args.repos.split(",") if r.strip()]
+        if args.repos.strip()
+        else all_repo_names
+    )
+
+    cap = MCP_CLI_BUDGETS[args.surface]
+    index_meta: dict[str, dict[str, Any]] = {}
+    targets_out: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for repo_name in selected_repos:
+        repo_info = suite["repos"][repo_name]
+        src_dir = args.repos_dir / repo_name
+        if not src_dir.is_dir():
+            print(f"Error: repo {repo_name} missing at {src_dir}; run setup first", file=sys.stderr)
+            return 1
+        if (src_dir / ".smgrep").exists():
+            print(f"Error: source repo {src_dir} contains .smgrep/ — keep source repos clean", file=sys.stderr)
+            return 1
+        repo_targets = [t for t in suite["targets"] if t["repo"] == repo_name]
+        if not repo_targets:
+            continue
+
+        work_dir = Path(tempfile.mkdtemp(prefix=f"smgrep-dump-{repo_name}-"))
+        rt_dir = Path(tempfile.mkdtemp(prefix=f"smgrep-rt-dump-{repo_name}-"))
+        dump_file = rt_dir / "candidates_dump.jsonl"
+        repo_out: dict[str, dict[str, Any]] = {}
+        repo_t0 = time.perf_counter()
+        try:
+            shutil.copytree(
+                src_dir,
+                work_dir,
+                dirs_exist_ok=True,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(".git", ".smgrep"),
+            )
+            ignores = repo_info.get("ignore") or []
+            if ignores:
+                ign_path = work_dir / ".smgrepignore"
+                existing = ign_path.read_text(encoding="utf-8") if ign_path.exists() else ""
+                sep = "\n" if existing and not existing.endswith("\n") else ""
+                ign_path.write_text(existing + sep + "\n".join(ignores) + "\n", encoding="utf-8")
+
+            env = clean_smgrep_env(extra_env)
+            idx_rc, idx_out, idx_err, idx_ms = run_cmd_env(
+                [
+                    binary_cmd,
+                    "--runtime-dir",
+                    str(rt_dir),
+                    "--root",
+                    str(work_dir),
+                    "index",
+                    "--force",
+                    "--json",
+                ],
+                cwd=work_dir,
+                env=env,
+                timeout=900,
+            )
+            if idx_rc != 0:
+                raise RuntimeError(f"smgrep index failed on {repo_name}: {idx_err}\n{idx_out}")
+            idx_info = json.loads(idx_out)
+            if not idx_info.get("total_files") or not idx_info.get("total_chunks"):
+                raise RuntimeError(
+                    f"Empty index on {repo_name}: total_files={idx_info.get('total_files')}, "
+                    f"total_chunks={idx_info.get('total_chunks')}"
+                )
+            index_meta[repo_name] = {
+                "commit": repo_info["commit"],
+                "index_sec": round(idx_ms / 1000.0, 2),
+                "total_files": idx_info.get("total_files"),
+                "total_chunks": idx_info.get("total_chunks"),
+                "model": idx_info.get("model"),
+                "dimensions": idx_info.get("dimensions"),
+            }
+
+            d_rc, _, d_err, _ = run_cmd_env(
+                [binary_cmd, "--runtime-dir", str(rt_dir), "--root", str(work_dir), "daemon", "start"],
+                cwd=work_dir,
+                env=env,
+                timeout=120,
+            )
+            if d_rc != 0:
+                raise RuntimeError(f"daemon start failed on {repo_name}: {d_err}")
+
+            warmup_q = str(repo_targets[0]["queries"][styles[0]])
+            warmup_cmd = f'search "{_escape_dq(warmup_q)}"'
+            session_env = {**extra_env, "SMGREP_DUMP_CANDIDATES": str(dump_file)}
+            with McpCliSession(binary_cmd, rt_dir, work_dir, cap, extra_env=session_env) as session:
+                for _ in range(2):
+                    session.call_cli(warmup_cmd)
+                dump_file.write_text("", encoding="utf-8")
+                seen_lines = 0
+                for t in repo_targets:
+                    tid = t["id"]
+                    repo_out[tid] = {}
+                    for st in styles:
+                        q_text = str(t["queries"][st])
+                        cmd_str = f'search "{_escape_dq(q_text)}"'
+                        text, is_err, ms = session.call_cli(cmd_str)
+                        if is_err:
+                            raise RuntimeError(f"MCP error during dump on {tid}:{st}: {text[:300]}")
+                        raw_lines = [
+                            ln for ln in dump_file.read_text(encoding="utf-8").splitlines() if ln.strip()
+                        ]
+                        if len(raw_lines) != seen_lines + 1:
+                            raise RuntimeError(
+                                f"Candidate dump line mismatch on {tid}:{st}: expected {seen_lines + 1}, got {len(raw_lines)}"
+                            )
+                        dumped = json.loads(raw_lines[seen_lines])
+                        seen_lines += 1
+                        if not isinstance(dumped, list) or len(dumped) != 1:
+                            raise RuntimeError(
+                                f"Candidate dump shape mismatch on {tid}:{st}: expected 1 DescriptionHits entry"
+                            )
+                        if dumped[0].get("text") != q_text:
+                            raise RuntimeError(
+                                f"Candidate dump query text mismatch on {tid}:{st}: "
+                                f"{dumped[0].get('text')!r} != {q_text!r}"
+                            )
+                        repo_out[tid][st] = {
+                            "description_hits": dumped,
+                            "live_stdout": text,
+                            "elapsed_ms": round(ms, 2),
+                        }
+            targets_out[repo_name] = repo_out
+            repo_sec = time.perf_counter() - repo_t0
+            print(
+                f"Dumped {repo_name}: {len(repo_targets)} targets x {len(styles)} styles "
+                f"(index={index_meta[repo_name]['index_sec']:.1f}s, total={repo_sec:.1f}s)"
+            )
+        finally:
+            run_cmd_env(
+                [binary_cmd, "--runtime-dir", str(rt_dir), "daemon", "stop"],
+                cwd=work_dir,
+                env=clean_smgrep_env(),
+                timeout=30,
+            )
+            shutil.rmtree(rt_dir, ignore_errors=True)
+            if not args.keep_worktrees:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    payload: dict[str, Any] = {
+        "schema": "smgrep-bench-candidates-v1",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "suite": args.suite.name,
+        "suite_sha256": suite_sha,
+        "env": extra_env,
+        "surface": args.surface,
+        "repos": selected_repos,
+        "styles": styles,
+        "index": index_meta,
+        "targets": targets_out,
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(payload), encoding="utf-8")
+    print(f"Saved candidates -> {args.out}")
+    return 0
+
+
+def cmd_replay(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py replay",
+        description="Replay pre-dumped brief candidates on CPU via `smgrep replay-brief`.",
+    )
+    parser.add_argument("--candidates", type=Path, required=True)
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--repos-dir", type=Path, default=DEFAULT_REPOS_DIR)
+    parser.add_argument("--binary", type=str, default="smgrep")
+    parser.add_argument("--surfaces", type=str, default="mcp-cli-24576")
+    parser.add_argument("--styles", type=str, default=",".join(QUERY_STYLES))
+    parser.add_argument("--repos", type=str, default="")
+    parser.add_argument("--combine-styles", action="store_true")
+    parser.add_argument("--eval-both", action="store_true")
+    parser.add_argument("--all-combinations", action="store_true")
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Extra environment variable passed through clean_smgrep_env (repeatable).",
+    )
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--raw-out", type=Path, default=None)
+    parser.add_argument("--verify-parity", action="store_true")
+    parser.add_argument("--allow-unfrozen", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.eval_both and args.combine_styles:
+        print("Error: --eval-both cannot be combined with --combine-styles", file=sys.stderr)
+        return 1
+    if args.all_combinations and (args.combine_styles or args.eval_both):
+        print("Error: --all-combinations cannot be combined with --combine-styles or --eval-both", file=sys.stderr)
+        return 1
+
+    extra_env: dict[str, str] = {}
+    for item in args.env:
+        if "=" not in item:
+            print(f"Error: --env expects KEY=VAL, got {item!r}", file=sys.stderr)
+            return 1
+        k, v = item.split("=", 1)
+        extra_env[k.strip()] = v
+
+    binary_cmd = str(Path(args.binary).resolve()) if Path(args.binary).exists() else args.binary
+    suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
+    if not sha_ok and not args.allow_unfrozen:
+        print(f"Error: {sha_msg} (pass --allow-unfrozen to override)", file=sys.stderr)
+        return 1
+
+    cand_data = json.loads(args.candidates.read_text(encoding="utf-8"))
+    if cand_data.get("schema") != "smgrep-bench-candidates-v1":
+        print(
+            f"Error: invalid candidates schema: {cand_data.get('schema')!r}",
+            file=sys.stderr,
+        )
+        return 1
+    if cand_data.get("suite_sha256") and cand_data["suite_sha256"] != suite_sha and not args.allow_unfrozen:
+        print(
+            f"Error: candidates suite_sha256 mismatch: {cand_data['suite_sha256']} != {suite_sha}",
+            file=sys.stderr,
+        )
+        return 1
+
+    suite = json.loads(args.suite.read_text(encoding="utf-8"))
+    surfaces = [s.strip() for s in args.surfaces.split(",") if s.strip()]
+    for s in surfaces:
+        if s not in DEFAULT_SURFACES:
+            print(f"Error: unknown surface {s!r} (valid: {DEFAULT_SURFACES})", file=sys.stderr)
+            return 1
+    styles = [s.strip() for s in args.styles.split(",") if s.strip()]
+    for s in styles:
+        if s not in QUERY_STYLES:
+            print(f"Error: unknown style {s!r} (valid: {QUERY_STYLES})", file=sys.stderr)
+            return 1
+
+    combined_label = f"combined_{len(styles)}"
+    combo_specs: list[tuple[int, str, tuple[str, ...]]] = []
+    if args.all_combinations:
+        for k in range(1, len(styles) + 1):
+            for combo in itertools.combinations(styles, k):
+                label = combo[0] if k == 1 else "+".join(combo)
+                combo_specs.append((k, label, combo))
+        eval_styles = [label for _, label, _ in combo_specs]
+    else:
+        eval_styles = [combined_label] if args.combine_styles else styles
+
+    cand_repos = list(cand_data.get("repos", []))
+    selected_repos = (
+        [r.strip() for r in args.repos.split(",") if r.strip()]
+        if args.repos.strip()
+        else cand_repos
+    )
+    cand_targets = cand_data.get("targets", {})
+    cand_surface = cand_data.get("surface")
+    merged_env = {**(cand_data.get("env") or {}), **extra_env}
+
+    records_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
+    combined_records_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
+    raw_store: dict[str, Any] = {
+        "suite_sha256": suite_sha,
+        "replay_from": str(args.candidates),
+        **({"env": merged_env} if merged_env else {}),
+        "surfaces": {s: {} for s in surfaces},
+    }
+    parity_diffs: list[str] = []
+    parity_total = 0
+
+    run_env = clean_smgrep_env(extra_env)
+    for repo_name in selected_repos:
+        src_dir = args.repos_dir / repo_name
+        if not src_dir.is_dir():
+            print(f"Error: repo {repo_name} missing at {src_dir}", file=sys.stderr)
+            return 1
+        had_smgrep = (src_dir / ".smgrep").exists()
+        repo_targets = [t for t in suite["targets"] if t["repo"] == repo_name]
+        if not repo_targets:
+            continue
+
+        file_lines_cache: dict[str, list[str]] = {}
+        target_map: dict[str, dict[str, Any]] = {}
+        for t in repo_targets:
+            target_map[t["id"]] = t
+            rel = _norm_path(t["file"])
+            if rel not in file_lines_cache and (src_dir / rel).is_file():
+                file_lines_cache[rel] = read_file_lines(src_dir / rel)
+
+        batch_rows: list[dict[str, Any]] = []
+        batch_meta: dict[tuple[str, str], tuple[str, int, list[str]]] = {}
+        for t in repo_targets:
+            tid = t["id"]
+            if tid not in cand_targets.get(repo_name, {}):
+                raise RuntimeError(f"Missing target {repo_name}/{tid} in candidates file")
+            batches = (
+                [(label, list(combo)) for _, label, combo in combo_specs]
+                if args.all_combinations
+                else (
+                    [(combined_label, list(styles))]
+                    if args.combine_styles
+                    else [(st, [st]) for st in styles]
+                )
+            )
+            if args.eval_both:
+                batches.append((combined_label, list(styles)))
+            for st_label, qstyles in batches:
+                descs: list[dict[str, Any]] = []
+                q_texts: list[str] = []
+                for st in qstyles:
+                    entry = cand_targets[repo_name][tid][st]
+                    dh_list = entry["description_hits"]
+                    descs.extend(dh_list)
+                    q_texts.extend(str(dh.get("text", "")) for dh in dh_list)
+                batch_rows.append(
+                    {
+                        "id": tid,
+                        "style": st_label,
+                        "k": len(qstyles),
+                        "descriptions": descs,
+                    }
+                )
+                batch_meta[(tid, st_label)] = (st_label, len(qstyles), q_texts)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".jsonl", encoding="utf-8", delete=False
+        ) as tf:
+            batch_path = Path(tf.name)
+            for row in batch_rows:
+                tf.write(json.dumps(row) + "\n")
+        try:
+            for surface in surfaces:
+                cap = MCP_CLI_BUDGETS.get(surface)
+                cmd = [
+                    binary_cmd,
+                    "--root",
+                    str(src_dir),
+                    "replay-brief",
+                    "--input",
+                    str(batch_path),
+                ]
+                if cap is not None:
+                    cmd.extend(["--max-bytes", str(cap)])
+                rc, stdout, stderr, _ = run_cmd_env(cmd, cwd=src_dir, env=run_env, timeout=300)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"replay-brief failed on {repo_name}/{surface} (rc={rc}): {stderr}"
+                    )
+                out_rows: dict[tuple[str, str], dict[str, Any]] = {}
+                for ln in stdout.splitlines():
+                    if not ln.strip():
+                        continue
+                    obj = json.loads(ln)
+                    out_rows[(obj["id"], obj["style"])] = obj
+                if len(out_rows) != len(batch_rows):
+                    raise RuntimeError(
+                        f"replay-brief row count mismatch on {repo_name}/{surface}: "
+                        f"{len(out_rows)} != {len(batch_rows)}"
+                    )
+                for row in batch_rows:
+                    key = (row["id"], row["style"])
+                    out_obj = out_rows[key]
+                    tid, st_label = key
+                    t = target_map[tid]
+                    flines = file_lines_cache.get(_norm_path(t["file"]), [])
+                    sb = size_bucket(t["start_line"], t["end_line"])
+                    rendered = out_obj["stdout"]
+                    parsed = (
+                        parse_brief_output(rendered)
+                        if surface == "brief"
+                        else parse_mcp_cli_search_output(rendered)
+                    )
+                    scored = classify_search_outcome(parsed, t, flines, False)
+                    _, qk, q_texts = batch_meta[key]
+                    rec = {
+                        "id": tid,
+                        "repo": repo_name,
+                        "style": st_label,
+                        **({"k": qk} if args.all_combinations else {}),
+                        "size_bucket": sb,
+                        "outcome": scored["outcome"],
+                        "critical_ok": scored["critical_ok"],
+                        "coverage_pct": scored["coverage_pct"],
+                        "bytes": len(rendered.encode("utf-8")),
+                        "elapsed_ms": round(float(out_obj["elapsed_ms"]), 2),
+                        "truncated": scored["truncated"],
+                    }
+                    if args.eval_both and st_label == combined_label:
+                        combined_records_by_surface[surface].append(rec)
+                    else:
+                        records_by_surface[surface].append(rec)
+                    rec_key = f"{tid}:{st_label}"
+                    if args.raw_out:
+                        raw_store["surfaces"][surface][rec_key] = {
+                            "queries": q_texts,
+                            "is_error": False,
+                            "stdout": rendered,
+                        }
+                    if args.verify_parity and surface == cand_surface and qk == 1 and st_label in styles:
+                        parity_total += 1
+                        live_stdout = cand_targets[repo_name][tid][st_label]["live_stdout"]
+                        if rendered != live_stdout:
+                            parity_diffs.append(
+                                f"{rec_key} (live={len(live_stdout.encode('utf-8'))}B, replay={len(rendered.encode('utf-8'))}B)"
+                            )
+        finally:
+            batch_path.unlink(missing_ok=True)
+        if not had_smgrep and (src_dir / ".smgrep").exists():
+            raise RuntimeError(f"replay-brief unexpectedly created .smgrep/ in {src_dir}")
+
+    summary: dict[str, Any] = {
+        "schema": "smgrep-bench-summary-v1",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "suite": args.suite.name,
+        "suite_sha256": suite_sha,
+        "replay_from": str(args.candidates),
+        "styles": eval_styles,
+        **({"combined_from_styles": styles} if (args.combine_styles or args.eval_both) else {}),
+        **(
+            {"all_combinations": True, "combination_source_styles": styles}
+            if args.all_combinations
+            else {}
+        ),
+        **({"env": merged_env} if merged_env else {}),
+        "repos": selected_repos,
+        "index": cand_data.get("index", {}),
+        "hardware": {
+            "platform": platform.platform(),
+            "cpu": platform.processor() or os.uname().machine,
+            "cpu_cores": os.cpu_count(),
+            **read_gpu_info(),
+        },
+        "surfaces": {
+            s: {
+                **build_surface_summary(
+                    records_by_surface[s],
+                    [],
+                    eval_styles,
+                    selected_repos,
+                    MCP_CLI_BUDGETS.get(s),
+                ),
+                **(
+                    {
+                        "by_k": {
+                            str(k): build_surface_summary(
+                                [r for r in records_by_surface[s] if r.get("k") == k],
+                                [],
+                                [lbl for ck, lbl, _ in combo_specs if ck == k],
+                                selected_repos,
+                                MCP_CLI_BUDGETS.get(s),
+                            )
+                            for k in range(1, len(styles) + 1)
+                        }
+                    }
+                    if args.all_combinations
+                    else {}
+                ),
+            }
+            for s in surfaces
+        },
+    }
+    if args.eval_both:
+        summary["combined_surfaces"] = {
+            s: build_surface_summary(
+                combined_records_by_surface[s],
+                [],
+                [combined_label],
+                selected_repos,
+                MCP_CLI_BUDGETS.get(s),
+            )
+            for s in surfaces
+        }
+    if args.verify_parity:
+        summary["replay_parity"] = {
+            "total": parity_total,
+            "identical_byte_for_byte": parity_total - len(parity_diffs),
+            "diff_count": len(parity_diffs),
+            "diff_keys": parity_diffs[:50],
+        }
+        print(
+            f"Replay k=1 parity vs live dump: {parity_total - len(parity_diffs)}/{parity_total} "
+            f"identical byte-for-byte (diffs={len(parity_diffs)})"
+        )
+
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"Saved summary -> {args.out}")
+    if args.raw_out:
+        args.raw_out.parent.mkdir(parents=True, exist_ok=True)
+        args.raw_out.write_text(json.dumps(raw_store, indent=2), encoding="utf-8")
+        print(f"Saved raw output -> {args.raw_out}")
+
+    if args.verify_parity and parity_diffs:
+        print(
+            f"PARITY FAILED ({len(parity_diffs)} mismatch(es)): {parity_diffs[:10]}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -2924,8 +3909,10 @@ def main() -> None:
             "  density   Inspect candidate repo static/AST density (no index, no search)\n"
             "  setup     Clone and checkout pinned repos from a suite JSON\n"
             "  validate  Validate suite schema, SHA-256, symbol leaks, and AST spans\n"
-            "  eval      Run mechanical Phase 1 benchmark (mcp-cli-9500, mcp-cli-24576, brief)\n"
-            "  compare   Diff candidate summary JSON against a saved baseline JSON\n"
+            "  eval             Run mechanical Phase 1 benchmark (mcp-cli-24576, brief)\n"
+            "  dump-candidates  Index once per repo and dump raw k=1 candidates for offline replay\n"
+            "  replay           Replay pre-dumped candidates on CPU via `smgrep replay-brief`\n"
+            "  compare          Diff candidate summary JSON against a saved baseline JSON\n"
             "  legacy    Original Whisper benchmark (also invoked by passing --corpus/--tools directly)"
         )
         return
@@ -2939,6 +3926,10 @@ def main() -> None:
         sys.exit(cmd_validate(rest))
     if cmd == "eval":
         sys.exit(cmd_eval(rest))
+    if cmd == "dump-candidates":
+        sys.exit(cmd_dump_candidates(rest))
+    if cmd == "replay":
+        sys.exit(cmd_replay(rest))
     if cmd == "compare":
         sys.exit(cmd_compare(rest))
     if cmd == "legacy":

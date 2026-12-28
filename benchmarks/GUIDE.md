@@ -4,13 +4,12 @@ Single reproducible benchmark harness in [`benchmarks/run.py`](run.py). Do not c
 
 ## Surfaces
 
-| Surface         | Invocation                                       | Budget Cap  | Role      |
-| :-------------- | :----------------------------------------------- | :---------- | :-------- |
-| `mcp-cli-9500`  | `smgrep mcp --toolset cli-hybrid` -> `cli` tool  | `9,500 B`   | Primary   |
-| `mcp-cli-24576` | `smgrep mcp --toolset cli-hybrid` -> `cli` tool  | `24,576 B`  | Primary   |
-| `brief`         | `smgrep "<query>"` (warm daemon, default output) | `16,000 ch` | Reference |
+| Surface         | Invocation                                      | Budget Cap  | Role     |
+| :-------------- | :---------------------------------------------- | :---------- | :------- |
+| `mcp-cli-24576` | `smgrep mcp --toolset cli-hybrid` -> `cli` tool | `24,576 B`  | Official |
+| `brief`         | `smgrep -- "<q1>" ... ["<q4>"]` (warm daemon)   | `16,000 ch` | Official |
 
-`legacy` mode (`--corpus ... --tools ...`) remains intact for the Whisper suite and `make svgs-check`.
+`legacy` mode (`--corpus ... --tools ...`) remains intact for the Whisper suite and `make svgs-check`. Product tests and `SMGREP_MAX_OUTPUT_BYTES` continue to enforce custom byte caps (including `9,500 B`).
 
 ## Daily Commands
 
@@ -24,16 +23,16 @@ python3 benchmarks/run.py setup --suite benchmarks/suite_v1.json --repos-dir /tm
 # 3. Validate schema, SHA-256, symbol leaks, command checks, and exact AST gold spans
 python3 benchmarks/run.py validate --suite benchmarks/suite_v1.json --repos-dir /tmp/smgrep-bench-repos
 
-# 4. Run mechanical eval (writes compact summary + optional baseline + raw outputs under runs/)
+# 4. Run mechanical eval (1..4 phrase combinations, optional --env flags)
 python3 benchmarks/run.py eval \
   --suite benchmarks/suite_v1.json \
   --repos-dir /tmp/smgrep-bench-repos \
+  --all-combinations \
+  --env SMGREP_EXP_CHUNK_HEADER=1 \
   --out benchmarks/runs/latest/summary.json \
-  --raw-out benchmarks/runs/latest/raw.json \
-  --baseline benchmarks/baselines/main.json \
-  --fail-on-regression
+  --raw-out benchmarks/runs/latest/raw.json
 
-# 5. Diff any candidate summary against a saved baseline (fails if any (target, style) leaves ok_full)
+# 5. Diff any candidate summary against a baseline (prints paired 95% CI per function)
 python3 benchmarks/run.py compare benchmarks/baselines/main.json benchmarks/runs/latest/summary.json --fail-on-regression
 
 # Smoke check only the first N targets per repo (cannot be combined with --save-baseline)
@@ -66,7 +65,7 @@ Also recorded: `critical_ok` (all non-blank lines in `critical_lines` covered), 
 ## Hygiene Rules
 
 - Never index or search source repos in `--repos-dir`; `eval` copies each repo to a temp dir and verifies `manifest.json` SHA-256 stays unchanged.
-- Strip all inherited `SMGREP_*` env vars before every call (setting only `SMGREP_MAX_OUTPUT_BYTES` for MCP caps).
+- Strip all inherited `SMGREP_*` env vars before every call (pass opt-in flags via `--env KEY=VAL`; set `SMGREP_MAX_OUTPUT_BYTES` only for MCP caps).
 - Run strictly one process at a time, after 2 warmup calls per surface.
 - Commit compact summaries (`benchmarks/baselines/<tag>.json`) without raw stdout; raw logs stay in gitignored `benchmarks/runs/`.
 - Do not modify a frozen suite without re-running all compared arms under a new suite version.

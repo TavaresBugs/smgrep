@@ -347,14 +347,14 @@
       "critical_lines": [
         [583, 606],
         [607, 656],
-        [658, 669]
+        [658, 673]
       ],
       "size_bucket": "medium",
       "queries": {
         "conversational": "How does Cargo's resolver turn missing features, explicit dep syntax, and required dependencies into fatal errors or backtracking conflicts?",
         "behavior": "Maps resolver feature failures to fatal diagnostics for root crates or backtracking conflicts when triggered by a parent dependency.",
         "keywords": "cargo resolver feature conflict optional diagnostic",
-        "bug_symptom": "A transitive crate referencing an optional dependency hidden behind explicit dep syntax triggers a backtracking conflict instead of listing enabling features."
+        "bug_symptom": "A cyclic feature dependency aborts resolution fatally even for a non-root crate instead of backtracking to try another version."
       }
     },
     {
@@ -395,7 +395,7 @@
       "size_bucket": "long",
       "queries": {
         "conversational": "How does Cargo's workspace dependency lookup reconcile path overrides, manifest patches, lockfile entries, and real index sources?",
-        "behavior": "Reconciles path overrides, manifest patches, and real index sources, deduplicating patched versions and skipping source lookups for locked patches.",
+        "behavior": "Reconciles path overrides, manifest patches, and index sources, deduplicating patched versions and skipping lookups for single-patch locked dependencies.",
         "keywords": "cargo workspace patch override lockfile source",
         "bug_symptom": "Combining a manifest patch with a path override for the same dependency fails once Cargo consults the underlying source."
       }
@@ -480,7 +480,7 @@
         "conversational": "How does Cargo install choose a compatible crate version, verify MSRV, and explain yanked or unavailable rejections?",
         "behavior": "Picks the highest matching crate for installation, verifies minimum rustc compatibility, and prints yanked or unavailable version diagnostics.",
         "keywords": "cargo install msrv yanked unavailable crates",
-        "bug_symptom": "When no installable version matches, Cargo omits the crates.io explanation link for unavailable versions on non-crates.io registries."
+        "bug_symptom": "Matching versions rejected as offline, unsupported, or invalid are discarded, leaving a generic not-found installation error."
       }
     },
     {
@@ -545,7 +545,7 @@
         "conversational": "How does Cargo parse rustc's JSON error stream to annotate private dependency diagnostics, strip ANSI colors, and detect early metadata?",
         "behavior": "Parses rustc JSON diagnostic lines, annotates private dependency spans, strips ANSI when disabled, and forwards machine messages to stdout.",
         "keywords": "cargo rustc json diagnostic rmeta ansi",
-        "bug_symptom": "Malformed rustc lines starting with a brace are forwarded verbatim as plain error text instead of becoming machine JSON messages."
+        "bug_symptom": "Private-dependency diagnostics omit the manifest declaration snippet when rustc's message format stops matching the hardcoded extraction regex."
       }
     },
     {
@@ -860,6 +860,7 @@
       "end_line": 154,
       "critical_lines": [
         [88, 92],
+        [95, 118],
         [119, 148],
         [150, 152]
       ],
@@ -1301,7 +1302,9 @@
       "end_line": 249,
       "critical_lines": [
         [169, 184],
+        [191, 201],
         [214, 224],
+        [227, 236],
         [238, 246]
       ],
       "size_bucket": "medium",
@@ -1367,6 +1370,7 @@
       "critical_lines": [
         [271, 279],
         [305, 315],
+        [317, 349],
         [355, 369]
       ],
       "size_bucket": "medium",
@@ -1593,7 +1597,7 @@
         "conversational": "Where does Cargo run full workspace dependency and feature resolution with `[replace]` warnings, transitive artifact target registration, and per-package feature narrowing?",
         "behavior": "Resolves workspace dependencies and overrides, registers artifact target kinds, downloads packages, and computes unified or per-package features.",
         "keywords": "cargo workspace dependency feature unification artifact target",
-        "bug_symptom": "Invalid target tuples on transitive artifact dependencies are ignored during workspace graph resolution because compile-kind merge errors are discarded."
+        "bug_symptom": "Traversing the resolved graph panics on an unknown platform when a transitive artifact dependency introduces a target missing from upfront target metadata."
       }
     },
     {
@@ -1681,7 +1685,7 @@
       "commit": "547f5f31a464845475af9b51faf3260e3c292762",
       "file": "crates/cargo-platform/src/lib.rs",
       "symbol": "check_cfg_expr",
-      "kind": "method",
+      "kind": "function",
       "start_line": 112,
       "end_line": 136,
       "critical_lines": [
@@ -2462,7 +2466,7 @@
       "end_line": 171,
       "critical_lines": [
         [95, 132],
-        [136, 169]
+        [134, 169]
       ],
       "size_bucket": "medium",
       "queries": {
@@ -2482,8 +2486,8 @@
       "start_line": 5236,
       "end_line": 5388,
       "critical_lines": [
-        [5244, 5261],
-        [5263, 5299],
+        [5244, 5299],
+        [5301, 5327],
         [5329, 5388]
       ],
       "size_bucket": "long",
@@ -2506,7 +2510,8 @@
       "critical_lines": [
         [1604, 1658],
         [1660, 1688],
-        [1703, 1734]
+        [1703, 1738],
+        [1744, 1793]
       ],
       "size_bucket": "long",
       "queries": {
@@ -2615,6 +2620,7 @@
       "end_line": 1359,
       "critical_lines": [
         [1184, 1210],
+        [1218, 1223],
         [1253, 1290],
         [1303, 1358]
       ],
@@ -2637,7 +2643,7 @@
       "end_line": 1381,
       "critical_lines": [
         [1246, 1277],
-        [1293, 1349],
+        [1284, 1349],
         [1351, 1381]
       ],
       "size_bucket": "long",
@@ -3398,7 +3404,7 @@
       "commit": "2f22510e534e46d6260074955fa6bbc3701dcf80",
       "file": "lib/sqlalchemy/dialects/oracle/cx_oracle.py",
       "symbol": "output_type_handler",
-      "kind": "method",
+      "kind": "function",
       "start_line": 1504,
       "end_line": 1573,
       "critical_lines": [
@@ -3411,7 +3417,7 @@
         "conversational": "How does SQLAlchemy's Oracle backend decide cursor variable converters for ambiguous subquery numbers, unicode strings, LOBs, and JSON columns?",
         "behavior": "Selects SQLAlchemy Oracle cursor converters for ambiguous subquery numbers, unicode text, auto-converted LOBs, and deserialized JSON columns.",
         "keywords": "sqlalchemy oracle cursor decimal subquery lob json",
-        "bug_symptom": "In SQLAlchemy Oracle queries, ambiguous subquery numeric values use a fixed 255-character string buffer for decimal detection instead of native numbers."
+        "bug_symptom": "Ambiguous numeric values from deep Oracle subqueries lose decimal detection when the precision-and-scale branch falls through to float handling."
       }
     },
     {
@@ -3542,7 +3548,7 @@
         "conversational": "In sqlalchemy's ORM attribute events, how are two-way scalar and collection associations kept synchronized without triggering infinite recursion?",
         "behavior": "Attaches ORM attribute hooks that propagate scalar assignments, appends, and removals to the opposite side using recursion-guard tokens.",
         "keywords": "sqlalchemy orm bidirectional association recursion guard synchronization",
-        "bug_symptom": "Removing a duplicated item from an ORM list leaves the inverse side linked when duplicate checks still detect another copy."
+        "bug_symptom": "Popping one copy of a duplicated ORM list item prematurely unlinks the inverse side because duplicate checks see only one copy."
       }
     },
     {
@@ -3714,7 +3720,7 @@
         "conversational": "Where does SQLAlchemy invoke pre-connection listeners with mutable arguments and let a listener short-circuit opening a new DBAPI handle?",
         "behavior": "Runs registered SQLAlchemy pre-connection hooks with mutable args and returns early if one supplies a live DBAPI handle.",
         "keywords": "sqlalchemy dbapi handle hooks mutable arguments override",
-        "bug_symptom": "A SQLAlchemy pre-connection listener mutating positional or keyword args has no effect when unmodified args are passed to the backend."
+        "bug_symptom": "A SQLAlchemy pre-connection listener mutating positional or keyword args has no effect if a regression passes original args instead of mutable copies."
       }
     },
     {
@@ -3825,7 +3831,7 @@
         "conversational": "How does SQLAlchemy's repository helper utility compare proposed text or a temp file against an existing file and record mismatches?",
         "behavior": "Computes a unified comparison between a destination file and proposed source text, setting a mismatch flag and printing hunks.",
         "keywords": "sqlalchemy utility unified comparison temp file mismatch",
-        "bug_symptom": "Passing an empty path string without proposed text to SQLAlchemy's comparison helper triggers the missing source assertion instead of opening a file."
+        "bug_symptom": "Running Python with optimizations strips the missing-source assertion in SQLAlchemy's comparison helper, causing an unbound variable error during unified comparison."
       }
     },
     {
@@ -4658,9 +4664,9 @@
       "size_bucket": "long",
       "queries": {
         "conversational": "How does Prometheus TSDB XOR2 chunk encoding fuse timestamp, value, and start-timestamp deltas into compact bit writes across its three sample paths?",
-        "behavior": "Encodes TSDB XOR2 float samples using separate fast paths for unchanged start timestamps, active start-timestamp deltas, and header initialization.",
+        "behavior": "Encodes TSDB XOR2 float samples across header setup, unchanged start-timestamp and active-delta fast paths, and slow-path fallback.",
         "keywords": "tsdb xor2 chunk start timestamp delta bits",
-        "bug_symptom": "Writing more than 65535 samples into a single TSDB XOR2 float chunk panics immediately with a chunk capacity exceeded error."
+        "bug_symptom": "Updating the cached prior float value with a stale NaN marker causes subsequent XOR value deltas to decode incorrectly."
       }
     },
     {
@@ -4962,7 +4968,7 @@
       "size_bucket": "medium",
       "queries": {
         "conversational": "How does the Prometheus scrape coordinator validate mutually exclusive storage appendables and register scrape feature flags during construction?",
-        "behavior": "Validates appendable choices, initializes scrape metrics, buffer pools, and target maps, and registers feature flags",
+        "behavior": "Validates appendable choices, initializes scrape metrics, buffer pools, config and pool maps, and registers feature flags",
         "keywords": "prometheus scrape coordinator appendable feature registry",
         "bug_symptom": "Scrape subsystem omits target metadata cache metrics when construction skips registering the target metadata cache gatherer."
       }
@@ -5180,7 +5186,7 @@
       "size_bucket": "long",
       "queries": {
         "conversational": "How does the Prometheus WAL tailer decode a segment or checkpoint and forward filtered samples, histograms, exemplars, and metadata to remote write?",
-        "behavior": "Decodes WAL segments and forwards filtered series, samples, histograms, exemplars, and metadata to remote write",
+        "behavior": "Decodes WAL segments, stores series, and forwards metadata, exemplars, and timestamp-filtered samples and histograms to remote write",
         "keywords": "wal tailer segment checkpoint remote write filter",
         "bug_symptom": "Remote write WAL replay resends compacted checkpoint samples when the configured start segment index sits at or behind the checkpoint number."
       }

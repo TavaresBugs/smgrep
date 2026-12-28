@@ -1,6 +1,6 @@
 # How to Use & Adapt SMGrep to Any Repository
 
-SMGrep works out-of-the-box with zero configuration (defaulting to **`embeddinggemma-2-q8-768`** 1-shot hybrid search on both CUDA and CPU builds), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
+SMGrep works out-of-the-box with zero configuration (defaulting to **`embeddinggemma-2-q8-768`** 1-shot hybrid search via `llama-server` on both GPU and CPU), and adapts to any codebase via two optional files at the repository root: **`.smgrepignore`** and **`.smgrep.toml`**.
 
 ## 1. Quick Start (Any Repository)
 
@@ -26,7 +26,7 @@ smgrep repo-map
 ### Search by meaning
 
 ```bash
-smgrep "retry a failed request" "give up after too many tries"   # code of the 5 best files + 10 more paths
+smgrep "retry a failed request" "give up after too many tries"   # up to 5 code blocks across >=3 files when available (within 16,000 chars) + 10 more candidates
 smgrep "retry logic" --path src/                                  # only under src/
 smgrep "retry logic" -m 5                                         # locations only, top 5
 smgrep -o "retry logic"                                           # unique file paths only
@@ -36,9 +36,8 @@ smgrep "retry logic" --snippet 5                                  # locations wi
 
 - Quote each part of the question on its own, up to 4. Each part gets its best files near the top.
 - The index is updated before the search. A missing index is created only at the root of a Git repository; anywhere else, run `smgrep index` first.
-- Any flag that shapes the list (`-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--rerank`, `--hybrid`, `--sem`, `--lex`) prints locations and takes one query.
-- Default indexing uses AST symbol-aligned chunks (`ChunkMode::Ast`), and shell briefs allocate whole symbols or references via `P2b` within `MAX_CODE_CHARS = 16,000` (with `[matched a-b]` ranges on demoted 1-line references). Set `SMGREP_CHUNK_MODE=lines65` to opt back into fixed 65-line windows.
-- `qwen3-reranker-0.6b-q8_0.gguf` (`Apache-2.0`) is **opt-in** even when cached in `~/.cache/smgrep/qwen3_reranker_0.6b_gguf/`: pass `--rerank` or set `SMGREP_RERANK=1` / `SMGREP_FUNNEL_RERANK=1` (`~+1.35 GiB` VRAM, `4,096`-char doc cap). Default searches keep it off for fast latency (`--no-rerank` / `SMGREP_NO_RERANK=1` forces it off). If enabled and the model, `llama-server`, or CUDA is unavailable, `smgrep` warns and falls back cleanly to stage-1 scores.
+- Any flag that shapes the list (`-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--hybrid`, `--sem`, `--lex`) prints locations and takes one query.
+- Default indexing uses AST symbol-aligned chunks (`ChunkMode::Ast`), and shell/`cli` flagless briefs allocate whole symbols or references via `P2b` within `MAX_CODE_CHARS = 16,000` (with `[matched a-b]` ranges on demoted 1-line references). Set `SMGREP_CHUNK_MODE=lines65` to opt back into fixed 65-line windows.
 - The order is a guess. Check that the code shown does what you asked, and not only calls it.
 
 ### Search exact text or regex (no index needed)
@@ -58,35 +57,34 @@ smgrep symbol src/auth.ts:verifyToken src/db.ts:open # complete AST symbols acro
 
 ### Limits
 
-- The CPU model finds the right file less often than the GPU model, mostly on larger codebases and in languages other than English ([results](BENCHMARK.md#which-model-finds-the-file)).
+- Both GPU and CPU run the exact same `EmbeddingGemma 2` model via `llama-server`, so retrieval accuracy is identical; CPU mode (`SMGREP_LLAMA_NGL=0`) is simply slower than GPU offloading, especially during initial indexing.
 - Images, PDFs and audio are skipped unless you [enable them](#6-opt-in-multimodal-search-visual-imagespdfs--audio-recordings).
 - Very large monorepos need a bigger index limit (`SMGREP_LMDB_MAP_MB`).
 
-### GPU setup
+### llama-server setup (CPU & GPU)
 
-Needs an NVIDIA GPU and a CUDA build of [`llama-server`](https://github.com/ggml-org/llama.cpp) (`b12969` or newer) in your `PATH`. Uses about 550 MiB of VRAM.
+SMGrep requires [`llama-server`](https://github.com/ggml-org/llama.cpp) on your `PATH` (or `~/.cache/smgrep/bin/llama-server`; override with `SMGREP_LLAMA_SERVER`). `smgrep` checks for `llama-server` **before** downloading the ~296 MB `EmbeddingGemma 2` GGUF model (fail-fast).
+
+- **macOS:** `brew install llama.cpp`
+- **Linux:** `brew install llama.cpp` or place a prebuilt binary from `llama.cpp` Releases into `~/.cache/smgrep/bin/llama-server` (or `PATH`)
+- **Windows:** `winget install ggml.llamacpp` or place a prebuilt binary in `PATH` (or `%USERPROFILE%\.cache\smgrep\bin\llama-server.exe`)
+
+By default, `smgrep` passes `-ngl 99` so supported GPUs offload automatically (~550 MiB VRAM with `EmbeddingGemma 2`). To force CPU-only execution, set `SMGREP_LLAMA_NGL=0`.
 
 ```bash
-smgrep doctor                                              # checks llama-server and the models
-smgrep index --model embeddinggemma-2-q8-768 --switch-model
-```
-
-The release binary can already run this model. To make it the default, build with `--features cuda`:
-
-```bash
-cargo install --locked --force --git https://github.com/TavaresBugs/smgrep smgrep-cli --features cuda
+smgrep doctor                                              # checks llama-server and the model
+smgrep index
 ```
 
 ### Selecting Embedding Presets
 
-- **Default GPU (`embeddinggemma-2-q8-768`, `--features cuda`):** 768d GGUF (`296 MB`, `8k` context, `Apache-2.0`), bidirectional mean pooling + Flash Attention (`-fa on`) + native `title: {path} | text: ` formatting (`~550 MiB` VRAM). Best multilingual accuracy and unified multimodal (`[visual]` + `[audio]`) support with zero reranker overhead.
-- **Compact GPU (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (~56% smaller Whisper index on disk).
-- **CPU Mode (`embeddinggemma-2-q8-768`):** uses the same default model via `llama-server` on CPU (`SMGREP_LLAMA_NGL=0` or non-CUDA builds).
-- **Legacy GPU (`nemotron-3.5-embed-q6-1024`, `qwen3-emb-0.6b-gguf`):** preserved for backward compatibility via `smgrep index --model <preset> --switch-model`. If you are upgrading an existing `v1.1.x` (`Nemotron-3.5`) or `v1.0.x` (`Qwen3-0.6B`) index to the new default `embeddinggemma-2-q8-768`, run `smgrep index --switch-model`.
+- **Default (`embeddinggemma-2-q8-768`, GPU & CPU):** 768d GGUF (`296 MB`, `8k` context, `Apache-2.0`), bidirectional mean pooling + Flash Attention (`-fa on`) + native `title: {path} | text: ` formatting (`~550 MiB` VRAM on GPU; set `SMGREP_LLAMA_NGL=0` for CPU). Best multilingual accuracy and unified multimodal (`[visual]` + `[audio]`) support with zero reranker overhead.
+- **Compact (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (~56% smaller Whisper index on disk).
+- **Upgrading pre-`v2.0.0` indexes:** legacy presets (`nemotron-3.5-embed-*`, `qwen3-emb-0.6b-gguf`, `mxbai-xsmall`) were removed in `v2.0.0`; run `smgrep index --switch-model` to rebuild an older index with `embeddinggemma-2-q8-768`.
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
 
-- **Built-in noise guard (zero config):** automatically skips framework caches (`.next/`, `.nuxt/`, `.svelte-kit/`, `.turbo/`, `.vite/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`), lockfiles, `next-env.d.ts`, `*.min.{js,cjs,mjs,css}`, `*.map`, `*.tiktoken` BPE tables, binary/media/font/archive/DB assets, and files `> 2 MB`. Notice `hygiene_multiplier` also downranks `.md` (`0.55` unless scoped to docs), data/notebook files (`.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb`, `0.45`), and test blocks (`0.45` unless the query mentions tests).
+- **Built-in noise guard (zero config):** automatically skips framework caches (`.next/`, `.nuxt/`, `.svelte-kit/`, `.turbo/`, `.vite/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`), lockfiles, `next-env.d.ts`, `*.min.{js,cjs,mjs,css}`, `*.map`, `*.tiktoken` BPE tables, binary/media/font/archive/DB assets, and files `> 2 MB`. Notice `hygiene_multiplier` also downranks `.md` (`0.55` unless scoped to docs), data/notebook files (`.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb`, `0.45`), legal/packaging boilerplate (`0.45` via `is_boilerplate_rel_path`), and test blocks (`0.45` unless the query mentions tests).
 
 `smgrep init` additionally scans for directories with high asset/fixture volume (for example `apps/web/public/` with thousands of SVG icons or `tests/fixtures/`) and writes a tailored `.smgrepignore`. Edit `.smgrepignore` using standard `.gitignore` syntax to exclude project-specific generated folders or large datasets.
 
@@ -187,7 +185,7 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
 ### Security & Workspace Trust (`smgrep trust`, `--read-only`, `--no-verify`)
 
 - **Out-of-repo workspace trust:** `smgrep verify` (and legacy `smg.verify` runtime calls), `.smgrep.toml` `[verify].commands`, `[lsp.*]` custom servers, and repo-local `node_modules/.bin/typescript-language-server` refuse to run until you explicitly approve the workspace with `smgrep trust` (stored in `~/.cache/smgrep/trusted.json` keyed by canonical path and `.smgrep.toml` SHA-256; any edit to `.smgrep.toml` invalidates trust until re-approved).
-- **Protected write paths:** `smg.edit` (AST symbol or `{ oldText, newText }` literal patch) and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and `.env*` secret files.
+- **Protected write paths:** `smg.edit` (AST symbol or `{ oldText, newText }` literal patch) and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and secret files: `.env*` (except `.env.example`, `.env.sample`, `.env.template`), SSH keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`), and key/cert/vault files (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`).
 - **Auto-approve hardening:** if you configure your MCP client to auto-approve `execute` for read-only research—or want to prevent an agent from modifying test files and running legacy `verify`—pass `--read-only` (and/or `--no-verify`) to `smgrep mcp` (see [`skills/smgrep/SKILL.md`](../skills/smgrep/SKILL.md) for the agent workflow skill and `python3 scripts/package-skill.py` to build a `.skill` bundle):
   ```json
   "args": ["mcp", "--toolset", "cli-hybrid", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
@@ -236,7 +234,7 @@ A single-file mirror is in [`configs/antigravity.skill.md`](../configs/antigravi
 
 ## 6. Opt-In Multimodal Search (`[visual]` Images/PDFs & `[audio]` Recordings)
 
-Visual and audio indexing are **disabled by default** (`enabled = false`) so code-only repositories pay zero download or indexing overhead. When enabled with `embeddinggemma-2-q8-768`, `smgrep` embeds PNG/JPEG/WEBP images, PDF pages, and `16 kHz` mono WAV audio windows into the same shared `768d` vector space using the unified `mmproj-BF16.gguf` projector (unloaded immediately after indexing so the search daemon rests in lightweight `~550 MiB` text mode; `nemotron-3.5-embed-q6-1024` also supports `[visual]`).
+Visual and audio indexing are **disabled by default** (`enabled = false`) so code-only repositories pay zero download or indexing overhead. When enabled with `embeddinggemma-2-q8-768`, `smgrep` embeds PNG/JPEG/WEBP images, PDF pages, and `16 kHz` mono WAV audio windows into the same shared `768d` vector space using the unified `mmproj-BF16.gguf` projector (unloaded immediately after indexing so the search daemon rests in lightweight `~550 MiB` text mode).
 
 Enable `[visual]` and/or `[audio]` in `.smgrep.toml`:
 
@@ -269,20 +267,28 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 
 ### Environment Variables Reference
 
-- `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path for the GPU preset
-- `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ` / `SMGREP_RERANKER_PATH` / `SMGREP_RERANKER_DIR`: local model / projector / reranker paths for air-gapped environments
+- `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path (used for both GPU and CPU)
+- `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ`: local `EmbeddingGemma 2` model / `mmproj-BF16.gguf` projector paths for air-gapped environments
 - `SMGREP_CHUNK_MODE`: `ast` (default symbol-aligned chunking) or `lines65` (opt-out fixed 65-line windows)
-- `SMGREP_RERANK` / `SMGREP_FUNNEL_RERANK`: set to `1`/`true`/`yes` to opt in to `Qwen3-Reranker-0.6B-Q8_0` reranking (default off; CLI flag: `--rerank`)
-- `SMGREP_NO_RERANK`: set to `1`/`true`/`yes` to force `Qwen3-Reranker-0.6B-Q8_0` off (overrides `SMGREP_RERANK=1` / `SMGREP_FUNNEL_RERANK=1`; CLI flag: `--no-rerank`)
+- `SMGREP_EXP_CHUNK_HEADER`: opt-in experimental flag (default off pending `suite_v2` evaluation); prepends parent/section header to split chunks during indexing
+- `SMGREP_EXP_LEFTOVER_FILL`: opt-in experimental flag (default off pending `suite_v2` evaluation); fills leftover `MAX_CODE_CHARS` budget with up to 2 whole extra functions from top-5 chunks
+- `SMGREP_BRIEF_CODE_FILES`: max code blocks in brief output (`1..=5`, default `5`)
 - `SMGREP_VERIFY_TIMEOUT_SECS`: per-step timeout for `smgrep verify` (default `300` s)
 - `SMGREP_BRIEF_MAX_CHUNKS_PER_FILE` / `SMGREP_BRIEF_KEEP_TOP1_ANCHOR` / `SMGREP_BRIEF_TAIL_EXCERPT_LINES`: advanced shell brief merge and display overrides
+- `SMGREP_MEDIA_TIMEOUT_SECS`: per-file timeout in seconds for `pdftoppm`/`ffmpeg` (default `60` s, probe capped at `15` s)
 - `SMGREP_PDFTOPPM_BIN` / `SMGREP_FFMPEG_BIN`: explicit Poppler `pdftoppm` (`[visual].enabled = true`) and `ffmpeg` (`[audio].enabled = true`) binary paths (empty disables PDF or audio indexing respectively)
-- `SMGREP_LLAMA_NGL`: optional GPU layer offload count passed to `llama-server` (`99` default; set `0` to offload all layers to CPU)
+- `SMGREP_LLAMA_NGL`: optional GPU layer offload count passed to `llama-server` (`99` default; set `0` to run all layers on CPU)
 - `SMGREP_VERIFY_GGUF_SHA256`: set to `1`/`true` to re-verify SHA-256 of cached GGUF weights on every startup (initial Hugging Face downloads always verify SHA-256)
 - `SMGREP_HOST` / `SMGREP_PORT` / `SMGREP_RUNTIME_DIR` / `SMGREP_ALLOW_NON_LOOPBACK`: HTTP daemon bind host (`127.0.0.1` loopback by default; set `SMGREP_ALLOW_NON_LOOPBACK=1` only when intentionally exposing non-loopback interfaces), port (`4444`), and `daemon.json` directory (`~/.cache/smgrep/`)
+- `SMGREP_TRUST_FILE`: overrides `~/.cache/smgrep/trusted.json`; resolved strictly from the daemon/local process env, never via HTTP headers
 - `SMGREP_LMDB_MAP_MB`: virtual LMDB map size in MiB for `.smgrep/vectors.mdb/` (default `512` MiB)
 - `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
-- `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*` and `.git`/`.smgrep` always remain blocked)
+- `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*`/SSH keys/keystores and `.git`/`.smgrep` always remain blocked)
+- `SMGREP_ROOT`: workspace root override for `smgrep mcp`, taking precedence over `--root`
+- `SMGREP_MCP_TOOLSET`: env equivalent of `smgrep mcp --toolset` (`hybrid` | `cli` | `cli-hybrid`)
+- `SMGREP_MCP_WITH_LSP`: env equivalent of `smgrep mcp --with-lsp` (default `false`)
+- `SMGREP_MCP_READ_ONLY`: env equivalent of `smgrep mcp --read-only` (default `false`)
+- `SMGREP_MCP_NO_VERIFY`: env equivalent of `smgrep mcp --no-verify` (default `false`)
 - `SMGREP_ALLOWED_ROOTS` / `SMGREP_MAX_OUTPUT_BYTES` / `SMGREP_SANDBOX_TIMEOUT_MS`: MCP workspace allowlist and QuickJS sandbox budget overrides
 - `SMGREP_LSP_COMMAND` / `SMGREP_LSP_ARGS` / `SMGREP_LSP_IDLE_SECS` / `SMGREP_LSP_PREWARM`: override the 7 built-in native direct LSPs (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) and `.smgrep.toml` `[lsp.*]` with an optional external bridge (e.g. `SMGREP_LSP_COMMAND=serena`), adjust idle shutdown, or set `SMGREP_LSP_PREWARM=1` (or `[lsp] prewarm = true` in `.smgrep.toml`) to warm native servers in the background when a workspace opens
 
@@ -292,20 +298,17 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 
 ```bash
 $ smgrep doctor
-smgrep doctor v1.2.1
+smgrep doctor v2.0.0
+  binary:         ~/.cargo/bin/smgrep
   os/arch:        linux/x86_64
   default model:  embeddinggemma-2-q8-768
-  onnx ep:        cuda (auto-fallback to CPU if unavailable)
-  llama-server:   ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok, -mm: ok, --reranking: ok]
+  llama-server:   ok (~/.cache/smgrep/bin/llama-server) [--pooling mean: ok, -fa on: ok, -mm: ok]
   daemon:         stopped (auto-start enabled)
   models (~/.cache/smgrep):
     embeddinggemma-2-q8-768:     present (sha256 ok) (tokenizer.json: present (sha256 ok))
     embeddinggemma-2-mmproj:     cached (sha256 ok, opt-in [visual]/[audio])
     pdftoppm (PDF visual):       ok (/usr/bin/pdftoppm)
     ffmpeg (audio opt-in):       ok (/usr/bin/ffmpeg)
-    nemotron-3.5-embed-q6-1024:  not cached (legacy GPU preset)
-    qwen3-emb-0.6b-gguf:         not cached (optional legacy preset) (tokenizer.json: not cached)
-    qwen3-reranker-0.6b-q8_0:    present (sha256 ok, opt-in (default off; use --rerank or SMGREP_RERANK=1), Apache-2.0, ~+1.35 GiB VRAM)
   lsp servers:
     ts       ~/.local/bin/typescript-language-server
     rust     ~/.cargo/bin/rust-analyzer
@@ -314,7 +317,7 @@ smgrep doctor v1.2.1
     c/cpp    missing
     java     missing
     csharp   missing
-  workspace:    stacks=[rust] .smgrepignore=true .smgrep.toml=false
+  workspace:      stacks=[rust] .smgrepignore=true .smgrep.toml=false trusted=true
 
 $ smgrep index --force
 indexed 54 files (490 chunks added, 54 total files, 490 total chunks, 768d embeddinggemma-2-q8-768) in 11.64s
@@ -325,10 +328,8 @@ ready | model=embeddinggemma-2-q8-768 (768d) | files=54 | chunks=490 | index=5.9
 
 ## 8. Models & Licenses
 
-| Component                        | Model / Crate                                   | Footprint                           | Official Source                                                                                                                                                   | License                          |
-| :------------------------------- | :---------------------------------------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------- |
-| **Default Embedder (GPU & CPU)** | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0**                   |
-| **Opt-In Multimodal Projector**  | `EmbeddingGemma 2 mmproj` (`BF16`)              | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF)                                                                             | **Apache-2.0**                   |
-| **Optional Opt-In Reranker**     | `Qwen3-Reranker-0.6B-Q8_0`                      | GGUF (~610 MB), `~+1.35 GiB` VRAM   | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF](https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF)                                                           | **Apache-2.0**                   |
-| **Legacy GPU Embedders**         | `Nemotron-3.5-Embed-1B` / `Qwen3-0.6B`          | Optional `--model`                  | [Nemotron-3.5](https://huggingface.co/maternion/Nemotron-3.5-Embed-1B-GGUF) · [Qwen3](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF)                      | **OpenMDW-1.1** / **Apache-2.0** |
-| **SMGrep Code**                  | All Rust workspace crates                       | Source & binaries                   | [LICENSE](../LICENSE)                                                                                                                                             | **Apache-2.0**                   |
+| Component                        | Model / Crate                                   | Footprint                           | Official Source                                                                                                                                                   | License        |
+| :------------------------------- | :---------------------------------------------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------- |
+| **Default Embedder (GPU & CPU)** | `EmbeddingGemma 2` (`Q8_0`, 768d / 512d / 256d) | GGUF (~296 MB), `+566 MiB` VRAM     | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF) / [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) | **Apache-2.0** |
+| **Opt-In Multimodal Projector**  | `EmbeddingGemma 2 mmproj` (`BF16`)              | GGUF (~937 MB), unloaded post-index | [unsloth/embeddinggemma-2-GGUF](https://huggingface.co/unsloth/embeddinggemma-2-GGUF)                                                                             | **Apache-2.0** |
+| **SMGrep Code**                  | All Rust workspace crates                       | Source & binaries                   | [LICENSE](../LICENSE) · [NOTICE](../NOTICE)                                                                                                                       | **Apache-2.0** |

@@ -9,7 +9,7 @@ description: Find and read code by meaning in this repository. Use before grep o
 
 Write queries in English. If the user asks in another language, translate the intent to English while keeping code identifiers and literal strings unchanged.
 
-- **If you have a shell:** search directly with `smgrep "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]` (and `smgrep -r "A|B"` for exact text).
+- **If you have a shell:** search directly with `smgrep "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]` (and `smgrep -r "A|B" --path <dir>` for exact text; or `smgrep regex "A|B" [paths]`).
 - **If you have no shell:** use the MCP `cli` tool (`search "<angle1>" ...`, `regex`, `outline`, `symbol`).
 - **For Code Mode / LSP:** use the MCP `execute` tool (`smg.*` — `refs`, `def`, `diag`, `rename`, `edit`, multi-step calls).
 
@@ -24,7 +24,7 @@ Do not repeat the same sentence with synonyms. Do not invent symbol names; if yo
 
     smgrep "how does the client decide when to retry a request?" "retries failed requests with increasing delay" "retry backoff max attempts" "requests keep retrying forever after a 401"
 
-It prints code for up to 5 results and lists more candidates.
+It prints up to 5 code blocks across >=3 files when available and lists more candidates.
 
 - Ranking is a guess. If the code shown only calls or mentions what you need, open the candidate that does it.
 - If something is cut or missing, read just that part with `symbol` or by its line range. If the output has "# Other functions in shown files", pick from there.
@@ -34,15 +34,15 @@ It prints code for up to 5 results and lists more candidates.
 
 When you have a shell, run `smgrep` directly (`smgrep -r`, `smgrep cli "..."`). Without a shell, use the MCP `cli` tool (chain up to 8 commands with `&&`).
 
-| Need                                                 | Command                                                |
-| ---------------------------------------------------- | ------------------------------------------------------ |
-| Only file paths, by meaning                          | `search -o "concept"`                                  |
-| Search by meaning (no shell)                         | `search "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]` |
-| Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r`)            |
-| File structure without bodies                        | `outline path1 path2`                                  |
-| Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                                  |
+| Need                                                 | Command                                                                           |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Only file paths, by meaning                          | `search -o "concept"`                                                             |
+| Search by meaning (no shell)                         | `search "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]`                            |
+| Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r "A\|B" --path <dir>` or `smgrep regex`) |
+| File structure without bodies                        | `outline path1 path2`                                                             |
+| Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                                                             |
 
-Flagless `cli` `search` uses the same brief output as `smgrep "..."` (code of top files + more candidates + `# Other functions`, bounded by `SMGREP_MAX_OUTPUT_BYTES`; `--path` and `--root` stay on brief). Passing `-o`, `-c`, `-m`/`--limit`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switches `cli search` to the legacy locator/150L-inline list.
+Flagless `cli` `search` uses the same brief output as `smgrep "..."` (code of top files + more candidates + `# Other functions`, bounded by `SMGREP_MAX_OUTPUT_BYTES`; `--path` and `--root` stay on brief). Passing `-o`, `-c`, `-m`/`--limit`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, or `--strict` switches `cli search` to the legacy locator/150L-inline list.
 
 Known name: use `regex`, not semantic search.
 

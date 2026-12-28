@@ -45,15 +45,15 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 ### 100% Local Tools
 
-| Tool & Mode                                                                      |  Index Time |      Query p50 |   Query p95 |   All 104 R@5 | Semantic (80) |      EN (40) |      PT (40) | Exact D (24) |        MRR@5 |
-| :------------------------------------------------------------------------------- | ----------: | -------------: | ----------: | ------------: | ------------: | -----------: | -----------: | -----------: | -----------: |
-| **`rg -F`** (`ripgrep 16.0.0`, exact literal)                                    |      `0.0s` |  **`6.47 ms`** |   `7.01 ms` |      `23.08%` |       `0.00%` |       `0.0%` |       `0.0%` | **`100.0%`** |     `0.2308` |
-| **`smgrep -r -F`** (parallel `grep-searcher`)                                    |      `0.0s` |      `6.92 ms` |   `7.98 ms` |      `23.08%` |       `0.00%` |       `0.0%` |       `0.0%` | **`100.0%`** |     `0.2212` |
-| **`smgrep --lex`** (Tantivy BM25 only)                                           |  `(shared)` |     `13.67 ms` |  `15.47 ms` |      `89.42%` |      `86.25%` |     `100.0%` |      `72.5%` | **`100.0%`** |     `0.7845` |
-| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, Apache-2.0)                             | **`0.97s`** | **`19.62 ms`** |  `20.54 ms` |      `94.23%` |      `93.75%` | **`100.0%`** |      `87.5%` |     `95.83%` |     `0.7764` |
-| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`)             | **`6.86s`** | **`21.41 ms`** |  `29.12 ms` | **`100.00%`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
-| **`smgrep --rerank --snippet 5`** (Legacy `Qwen3 + Jina FP16`, **CC-BY-NC-4.0**) |    `54.66s` |    `189.13 ms` | `263.33 ms` |      `98.08%` |      `98.75%` | **`100.0%`** |      `97.5%` |     `95.83%` |     `0.9159` |
-| **`ck --hybrid`** (`ck 0.8.1`, `bge-small` CPU)                                  |   `722.77s` |    `565.03 ms` | `881.82 ms` |      `77.88%` |      `71.25%` |      `97.5%` |      `45.0%` | **`100.0%`** |     `0.7059` |
+| Tool & Mode                                                                                          |  Index Time |      Query p50 |   Query p95 |   All 104 R@5 | Semantic (80) |      EN (40) |      PT (40) | Exact D (24) |        MRR@5 |
+| :--------------------------------------------------------------------------------------------------- | ----------: | -------------: | ----------: | ------------: | ------------: | -----------: | -----------: | -----------: | -----------: |
+| **`rg -F`** (`ripgrep 16.0.0`, exact literal)                                                        |      `0.0s` |  **`6.47 ms`** |   `7.01 ms` |      `23.08%` |       `0.00%` |       `0.0%` |       `0.0%` | **`100.0%`** |     `0.2308` |
+| **`smgrep -r -F`** (parallel `grep-searcher`)                                                        |      `0.0s` |      `6.92 ms` |   `7.98 ms` |      `23.08%` |       `0.00%` |       `0.0%` |       `0.0%` | **`100.0%`** |     `0.2212` |
+| **`smgrep --lex`** (Tantivy BM25 only)                                                               |  `(shared)` |     `13.67 ms` |  `15.47 ms` |      `89.42%` |      `86.25%` |     `100.0%` |      `72.5%` | **`100.0%`** |     `0.7845` |
+| **`smgrep` 1-shot CPU** (`mxbai-xsmall`, historical `v1.2.1`, removed in `v2.0.0`)                   | **`0.97s`** | **`19.62 ms`** |  `20.54 ms` |      `94.23%` |      `93.75%` | **`100.0%`** |      `87.5%` |     `95.83%` |     `0.7764` |
+| **`smgrep` 1-shot GPU** (`EmbeddingGemma 2 Q8_0 768d`, `Apache-2.0`)                                 | **`6.86s`** | **`21.41 ms`** |  `29.12 ms` | **`100.00%`** | **`100.00%`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`0.9359`** |
+| **`smgrep` historical `v1.2.1` rerank** (`Qwen3 + Jina FP16`, **CC-BY-NC-4.0**, removed in `v2.0.0`) |    `54.66s` |    `189.13 ms` | `263.33 ms` |      `98.08%` |      `98.75%` | **`100.0%`** |      `97.5%` |     `95.83%` |     `0.9159` |
+| **`ck --hybrid`** (`ck 0.8.1`, `bge-small` CPU)                                                      |   `722.77s` |    `565.03 ms` | `881.82 ms` |      `77.88%` |      `71.25%` |      `97.5%` |      `45.0%` | **`100.0%`** |     `0.7059` |
 
 ### Cloud / Server-Side Tool
 
@@ -69,33 +69,33 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 ## Category Breakdown (`R@5` %)
 
-| Tool                                     | `A_short` (26) | `B_specific` (30) | `C_flow` (24) | `D_exact` (24) | `--snippet 5` Critical-Line Hit |
-| :--------------------------------------- | -------------: | ----------------: | ------------: | -------------: | ------------------------------: |
-| `rg -F`                                  |        `0.00%` |           `0.00%` |       `0.00%` |   **`100.0%`** |                               — |
-| `smgrep -r`                              |        `0.00%` |           `0.00%` |       `0.00%` |   **`100.0%`** |                               — |
-| `smgrep --lex`                           |       `76.92%` |          `90.00%` |      `91.67%` |   **`100.0%`** |                               — |
-| `smgrep` CPU (`mxbai-xsmall`)            |       `92.31%` |          `90.00%` |  **`100.0%`** |       `95.83%` |                               — |
-| `smgrep` GPU (`embeddinggemma-2-q8-768`) |   **`100.0%`** |      **`100.0%`** |  **`100.0%`** |   **`100.0%`** |                               — |
-| `smgrep --rerank --snippet 5` (legacy)   |       `96.15%` |      **`100.0%`** |  **`100.0%`** |       `95.83%` |                        `60.78%` |
-| `ck --hybrid`                            |       `73.08%` |          `70.00%` |      `70.83%` |   **`100.0%`** |                               — |
-| `mgrep` (Cloud 1-shot)                   |   **`96.15%`** |      **`100.0%`** |  **`100.0%`** |   **`100.0%`** |                               — |
+| Tool                                                                     | `A_short` (26) | `B_specific` (30) | `C_flow` (24) | `D_exact` (24) | `--snippet 5` Critical-Line Hit |
+| :----------------------------------------------------------------------- | -------------: | ----------------: | ------------: | -------------: | ------------------------------: |
+| `rg -F`                                                                  |        `0.00%` |           `0.00%` |       `0.00%` |   **`100.0%`** |                               — |
+| `smgrep -r`                                                              |        `0.00%` |           `0.00%` |       `0.00%` |   **`100.0%`** |                               — |
+| `smgrep --lex`                                                           |       `76.92%` |          `90.00%` |      `91.67%` |   **`100.0%`** |                               — |
+| `smgrep` CPU (`mxbai-xsmall`, historical `v1.2.1`, removed in `v2.0.0`)  |       `92.31%` |          `90.00%` |  **`100.0%`** |       `95.83%` |                               — |
+| `smgrep` GPU (`embeddinggemma-2-q8-768`)                                 |   **`100.0%`** |      **`100.0%`** |  **`100.0%`** |   **`100.0%`** |                               — |
+| `smgrep` historical `v1.2.1` rerank (`--snippet 5`, removed in `v2.0.0`) |       `96.15%` |      **`100.0%`** |  **`100.0%`** |       `95.83%` |                        `60.78%` |
+| `ck --hybrid`                                                            |       `73.08%` |          `70.00%` |      `70.83%` |   **`100.0%`** |                               — |
+| `mgrep` (Cloud 1-shot)                                                   |   **`96.15%`** |      **`100.0%`** |  **`100.0%`** |   **`100.0%`** |                               — |
 
 ---
 
 ## Key Takeaways
 
 1. **100% Recall@5 in `6.86s` index and `21.41 ms` p50 (~58x lower latency than Cloud):** **1-shot GPU `smgrep`** (`EmbeddingGemma 2 Q8_0 768d`, **`Apache-2.0`**) hit **`100.00%` R@5** across **all 104 queries** (`89.42%` R@1 all, `91.25%` R@1 semantic, `100.0%` EN, `100.0%` PT, `100.0%` Exact, **`0.9359` MRR@5**, **`0.9437` semantic MRR@5**) in **`21.41 ms` p50** (`29.12 ms` p95, `6.86s` wall-clock / `4.33s` engine index time, **`+566 MiB`** system VRAM delta). Because `smgrep`'s default noise guard skips `*.tiktoken` BPE tables (`155` focused source chunks vs. `1,981` raw chunks indexed by unfiltered tools) and applies `0.45` hygiene to `*.ipynb`, GPU indexing sped up ~9x vs. raw indexing (`6.86s` vs. `59.99s`) and dropped `.tiktoken`/`.ipynb` Top-5 noise from `66/104` to **`0/104`**.
-2. **Sub-second portable CPU indexing (`0.97s`):** `smgrep` CPU (`mxbai-xsmall`, Apache-2.0) indexed Whisper in **`0.97s`** (**`745x` faster** than `ck`'s `722.77s`), served queries in **`19.62 ms` p50**, and jumped to **`94.23%` All R@5** / **`93.75%` Semantic R@5** (`100.0%` EN, `87.5%` PT, `0.7764` MRR@5 vs. `ck`'s `71.25%` semantic / `0.7059` MRR).
+2. **Historical `v1.2.1` sub-second CPU snapshot (`0.97s`, removed in `v2.0.0`):** In `v1.2.1`, `smgrep` CPU (`mxbai-xsmall`, Apache-2.0) indexed Whisper in **`0.97s`** (**`745x` faster** than `ck`'s `722.77s`), served queries in **`19.62 ms` p50**, and scored **`94.23%` All R@5** / **`93.75%` Semantic R@5** (`100.0%` EN, `87.5%` PT, `0.7764` MRR@5 vs. `ck`'s `71.25%` semantic / `0.7059` MRR). In `v2.0.0`, `mxbai-xsmall` was removed and both GPU and CPU run `embeddinggemma-2-q8-768` via `llama-server`.
 3. **Why `ck --index` took `722.77s`:** `notebooks/Multilingual_ASR.ipynb` (5.8 MB, mostly embedded base64 PNG plots) produced 6,451 chunks in `ck`, plus 1,571 chunks per `.tiktoken` BPE table (`10,037` chunks total on CPU). `smgrep` skips files `> 2 MB` and `*.tiktoken` by default and applies `0.45` hygiene to data/notebook files, keeping its index compact (`155` chunks) with zero vocabulary/notebook clutter in Top-5 hits.
 4. **Methodology & Fairness Caveats (`*.tiktoken` & `.ipynb` Filtering):**
    - **Non-equivalent chunk counts during indexing:** On this Whisper commit, `smgrep`'s default noise guard indexes **`155` focused source chunks**, whereas `mgrep` synced `1,981` chunks and `ck` indexed `10,037` chunks (including `*.tiktoken` BPE tables and the 5.8 MB `notebooks/Multilingual_ASR.ipynb`). Indexing times (`0.97s` CPU / `6.86s` GPU vs. `722.77s` / `73.0s`) therefore compare `smgrep`'s out-of-the-box noise guard against unfiltered runs of the other tools, not identical chunk counts.
    - **Pre-filter baseline vs. v1.2.1 tuning:** Before `"tiktoken"` was added to `DEFAULT_NOISE_EXTENSIONS` (`v1.2.0`), `embeddinggemma-2-q8-768` already scored **`100.00%` R@5** (`92.31%` R@1, `0.9551` MRR@5) in `59.99s` GPU index time; enabling the `*.tiktoken` + `.ipynb` noise guard in `v1.2.1` cut GPU index time to **`6.86s`** and dropped `.tiktoken`/`.ipynb` Top-5 noise from `66/104` to `0/104` (while R@1 shifted to `89.42%`, `0.9359` MRR@5, `100.00%` R@5). Because those noise rules were hardened while inspecting Whisper failures, held-out repositories are still needed to measure out-of-sample retrieval generalization.
-5. **Score Calibration Note (`% match`):** Default 1-shot `% match` maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to candidates within the same query); legacy `--rerank` (Jina) mapped raw cross-encoder logits via `CALIBRATION_SIGMOID_A = 1.677` and `CALIBRATION_SIGMOID_B = 1.766` (current opt-in `Qwen3-Reranker-0.6B-Q8_0` uses `CALIBRATION_SIGMOID_A = 1.0`, `CALIBRATION_SIGMOID_B = 0.0`).
+5. **Score Calibration Note (`% match`):** Active `v2.0.0` 1-shot `% match` maps per-query RRF z-scores via `100 * sigmoid(1.25 * z - 0.45)` (relative to candidates within the same query). Legacy cross-encoder rerankers (`Jina v2` and `Qwen3-Reranker`) were removed in `v2.0.0`.
 6. **VRAM footprint (`nvidia-smi` delta):**
    - `smgrep` 1-shot GPU (`llama-server` EmbeddingGemma 2 `Q8_0`, `-c 8192 -b 8192 -ub 2048 -fa on`): `3270 MiB` total over `2704 MiB` idle (**`+566 MiB`** system delta on Whisper; `542 MiB` `llama-server` process / `+548 MiB` isolated resting delta)
-   - Legacy `smgrep` GPU (`llama-server` Nemotron-3.5-Embed-1B `Q6_K`, `-c 4096 -b 4096 -ub 2048 -fa on`): `4566 MiB` total over `3016 MiB` desktop idle (**`+1550 MiB`**)
-   - Legacy `smgrep --rerank` (`llama-server` Qwen3 + Jina v2 FP16 ONNX, `RERANK_BATCH_SIZE=8`): `6317 MiB` total over `3172 MiB` idle (**`+3145 MiB`**)
-7. **Licensing Summary:** `smgrep` code and default presets (`embeddinggemma-2-q8-768`, `mxbai-xsmall`, legacy `Qwen3-Embedding-0.6B`) are **Apache-2.0**; optional `Nemotron-3.5-Embed-1B` is **OpenMDW-1.1**; optional legacy `--rerank` uses `jinaai/jina-reranker-v2-base-multilingual` (**CC-BY-NC-4.0**, non-commercial).
+   - Historical `v1.x` GPU (`Nemotron-3.5-Embed-1B` `Q6_K`, `-c 4096 -b 4096 -ub 2048 -fa on`, removed in `v2.0.0`): `4566 MiB` total over `3016 MiB` desktop idle (**`+1550 MiB`**)
+   - Historical `v1.x` rerank (`Qwen3 + Jina v2 FP16 ONNX`, `RERANK_BATCH_SIZE=8`, removed in `v2.0.0`): `6317 MiB` total over `3172 MiB` idle (**`+3145 MiB`**)
+7. **Licensing Summary:** `v2.0.0` code and all supported models (`embeddinggemma-2-q8-768`, `embeddinggemma-2-q8-512`, `embeddinggemma-2-q8-256`, and opt-in `mmproj-BF16`) are 100% **Apache-2.0**. `mxbai-xsmall`, `Nemotron-3.5-Embed-1B` (**OpenMDW-1.1**), and `jinaai/jina-reranker-v2-base-multilingual` (**CC-BY-NC-4.0**) appear only in historical `v1.x` rows above and were removed in `v2.0.0`.
 
 ---
 
@@ -137,7 +137,7 @@ Controlled comparison on `openai/whisper` (`86098128c0b4f24f0e2aa2994de830614b47
   - `s3_expand_cut` improves `Full >=95%` from `55.77%` to `63.46%` without hurting `R@1`, but **`36.54%` of Top-1 responses remain incomplete** on multi-function or `>150L` spans. It is a free border-stitch improvement, not a complete fix for function-level selection.
   - Injecting `:: Parent.symbol` into embedding `title:` hurt semantic `R@1` by `-2.50 pp` on both chunkers (while improving literal `D_exact` `R@1` from `83.3%` to `87.5%`), so it was reverted.
   - Shrinking `lines65` chunks down to a single symbol by line overlap (`S1`) or query-token overlap (`S2`) dropped Top-1 overlap from `76.92%` to `54.81%` / `59.62%` (failing on cross-language PT→EN queries) and was discarded.
-  - **Historical note:** At the time of this Whisper ablation, `lines65` was default and `SMGREP_CHUNK_MODE=ast` was opt-in. Current builds default to `ChunkMode::Ast` (with `SMGREP_CHUNK_MODE=lines65` to opt back in) and `Qwen3-Reranker-0.6B-Q8_0` (`RERANK_MAX_DOC_CHARS = 4096`, opt-in via `SMGREP_RERANK=1`). Whisper is a small Python corpus, so large TypeScript/Rust/C# repositories with `>150L` functions and large classes should be evaluated separately.
+  - **Historical note:** At the time of this Whisper ablation, `lines65` was default and `SMGREP_CHUNK_MODE=ast` was opt-in. `v2.0.0` defaults to `ChunkMode::Ast` (with `SMGREP_CHUNK_MODE=lines65` to opt back in) with 1-shot `embeddinggemma-2-q8-768` and no reranker. Whisper is a small Python corpus, so large TypeScript/Rust/C# repositories with `>150L` functions and large classes should be evaluated separately.
 
 ---
 
@@ -149,16 +149,16 @@ Does an agent spend fewer tokens with SMGrep than with plain `grep`? Each run be
 
 ### Result by version
 
-| What was tested                                         | Runs | Tokens vs. `grep` | 95% interval     | Complete answers, `grep` → SMGrep | Verdict              |
-| :------------------------------------------------------ | ---: | ----------------: | :--------------- | :-------------------------------- | :------------------- |
-| List of locations + workflow skill (before this change) |   60 |          **+29%** | +10% to +59%     | 28/30 → 30/30                     | Costs more           |
-| First version that prints code, use optional            |   20 |             −0.9% | −25.7% to +31.3% | 9/10 → 10/10                      | No difference shown  |
-| First version that prints code, use required            |   10 |            −53.0% | −66.2% to −37.6% | 20/20 → 7/10                      | Rejected: less right |
-| **Current default output, use required**                |   20 |        **−38.5%** | −53.1% to −21.0% | 10/10 → 10/10                     | **Passed**           |
+| What was tested                                                 | Runs | Tokens vs. `grep` | 95% interval     | Complete answers, `grep` → SMGrep | Verdict              |
+| :-------------------------------------------------------------- | ---: | ----------------: | :--------------- | :-------------------------------- | :------------------- |
+| List of locations + workflow skill (before this change)         |   60 |          **+29%** | +10% to +59%     | 28/30 → 30/30                     | Costs more           |
+| First version that prints code, use optional                    |   20 |             −0.9% | −25.7% to +31.3% | 9/10 → 10/10                      | No difference shown  |
+| First version that prints code, use required                    |   10 |            −53.0% | −66.2% to −37.6% | 20/20 → 7/10                      | Rejected: less right |
+| **Current default output (historical prototype), use required** |   20 |        **−38.5%** | −53.1% to −21.0% | 10/10 → 10/10                     | **Passed**           |
 
 The rule was fixed before the last test: at least 20% fewer tokens, the whole interval below zero, and no loss of complete answers. In the third row the `grep` side reuses earlier runs instead of runs made at the same time.
 
-### Current default output, in detail
+### Current default output, in detail (historical prototype)
 
 10 new tasks, written before the code, one run per task and arm, with the arms alternated:
 
@@ -180,13 +180,13 @@ Every extra round sends the whole conversation again. The old flow returned loca
 
 30 questions by meaning, where the right file had to be in the first 5 results:
 
-| Model and mode                           | Right file in top 5 |
-| :--------------------------------------- | ------------------: |
-| CPU default (`mxbai-xsmall`), hybrid     |                 20% |
-| GPU (`embeddinggemma-2-q8-768`), hybrid  |                 60% |
-| GPU (`embeddinggemma-2-q8-768`), `--sem` |                 77% |
+| Model and mode                                                    | Right file in top 5 |
+| :---------------------------------------------------------------- | ------------------: |
+| `mxbai-xsmall`, hybrid (historical `v1.2.1`, removed in `v2.0.0`) |                 20% |
+| GPU (`embeddinggemma-2-q8-768`), hybrid                           |                 60% |
+| GPU (`embeddinggemma-2-q8-768`), `--sem`                          |                 77% |
 
-This is far below the Whisper table above, which uses a small corpus. On a larger codebase, use the GPU model.
+This is far below the Whisper table above, which uses a small corpus. `v2.0.0` uses `embeddinggemma-2-q8-768` on both GPU and CPU (the `mxbai-xsmall` row is kept only as a historical `v1.2.1` snapshot).
 
 ### Limits
 

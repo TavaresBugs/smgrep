@@ -21,7 +21,13 @@ One command, one answer. See [how it is built](#architecture).
 
 ## Quick start
 
-Needs [Rust](https://rustup.rs), or a ready binary from [Releases](https://github.com/TavaresBugs/smgrep/releases/latest). The first use downloads the model once, then it works offline. With an NVIDIA GPU, set up the [GPU model](docs/HOW_TO_USE.md#gpu-setup): it finds the right file far more often.
+Needs [Rust](https://rustup.rs) (prebuilt `v2.0.0` binaries will be published in [Releases](https://github.com/TavaresBugs/smgrep/releases) once tagged; current `latest` is `v1.2.1`) and **`llama-server`** from [`llama.cpp`](https://github.com/ggml-org/llama.cpp), which runs the same `EmbeddingGemma 2` model on **both CPU and GPU**:
+
+- **macOS:** `brew install llama.cpp`
+- **Linux:** `brew install llama.cpp` or place a prebuilt binary from `llama.cpp` Releases into `~/.cache/smgrep/bin/llama-server` (or `PATH`)
+- **Windows:** `winget install ggml.llamacpp` or place a prebuilt binary in `PATH` (or `%USERPROFILE%\.cache\smgrep\bin\llama-server.exe`)
+
+The first index checks for `llama-server`, downloads `EmbeddingGemma 2` once (~296 MB), and then works offline. See [llama-server setup (CPU & GPU)](docs/HOW_TO_USE.md#llama-server-setup-cpu--gpu) for GPU offloading and CPU mode (`SMGREP_LLAMA_NGL=0`).
 
 ![Terminal: the commands that install smgrep, index a project and run the first search](docs/images/demos/quick-start.svg)
 
@@ -49,21 +55,21 @@ To use it from a coding agent, add [a few lines to its instructions](docs/HOW_TO
 
 ## How to use
 
-Run these inside your project. The [full guide](docs/HOW_TO_USE.md) covers agents, the GPU model, configuration, images and audio.
+Run these inside your project. The [full guide](docs/HOW_TO_USE.md) covers agents, `llama-server` (CPU & GPU), configuration, images and audio.
 
-| Command                            | Does                                                                  |
-| :--------------------------------- | :-------------------------------------------------------------------- |
-| `smgrep "one part" "another part"` | Prints the code of the 5 best files and lists 10 more (up to 4 parts) |
-| `smgrep -o "what it does"`         | Prints only the file paths                                            |
-| `smgrep -m 5 "what it does"`       | Prints the 5 best locations, without code                             |
-| `smgrep -r "TODO\|FIXME"`          | Searches exact text or regex, no index needed                         |
-| `smgrep outline src/main.rs`       | Lists the symbols of a file and their lines                           |
-| `smgrep symbol src/auth.ts:login`  | Prints one whole function or type                                     |
-| `smgrep doctor`                    | Checks the installation                                               |
+| Command                            | Does                                                                                                                                                  |
+| :--------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `smgrep "one part" "another part"` | Prints up to 5 code blocks across at least 3 distinct files when available (within `MAX_CODE_CHARS = 16,000`) plus 10 more candidates (up to 4 parts) |
+| `smgrep -o "what it does"`         | Prints only the file paths                                                                                                                            |
+| `smgrep -m 5 "what it does"`       | Prints the 5 best locations, without code                                                                                                             |
+| `smgrep -r "TODO\|FIXME"`          | Searches exact text or regex, no index needed                                                                                                         |
+| `smgrep outline src/main.rs`       | Lists the symbols of a file and their lines                                                                                                           |
+| `smgrep symbol src/auth.ts:login`  | Prints one whole function or type                                                                                                                     |
+| `smgrep doctor`                    | Checks the installation                                                                                                                               |
 
 ## Results
 
-A coding agent answered 10 questions about a codebase twice, once with `grep` and once starting with the default output of SMGrep:
+In a historical prototype run using `embeddinggemma-2` (GPU, same selection method), a coding agent answered 10 questions about a codebase twice — once with `grep` and once starting with the brief output:
 
 | Measure               |  `grep` |      SMGrep |
 | :-------------------- | ------: | ----------: |
@@ -72,9 +78,7 @@ A coding agent answered 10 questions about a codebase twice, once with `grep` an
 | Commands per question |     2.5 |         1.9 |
 | Average time          |  14.7 s |      15.1 s |
 
-That is **38.5% fewer tokens** (95% interval: 21.0% to 53.1%), but no time saved. The agent used the GPU model and was told to start with SMGrep. The test ran on the prototype of this output, which picks the same files.
-
-The model matters. Over 30 questions by meaning, the right file was in the first 5 results 77% of the time with the GPU model and 20% with the CPU default. [Every test, including the ones that failed, and the limits](docs/BENCHMARK.md#agentic-benchmarks).
+That is **38.5% fewer tokens** (95% interval: 21.0% to 53.1%), with no time saved. The agent was told to start with SMGrep; this run predated `v2.0.0` packaging and used the prototype script (same file selection). [Every test, including the ones that failed, and the limits](docs/BENCHMARK.md#agentic-benchmarks).
 
 ## Architecture
 
@@ -82,16 +86,16 @@ The model matters. Over 30 questions by meaning, the right file was in the first
 
 Main dependencies only. More in [Architecture](docs/ARCHITECTURE.md).
 
-| Concern       | How                                                                                | Decision                                                                                                        |
-| :------------ | :--------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
-| Output        | [Code of 5 files in the first answer](crates/smgrep-engine/src/brief.rs)           | AST-aligned chunks and budget-driven whole-symbol allocation (`MAX_CODE_CHARS = 16,000`) cut extra agent rounds |
-| Ranking       | [Meaning + words + optional Qwen3 reranker](crates/smgrep-engine/src/search.rs)    | `Qwen3-Reranker-0.6B-Q8_0` is opt-in (`SMGREP_RERANK=1` / `--rerank`, `4,096` chars)                            |
-| Several parts | [The 2 best files of each part go first](crates/smgrep-engine/src/brief.rs)        | One part of the question cannot push out another                                                                |
-| Speed         | [A local background process](crates/smgrep-engine/src/daemon/server.rs)            | The model loads once, not on every search                                                                       |
-| Exact text    | [Search without index or model](crates/smgrep-engine/src/regex_search.rs)          | When you know the name, loading a model is a waste                                                              |
-| Agents        | [MCP tools, with an optional sandbox](crates/smgrep-mcp/src/lib.rs)                | Small scripts can join several steps without access to your disk or network                                     |
-| Secrets       | [`.env` files are never indexed or read](crates/smgrep-engine/src/ignore_rules.rs) | Search results end up in an agent's conversation, so secrets must not get there                                 |
+| Concern       | How                                                                                      | Decision                                                                                                                                                                                                |
+| :------------ | :--------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Output        | [Up to 5 code blocks across >=3 files when available](crates/smgrep-engine/src/brief.rs) | AST-aligned chunks and budget-driven whole-symbol allocation (`MAX_CODE_CHARS = 16,000`) cut extra agent rounds                                                                                         |
+| Ranking       | [1-shot hybrid EmbeddingGemma 2 + BM25](crates/smgrep-engine/src/search.rs)              | Dense `EmbeddingGemma 2` + Tantivy BM25 joined via weighted RRF (`k = 60`) with docs/data/boilerplate/test hygiene multipliers                                                                          |
+| Several parts | [The 2 best files of each part go first](crates/smgrep-engine/src/brief.rs)              | One part of the question cannot push out another                                                                                                                                                        |
+| Speed         | [A local background process](crates/smgrep-engine/src/daemon/server.rs)                  | The model loads once, not on every search                                                                                                                                                               |
+| Exact text    | [Search without index or model](crates/smgrep-engine/src/regex_search.rs)                | When you know the name, loading a model is a waste                                                                                                                                                      |
+| Agents        | [MCP tools, with an optional sandbox](crates/smgrep-mcp/src/lib.rs)                      | Small scripts can join several steps without access to your disk or network                                                                                                                             |
+| Secrets       | [Secret files blocked & diffs redacted](crates/smgrep-engine/src/ignore_rules.rs)        | Blocks `.env*` (except `.env.example`/`.sample`/`.template`), SSH keys (`id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`), `.pem`/`.key`/`.p12`/`.pfx`/`.jks`/`.keystore`/`.kdbx`; redacts Git and patch diffs |
 
 ## License
 
-[Apache-2.0](LICENSE), including the default embedders and optional `Qwen3-Reranker-0.6B-Q8_0` reranker. See also [Capabilities](docs/CAPABILITIES.md) and [Security](SECURITY.md).
+[Apache-2.0](LICENSE) (see [NOTICE](NOTICE)), including the default `EmbeddingGemma 2` embedder and optional `mmproj-BF16` multimodal projector (no reranker). See also [Capabilities](docs/CAPABILITIES.md) and [Security](SECURITY.md).

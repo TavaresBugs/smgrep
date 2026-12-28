@@ -169,7 +169,7 @@ globalThis.smg = Object.freeze({
 
 /// Hard heap limiter for QuickJS with a tiny emergency grace budget after OOM.
 ///
-/// In QuickJS-ng (`rquickjs 0.9`), hitting `JS_SetMemoryLimit` inside an `async`
+/// In QuickJS-ng (`rquickjs 0.15`; originally observed on `0.9`), hitting `JS_SetMemoryLimit` inside an `async`
 /// closure can trigger recursive `JS_ThrowOutOfMemory` inside `build_backtrace`,
 /// freeing `rt->current_exception` while `build_backtrace` still holds it (UAF).
 /// Allowing small (`<= 16 KB`) allocations up to `limit + 256 KB` once `oom_flag`

@@ -1,0 +1,25 @@
+SMGrep
+Copyright 2026 TavaresBugs / SMGrep contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Informational Third-Party Notices
+---------------------------------
+
+External Runtime (not bundled):
+- llama.cpp (`llama-server`) — MIT License
+  https://github.com/ggml-org/llama.cpp
+
+Default and Optional Models (downloaded on demand, not bundled):
+- EmbeddingGemma 2 (`google/embeddinggemma-2` and `unsloth/embeddinggemma-2-GGUF`) — Apache-2.0
+- EmbeddingGemma 2 multimodal projector (`mmproj-BF16.gguf`, opt-in `[visual]` / `[audio]`) — Apache-2.0
+
+Core Workspace and Embedded Dependencies:
+- `arroy` / `heed` (LMDB bindings) — vector index storage
+- `tantivy` — full-text BM25 indexing and search
+- `tree-sitter` and language grammars — AST chunking and symbol extraction
+- `rquickjs` (QuickJS-ng) — isolated JavaScript sandbox for MCP Code Mode
+- `rmcp` — Model Context Protocol (MCP) stdio server SDK
+- `grep-searcher` / `ignore` — parallel regex search and `.gitignore` traversal
+
+See `Cargo.toml`, `Cargo.lock`, and `deny.toml` for the complete dependency graph and license policy (`cargo deny check`).

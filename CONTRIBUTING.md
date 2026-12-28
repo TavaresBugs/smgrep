@@ -10,7 +10,7 @@ cd smgrep
 make check   # runs cargo fmt, prettier, typos, cargo deny, clippy -D warnings, cargo test, SVG check, and repo hygiene check
 ```
 
-> **Note:** Building `smgrep-engine` for the first time invokes `ort-sys`, which downloads prebuilt ONNX Runtime binaries unless configured via environment overrides.
+> **Note:** `llama-server` (from `llama.cpp`) is only required at runtime for real embeddings and indexing; no ONNX Runtime or CUDA SDK is needed to build or run `cargo test --workspace`.
 
 ## Pull Request Guidelines
 

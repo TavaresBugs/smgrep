@@ -54,8 +54,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace compilation
         run: cargo check --workspace --all-targets
+      - name: Install tools for the ignored tests
+        if: runner.os == 'Linux'
+        run: |
+          rustup component add rust-analyzer rust-src
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run ignored tests that need rust-analyzer and ffmpeg
+        if: runner.os == 'Linux'
+        run: cargo test -p smgrep-engine --test lsp_bridge_integration --test audio_indexing -- --ignored
 
   audit:
     name: Security Audit

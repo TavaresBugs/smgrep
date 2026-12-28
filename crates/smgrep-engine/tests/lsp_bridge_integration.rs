@@ -224,15 +224,17 @@ async fn serena_missing_binary_returns_clean_error_without_crashing_daemon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs rust-analyzer on PATH; run with --ignored"]
 async fn real_rust_analyzer_multi_file_rename_and_diag_clears_all_references() {
     let has_ra = std::process::Command::new("rust-analyzer")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    if !has_ra {
-        return;
-    }
+    assert!(
+        has_ra,
+        "rust-analyzer not found: rustup component add rust-analyzer rust-src"
+    );
 
     let runtime = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();

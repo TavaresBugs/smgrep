@@ -15,7 +15,7 @@ make check   # runs fmt, prettier, typos, cargo deny, cargo audit (requires carg
 ## Pull Request Guidelines
 
 1. Keep changes focused and modular across `smgrep-core`, `smgrep-engine`, `smgrep-sandbox`, `smgrep-mcp`, and `smgrep-cli`.
-2. Add or update unit/integration tests for any behavior change (`cargo test --workspace` must pass).
+2. Add or update unit/integration tests for any behavior change (`cargo test --workspace` must pass). A test that needs an external tool is marked `#[ignore = "needs ..."]` and fails when the tool is missing, instead of returning early; CI runs those on Linux with `-- --ignored`.
 3. Keep `smgrep-core`, `smgrep-engine`, `smgrep-sandbox`, `smgrep-mcp`, and `smgrep-cli` compatible with Apache-2.0 — do not introduce non-commercial runtime dependencies as required defaults.
 4. Ensure all user-facing docs, [docs/CAPABILITIES.md](docs/CAPABILITIES.md), CLI flags, and MCP `EXECUTE_TOOL_DESCRIPTION` remain synchronized with actual implementations (`cargo test -p smgrep-mcp` checks MCP schema bounds and `docs/CAPABILITIES.md` contract parity).
 

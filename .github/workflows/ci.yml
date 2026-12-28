@@ -23,10 +23,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Verify deterministic benchmark SVGs
+      - name: Verify deterministic benchmark and demo SVGs
         run: |
           python3 benchmarks/render_svgs.py
-          git diff --exit-code assets/
+          python3 scripts/render_demos.py
+          git diff --exit-code docs/images/
       - name: Run repository hygiene checks
         run: python3 -B scripts/check_repo.py
       - name: Check typos

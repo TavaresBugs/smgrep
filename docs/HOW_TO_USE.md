@@ -193,7 +193,7 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
   "args": ["mcp", "--toolset", "cli-hybrid", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
   ```
 
-Example composite `execute` call combining index status, batch AST `outline`, and smart symbol `read` in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](../CAPABILITIES.md)):
+Example composite `execute` call combining index status, batch AST `outline`, and smart symbol `read` in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](CAPABILITIES.md)):
 
 ```javascript
 const [st, syms, body] = await Promise.all([

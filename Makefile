@@ -28,9 +28,10 @@ test:
 
 svgs:
 	python3 benchmarks/render_svgs.py
+	python3 scripts/render_demos.py
 
 svgs-check: svgs
-	git diff --exit-code assets/
+	git diff --exit-code docs/images/
 
 repo-check:
 	python3 -B scripts/check_repo.py

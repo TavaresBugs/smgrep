@@ -17,11 +17,11 @@ Reproducible side-by-side speed and retrieval quality benchmark evaluated on **1
 
 ### Same Cross-Language Query (`q22` PT -> English Python)
 
-![Console comparison across ripgrep, ck, mgrep, and SMGrep](../assets/benchmark-console.svg)
+![Console comparison across ripgrep, ck, mgrep, and SMGrep](images/benchmark/benchmark-console.svg)
 
 ### Speed vs. Semantic Recall@5 (104 Queries)
 
-![Speed and Recall@5 chart across all tools](../assets/benchmark-chart.svg)
+![Speed and Recall@5 chart across all tools](images/benchmark/benchmark-chart.svg)
 
 ---
 

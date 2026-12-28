@@ -5,4 +5,4 @@ dist/
 .workbench/
 benchmarks/runs/
 benchmarks/results.json
-assets/*.svg
+docs/images/**/*.svg

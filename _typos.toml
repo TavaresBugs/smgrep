@@ -3,7 +3,8 @@
 
 [files]
 extend-exclude = [
-    "assets/*.svg",
+    "docs/images/**/*.svg",
+    "docs/images/demos/specs/*.demo.txt",
     "benchmarks/queries.json",
     "benchmarks/results.json",
     "benchmarks/runs/*",

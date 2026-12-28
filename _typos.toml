@@ -24,4 +24,6 @@ extend-ignore-re = [
     '"/FO"',
     # Portuguese BM25 stopword literals in `crates/smgrep-engine/src/store.rs`
     '"(classe|dum|vai)"',
+    # Portuguese singular label ("1 frase" / "1 FRASE") in `benchmarks/render_svgs.py`
+    '\b1 [fF][rR][aA][sS][eE]\b',
 ]

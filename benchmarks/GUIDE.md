@@ -62,6 +62,7 @@ Pre-registered before running any `index`, `search`, or `eval` on `suite_v2`:
   - `bytes p50`: at most `+10%` vs `A`.
 - **4-phrase guardrail (`k=4`):** neither `A` (vs `base`) nor `A+sobra` (vs `A`) may have fewer `ok_full`.
 - **Operational guardrails:** `0` `tool_error`, `0` MCP budget violations, no `command_checks` regression, and never tune engine or search logic from `suite_v2` outputs.
+- **Superseded earlier run (`benchmarks/runs/v2/base`):** A `base`-only run completed on `2026-12-28 00:51 -0300` against the pre-audit `suite_v2.json` SHA-256 `b5f8f42581e33500812883d7e18651ae88f90dc97ec9cd3688dd6221886cf587` and stopped before Arm `A` due to runtime. After the 21 post-FIX independent audit fixes updated the frozen SHA-256 to `4351820d9548fc40d83ab042258ea0fd8643a7503904df0b8641ebe094c2cf38`, that run is superseded and must not be reused or mixed with fresh `suite_v2` runs.
 
 ## Outcomes & Metrics
 

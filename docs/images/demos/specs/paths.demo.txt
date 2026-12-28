@@ -1,0 +1,12 @@
+title: Semantic search returning only deduplicated file paths
+header: Paths Only · This Repository
+output: paths.svg
+width: 760
+min-height: 294
+font-size: 13.8
+command: smgrep -o "reject a path outside the project" -m 4
+---
+./crates/smgrep-core/src/lib.rs
+./crates/smgrep-engine/src/repo_config.rs
+./crates/smgrep-sandbox/src/cascade.rs
+./crates/smgrep-engine/src/suggest.rs

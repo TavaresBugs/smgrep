@@ -1,0 +1,11 @@
+title: Commands that install smgrep, index a project and run the first search
+header: Quick Start · llama-server (CPU & GPU)
+output: quick-start.svg
+font-size: 16.0
+line-step: 30
+---
+# Requires llama-server in PATH (or ~/.cache/smgrep/bin/llama-server)
+$ cargo install --locked --git https://github.com/TavaresBugs/smgrep smgrep-cli
+$ cd your-project
+$ smgrep index
+$ smgrep "where do we validate file paths"

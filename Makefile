@@ -1,6 +1,6 @@
 .PHONY: check fmt fmt-check fmt-docs fmt-docs-check typos deny clippy test svgs svgs-check repo-check skill audit
 
-check: fmt-check fmt-docs-check typos deny clippy test svgs-check repo-check
+check: fmt-check fmt-docs-check typos deny audit clippy test svgs-check repo-check
 
 fmt:
 	cargo fmt --all

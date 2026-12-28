@@ -1,0 +1,14 @@
+title: Full AST symbol body with compact header, line count, and numbered lines
+header: Complete Symbol · Full AST Body
+output: symbol.svg
+width: 760
+min-height: 294
+font-size: 13.8
+command: smgrep symbol crates/smgrep-engine/src/brief.rs:clip
+---
+./crates/smgrep-engine/src/brief.rs:660-664 (5L) [function clip]
+660 | fn clip(text: &str, max_chars: usize) -> &str {
+661 |     text.char_indices()
+662 |         .nth(max_chars)
+663 |         .map_or(text, |(end, _)| &text[..end])
+664 | }

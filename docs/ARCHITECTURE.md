@@ -48,7 +48,7 @@ The Rust workspace is organized into five crates:
 - Relative paths resolving outside the canonical workspace root fail with `WORKSPACE_ESCAPE_ERR`, and `normalize_rel_path` rejects `..`, `RootDir`, and `Prefix` components.
 - Protected agent write paths block `.git/**`, `.smgrep/**`, `node_modules/**`, `.venv/**`, `venv/**` (case-insensitive), `.smgrep.toml`, `.smgrepignore`, `.ckignore`, `.osgrepignore`, and secret files (`.gitignore` remains editable). Diff redaction covers standard and combined/merge-conflict (`diff --cc`) secret patches. `smgrep verify` / `/v1/verify` always require workspace trust (including explicit `command`), enforce a 300s default timeout (`SMGREP_VERIFY_TIMEOUT_SECS`) with process-group kill, and retain head+tail output within 256 KiB per stream.
 - Code navigation & refactoring (`smg.refs`, `smg.def` with auto-hover, `smg.diag`, `smg.rename`, plus AST/literal `smg.edit`) connect directly via LSP JSON-RPC 2.0 to native language servers (`typescript-language-server`, `rust-analyzer`, `basedpyright`/`pyright`, `gopls`, `clangd`, `jdtls`, `csharp-ls`) or custom `--stdio` servers configured under `.smgrep.toml` `[lsp.<name>]`, with precedence `SMGREP_LSP_COMMAND` > `.smgrep.toml` `[lsp]` > built-in native servers, cold-start readiness tracking with automatic `-32801`/`-32802` retry, and automatic idle shutdown (`SMGREP_LSP_IDLE_SECS`).
-- Runtime capabilities vs. internal engine modules are specified in [CAPABILITIES.md](../CAPABILITIES.md) and verified against `tools/list` in `mcp_stdio_e2e`.
+- Runtime capabilities vs. internal engine modules are specified in [CAPABILITIES.md](CAPABILITIES.md) and verified against `tools/list` in `mcp_stdio_e2e`.
 
 ## 4. Pipeline & MCP Sandbox Diagrams
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/hero.svg" alt="SMGrep — Local semantic code search for you and your coding agent" width="680" />
+<img src="docs/images/logo.svg" alt="SMGrep — Local semantic code search for you and your coding agent" width="680" />
 
 [![Status of the automatic checks](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml/badge.svg)](https://github.com/TavaresBugs/smgrep/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat)](LICENSE)
@@ -13,7 +13,7 @@
 
 Find code by what it does, not by its name. Describe it in your own words and SMGrep prints the code of the best files, so you or your coding agent can read the answer right away. The index and the model stay on your machine: no account, no API key, no uploads.
 
-![Terminal: smgrep gets two descriptions and prints the numbered code that does each one](docs/images/hero.svg)
+![Terminal: smgrep gets two descriptions and prints the numbered code that does each one](docs/images/demos/hero.svg)
 
 ![You or your agent ask, the local index ranks by meaning and by words, and the best code comes back](docs/images/overview.svg)
 
@@ -23,7 +23,7 @@ One command, one answer. See [how it is built](#architecture).
 
 Needs [Rust](https://rustup.rs), or a ready binary from [Releases](https://github.com/TavaresBugs/smgrep/releases/latest). The first use downloads the model once, then it works offline. With an NVIDIA GPU, set up the [GPU model](docs/HOW_TO_USE.md#gpu-setup): it finds the right file far more often.
 
-![Terminal: the commands that install smgrep, index a project and run the first search](docs/images/quick-start.svg)
+![Terminal: the commands that install smgrep, index a project and run the first search](docs/images/demos/quick-start.svg)
 
 <details>
 <summary>Copy the commands</summary>
@@ -41,11 +41,11 @@ To use it from a coding agent, add [a few lines to its instructions](docs/HOW_TO
 
 ## Features
 
-| Only the paths                                                                      | Exact text, no model                                                                         |
-| :---------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------- |
-| ![Terminal: a search by meaning that prints only file paths](docs/images/paths.svg) | ![Terminal: an exact text search with the function around each match](docs/images/regex.svg) |
-| **The map of a file**                                                               | **One whole function**                                                                       |
-| ![Terminal: the symbols of a file with their line ranges](docs/images/outline.svg)  | ![Terminal: the full code of one function, read by its name](docs/images/symbol.svg)         |
+| Only the paths                                                                            | Exact text, no model                                                                               |
+| :---------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- |
+| ![Terminal: a search by meaning that prints only file paths](docs/images/demos/paths.svg) | ![Terminal: an exact text search with the function around each match](docs/images/demos/regex.svg) |
+| **The map of a file**                                                                     | **One whole function**                                                                             |
+| ![Terminal: the symbols of a file with their line ranges](docs/images/demos/outline.svg)  | ![Terminal: the full code of one function, read by its name](docs/images/demos/symbol.svg)         |
 
 ## How to use
 
@@ -94,4 +94,4 @@ Main dependencies only. More in [Architecture](docs/ARCHITECTURE.md).
 
 ## License
 
-[Apache-2.0](LICENSE), including the default embedders and optional `Qwen3-Reranker-0.6B-Q8_0` reranker. See also [Capabilities](CAPABILITIES.md) and [Security](SECURITY.md).
+[Apache-2.0](LICENSE), including the default embedders and optional `Qwen3-Reranker-0.6B-Q8_0` reranker. See also [Capabilities](docs/CAPABILITIES.md) and [Security](SECURITY.md).

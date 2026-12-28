@@ -1,0 +1,16 @@
+title: Previous retrieval output for CLI-20: editRun listed only as a 1-line candidate pointer
+header: Previous (base) · cli · MCP CLI, 24 KB · Output Shortened
+output: retrieval-previous.svg
+command: search "Updates a pull request after filtering self-reviewers and uploading body attachments."
+highlight-warn: 8
+---
+./pkg/cmd/pr/edit/edit.go:483-549 (67L) [updatePullRequest] (98.5%)
+483 | 				})
+484 | 			}
+485 | 		}
+486 | 		return prompter.MultiSelectSearchResult{
+... (269 lines omitted from raw output)
+# More candidates, code not shown
+./pkg/cmd/pr/edit/edit.go:285-449 (165L) [editRun] [matched 285-337, 379-449]  func editRun(opts *EditOptions) error {
+./api/queries_pr_review.go:276-312 (37L) [AddPullRequestReviews]  func AddPullRequestReviews(client *Client, repo ghrepo.Interface, prNumber int, users, teams []string) error {
+... (76 lines omitted from raw output)

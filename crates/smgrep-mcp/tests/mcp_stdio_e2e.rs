@@ -545,7 +545,7 @@ async fn mcp_hybrid_rejects_unauthorized_roots_e2e() {
 
 #[test]
 fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
-    let caps = include_str!("../../../CAPABILITIES.md");
+    let caps = include_str!("../../../docs/CAPABILITIES.md");
     let skill = include_str!("../../../skills/smgrep/SKILL.md");
     let mirror = include_str!("../../../configs/antigravity.skill.md");
     assert_eq!(

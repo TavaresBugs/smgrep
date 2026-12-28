@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generates assets/benchmark-console.svg and assets/benchmark-chart.svg directly from
+Generates docs/images/benchmark/benchmark-console.svg and docs/images/benchmark/benchmark-chart.svg directly from
 benchmarks/results.json so every displayed command, latency, and metric is verbatim
 from measured benchmark outputs and stays 100% deterministic.
 """
@@ -20,10 +20,10 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RESULTS = ROOT / "benchmarks" / "results.json"
-DEFAULT_CONSOLE_SVG = ROOT / "assets" / "benchmark-console.svg"
-DEFAULT_CHART_SVG = ROOT / "assets" / "benchmark-chart.svg"
+DEFAULT_CONSOLE_SVG = ROOT / "docs" / "images" / "benchmark" / "benchmark-console.svg"
+DEFAULT_CHART_SVG = ROOT / "docs" / "images" / "benchmark" / "benchmark-chart.svg"
 DEFAULT_CHART_DATA = ROOT / "benchmarks" / "chart_data.json"
-DEFAULT_SUITE_V1_OUT_DIR = ROOT / "assets"
+DEFAULT_SUITE_V1_OUT_DIR = ROOT / "docs" / "images" / "benchmark"
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 

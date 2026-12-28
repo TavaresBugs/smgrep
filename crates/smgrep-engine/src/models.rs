@@ -134,7 +134,7 @@ pub fn resolve_model_spec(id: &str) -> Result<&'static ModelSpec> {
     }
     let available: Vec<&str> = MODEL_CATALOG.iter().map(|m| m.id).collect();
     bail!(
-        "Unknown model: '{id}'. Available models: {}",
+        "Unknown model: '{id}'. Available models: {}. If your index was built with '{id}' (e.g. before v2.0.0), run `smgrep index --switch-model` to rebuild it with '{DEFAULT_MODEL_ID}'.",
         available.join(", ")
     )
 }

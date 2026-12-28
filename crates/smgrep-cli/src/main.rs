@@ -20,6 +20,7 @@ use smgrep_engine::daemon::{
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
+use smgrep_engine::models::resolve_model_spec;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::store::{IndexManifest, IndexOptions, IndexReport, INDEX_DIR_NAME};
 use smgrep_engine::trust::{
@@ -531,7 +532,9 @@ fn single_query(mut queries: Vec<String>, hint: &str) -> Result<String> {
 async fn refresh_index(backend: &CliBackend) -> Result<()> {
     let root = backend.root();
     let index_dir = root.join(INDEX_DIR_NAME);
-    if IndexManifest::load(&index_dir)?.is_some() {
+    if let Some(manifest) = IndexManifest::load(&index_dir)? {
+        // An index from a removed model can be neither updated nor searched.
+        resolve_model_spec(&manifest.model_id)?;
         if let Err(err) = backend.index(None, &IndexOptions::default()).await {
             eprintln!("warning: searching the index as it is; update failed: {err:#}");
         }
@@ -1523,6 +1526,30 @@ mod tests {
             refresh_index(&backend).await.unwrap();
         });
         assert!(!dir.join(INDEX_DIR_NAME).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_on_an_index_from_a_removed_model_says_how_to_rebuild_it() {
+        let dir = std::env::temp_dir().join(format!("smgrep-old-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index_dir = dir.join(INDEX_DIR_NAME);
+        std::fs::create_dir_all(&index_dir).unwrap();
+        IndexManifest::new("mxbai-xsmall", 384)
+            .save(&index_dir)
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async {
+            let backend = CliBackend::connect(&dir, &dir.join("rt"), true)
+                .await
+                .unwrap();
+            refresh_index(&backend).await.unwrap_err().to_string()
+        });
+        assert!(err.contains("mxbai-xsmall"), "{err}");
+        assert!(err.contains("`smgrep index --switch-model`"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

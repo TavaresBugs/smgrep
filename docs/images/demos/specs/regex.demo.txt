@@ -8,5 +8,5 @@ command: smgrep -r "fn clip" --path crates/smgrep-engine/src
 ---
 ./crates/smgrep-engine/src/brief.rs:660 (5L) [function clip]
   fn clip(text: &str, max_chars: usize) -> &str {
-./crates/smgrep-engine/src/store.rs:592 (6L) [function clip_utf8_chars]
+./crates/smgrep-engine/src/store.rs:596 (6L) [function clip_utf8_chars]
   fn clip_utf8_chars(s: &str, max_chars: usize) -> String {

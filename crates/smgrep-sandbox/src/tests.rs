@@ -102,6 +102,7 @@ impl SandboxBackend for MockBackend {
             indexed_chunks: 468,
             index_size_bytes: 2_306_867,
             stale_files: 0,
+            unsupported_model: false,
         })
     }
 
@@ -547,6 +548,7 @@ async fn smg_defaults_read_cap_and_verify_filter() {
                 indexed_chunks: 0,
                 index_size_bytes: 0,
                 stale_files: 0,
+                unsupported_model: false,
             })
         }
         async fn lsp_refs(
@@ -1696,6 +1698,7 @@ async fn codemode_truncation_warnings_fire_for_read_refs_diag_and_outline() {
                 indexed_chunks: 1,
                 index_size_bytes: 1024,
                 stale_files: 0,
+                unsupported_model: false,
             })
         }
         async fn lsp_refs(
@@ -1933,6 +1936,7 @@ async fn skill_codemode_example_runs_on_real_repo_file() {
                 indexed_chunks: 0,
                 index_size_bytes: 0,
                 stale_files: 0,
+                unsupported_model: false,
             })
         }
         async fn lsp_refs(

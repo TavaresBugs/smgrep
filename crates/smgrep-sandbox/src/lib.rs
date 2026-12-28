@@ -240,6 +240,8 @@ pub(crate) struct FlatStatus {
     size_mb: f64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     stale_files: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsupported_model: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]

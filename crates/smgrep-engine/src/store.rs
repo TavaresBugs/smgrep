@@ -583,10 +583,143 @@ struct MediaFileInput {
     size_bytes: u64,
 }
 
+fn is_exp_chunk_header_enabled() -> bool {
+    std::env::var("SMGREP_EXP_CHUNK_HEADER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn clip_utf8_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+fn strip_comment_prefix(line: &str) -> &str {
+    let t = line.trim();
+    for pfx in [
+        "///", "//!", "//", "/**", "/*", "*/", "*", "#", "\"\"\"", "'''",
+    ] {
+        if let Some(rest) = t.strip_prefix(pfx) {
+            return rest.trim_end_matches("*/").trim();
+        }
+    }
+    t
+}
+
+fn collect_leading_doc_head(lines: &[&str], sym_start_1based: usize) -> Option<String> {
+    let end_idx = sym_start_1based.saturating_sub(1).min(lines.len());
+    let floor = end_idx.saturating_sub(25);
+    let mut collected = Vec::new();
+    let mut idx = end_idx;
+    while idx > floor {
+        idx -= 1;
+        let t = lines[idx].trim();
+        if t.is_empty() {
+            break;
+        }
+        let is_doc_line = t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with('*')
+            || t.ends_with("*/")
+            || t.starts_with('#')
+            || t.starts_with("\"\"\"")
+            || t.starts_with("'''");
+        if !is_doc_line {
+            break;
+        }
+        collected.push(lines[idx]);
+    }
+    collected.reverse();
+    let mut doc_lines = Vec::new();
+    let mut char_sum = 0usize;
+    for raw in collected {
+        let cleaned = strip_comment_prefix(raw);
+        if cleaned.is_empty() || cleaned.starts_with('@') || cleaned.starts_with("#[") {
+            continue;
+        }
+        if doc_lines.len() >= 3 || char_sum >= 240 {
+            break;
+        }
+        let remain = 240 - char_sum;
+        let clipped = clip_utf8_chars(cleaned, remain);
+        char_sum += clipped.chars().count() + 1;
+        doc_lines.push(clipped);
+    }
+    if doc_lines.is_empty() {
+        None
+    } else {
+        Some(doc_lines.join("\n"))
+    }
+}
+
+/// Builds opt-in embedding headers (name + signature + opening doc comment) exclusively for
+/// continuation chunks (`ch.start_line > sym.start_line`) of split functions/methods.
+fn build_split_chunk_embed_headers(
+    rel_path: &str,
+    source: &str,
+    chunks: &[CodeChunk],
+) -> Vec<Option<(String, String)>> {
+    let lang = crate::language::Language::from_path(Path::new(rel_path));
+    let symbols = crate::outline::extract_outline_from_str(lang, source).unwrap_or_default();
+    let callables: Vec<_> = symbols
+        .iter()
+        .filter(|s| {
+            matches!(s.kind.as_str(), "function" | "method")
+                && s.end_line >= s.start_line
+                && !s.name.trim().is_empty()
+        })
+        .collect();
+    let lines: Vec<&str> = source.lines().collect();
+
+    chunks
+        .iter()
+        .map(|ch| {
+            let sym = callables
+                .iter()
+                .filter(|s| s.start_line <= ch.start_line && s.end_line >= ch.end_line)
+                .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+                .or_else(|| {
+                    let cs = ch.symbol.as_deref()?;
+                    callables
+                        .iter()
+                        .filter(|s| {
+                            s.name == cs
+                                && s.start_line <= ch.end_line
+                                && s.end_line >= ch.start_line
+                        })
+                        .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+                })?;
+            if ch.start_line <= sym.start_line {
+                return None;
+            }
+            let raw_sig = sym
+                .signature
+                .as_deref()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{} {}", sym.kind, sym.name));
+            let sig_norm = if raw_sig.contains(&sym.name) {
+                raw_sig
+            } else {
+                format!("{}: {raw_sig}", sym.name)
+            };
+            let sig_line = clip_utf8_chars(&sig_norm, 220);
+            let header = match collect_leading_doc_head(&lines, sym.start_line) {
+                Some(doc) => format!("{doc}\n{sig_line}"),
+                None => sig_line,
+            };
+            Some((sym.name.clone(), header))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct StagedIndexBatch {
     ids_to_delete: Vec<u32>,
     staged_chunks: Vec<(u32, CodeChunk)>,
+    staged_embed_headers: Vec<Option<(String, String)>>,
     staged_extra_symbols: HashMap<u32, Vec<String>>,
     embeddings: Vec<Vec<f32>>,
     new_records: Vec<(String, FileRecord)>,
@@ -991,8 +1124,14 @@ fn sync_code_files(
         files_to_process.push((rel, sha, mtime_secs, mtime_nanos, size_bytes, content));
     }
 
+    let exp_chunk_header = is_exp_chunk_header_enabled();
     for (rel, sha, mtime_secs, mtime_nanos, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
+        let embed_headers = if exp_chunk_header {
+            build_split_chunk_embed_headers(rel, content, &chunks)
+        } else {
+            Vec::new()
+        };
         let single_chunk_extras = if chunks.len() == 1 {
             let primary = chunks[0].symbol.as_deref();
             let lang = crate::language::Language::from_path(Path::new(rel));
@@ -1018,11 +1157,16 @@ fn sync_code_files(
             None
         };
         let mut chunk_ids = Vec::with_capacity(chunks.len());
-        for ch in chunks {
+        for (idx, ch) in chunks.into_iter().enumerate() {
             let id = allocate_chunk_id(manifest);
             chunk_ids.push(id);
             if let Some(ref extras) = single_chunk_extras {
                 batch.staged_extra_symbols.insert(id, extras.clone());
+            }
+            if exp_chunk_header {
+                batch
+                    .staged_embed_headers
+                    .push(embed_headers.get(idx).cloned().flatten());
             }
             batch.staged_chunks.push((id, ch));
         }
@@ -1042,11 +1186,21 @@ fn sync_code_files(
     let texts_to_embed: Vec<String> = batch
         .staged_chunks
         .iter()
-        .map(|(_, ch)| {
-            if use_gemma2_title_doc {
-                format!("title: {} | text: {}", ch.path, ch.content)
-            } else {
-                format_chunk_for_embedding(ch)
+        .enumerate()
+        .map(|(idx, (_, ch))| {
+            let exp_hdr = batch.staged_embed_headers.get(idx).and_then(Option::as_ref);
+            match (use_gemma2_title_doc, exp_hdr) {
+                (true, Some((sym_name, hdr))) => {
+                    format!(
+                        "title: {} :: {} | text: {}\n...\n{}",
+                        ch.path, sym_name, hdr, ch.content
+                    )
+                }
+                (true, None) => format!("title: {} | text: {}", ch.path, ch.content),
+                (false, Some((_, hdr))) => {
+                    format!("File: {}\n{}\n...\n{}", ch.path, hdr, ch.content)
+                }
+                (false, None) => format_chunk_for_embedding(ch),
             }
         })
         .collect();
@@ -2444,5 +2598,40 @@ mod tests {
         assert!(res2.is_none());
         assert_eq!(batch.files_skipped, 2);
         assert!(!batch.manifest_dirty);
+    }
+
+    #[test]
+    fn exp_a_split_chunk_embed_headers_skip_head_and_annotate_continuations() {
+        let mut lines = vec![
+            "/// Retry HTTP requests with exponential backoff.".to_string(),
+            "/// Stops immediately on permanent auth errors.".to_string(),
+            "pub fn execute_with_retry(attempt: usize) -> usize {".to_string(),
+        ];
+        for i in 1..=200 {
+            lines.push(format!("    let step_{i:03} = attempt + {i};"));
+        }
+        lines.push("    step_200".to_string());
+        lines.push("}".to_string());
+        let src = lines.join("\n");
+        let chunks = chunk_file_content("src/retry.rs", &src, ChunkerConfig::default());
+        assert!(
+            chunks.len() >= 2,
+            "expected split >150L function, got {} chunks",
+            chunks.len()
+        );
+        let original_contents: Vec<String> = chunks.iter().map(|c| c.content.clone()).collect();
+        let headers = build_split_chunk_embed_headers("src/retry.rs", &src, &chunks);
+        assert_eq!(headers.len(), chunks.len());
+        assert!(headers[0].is_none(), "chunk 0 must not duplicate header");
+        for (idx, hdr) in headers.iter().enumerate().skip(1) {
+            let (name, text) = hdr
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected header for continuation chunk {idx}"));
+            assert_eq!(name, "execute_with_retry");
+            assert!(text.contains("execute_with_retry"), "header: {text}");
+            assert!(text.contains("exponential backoff"), "header: {text}");
+            assert!(text.contains("pub fn execute_with_retry"), "header: {text}");
+            assert_eq!(chunks[idx].content, original_contents[idx]);
+        }
     }
 }

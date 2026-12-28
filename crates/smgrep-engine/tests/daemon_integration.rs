@@ -709,10 +709,19 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     let trust_dir = TempDir::new().unwrap();
 
     fs::create_dir_all(ws.path().join("src")).unwrap();
-    fs::write(ws.path().join(".gitignore"), "ignored_note.txt\n").unwrap();
+    fs::write(
+        ws.path().join(".gitignore"),
+        "ignored_note.txt\nignored_code.rs\n",
+    )
+    .unwrap();
     fs::write(
         ws.path().join("ignored_note.txt"),
         "ignored line 1\nignored line 2\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("ignored_code.rs"),
+        "pub fn hidden_helper() {}\n",
     )
     .unwrap();
     fs::write(ws.path().join(".env"), "SECRET=123\n").unwrap();
@@ -739,18 +748,45 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     #[cfg(windows)]
     let sleep_cmd = "ping -n 4 127.0.0.1 >nul";
 
-    // Server-side header isolation: even when daemon process env has untrusted trust file /
-    // default timeout / ignored-read disabled / default max-output-bytes, explicit HTTP headers
-    // must override per-request behavior without mutating daemon env.
+    // Negative security test: HTTP x-smgrep-trust-file header must NEVER override daemon env.
     std::env::set_var("SMGREP_TRUST_FILE", &untrusted_file);
     let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
     let encoded_trust = encode_test_header_value(&trusted_file.to_string_lossy());
+    let encoded_untrusted = encode_test_header_value(&untrusted_file.to_string_lossy());
 
+    let verify_rejected = raw_http
+        .post(format!("{}/v1/verify", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-trust-file", &encoded_trust)
+        .header("x-smgrep-verify-timeout-secs", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "opts": { "command": sleep_cmd, "filter": null }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let verify_rej_status = verify_rejected.status();
+    let verify_rej_body = verify_rejected.text().await.unwrap();
+    assert_eq!(
+        verify_rej_status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "x-smgrep-trust-file HTTP header must be ignored and fail untrusted verify; body={verify_rej_body}"
+    );
+    let verify_rej_lower = verify_rej_body.to_ascii_lowercase();
+    assert!(
+        verify_rej_lower.contains("trust") || verify_rej_lower.contains("untrusted"),
+        "expected trust/untrusted error, got: {verify_rej_body}"
+    );
+
+    // Positive daemon-env trust + timeout header test (also sends bogus x-smgrep-trust-file
+    // pointing to untrusted_file to prove the header is ignored in both directions).
+    std::env::set_var("SMGREP_TRUST_FILE", &trusted_file);
     let start_hdr_verify = Instant::now();
     let verify_resp = raw_http
         .post(format!("{}/v1/verify", daemon.info.base_url()))
         .bearer_auth(&daemon.info.token)
-        .header("x-smgrep-trust-file", &encoded_trust)
+        .header("x-smgrep-trust-file", &encoded_untrusted)
         .header("x-smgrep-verify-timeout-secs", "1")
         .json(&serde_json::json!({
             "root": ws.path(),
@@ -763,7 +799,7 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     let verify_body = verify_resp.text().await.unwrap();
     assert!(
         verify_status.is_success(),
-        "daemon must honor x-smgrep-trust-file header over process env; status={verify_status} body={verify_body}"
+        "daemon must use its own SMGREP_TRUST_FILE env and ignore x-smgrep-trust-file header; status={verify_status} body={verify_body}"
     );
     let verify_hdr_res: VerifyResult = serde_json::from_str(&verify_body).unwrap();
     assert!(
@@ -775,6 +811,7 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
         "x-smgrep-verify-timeout-secs=1 must bound verify runtime, took {:?}",
         start_hdr_verify.elapsed()
     );
+    std::env::remove_var("SMGREP_TRUST_FILE");
 
     let read_ignored_hdr = raw_http
         .post(format!("{}/v1/read", daemon.info.base_url()))
@@ -875,6 +912,96 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     );
     std::env::remove_var("SMGREP_ALLOW_IGNORED_READ");
 
+    // Outline env override checks (default deny, header allow, header deny over env, .env still blocked).
+    let outline_default_resp = raw_http
+        .post(format!("{}/v1/outline", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": "ignored_code.rs"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let outline_default_status = outline_default_resp.status();
+    let outline_default_body = outline_default_resp.text().await.unwrap();
+    assert!(
+        !outline_default_status.is_success(),
+        "outline must block gitignored file without header; status={outline_default_status} body={outline_default_body}"
+    );
+    assert!(
+        outline_default_body.contains("ignored by workspace rules"),
+        "expected ignored by workspace rules error, got: {outline_default_body}"
+    );
+
+    let outline_allowed_resp = raw_http
+        .post(format!("{}/v1/outline", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": "ignored_code.rs"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let outline_allowed_status = outline_allowed_resp.status();
+    let outline_allowed_body = outline_allowed_resp.text().await.unwrap();
+    assert!(
+        outline_allowed_status.is_success(),
+        "outline must honor x-smgrep-allow-ignored-read=1; status={outline_allowed_status} body={outline_allowed_body}"
+    );
+    assert!(
+        outline_allowed_body.contains("hidden_helper"),
+        "expected hidden_helper symbol in outline, got: {outline_allowed_body}"
+    );
+
+    std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "1");
+    let outline_denied_resp = raw_http
+        .post(format!("{}/v1/outline", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "0")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": "ignored_code.rs"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let outline_denied_status = outline_denied_resp.status();
+    let outline_denied_body = outline_denied_resp.text().await.unwrap();
+    assert!(
+        !outline_denied_status.is_success(),
+        "x-smgrep-allow-ignored-read=0 must override SMGREP_ALLOW_IGNORED_READ=1 on /v1/outline; body={outline_denied_body}"
+    );
+    assert!(
+        outline_denied_body.contains("ignored by workspace rules"),
+        "expected ignored by workspace rules error, got: {outline_denied_body}"
+    );
+    std::env::remove_var("SMGREP_ALLOW_IGNORED_READ");
+
+    let outline_env_resp = raw_http
+        .post(format!("{}/v1/outline", daemon.info.base_url()))
+        .bearer_auth(&daemon.info.token)
+        .header("x-smgrep-allow-ignored-read", "1")
+        .json(&serde_json::json!({
+            "root": ws.path(),
+            "path": ".env"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let outline_env_status = outline_env_resp.status();
+    let outline_env_body = outline_env_resp.text().await.unwrap();
+    assert!(
+        !outline_env_status.is_success(),
+        ".env secret file must remain blocked on /v1/outline even with x-smgrep-allow-ignored-read=1; body={outline_env_body}"
+    );
+    assert!(
+        outline_env_body.contains("secret file"),
+        "expected secret file error, got: {outline_env_body}"
+    );
+
     // Client-side header attachment verification against a local header-capture server.
     let captured: Arc<StdMutex<HashMap<String, String>>> = Arc::new(StdMutex::new(HashMap::new()));
     let captured_clone = Arc::clone(&captured);
@@ -917,9 +1044,9 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
             hdrs.get("x-smgrep-verify-timeout-secs").map(String::as_str),
             Some("7")
         );
-        assert_eq!(
-            hdrs.get("x-smgrep-trust-file").map(String::as_str),
-            Some(encoded_trust.as_str())
+        assert!(
+            hdrs.get("x-smgrep-trust-file").is_none(),
+            "client must never send x-smgrep-trust-file header"
         );
         assert_eq!(
             hdrs.get("x-smgrep-allow-ignored-read").map(String::as_str),

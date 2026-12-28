@@ -2060,6 +2060,11 @@ async fn p1_17_cli_hybrid_allowlist_blocks_unadvertised_methods_and_keeps_intern
         r#"return await smg.lookup("auth");"#,
         r#"return await smg.regex("auth");"#,
         r#"return await smg.files();"#,
+        r#"return await smg.repoMap();"#,
+        r#"return await smg.outline("src/a.rs");"#,
+        r#"return await smg.read("src/a.rs", 1, 5);"#,
+        r#"return await smg.read("src/a.rs", "fn_a");"#,
+        r#"return await smg.status();"#,
         r#"return await smg.hover("src/a.rs", "fn_a");"#,
         r#"return await smg.verify();"#,
         r#"return await smg.diff();"#,
@@ -2085,4 +2090,10 @@ async fn p1_17_cli_hybrid_allowlist_blocks_unadvertised_methods_and_keeps_intern
         .await
         .unwrap();
     assert!(edit_out.contains("edited src/a.rs"), "edit_out={edit_out}");
+
+    let patch_out = runner
+        .execute(r#"return await smg.edit("src/a.rs", { oldText: "a", newText: "b" });"#)
+        .await
+        .unwrap();
+    assert!(patch_out.contains("src/a.rs"), "patch_out={patch_out}");
 }

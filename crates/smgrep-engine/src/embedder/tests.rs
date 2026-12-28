@@ -4,6 +4,8 @@ use crate::models::{llama_gguf_config, resolve_model_spec};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 #[test]
 fn llama_server_args_match_validated_flags() {
     let args = llama_server_embed_args(Path::new("models/embeddinggemma-2-Q8_0.gguf"), 8099);
@@ -71,7 +73,6 @@ fn utf8_prefixed_clip_preserves_char_boundaries_for_accents_and_emojis() {
 
 #[test]
 fn resolve_user_home_dir_falls_back_to_userprofile_and_checks_mmproj_capability() {
-    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     let _guard = ENV_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -243,4 +244,97 @@ fn p2_33_resilient_embeddings_fails_fast_on_fatal_and_bisects_splittable() {
     .unwrap();
     assert_eq!(split_res.len(), 8);
     assert!(split_calls > 1, "expected bisection on splittable error");
+}
+
+#[test]
+fn resolve_embed_runtime_inputs_fails_fast_before_model_resolution() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let model_called = AtomicBool::new(false);
+    let err = resolve_embed_runtime_inputs(
+        || Err(anyhow::anyhow!("binary missing")),
+        || {
+            model_called.store(true, Ordering::SeqCst);
+            Ok((PathBuf::from("model.gguf"), None))
+        },
+    )
+    .expect_err("missing binary must fail fast");
+    assert!(err.to_string().contains("binary missing"));
+    assert!(
+        !model_called.load(Ordering::SeqCst),
+        "resolve_model must not be called when resolve_bin fails"
+    );
+
+    let seq = AtomicUsize::new(0);
+    let bin_order = AtomicUsize::new(0);
+    let model_order = AtomicUsize::new(0);
+    let (bin, gguf, tok) = resolve_embed_runtime_inputs(
+        || {
+            bin_order.store(seq.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            Ok("/usr/bin/llama-server".to_string())
+        },
+        || {
+            model_order.store(seq.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            Ok((PathBuf::from("m.gguf"), Some(PathBuf::from("tok.json"))))
+        },
+    )
+    .unwrap();
+    assert_eq!(bin, "/usr/bin/llama-server");
+    assert_eq!(gguf, PathBuf::from("m.gguf"));
+    assert_eq!(tok, Some(PathBuf::from("tok.json")));
+    assert_eq!(bin_order.load(Ordering::SeqCst), 1);
+    assert_eq!(model_order.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn llama_server_embedder_fails_fast_when_binary_missing_without_touching_cache() {
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let _guard = ENV_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+    let _restore = EnvRestore(
+        [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SMGREP_LLAMA_SERVER",
+            "SMGREP_LLAMA_SERVER_BIN",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect(),
+    );
+
+    let empty_home = tempfile::TempDir::new().unwrap();
+    std::env::set_var("PATH", "");
+    std::env::set_var("HOME", empty_home.path());
+    std::env::set_var("USERPROFILE", empty_home.path());
+    std::env::remove_var("SMGREP_LLAMA_SERVER");
+    std::env::remove_var("SMGREP_LLAMA_SERVER_BIN");
+
+    let spec = resolve_model_spec("embeddinggemma-2-q8-768").unwrap();
+    let err = match LlamaServerEmbedder::new_with_mmproj(spec, None) {
+        Ok(_) => panic!("expected missing llama-server error"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("`llama-server` binary not found"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !empty_home.path().join(".cache").join("smgrep").exists(),
+        "cache directory must not be created when llama-server binary is missing"
+    );
 }

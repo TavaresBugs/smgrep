@@ -613,6 +613,59 @@ fn capabilities_markdown_matches_runtime_tools_list_smg_surface() {
             "Method {skill_needle} exposed in MCP tools/list is missing from skills/smgrep/SKILL.md"
         );
     }
+
+    // Verify cli-hybrid 5-method parity across DTS, sandbox allowlist, and CAPABILITIES.md.
+    let cli_block = &cli_dts[cli_start..];
+    let mut cli_declared = Vec::new();
+    for line in cli_block.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("};") {
+            break;
+        }
+        if trimmed.starts_with("/**") || trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = trimmed.split_once('(') {
+            let clean = name.trim();
+            if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                cli_declared.push(clean.to_string());
+            }
+        }
+    }
+    cli_declared.sort();
+    assert_eq!(
+        cli_declared,
+        vec!["def", "diag", "edit", "refs", "rename"],
+        "Expected exact 5 smg.* methods in CLI_HYBRID_EXECUTE_DTS"
+    );
+
+    let mut allowed = smgrep_sandbox::CLI_HYBRID_ALLOWED_METHODS.to_vec();
+    allowed.sort();
+    assert_eq!(
+        allowed,
+        vec!["def", "diag", "edit", "patch", "refs", "rename"],
+        "Expected exact 5 LSP/edit methods + internal patch in CLI_HYBRID_ALLOWED_METHODS"
+    );
+
+    let cli_hybrid_bullet = caps
+        .lines()
+        .find(|line| line.trim_start().starts_with("- ") && line.contains("--toolset cli-hybrid"))
+        .expect("missing --toolset cli-hybrid bullet in docs/CAPABILITIES.md");
+    let (exposed_part, _blocked_part) = cli_hybrid_bullet
+        .split_once("blocking")
+        .expect("--toolset cli-hybrid bullet must separate exposed and blocking sections");
+    for method in ["smg.refs", "smg.def", "smg.diag", "smg.rename", "smg.edit"] {
+        assert!(
+            exposed_part.contains(method),
+            "exposed cli-hybrid bullet missing {method}: {exposed_part}"
+        );
+    }
+    for blocked in ["smg.repoMap", "smg.outline", "smg.read", "smg.status"] {
+        assert!(
+            !exposed_part.contains(blocked),
+            "exposed cli-hybrid bullet must not list {blocked}: {exposed_part}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -729,6 +782,52 @@ async fn mcp_cli_hybrid_toolset_e2e_batch_locator_and_guards() {
         let txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains(expected), "cmd={bad_cmd}, got={txt}");
     }
+
+    // 5. QuickJS execute under cli-hybrid blocks read/outline/repoMap/status and allows literal smg.edit (internal "patch").
+    for (id, blocked_code) in [
+        (15, "return await smg.read('src/auth.rs', 1, 5);"),
+        (
+            16,
+            "return await smg.read('src/auth.rs', 'validate_session_token');",
+        ),
+        (17, "return await smg.outline('src/auth.rs');"),
+        (18, "return await smg.repoMap();"),
+        (19, "return await smg.status();"),
+    ] {
+        let err_resp = mcp
+            .call_tool(id, "execute", json!({ "code": blocked_code }))
+            .await;
+        assert_eq!(
+            err_resp["result"]["isError"],
+            json!(true),
+            "expected error for {blocked_code}"
+        );
+        let txt = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            txt.contains("not allowed"),
+            "code={blocked_code}, got={txt}"
+        );
+    }
+
+    let edit_resp = mcp
+        .call_tool(
+            20,
+            "execute",
+            json!({
+                "code": "return await smg.edit('src/auth.rs', { oldText: 'tok.len() >= 8', newText: 'tok.len() >= 12' });"
+            }),
+        )
+        .await;
+    assert_ne!(
+        edit_resp["result"]["isError"],
+        json!(true),
+        "literal smg.edit must succeed under cli-hybrid: {edit_resp}"
+    );
+    let updated_auth = fs::read_to_string(mcp.ws.path().join("src/auth.rs")).unwrap();
+    assert!(
+        updated_auth.contains("tok.len() >= 12"),
+        "expected literal smg.edit to persist on disk, got: {updated_auth}"
+    );
 
     mcp.shutdown().await;
 }

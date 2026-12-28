@@ -37,21 +37,10 @@ pub const DEFAULT_WALL_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_LSP_WALL_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
-/// QuickJS host methods allowed under `McpToolset::CliHybrid` (`execute` is scoped to
-/// outline/read/repoMap/status + LSP/edit; `hover` stays internal to `def`).
-pub const CLI_HYBRID_ALLOWED_METHODS: &[&str] = &[
-    "repo_map",
-    "outline",
-    "read",
-    "read_symbol",
-    "status",
-    "refs",
-    "def",
-    "diag",
-    "rename",
-    "edit",
-    "patch",
-];
+/// QuickJS host methods allowed under `McpToolset::CliHybrid` (`execute` is scoped strictly
+/// to the 5 LSP/edit methods: `refs`, `def`, `diag`, `rename`, `edit` plus internal `"patch"`
+/// dispatched by `smg.edit(p, { oldText, newText })`; `hover` stays internal to `def`).
+pub const CLI_HYBRID_ALLOWED_METHODS: &[&str] = &["refs", "def", "diag", "rename", "edit", "patch"];
 
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {

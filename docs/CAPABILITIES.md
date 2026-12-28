@@ -25,7 +25,7 @@ _(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files
 ### Alternative 1-Tool / 2-Tool Surfaces (`--toolset cli`, `--with-lsp` / `--toolset cli-hybrid`)
 
 - **`--toolset cli` (1 tool: `cli`, no QuickJS/LSP):** chains up to 8 read-only commands via `&&` (`search` w/ `-o`/`-c`/`--no-inline`, `regex`/`-r` w/ `-o`, `files`, `outline`, `symbol <path:sym1,sym2...> [--start-line N]`, `status`) on the warm daemon with partial-batch fault tolerance, `<=150L` Cascade Auto-Inline, and full AST symbol reads (byte-bounded by `SMGREP_MAX_OUTPUT_BYTES`; raw line-range `read` stays disabled; `repo-map`/`diff`/`recent` are omitted from agent `cli`).
-- **`--with-lsp` / `--toolset cli-hybrid` (adds lean `execute` via `CLI_HYBRID_EXECUTE_DTS` + hard `CLI_HYBRID_ALLOWED_METHODS` allowlist):** exposes `cli` plus `execute` scoped to `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status`, `smg.refs`, `smg.def` (hover kept internal), `smg.diag`, `smg.rename`, and `smg.edit`, blocking `search`/`lookup`/`regex`/`files`/`verify`/`hover`/`diff`/`recent` inside QuickJS.
+- **`--with-lsp` / `--toolset cli-hybrid` (adds lean `execute` via `CLI_HYBRID_EXECUTE_DTS` + hard `CLI_HYBRID_ALLOWED_METHODS` allowlist):** exposes `cli` plus `execute` scoped strictly to the 5 LSP/edit methods `smg.refs`, `smg.def` (hover kept internal), `smg.diag`, `smg.rename`, and `smg.edit` (with internal `"patch"` for literal edits), blocking `repoMap`/`outline`/`read`/`status`/`search`/`lookup`/`regex`/`files`/`verify`/`hover`/`diff`/`recent` inside QuickJS.
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 

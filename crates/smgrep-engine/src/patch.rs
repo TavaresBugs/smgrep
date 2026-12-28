@@ -12,6 +12,7 @@
 //! - Post-edit Tree-sitter syntax validation (`syntax_errors_delta` counting `ERROR`/`MISSING` nodes);
 //! - Shared `compute_compact_diff` helper.
 
+use crate::git::{is_pem_private_key_begin, is_pem_private_key_end, redact_inline_credentials};
 use crate::ignore_rules::{is_secret_filename, ALWAYS_IGNORED_DIRS};
 use crate::language::Language;
 use crate::outline::{
@@ -78,6 +79,64 @@ pub fn check_path_allowed_for_write(canon_root: &Path, canon_target: &Path) -> R
     Ok(())
 }
 
+fn push_redacted_hunk_lines(
+    all_lines: &[&str],
+    start: usize,
+    end: usize,
+    sign: char,
+    max_preview: usize,
+    out: &mut Vec<String>,
+) {
+    let mut in_pem = false;
+    for line in &all_lines[..start] {
+        if is_pem_private_key_begin(line) {
+            if !is_pem_private_key_end(line) {
+                in_pem = true;
+            }
+        } else if in_pem && is_pem_private_key_end(line) {
+            in_pem = false;
+        }
+    }
+
+    let mut emitted_pem = false;
+    let mut emitted_count = 0usize;
+    let mut remaining = 0usize;
+    let mut push_line = |formatted: String| {
+        if emitted_count < max_preview {
+            out.push(formatted);
+            emitted_count += 1;
+        } else {
+            remaining += 1;
+        }
+    };
+
+    for line in &all_lines[start..end] {
+        if in_pem {
+            if !emitted_pem {
+                push_line(format!("{sign}[redacted private key]"));
+                emitted_pem = true;
+            }
+            if is_pem_private_key_end(line) {
+                in_pem = false;
+                emitted_pem = false;
+            }
+            continue;
+        }
+        if is_pem_private_key_begin(line) {
+            push_line(format!("{sign}[redacted private key]"));
+            if !is_pem_private_key_end(line) {
+                in_pem = true;
+                emitted_pem = true;
+            }
+            continue;
+        }
+        push_line(format!("{sign}{}", redact_inline_credentials(line)));
+    }
+    if remaining > 0 {
+        out.push(format!("{sign}... ({remaining} more lines)"));
+    }
+}
+
 /// Computes a compact unified diff and approximate count of changed lines.
 /// Shared across `smg.patch`, `smg.edit`, and `lsp.rs`.
 pub fn compute_compact_diff(before: &str, after: &str) -> (usize, String) {
@@ -97,8 +156,10 @@ pub fn compute_compact_diff(before: &str, after: &str) -> (usize, String) {
         suffix += 1;
     }
 
-    let b_mid = &b_lines[prefix..b_lines.len() - suffix];
-    let a_mid = &a_lines[prefix..a_lines.len() - suffix];
+    let b_end = b_lines.len() - suffix;
+    let a_end = a_lines.len() - suffix;
+    let b_mid = &b_lines[prefix..b_end];
+    let a_mid = &a_lines[prefix..a_end];
     let changed = b_mid.len().max(a_mid.len());
     if changed == 0 {
         return (0, String::new());
@@ -113,18 +174,8 @@ pub fn compute_compact_diff(before: &str, after: &str) -> (usize, String) {
         a_mid.len()
     ));
     let max_preview = 24usize;
-    for l in b_mid.iter().take(max_preview) {
-        out.push(format!("-{l}"));
-    }
-    if b_mid.len() > max_preview {
-        out.push(format!("-... ({} more lines)", b_mid.len() - max_preview));
-    }
-    for l in a_mid.iter().take(max_preview) {
-        out.push(format!("+{l}"));
-    }
-    if a_mid.len() > max_preview {
-        out.push(format!("+... ({} more lines)", a_mid.len() - max_preview));
-    }
+    push_redacted_hunk_lines(&b_lines, prefix, b_end, '-', max_preview, &mut out);
+    push_redacted_hunk_lines(&a_lines, prefix, a_end, '+', max_preview, &mut out);
     (changed, out.join("\n"))
 }
 
@@ -549,5 +600,151 @@ mod p1_19_tests {
             after.contains("const b = () => 2;"),
             "sibling symbol destroyed!\n{after}"
         );
+    }
+
+    #[test]
+    fn compute_compact_diff_redacts_inline_credentials_and_pem_blocks() {
+        let old_tokens = [
+            "ghp_111111111111111111111111111111111111",
+            "github_pat_111111111111111111111111111111",
+            "AKIA1234567890ABCDEF",
+            "sk-proj-1111111111111111111111111111",
+            "AIza12345678901234567890123456789012345",
+            "xoxb-111111111111111111",
+            "glpat-1111111111111111111111",
+        ];
+        let new_tokens = [
+            "ghp_222222222222222222222222222222222222",
+            "github_pat_222222222222222222222222222222",
+            "AKIA0987654321FEDCBA",
+            "sk-proj-2222222222222222222222222222",
+            "AIza54321098765432109876543210987654321",
+            "xoxb-222222222222222222",
+            "glpat-2222222222222222222222",
+        ];
+        let before = format!(
+            "API_KEY=your_key_here\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            old_tokens[0],
+            old_tokens[1],
+            old_tokens[2],
+            old_tokens[3],
+            old_tokens[4],
+            old_tokens[5],
+            old_tokens[6],
+        );
+        let after = format!(
+            "API_KEY=your_key_here\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            new_tokens[0],
+            new_tokens[1],
+            new_tokens[2],
+            new_tokens[3],
+            new_tokens[4],
+            new_tokens[5],
+            new_tokens[6],
+        );
+        let (changed, diff) = compute_compact_diff(&before, &after);
+        assert_eq!(changed, 7);
+        for tok in old_tokens.into_iter().chain(new_tokens) {
+            assert!(
+                !diff.contains(tok),
+                "raw secret leaked in diff: {tok}\n{diff}"
+            );
+        }
+        assert_eq!(diff.matches("-[redacted secret]").count(), 7);
+        assert_eq!(diff.matches("+[redacted secret]").count(), 7);
+
+        // Placeholder text and ordinary code must stay intact.
+        let (_, plain_diff) = compute_compact_diff(
+            "API_KEY=your_key_here\nlet a = 1;\n",
+            "API_KEY=your_key_here\nlet a = 2;\n",
+        );
+        assert!(plain_diff.contains("-let a = 1;"));
+        assert!(plain_diff.contains("+let a = 2;"));
+        assert!(!plain_diff.contains("[redacted"));
+        let (_, placeholder_diff) =
+            compute_compact_diff("API_KEY=your_key_here\n", "API_KEY=your_key_here_v2\n");
+        assert!(placeholder_diff.contains("-API_KEY=your_key_here"));
+        assert!(placeholder_diff.contains("+API_KEY=your_key_here_v2"));
+
+        // Full PEM private key block redaction.
+        let pem_before = "const k = `\nlet ok = true;\n`;\n";
+        let pem_after = "const k = `\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAoldbody123456\nSECONDSECRETBODYLINE7890\n-----END RSA PRIVATE KEY-----\n`;\n";
+        let (_, pem_diff) = compute_compact_diff(pem_before, pem_after);
+        assert!(
+            pem_diff.contains("+[redacted private key]"),
+            "diff={pem_diff}"
+        );
+        assert!(!pem_diff.contains("MIIEowIBAAKCAQEAoldbody123456"));
+        assert!(!pem_diff.contains("SECONDSECRETBODYLINE7890"));
+        assert!(!pem_diff.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(!pem_diff.contains("END RSA PRIVATE KEY"));
+
+        // Single-line edit inside an existing PEM private key block.
+        let mid_before = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIoldsecretline111111\nKEEPSECRETBODYLINE222222\n-----END EC PRIVATE KEY-----\n";
+        let mid_after = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEInewsecretline999999\nKEEPSECRETBODYLINE222222\n-----END EC PRIVATE KEY-----\n";
+        let (mid_changed, mid_diff) = compute_compact_diff(mid_before, mid_after);
+        assert_eq!(mid_changed, 1);
+        assert!(
+            mid_diff.contains("-[redacted private key]"),
+            "diff={mid_diff}"
+        );
+        assert!(
+            mid_diff.contains("+[redacted private key]"),
+            "diff={mid_diff}"
+        );
+        assert!(!mid_diff.contains("MHcCAQEEIoldsecretline111111"));
+        assert!(!mid_diff.contains("MHcCAQEEInewsecretline999999"));
+    }
+
+    #[test]
+    fn patch_file_and_edit_symbol_redact_secrets_in_returned_diff() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("creds.rs");
+        let old_secret = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new_secret = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let sym_new_secret = "sk-proj-cccccccccccccccccccccccccccc";
+        std::fs::write(
+            &file,
+            format!("pub fn token() -> &'static str {{\n    \"{old_secret}\"\n}}\n"),
+        )
+        .unwrap();
+
+        let patched = patch_file(
+            dir.path(),
+            "creds.rs",
+            old_secret,
+            new_secret,
+            &PatchOptions::default(),
+        )
+        .unwrap();
+        assert!(patched.ok);
+        assert!(
+            patched.diff.contains("[redacted secret]"),
+            "diff={}",
+            patched.diff
+        );
+        assert!(!patched.diff.contains(old_secret));
+        assert!(!patched.diff.contains(new_secret));
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk.contains(new_secret));
+
+        let edited = edit_symbol_native(
+            dir.path(),
+            "creds.rs",
+            "token",
+            &format!("pub fn token() -> &'static str {{\n    \"{sym_new_secret}\"\n}}"),
+            None,
+        )
+        .unwrap();
+        assert!(edited.ok);
+        assert!(
+            edited.diff.contains("[redacted secret]"),
+            "diff={}",
+            edited.diff
+        );
+        assert!(!edited.diff.contains(new_secret));
+        assert!(!edited.diff.contains(sym_new_secret));
+        let on_disk_after = std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk_after.contains(sym_new_secret));
     }
 }

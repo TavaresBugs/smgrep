@@ -4,7 +4,7 @@
       "command": "smgrep",
       "args": ["mcp", "--toolset", "cli-hybrid", "--root", "."],
       "env": {
-        "SMGREP_LOG": "warn"
+        "RUST_LOG": "warn"
       }
     }
   }

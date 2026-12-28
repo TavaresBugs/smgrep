@@ -12,13 +12,21 @@ use tree_sitter::{Language as TsLanguage, Node, Parser};
 const MAX_SIGNATURE_CHARS: usize = 160;
 
 pub fn extract_outline(workspace_root: &Path, path: &str) -> Result<Vec<SymbolOutline>> {
+    extract_outline_with_allow_ignored(
+        workspace_root,
+        path,
+        crate::ignore_rules::allow_ignored_read_from_env(),
+    )
+}
+
+pub fn extract_outline_with_allow_ignored(
+    workspace_root: &Path,
+    path: &str,
+    allow_ignored: bool,
+) -> Result<Vec<SymbolOutline>> {
     let resolved = resolve_workspace_path_with_suggestions(workspace_root, path)?;
     let canon_root = workspace_root.canonicalize()?;
-    crate::ignore_rules::check_path_allowed_for_read(
-        &canon_root,
-        &resolved,
-        crate::ignore_rules::allow_ignored_read_from_env(),
-    )?;
+    crate::ignore_rules::check_path_allowed_for_read(&canon_root, &resolved, allow_ignored)?;
     if !resolved.is_file() {
         bail!("Path is not a regular file: {path}");
     }

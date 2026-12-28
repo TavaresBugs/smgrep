@@ -53,7 +53,7 @@ struct SearchArgs {
     /// Include full chunk contents (default: false / skim-first)
     #[arg(short = 'c', long)]
     content: bool,
-    /// Maximum hits per file (default: 1 when limit <= 8, otherwise 2)
+    /// Maximum hits per file (default: 1 when limit <= 8, otherwise 5)
     #[arg(long)]
     per_file: Option<usize>,
     /// Maximum hits returned (default: 8 for semantic search, 20 with -r)
@@ -257,7 +257,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Semantic search, same as `smgrep "<query>"`: prints code by default; -o, -m, -c, --snippet, --json or a mode flag print locations
+    /// Semantic search, same as `smgrep "<query>"`: prints code by default; -o, -m, -c, --snippet, --per-file, --strict, --json, --jsonl, or a mode flag print locations
     Search {
         /// What the code does (up to 4 independent concepts; avoid paraphrasing one flow across descriptions)
         #[arg(required = true)]
@@ -297,6 +297,9 @@ enum Commands {
         /// Override .smgrep.toml [verify].commands with a single shell command
         #[arg(long)]
         cmd: Option<String>,
+        /// Run only configured/detected verify commands matching this case-insensitive substring
+        #[arg(long, value_name = "PATTERN")]
+        filter: Option<String>,
         /// Emit compact JSON verification report
         #[arg(long)]
         json: bool,
@@ -342,7 +345,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Start stdio Code Mode MCP server exposing `execute` with `smg.*`
+    /// Start stdio MCP server (`hybrid`: search/grep/execute; `cli`: batched locator; `cli-hybrid`: cli + LSP/edit execute)
     Mcp {
         /// MCP transport mode (only 'stdio' is supported)
         #[arg(long, default_value = "stdio")]
@@ -420,7 +423,7 @@ enum DaemonAction {
         /// Idle timeout before closing inactive workspace watchers (default: 600)
         #[arg(long, default_value_t = DEFAULT_WORKSPACE_IDLE_SECS)]
         workspace_idle_secs: u64,
-        /// Idle timeout before closing on-demand Serena LSP bridge (default: 600)
+        /// Idle timeout before closing idle on-demand LSP servers (default: 600)
         #[arg(long, env = "SMGREP_LSP_IDLE_SECS", default_value_t = DEFAULT_LSP_IDLE_SECS)]
         lsp_idle_secs: u64,
         /// Keep daemon attached to the current terminal
@@ -431,6 +434,13 @@ enum DaemonAction {
     Stop,
     /// Show daemon health, loaded models, and active workspaces
     Status,
+}
+
+fn build_verify_options(cmd: Option<String>, filter: Option<String>) -> VerifyOptions {
+    VerifyOptions {
+        command: cmd,
+        filter,
+    }
 }
 
 fn build_regex_options(
@@ -1057,13 +1067,8 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
                 println!("{}", res.text);
             }
         }
-        Commands::Verify { cmd, json } => {
-            let res = backend
-                .verify(&VerifyOptions {
-                    command: cmd,
-                    ..VerifyOptions::default()
-                })
-                .await?;
+        Commands::Verify { cmd, filter, json } => {
+            let res = backend.verify(&build_verify_options(cmd, filter)).await?;
             if json {
                 print_compact_json(&res)?;
             } else {
@@ -1627,5 +1632,49 @@ mod tests {
             assert!(!clean.removed);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_filter_flag_parses_wires_and_renders_help() {
+        let filtered = Cli::try_parse_from(["smgrep", "verify", "--filter", "clippy"]).unwrap();
+        match filtered.command {
+            Some(Commands::Verify { cmd, filter, json }) => {
+                assert!(!json);
+                let opts = build_verify_options(cmd, filter);
+                assert_eq!(opts.command, None);
+                assert_eq!(opts.filter.as_deref(), Some("clippy"));
+            }
+            _ => panic!("expected verify command"),
+        }
+
+        let both = Cli::try_parse_from([
+            "smgrep",
+            "verify",
+            "--cmd",
+            "cargo test",
+            "--filter",
+            "test",
+            "--json",
+        ])
+        .unwrap();
+        match both.command {
+            Some(Commands::Verify { cmd, filter, json }) => {
+                assert!(json);
+                let opts = build_verify_options(cmd, filter);
+                assert_eq!(opts.command.as_deref(), Some("cargo test"));
+                assert_eq!(opts.filter.as_deref(), Some("test"));
+            }
+            _ => panic!("expected verify command"),
+        }
+
+        let mut cmd = Cli::command();
+        let verify_cmd = cmd
+            .find_subcommand_mut("verify")
+            .expect("verify subcommand must exist");
+        let help = verify_cmd.render_long_help().to_string();
+        assert!(
+            help.contains("--filter <PATTERN>"),
+            "verify help missing --filter <PATTERN>:\n{help}"
+        );
     }
 }

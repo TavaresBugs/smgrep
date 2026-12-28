@@ -146,6 +146,19 @@ pub struct LlamaServerEmbedder {
     tokenizer: Option<Tokenizer>,
 }
 
+pub(super) fn resolve_embed_runtime_inputs<F, G>(
+    resolve_bin: F,
+    resolve_model: G,
+) -> Result<(String, PathBuf, Option<PathBuf>)>
+where
+    F: FnOnce() -> Result<String>,
+    G: FnOnce() -> Result<(PathBuf, Option<PathBuf>)>,
+{
+    let bin = resolve_bin()?;
+    let (gguf_path, tokenizer_path) = resolve_model()?;
+    Ok((bin, gguf_path, tokenizer_path))
+}
+
 impl LlamaServerEmbedder {
     pub fn new(spec: &'static ModelSpec) -> Result<Self> {
         let env_mmproj = std::env::var("SMGREP_EMBED_MMPROJ")
@@ -159,8 +172,10 @@ impl LlamaServerEmbedder {
     pub fn new_with_mmproj(spec: &'static ModelSpec, mmproj_path: Option<&Path>) -> Result<Self> {
         let gguf_cfg = llama_gguf_config(spec.id)
             .ok_or_else(|| anyhow!("Unsupported GGUF model preset: {}", spec.id))?;
-        let (gguf_path, tokenizer_path) = resolve_gguf_and_tokenizer(spec, &gguf_cfg)?;
-        let bin = resolve_llama_server_embed_bin()?;
+        let (bin, gguf_path, tokenizer_path) =
+            resolve_embed_runtime_inputs(resolve_llama_server_embed_bin, || {
+                resolve_gguf_and_tokenizer(spec, &gguf_cfg)
+            })?;
         let srv = LlamaServerProcess::spawn(&bin, &gguf_path, &gguf_cfg, spec, mmproj_path)?;
         let tokenizer = tokenizer_path.and_then(|p| Tokenizer::from_file(&p).ok());
 

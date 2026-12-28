@@ -535,7 +535,15 @@ fn match_secret_token(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn redact_inline_credentials(body: &str) -> String {
+pub(crate) fn is_pem_private_key_begin(line: &str) -> bool {
+    line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")
+}
+
+pub(crate) fn is_pem_private_key_end(line: &str) -> bool {
+    line.contains("-----END ") && line.contains("PRIVATE KEY-----")
+}
+
+pub(crate) fn redact_inline_credentials(body: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::new();
     let mut last_copy = 0;
@@ -662,16 +670,16 @@ pub fn redact_secret_patch(raw_patch: &str) -> String {
         };
 
         if in_private_key_block {
-            if body.contains("-----END ") && body.contains("PRIVATE KEY-----") {
+            if is_pem_private_key_end(body) {
                 in_private_key_block = false;
             }
             continue;
         }
-        if body.contains("-----BEGIN ") && body.contains("PRIVATE KEY-----") {
+        if is_pem_private_key_begin(body) {
             out.push_str(prefix);
             out.push_str("[redacted private key]");
             out.push_str(eol);
-            if !(body.contains("-----END ") && body.contains("PRIVATE KEY-----")) {
+            if !is_pem_private_key_end(body) {
                 in_private_key_block = true;
             }
             continue;

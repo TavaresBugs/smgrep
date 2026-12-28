@@ -1,6 +1,5 @@
 //! Multi-repository `axum` HTTP daemon server, file watchers, and idle shutdown loop.
 
-use super::client::percent_decode_header_value;
 use super::discovery::{
     constant_time_eq, current_binary_fingerprint, generate_auth_token, remove_discovery_if_pid,
     unix_now_secs, write_discovery_atomic, DaemonConfig, DEFAULT_EMBEDDER_IDLE_SECS,
@@ -17,7 +16,7 @@ use crate::embedder::LexOnlyEmbedder;
 use crate::files::list_files;
 use crate::git::{git_diff, git_recent};
 use crate::lsp::LspManager;
-use crate::outline::extract_outline;
+use crate::outline::extract_outline_with_allow_ignored;
 use crate::patch::{edit_symbol_native, patch_file};
 use crate::read::{read_lines_with_allow_ignored, read_symbol_with_options};
 use crate::regex_search::regex_search_with_allow_ignored;
@@ -417,7 +416,6 @@ impl DaemonState {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ClientEnvOverrides {
     verify_timeout_secs: Option<u64>,
-    trust_file: Option<PathBuf>,
     allow_ignored_read: Option<bool>,
     max_output_bytes: Option<usize>,
     lmdb_map_mb: Option<usize>,
@@ -438,11 +436,6 @@ impl ClientEnvOverrides {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&secs| secs >= 1);
 
-        let trust_file = header_str("x-smgrep-trust-file")
-            .and_then(percent_decode_header_value)
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-
         let allow_ignored_read = header_str("x-smgrep-allow-ignored-read")
             .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
@@ -460,7 +453,6 @@ impl ClientEnvOverrides {
 
         Self {
             verify_timeout_secs,
-            trust_file,
             allow_ignored_read,
             max_output_bytes,
             lmdb_map_mb,
@@ -663,18 +655,25 @@ async fn handle_files(
 
 async fn handle_outline(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     Json(req): Json<OutlineRequest>,
 ) -> std::result::Result<Json<Vec<SymbolOutline>>, ApiError> {
     state.touch_global();
+    let env_ov = ClientEnvOverrides::from_headers(&headers);
+    let allow_ignored = env_ov
+        .allow_ignored_read
+        .unwrap_or_else(crate::ignore_rules::allow_ignored_read_from_env);
     let ws = state
         .get_or_register_workspace(&req.root, false)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
-    let syms = tokio::task::spawn_blocking(move || extract_outline(&root, &req.path))
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-        .map_err(ApiError::internal)?;
+    let syms = tokio::task::spawn_blocking(move || {
+        extract_outline_with_allow_ignored(&root, &req.path, allow_ignored)
+    })
+    .await
+    .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+    .map_err(ApiError::internal)?;
     Ok(Json(syms))
 }
 
@@ -1008,12 +1007,7 @@ async fn handle_verify(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let root = ws.root.clone();
     let res = tokio::task::spawn_blocking(move || {
-        run_verify_with_overrides(
-            &root,
-            &req.opts,
-            env_ov.trust_file.as_deref(),
-            env_ov.verify_timeout_secs,
-        )
+        run_verify_with_overrides(&root, &req.opts, None, env_ov.verify_timeout_secs)
     })
     .await
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
@@ -1419,7 +1413,6 @@ pub async fn run_daemon_foreground(config: DaemonConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::client::percent_encode_header_value;
     use super::*;
 
     #[test]
@@ -1428,10 +1421,6 @@ mod tests {
         headers.insert(
             "x-smgrep-verify-timeout-secs",
             HeaderValue::from_static("12"),
-        );
-        headers.insert(
-            "x-smgrep-trust-file",
-            HeaderValue::from_str(&percent_encode_header_value("café/trusted.json")).unwrap(),
         );
         headers.insert(
             "x-smgrep-allow-ignored-read",
@@ -1443,7 +1432,6 @@ mod tests {
 
         let ov = ClientEnvOverrides::from_headers(&headers);
         assert_eq!(ov.verify_timeout_secs, Some(12));
-        assert_eq!(ov.trust_file, Some(PathBuf::from("café/trusted.json")));
         assert_eq!(ov.allow_ignored_read, Some(true));
         assert_eq!(ov.max_output_bytes, Some(256));
         assert_eq!(ov.lmdb_map_mb, Some(1024));
@@ -1454,7 +1442,6 @@ mod tests {
             "x-smgrep-verify-timeout-secs",
             HeaderValue::from_static("0"),
         );
-        bad.insert("x-smgrep-trust-file", HeaderValue::from_static("%ZZ"));
         bad.insert("x-smgrep-allow-ignored-read", HeaderValue::from_static("0"));
         bad.insert("x-smgrep-max-output-bytes", HeaderValue::from_static("0"));
         bad.insert("x-smgrep-lmdb-map-mb", HeaderValue::from_static("0"));
@@ -1462,7 +1449,6 @@ mod tests {
 
         let bad_ov = ClientEnvOverrides::from_headers(&bad);
         assert_eq!(bad_ov.verify_timeout_secs, None);
-        assert_eq!(bad_ov.trust_file, None);
         assert_eq!(bad_ov.allow_ignored_read, Some(false));
         assert_eq!(bad_ov.max_output_bytes, None);
         assert_eq!(bad_ov.lmdb_map_mb, None);

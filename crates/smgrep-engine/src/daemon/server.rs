@@ -23,7 +23,6 @@ use crate::read::{read_lines_with_allow_ignored, read_symbol_with_options};
 use crate::regex_search::regex_search_with_allow_ignored;
 use crate::repo_config::{RepoConfig, CONFIG_FILENAME};
 use crate::repo_map::{build_repo_map, RepoMapResult};
-use crate::reranker::Reranker;
 use crate::search::{hybrid_search, hybrid_search_pair_with_backends};
 use crate::store::{
     clean_workspace_index, count_stale_files, index_status, index_workspace,
@@ -403,10 +402,8 @@ impl DaemonState {
             uptime_secs: self.started_instant.elapsed().as_secs(),
             active_workspaces,
             loaded_embedders: self.models.try_loaded_embedder_ids(),
-            reranker_loaded: self.models.try_is_reranker_loaded(),
             embedder_loads_total: self.models.embedder_loads_total(),
             daemon_idle_secs: self.config.daemon_idle_secs,
-            reranker_idle_secs: self.config.reranker_idle_secs,
             workspace_idle_secs: self.config.workspace_idle_secs,
             lsp_idle_secs: self.lsp.idle_secs(),
             active_lsp_sessions: self.lsp.try_active_session_roots(),
@@ -746,18 +743,6 @@ async fn handle_read_symbol(
     Ok(Json(res))
 }
 
-struct PoolRerankerAdapter {
-    pool: Arc<ModelPool>,
-    handle: tokio::runtime::Handle,
-}
-
-impl Reranker for PoolRerankerAdapter {
-    fn rerank(&mut self, query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
-        self.handle
-            .block_on(self.pool.rerank_docs(query, documents))
-    }
-}
-
 async fn handle_search(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<SearchRequest>,
@@ -794,19 +779,11 @@ async fn handle_search(
     let root = ws.root.clone();
     let query = req.query.clone();
     let opts = req.opts.clone();
-    let pool = Arc::clone(&state.models);
-    let handle = tokio::runtime::Handle::current();
 
     let hits = if opts.mode == SearchMode::Lex {
         tokio::task::spawn_blocking(move || {
-            let mut adapter = PoolRerankerAdapter { pool, handle };
-            let rr_opt: Option<&mut dyn Reranker> = if opts.rerank {
-                Some(&mut adapter)
-            } else {
-                None
-            };
             let mut lex_emb = LexOnlyEmbedder::new(model_id, dimensions);
-            hybrid_search(&root, &query, &opts, &mut lex_emb, rr_opt)
+            hybrid_search(&root, &query, &opts, &mut lex_emb)
         })
         .await
         .map_err(|e| ApiError::internal(anyhow!("{e}")))?
@@ -818,18 +795,10 @@ async fn handle_search(
             .await
             .map_err(ApiError::internal)?;
         let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let mut adapter = PoolRerankerAdapter { pool, handle };
-            let rr_opt: Option<&mut dyn Reranker> = if opts.rerank {
-                Some(&mut adapter)
-            } else {
-                None
-            };
-            hybrid_search(&root, &query, &opts, emb_guard.as_mut(), rr_opt)
-        })
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("{e}")))?
-        .map_err(ApiError::internal)?
+        tokio::task::spawn_blocking(move || hybrid_search(&root, &query, &opts, emb_guard.as_mut()))
+            .await
+            .map_err(|e| ApiError::internal(anyhow!("{e}")))?
+            .map_err(ApiError::internal)?
     };
 
     Ok((headers, Json(hits)))
@@ -878,23 +847,8 @@ async fn handle_search_pair(
     let query = req.query.clone();
     let sem_opts = req.sem_opts.clone();
     let hybrid_opts = req.hybrid_opts.clone();
-    let pool = Arc::clone(&state.models);
-    let handle = tokio::runtime::Handle::current();
     let (sem_hits, hybrid_hits) = tokio::task::spawn_blocking(move || {
-        let mut adapter = PoolRerankerAdapter { pool, handle };
-        let rr_opt: Option<&mut dyn Reranker> = if sem_opts.rerank {
-            Some(&mut adapter)
-        } else {
-            None
-        };
-        hybrid_search_pair_with_backends(
-            &root,
-            &query,
-            &sem_opts,
-            &hybrid_opts,
-            emb_guard.as_mut(),
-            rr_opt,
-        )
+        hybrid_search_pair_with_backends(&root, &query, &sem_opts, &hybrid_opts, emb_guard.as_mut())
     })
     .await
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
@@ -1331,12 +1285,6 @@ pub async fn start_daemon(config: DaemonConfig, models: Arc<ModelPool>) -> Resul
             tokio::select! {
                 _ = &mut idle_stop_rx => break,
                 _ = ticker.tick() => {
-                    if idle_state.config.reranker_idle_secs > 0 {
-                        idle_state
-                            .models
-                            .unload_reranker_if_idle(Duration::from_secs(idle_state.config.reranker_idle_secs))
-                            .await;
-                    }
                     let emb_idle = std::env::var("SMGREP_EMBEDDER_IDLE_SECS")
                         .ok()
                         .and_then(|v| v.parse::<u64>().ok())

@@ -9,7 +9,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_DAEMON_PORT: u16 = 4444;
 pub const DEFAULT_DAEMON_IDLE_SECS: u64 = 1800;
-pub const DEFAULT_RERANKER_IDLE_SECS: u64 = 300;
 pub const DEFAULT_EMBEDDER_IDLE_SECS: u64 = 600;
 pub const DEFAULT_WORKSPACE_IDLE_SECS: u64 = 600;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 250;
@@ -23,7 +22,6 @@ pub struct DaemonConfig {
     pub runtime_dir: PathBuf,
     pub debounce_ms: u64,
     pub daemon_idle_secs: u64,
-    pub reranker_idle_secs: u64,
     pub workspace_idle_secs: u64,
     pub idle_check_interval_ms: u64,
     pub lsp: LspBridgeConfig,
@@ -43,7 +41,6 @@ impl Default for DaemonConfig {
             runtime_dir: default_runtime_dir(),
             debounce_ms: DEFAULT_DEBOUNCE_MS,
             daemon_idle_secs: DEFAULT_DAEMON_IDLE_SECS,
-            reranker_idle_secs: DEFAULT_RERANKER_IDLE_SECS,
             workspace_idle_secs: DEFAULT_WORKSPACE_IDLE_SECS,
             idle_check_interval_ms: 1000,
             lsp: LspBridgeConfig::default(),

@@ -92,8 +92,6 @@ impl SandboxRunner {
         let search_opts = SearchOptions {
             path: opts.path.clone(),
             mode: opts.mode,
-            rerank: opts.rerank,
-            rerank_top: opts.rerank_top.unwrap_or(default_opts.rerank_top),
             per_file: opts.per_file.unwrap_or(default_opts.per_file),
             content: opts.content && !opts.files_only,
             snippet_lines: if opts.files_only || opts.content {
@@ -750,8 +748,6 @@ impl SandboxRunner {
             limit: if opts.glob.is_some() { 10 } else { 3 },
             content: false,
             mode: SearchMode::Hybrid,
-            rerank: false,
-            rerank_top: 0,
             path: path_filter,
             per_file: 1,
             strict: false,

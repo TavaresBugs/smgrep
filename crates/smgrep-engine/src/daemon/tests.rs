@@ -58,45 +58,6 @@ fn start_lock_prevents_double_acquire_and_recovers_dead_pid() {
 }
 
 #[tokio::test]
-async fn p1_23_reranker_loaded_stays_true_during_scoring() {
-    use super::pool::ModelPool;
-    use crate::reranker::Reranker;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    struct SlowReranker(std::sync::Arc<std::sync::atomic::AtomicBool>);
-    impl Reranker for SlowReranker {
-        fn rerank(
-            &mut self,
-            _query: &str,
-            documents: &[String],
-        ) -> anyhow::Result<Vec<(usize, f32)>> {
-            std::thread::sleep(Duration::from_millis(80));
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok((0..documents.len()).map(|i| (i, 1.0)).collect())
-        }
-    }
-
-    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ran_clone = Arc::clone(&ran);
-    let pool = Arc::new(ModelPool::with_factories(
-        Arc::new(|_| anyhow::bail!("unused")),
-        Arc::new(move || Ok(Box::new(SlowReranker(Arc::clone(&ran_clone))))),
-    ));
-
-    let p = Arc::clone(&pool);
-    let task = tokio::spawn(async move { p.rerank_docs("q", &["doc".to_string()]).await });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        pool.try_is_reranker_loaded(),
-        "try_is_reranker_loaded must stay true while rerank is executing"
-    );
-    let out = task.await.unwrap().unwrap();
-    assert_eq!(out.len(), 1);
-    assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
-}
-
-#[tokio::test]
 async fn p1_24_stop_stale_daemon_times_out_cleanly_on_hung_server() {
     use super::client::DaemonClient;
     use super::discovery::{current_binary_fingerprint, write_discovery_atomic};

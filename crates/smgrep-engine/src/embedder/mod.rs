@@ -1,26 +1,21 @@
 //! Local embedding providers:
-//! - `LlamaServerEmbedder` (`embeddinggemma-2-q8-768`, `nemotron-3.5-embed-q6-1024`, `qwen3-emb-0.6b-gguf`)
-//! - `FastEmbedProvider` (`bge-small`, `nomic-v1.5`, `jina-code`, `minilm`, `bge-small-q`)
+//! - `LlamaServerEmbedder` (`embeddinggemma-2-q8-768`, `embeddinggemma-2-q8-512`, `embeddinggemma-2-q8-256`)
 //! - `MockEmbedder` deterministic hasher for offline tests
 
 mod llama_server;
 mod mock;
-mod onnx;
 #[cfg(test)]
 mod tests;
 
 pub use llama_server::{
     check_llama_server_capabilities, floor_char_boundary_utf8, inspect_mmproj_status_for_model,
-    inspect_nemotron_mmproj_status, llama_server_embed_args, llama_server_embed_args_for,
-    parse_llama_server_capabilities, resolve_gemma2_mmproj_path, resolve_llama_server_embed_bin,
-    resolve_nemotron_mmproj_path, LlamaServerCapabilities, LlamaServerEmbedder, MmprojCacheStatus,
-    QWEN3_GGUF_SHA256,
+    llama_server_embed_args, llama_server_embed_args_for, parse_llama_server_capabilities,
+    resolve_gemma2_mmproj_path, resolve_llama_server_embed_bin, LlamaServerCapabilities,
+    LlamaServerEmbedder, MmprojCacheStatus,
 };
-pub(crate) use llama_server::{http_request_json, read_stderr_tail};
 pub use mock::MockEmbedder;
-pub use onnx::FastEmbedProvider;
 
-use crate::models::{resolve_model_spec, ModelProvider};
+use crate::models::resolve_model_spec;
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -75,7 +70,7 @@ pub trait Embedder: Send + Sync {
 }
 
 /// Zero-cost stub embedder used in `--lex` (BM25-only) search mode to avoid
-/// initializing `llama-server` or ONNX models on lexical-only queries.
+/// initializing `llama-server` on lexical-only queries.
 pub struct LexOnlyEmbedder {
     model_id: String,
     dimensions: usize,
@@ -111,10 +106,7 @@ impl Embedder for LexOnlyEmbedder {
 /// Builds the real embedder for the requested preset/model id.
 pub fn create_embedder(model_id: &str) -> Result<Box<dyn Embedder>> {
     let spec = resolve_model_spec(model_id)?;
-    match spec.provider {
-        ModelProvider::LlamaServerGguf => Ok(Box::new(LlamaServerEmbedder::new(spec)?)),
-        ModelProvider::FastEmbed => Ok(Box::new(FastEmbedProvider::new(spec)?)),
-    }
+    Ok(Box::new(LlamaServerEmbedder::new(spec)?))
 }
 
 pub(super) fn l2_normalize(slice: &[f32], target_dim: usize) -> Result<Vec<f32>> {

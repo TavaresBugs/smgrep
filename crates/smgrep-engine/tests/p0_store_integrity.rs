@@ -85,7 +85,6 @@ fn p0_03_failed_force_rebuild_preserves_existing_index() {
             ..Default::default()
         },
         &mut good,
-        None,
     )
     .unwrap();
     assert!(
@@ -160,7 +159,6 @@ fn p0_05_ineligible_file_transitions_purge_stale_chunks() {
                 ..Default::default()
             },
             &mut emb,
-            None,
         )
         .unwrap();
         assert!(
@@ -205,7 +203,6 @@ fn r1_same_second_same_size_edit_is_reindexed_and_detected_as_stale() {
             ..Default::default()
         },
         &mut emb,
-        None,
     )
     .unwrap();
     assert!(
@@ -222,7 +219,6 @@ fn r1_same_second_same_size_edit_is_reindexed_and_detected_as_stale() {
             ..Default::default()
         },
         &mut emb,
-        None,
     )
     .unwrap();
     assert!(
@@ -290,7 +286,6 @@ fn r1_legacy_manifest_without_mtime_nanos_deserializes_and_detects_edit() {
             ..Default::default()
         },
         &mut emb,
-        None,
     )
     .unwrap();
     assert!(
@@ -307,7 +302,6 @@ fn r1_legacy_manifest_without_mtime_nanos_deserializes_and_detects_edit() {
             ..Default::default()
         },
         &mut emb,
-        None,
     )
     .unwrap();
     assert!(

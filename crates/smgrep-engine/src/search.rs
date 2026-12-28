@@ -1,17 +1,88 @@
-//! Hybrid search pipeline (Arroy vector + Tantivy BM25 + RRF + optional ONNX FP16 reranker +
-//! post-rerank hygiene + `% match` scoring + centered anchor `--snippet`).
+//! Hybrid search pipeline (Arroy vector + Tantivy BM25 + RRF + hygiene penalties +
+//! `% match` scoring + centered anchor `--snippet`).
 
 use crate::chunker::CodeChunk;
 use crate::embedder::Embedder;
-use crate::reranker::{
-    calibrate_stage1_rrf_pct, fuse_and_calibrate_rerank, rrf_fusion, z_normalize, Reranker,
-    DEFAULT_RRF_K, DEFAULT_STRICT_THRESHOLD,
-};
 use crate::store::{HybridStore, IndexManifest, INDEX_DIR_NAME};
 use anyhow::{bail, Context, Result};
 use smgrep_core::{SearchHit, SearchMode, SearchOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+pub const DEFAULT_RRF_K: f32 = 60.0;
+pub const DEFAULT_STRICT_THRESHOLD: f32 = 0.48;
+
+#[derive(Debug, Clone)]
+pub struct FusedCandidate {
+    pub chunk_id: u32,
+    pub rrf_score: f32,
+}
+
+/// Combines ranked vector and BM25 lists using Reciprocal Rank Fusion.
+pub fn rrf_fusion(
+    vector_hits: &[(u32, f32)],
+    bm25_hits: &[(u32, f32)],
+    k: f32,
+) -> Vec<FusedCandidate> {
+    let mut scores: HashMap<u32, f32> = HashMap::new();
+
+    for (rank, (chunk_id, _)) in vector_hits.iter().enumerate() {
+        *scores.entry(*chunk_id).or_insert(0.0) += 1.0 / (k + rank as f32 + 1.0);
+    }
+    for (rank, (chunk_id, _)) in bm25_hits.iter().enumerate() {
+        *scores.entry(*chunk_id).or_insert(0.0) += 1.0 / (k + rank as f32 + 1.0);
+    }
+
+    let mut fused: Vec<FusedCandidate> = scores
+        .into_iter()
+        .map(|(chunk_id, rrf_score)| FusedCandidate {
+            chunk_id,
+            rrf_score,
+        })
+        .collect();
+
+    fused.sort_by(|a, b| {
+        b.rrf_score
+            .partial_cmp(&a.rrf_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.chunk_id.cmp(&b.chunk_id))
+    });
+    fused
+}
+
+/// Numerically stable sigmoid.
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x.clamp(-30.0, 30.0)).exp())
+}
+
+/// Converts `z_rrf` into a calibrated `%` (`0.0..=100.0`).
+pub fn calibrate_stage1_rrf_pct(z_rrf: f32) -> f32 {
+    let pct = 100.0 * sigmoid(1.25 * z_rrf - 0.45);
+    (pct * 100.0).round() / 100.0
+}
+
+/// Z-score normalizes a slice of scores per query.
+pub fn z_normalize(values: &[f32]) -> Vec<f32> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let n = values.len() as f32;
+    let mean = values.iter().copied().sum::<f32>() / n;
+    let var = values
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / n;
+    let std = var.sqrt();
+    if std < 1e-6 {
+        vec![0.0; values.len()]
+    } else {
+        values.iter().map(|v| (*v - mean) / std).collect()
+    }
+}
 
 struct SearchScope {
     allowed_ids: Option<HashSet<u32>>,
@@ -172,7 +243,7 @@ fn collect_hybrid_candidates(
     )
 }
 
-fn stage1_fallback(candidates: Vec<(CodeChunk, f32)>) -> Vec<(CodeChunk, f32, f32)> {
+fn calibrate_stage1_candidates(candidates: Vec<(CodeChunk, f32)>) -> Vec<(CodeChunk, f32, f32)> {
     let raw_rrf: Vec<f32> = candidates.iter().map(|(_, s)| *s).collect();
     let z_rrf = z_normalize(&raw_rrf);
     candidates
@@ -180,72 +251,6 @@ fn stage1_fallback(candidates: Vec<(CodeChunk, f32)>) -> Vec<(CodeChunk, f32, f3
         .zip(z_rrf)
         .map(|((ch, s), z)| (ch, s, calibrate_stage1_rrf_pct(z)))
         .collect()
-}
-
-fn rerank_and_calibrate(
-    candidates: Vec<(CodeChunk, f32)>,
-    query: &str,
-    scope: &SearchScope,
-    opts: &SearchOptions,
-    rerank_top: usize,
-    per_file: usize,
-    reranker: Option<&mut dyn Reranker>,
-) -> Result<Vec<(CodeChunk, f32, f32)>> {
-    if !opts.rerank {
-        return Ok(stage1_fallback(candidates));
-    }
-
-    let Some(rr) = reranker else {
-        tracing::warn!("rerank requested, but no reranker backend is available; falling back to stage-1 scores");
-        return Ok(stage1_fallback(candidates));
-    };
-    let mut rr_per_file: HashMap<String, usize> = HashMap::new();
-    let mut slice: Vec<(CodeChunk, f32)> = Vec::with_capacity(rerank_top);
-    let rr_cap = per_file.max(5);
-    for (ch, sc) in &candidates {
-        let cnt = rr_per_file.entry(ch.path.clone()).or_insert(0);
-        if *cnt >= rr_cap {
-            continue;
-        }
-        *cnt += 1;
-        slice.push((ch.clone(), *sc));
-        if slice.len() >= rerank_top {
-            break;
-        }
-    }
-    let docs: Vec<String> = slice
-        .iter()
-        .map(|(ch, _)| format_reranker_doc(ch))
-        .collect();
-    let rrf_scores: Vec<f32> = slice.iter().map(|(_, s)| *s).collect();
-    let rerank_raw = match rr.rerank(query, &docs) {
-        Ok(scores) => scores,
-        Err(err) => {
-            tracing::warn!("reranker failed ({err}); falling back to stage-1 scores");
-            return Ok(stage1_fallback(candidates));
-        }
-    };
-    let calibrated = fuse_and_calibrate_rerank(&rerank_raw, &rrf_scores);
-
-    let mut ranked: Vec<(CodeChunk, f32, f32)> = calibrated
-        .into_iter()
-        .filter_map(|(idx, score, pct)| slice.get(idx).map(|(ch, _)| (ch.clone(), score, pct)))
-        .collect();
-
-    for (chunk, score, match_pct) in &mut ranked {
-        let post_mult = post_rerank_multiplier(
-            chunk,
-            query,
-            scope.explicit_docs_scope,
-            scope.explicit_data_scope,
-        );
-        if (post_mult - 1.0).abs() > f32::EPSILON {
-            *match_pct = (*match_pct * post_mult).clamp(0.0, 100.0);
-            *score *= post_mult;
-        }
-    }
-    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
-    Ok(ranked)
 }
 
 fn materialize_search_hits(
@@ -328,7 +333,7 @@ fn materialize_search_hits(
     hits
 }
 
-fn search_limits(opts: &SearchOptions) -> (usize, usize, usize, usize, usize) {
+fn search_limits(opts: &SearchOptions) -> (usize, usize, usize, usize) {
     let limit = if opts.limit == 0 { 8 } else { opts.limit };
     let per_file = if opts.per_file == 0 {
         if limit <= 8 {
@@ -339,28 +344,21 @@ fn search_limits(opts: &SearchOptions) -> (usize, usize, usize, usize, usize) {
     } else {
         opts.per_file
     };
-    let rerank_top = if opts.rerank_top == 0 {
-        40
-    } else {
-        opts.rerank_top
-    };
-    let retrieve_k = (limit * 6).max(rerank_top * 4).max(150);
+    let retrieve_k = (limit * 6).max(160);
     let pre_filter_cap = retrieve_k.max(250);
-    (limit, per_file, rerank_top, retrieve_k, pre_filter_cap)
+    (limit, per_file, retrieve_k, pre_filter_cap)
 }
 
-/// Runs hybrid search (`vector` + `BM25` via RRF `k = 60`), applying pre-Top-40
-/// docs/data/tests hygiene penalties, optional cross-encoder reranking,
-/// post-rerank calibration, `per_file`/`--strict`/`limit`, and centered `--snippet N`.
+/// Runs hybrid search (`vector` + `BM25` via RRF `k = 60`), applying docs/data/tests
+/// hygiene penalties, Stage-1 calibration, `per_file`/`--strict`/`limit`, and centered `--snippet N`.
 pub fn hybrid_search(
     workspace_root: &Path,
     query: &str,
     opts: &SearchOptions,
     embedder: &mut dyn Embedder,
-    reranker: Option<&mut dyn Reranker>,
 ) -> Result<Vec<SearchHit>> {
     let store = open_validated_store(workspace_root, embedder)?;
-    let (limit, per_file, rerank_top, retrieve_k, pre_filter_cap) = search_limits(opts);
+    let (limit, per_file, retrieve_k, pre_filter_cap) = search_limits(opts);
 
     let Some(scope) = resolve_search_scope(&store, opts)? else {
         return Ok(Vec::new());
@@ -377,9 +375,7 @@ pub fn hybrid_search(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let ranked = rerank_and_calibrate(
-        candidates, query, &scope, opts, rerank_top, per_file, reranker,
-    )?;
+    let ranked = calibrate_stage1_candidates(candidates);
     Ok(materialize_search_hits(
         ranked, query, opts, limit, per_file,
     ))
@@ -394,16 +390,13 @@ pub fn hybrid_search_pair_with_backends(
     sem_opts: &SearchOptions,
     hybrid_opts: &SearchOptions,
     embedder: &mut dyn Embedder,
-    reranker: Option<&mut dyn Reranker>,
 ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
     if query.trim().is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let store = open_validated_store(workspace_root, embedder)?;
-    let (sem_limit, sem_per_file, sem_rerank_top, sem_retrieve_k, sem_cap) =
-        search_limits(sem_opts);
-    let (hyb_limit, hyb_per_file, hyb_rerank_top, hyb_retrieve_k, hyb_cap) =
-        search_limits(hybrid_opts);
+    let (sem_limit, sem_per_file, sem_retrieve_k, sem_cap) = search_limits(sem_opts);
+    let (hyb_limit, hyb_per_file, hyb_retrieve_k, hyb_cap) = search_limits(hybrid_opts);
 
     let Some(sem_scope) = resolve_search_scope(&store, sem_opts)? else {
         return Ok((Vec::new(), Vec::new()));
@@ -439,15 +432,7 @@ pub fn hybrid_search_pair_with_backends(
         let sem_hits = if sem_cands.is_empty() {
             Vec::new()
         } else {
-            let ranked = rerank_and_calibrate(
-                sem_cands,
-                query,
-                &sem_scope,
-                sem_opts,
-                sem_rerank_top,
-                sem_per_file,
-                reranker,
-            )?;
+            let ranked = calibrate_stage1_candidates(sem_cands);
             materialize_search_hits(ranked, query, sem_opts, sem_limit, sem_per_file)
         };
         return Ok((sem_hits, Vec::new()));
@@ -493,15 +478,7 @@ pub fn hybrid_search_pair_with_backends(
     let sem_hits = if sem_cands.is_empty() {
         Vec::new()
     } else {
-        let ranked = rerank_and_calibrate(
-            sem_cands,
-            query,
-            &sem_scope,
-            sem_opts,
-            sem_rerank_top,
-            sem_per_file,
-            reranker,
-        )?;
+        let ranked = calibrate_stage1_candidates(sem_cands);
         materialize_search_hits(ranked, query, sem_opts, sem_limit, sem_per_file)
     };
 
@@ -521,22 +498,14 @@ pub fn hybrid_search_pair_with_backends(
     let hyb_hits = if hyb_cands.is_empty() {
         Vec::new()
     } else {
-        let ranked = rerank_and_calibrate(
-            hyb_cands,
-            query,
-            hyb_scope,
-            hybrid_opts,
-            hyb_rerank_top,
-            hyb_per_file,
-            None,
-        )?;
+        let ranked = calibrate_stage1_candidates(hyb_cands);
         materialize_search_hits(ranked, query, hybrid_opts, hyb_limit, hyb_per_file)
     };
 
     Ok((sem_hits, hyb_hits))
 }
 
-/// Unified hygiene (pre-Top-40 and post-rerank) preventing docs (`.md`), data files,
+/// Unified hygiene multiplier preventing docs (`.md`), data files,
 /// or test blocks/files (`tests/`, `e2e/`, `*.test.*`, `*.spec.*`, `#[cfg(test)]`) from crowding out source code.
 pub fn hygiene_multiplier(
     ch: &CodeChunk,
@@ -569,15 +538,6 @@ pub fn hygiene_multiplier(
     }
 
     1.0
-}
-
-pub fn post_rerank_multiplier(
-    ch: &CodeChunk,
-    query: &str,
-    explicit_docs_scope: bool,
-    explicit_data_scope: bool,
-) -> f32 {
-    hygiene_multiplier(ch, query, explicit_docs_scope, explicit_data_scope)
 }
 
 fn query_mentions_test(query: &str) -> bool {
@@ -720,23 +680,6 @@ fn has_leading_test_marker(content: &str) -> bool {
     }
 
     false
-}
-
-/// Formats a chunk with `File: {rel_path}\n{body}` header for the `Qwen3-Reranker-0.6B-Q8_0` cross-encoder.
-pub fn format_reranker_doc(ch: &CodeChunk) -> String {
-    let body = truncate_utf8(&ch.content, 4096);
-    format!("File: {}\n{}", ch.path, body)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 fn normalize_filter_prefix(raw: &str) -> String {
@@ -1096,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn post_rerank_penalty_keeps_code_above_markdown_and_tests() {
+    fn hygiene_multiplier_keeps_code_above_markdown_and_tests() {
         let md = dummy_chunk(
             "README.md",
             "h2",
@@ -1131,10 +1074,10 @@ mod tests {
         );
 
         let q = "como identificadores em camelCase são expandidos";
-        let md_mult = post_rerank_multiplier(&md, q, false, false);
-        let rs_mult = post_rerank_multiplier(&rs, q, false, false);
-        let test_mult = post_rerank_multiplier(&test_fn, q, false, false);
-        let spec_mult = post_rerank_multiplier(&e2e_spec, q, false, false);
+        let md_mult = hygiene_multiplier(&md, q, false, false);
+        let rs_mult = hygiene_multiplier(&rs, q, false, false);
+        let test_mult = hygiene_multiplier(&test_fn, q, false, false);
+        let spec_mult = hygiene_multiplier(&e2e_spec, q, false, false);
 
         assert!((md_mult - 0.55).abs() < 1e-6);
         assert!((rs_mult - 1.0).abs() < 1e-6);
@@ -1145,11 +1088,11 @@ mod tests {
         assert!(50.0 * rs_mult > 84.0 * test_mult);
         // If query explicitly asks for tests, do not penalize test blocks/specs
         assert!(
-            (post_rerank_multiplier(&test_fn, "unit test file watcher", false, false) - 1.0).abs()
+            (hygiene_multiplier(&test_fn, "unit test file watcher", false, false) - 1.0).abs()
                 < 1e-6
         );
         assert!(
-            (post_rerank_multiplier(&e2e_spec, "e2e spec import", false, false) - 1.0).abs() < 1e-6
+            (hygiene_multiplier(&e2e_spec, "e2e spec import", false, false) - 1.0).abs() < 1e-6
         );
     }
 
@@ -1407,10 +1350,8 @@ mod tests {
         };
 
         calls.store(0, Ordering::Relaxed);
-        let sep_sem =
-            hybrid_search(root, "verify session token", &sem_opts, &mut emb, None).unwrap();
-        let sep_hyb =
-            hybrid_search(root, "verify session token", &hyb_opts, &mut emb, None).unwrap();
+        let sep_sem = hybrid_search(root, "verify session token", &sem_opts, &mut emb).unwrap();
+        let sep_hyb = hybrid_search(root, "verify session token", &hyb_opts, &mut emb).unwrap();
         assert_eq!(
             calls.load(Ordering::Relaxed),
             2,
@@ -1424,7 +1365,6 @@ mod tests {
             &sem_opts,
             &hyb_opts,
             &mut emb,
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -1600,74 +1540,6 @@ mod tests {
             "fn helper(x: usize) -> usize {\n    let y = x + 1;\n    let z = y * 2;\n    z\n}",
         );
         assert!((micro_chunk_multiplier(&named_fn, false) - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn d1_rerank_respects_per_file_and_allows_five_chunks_per_file() {
-        struct RecordingReranker {
-            last_doc_count: usize,
-        }
-        impl Reranker for RecordingReranker {
-            fn rerank(&mut self, _query: &str, documents: &[String]) -> Result<Vec<(usize, f32)>> {
-                self.last_doc_count = documents.len();
-                Ok(documents
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, doc)| {
-                        let logit = if doc.contains("chunk_4") { 6.0 } else { -1.0 };
-                        (idx, logit)
-                    })
-                    .collect())
-            }
-        }
-
-        let candidates: Vec<(CodeChunk, f32)> = (0..6)
-            .map(|i| {
-                let start = i * 20 + 1;
-                let end = start + 15;
-                let sym = format!("chunk_{i}");
-                let body = format!("pub fn {sym}() -> usize {{\n    let x = {i};\n    x + 1\n}}");
-                let chunk = dummy_chunk("src/big.rs", "function", start, end, Some(&sym), &body);
-                (chunk, 1.0 - (i as f32) * 0.05)
-            })
-            .collect();
-
-        let scope = SearchScope {
-            allowed_ids: None,
-            explicit_docs_scope: false,
-            explicit_data_scope: false,
-        };
-        let opts = SearchOptions {
-            rerank: true,
-            ..SearchOptions::default()
-        };
-
-        let mut rr = RecordingReranker { last_doc_count: 0 };
-        let ranked_default_floor = rerank_and_calibrate(
-            candidates.clone(),
-            "chunk_4 helper",
-            &scope,
-            &opts,
-            40,
-            1,
-            Some(&mut rr),
-        )
-        .unwrap();
-        assert_eq!(rr.last_doc_count, 5);
-        assert_eq!(ranked_default_floor[0].0.symbol.as_deref(), Some("chunk_4"));
-
-        let ranked_high_cap = rerank_and_calibrate(
-            candidates,
-            "chunk_4 helper",
-            &scope,
-            &opts,
-            40,
-            8,
-            Some(&mut rr),
-        )
-        .unwrap();
-        assert_eq!(rr.last_doc_count, 6);
-        assert_eq!(ranked_high_cap[0].0.symbol.as_deref(), Some("chunk_4"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use smgrep_core::{FilesOptions, RegexOptions, SearchMode, SearchOptions};
 use smgrep_engine::chunker::{chunk_file_content, ChunkerConfig};
 use smgrep_engine::embedder::{Embedder, LexOnlyEmbedder, MockEmbedder};
-use smgrep_engine::reranker::{rrf_fusion, MockReranker, DEFAULT_RRF_K};
+use smgrep_engine::search::{rrf_fusion, DEFAULT_RRF_K};
 use smgrep_engine::store::IndexOptions;
 use smgrep_engine::watch::FileWatcher;
 use smgrep_engine::LocalEngine;
@@ -232,7 +232,6 @@ fn regex_helpers_word_fixed_files_context_and_clean_work() {
                 ..SearchOptions::default()
             },
             &mut LexOnlyEmbedder::new(emb.model_id(), emb.dimensions()),
-            None,
         )
         .unwrap();
     assert_eq!(lex_hits[0].path, "src/a.rs");
@@ -297,7 +296,7 @@ fn rrf_fusion_combines_vector_and_bm25_ranks() {
 }
 
 #[test]
-fn hybrid_search_per_file_content_flag_rerank_incremental_and_mismatch() {
+fn hybrid_search_per_file_content_flag_incremental_and_mismatch() {
     let dir = setup_fixture();
     let _ = fs::remove_dir_all(dir.path().join(".smgrep"));
 
@@ -355,7 +354,6 @@ fn hybrid_search_per_file_content_flag_rerank_incremental_and_mismatch() {
                 ..SearchOptions::default()
             },
             &mut emb,
-            None,
         )
         .unwrap();
     assert!(!hits_skim.is_empty());
@@ -363,19 +361,16 @@ fn hybrid_search_per_file_content_flag_rerank_incremental_and_mismatch() {
     let auth_count = hits_skim.iter().filter(|h| h.path == "src/auth.rs").count();
     assert!(auth_count <= 1);
 
-    // 6. Search with `content: true` + `--rerank` (MockReranker)
-    let mut mock_rr = MockReranker;
+    // 6. Search with `content: true`
     let hits_full = engine
         .search_with_backends(
             "isolamento licença GPL serena",
             &SearchOptions {
-                rerank: true,
                 content: true,
                 limit: 3,
                 ..SearchOptions::default()
             },
             &mut emb,
-            Some(&mut mock_rr),
         )
         .unwrap();
     assert!(!hits_full.is_empty());
@@ -388,19 +383,19 @@ fn hybrid_search_per_file_content_flag_rerank_incremental_and_mismatch() {
 }
 
 #[test]
-fn same_dimension_model_mismatch_is_rejected_for_index_and_search() {
+fn model_mismatch_is_rejected_for_index_and_search_until_switch_model() {
     let dir = setup_fixture();
     let _ = fs::remove_dir_all(dir.path().join(".smgrep"));
 
     let engine = LocalEngine::new(dir.path()).unwrap();
-    let mut qwen = MockEmbedder::new("qwen3-emb-0.6b-gguf", 1024);
+    let mut g768 = MockEmbedder::new("embeddinggemma-2-q8-768", 768);
     let r1 = engine
-        .index_with_embedder(&mut qwen, &IndexOptions::default())
+        .index_with_embedder(&mut g768, &IndexOptions::default())
         .unwrap();
     assert!(r1.total_chunks >= 4);
 
-    let mut nemotron = MockEmbedder::new("nemotron-3.5-embed-q6-1024", 1024);
-    let idx_err = engine.index_with_embedder(&mut nemotron, &IndexOptions::default());
+    let mut g512 = MockEmbedder::new("embeddinggemma-2-q8-512", 512);
+    let idx_err = engine.index_with_embedder(&mut g512, &IndexOptions::default());
     assert!(idx_err.is_err());
     let idx_msg = idx_err.unwrap_err().to_string();
     assert!(
@@ -411,8 +406,7 @@ fn same_dimension_model_mismatch_is_rejected_for_index_and_search() {
     let search_err = engine.search_with_backends(
         "verify_token secret session",
         &SearchOptions::default(),
-        &mut nemotron,
-        None,
+        &mut g512,
     );
     assert!(search_err.is_err());
     let search_msg = search_err.unwrap_err().to_string();
@@ -423,7 +417,7 @@ fn same_dimension_model_mismatch_is_rejected_for_index_and_search() {
 
     let r2 = engine
         .index_with_embedder(
-            &mut nemotron,
+            &mut g512,
             &IndexOptions {
                 force: false,
                 switch_model: true,
@@ -433,15 +427,14 @@ fn same_dimension_model_mismatch_is_rejected_for_index_and_search() {
     assert!(r2.total_chunks >= 4);
 
     let st = engine.status_sync().unwrap();
-    assert_eq!(st.model, "nemotron-3.5-embed-q6-1024");
-    assert_eq!(st.dimensions, 1024);
+    assert_eq!(st.model, "embeddinggemma-2-q8-512");
+    assert_eq!(st.dimensions, 512);
 
     let hits = engine
         .search_with_backends(
             "verify_token secret session",
             &SearchOptions::default(),
-            &mut nemotron,
-            None,
+            &mut g512,
         )
         .unwrap();
     assert!(!hits.is_empty());
@@ -537,18 +530,13 @@ fn incremental_add_edit_delete_preserves_chunk_id_alignment_and_ranking() {
         ..Default::default()
     };
     let beta_hits = engine
-        .search_with_backends("beta_ephemeral_worker", &opts, &mut emb, None)
+        .search_with_backends("beta_ephemeral_worker", &opts, &mut emb)
         .unwrap();
     assert!(beta_hits.iter().all(|h| h.path != "src/beta.rs"));
 
     // Query with Portuguese stopwords must still rank src/gamma.rs #1 (above NOTES.md).
     let gamma_hits = engine
-        .search_with_backends(
-            "bloqueio de path traversal e symlinks",
-            &opts,
-            &mut emb,
-            None,
-        )
+        .search_with_backends("bloqueio de path traversal e symlinks", &opts, &mut emb)
         .unwrap();
     assert!(!gamma_hits.is_empty());
     assert_eq!(gamma_hits[0].path, "src/gamma.rs");
@@ -559,7 +547,7 @@ fn incremental_add_edit_delete_preserves_chunk_id_alignment_and_ranking() {
 
     // Query for edited symbol in alpha.rs must resolve to updated symbol name.
     let alpha_hits = engine
-        .search_with_backends("alpha_modern_dispatcher", &opts, &mut emb, None)
+        .search_with_backends("alpha_modern_dispatcher", &opts, &mut emb)
         .unwrap();
     assert_eq!(alpha_hits[0].path, "src/alpha.rs");
     assert_eq!(

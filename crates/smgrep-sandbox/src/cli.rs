@@ -45,8 +45,6 @@ enum ParsedCliCmd {
         lookup: bool,
         strict: bool,
         inline_max_lines: Option<usize>,
-        rerank: bool,
-        rerank_top: Option<usize>,
         per_file: Option<usize>,
     },
     Regex {
@@ -401,8 +399,6 @@ fn parse_search_args(args: &[CliToken], mut root: Option<String>) -> Result<Pars
     let mut lookup = false;
     let mut strict = false;
     let mut inline_max_lines = None;
-    let mut rerank = false;
-    let mut rerank_top = None;
     let mut per_file = None;
 
     let flush_unquoted = |buf: &mut Vec<String>, queries: &mut Vec<String>| {
@@ -455,8 +451,6 @@ fn parse_search_args(args: &[CliToken], mut root: Option<String>) -> Result<Pars
             "-c" | "--content" => content = true,
             "--lookup" => lookup = true,
             "--strict" => strict = true,
-            "--rerank" => rerank = true,
-            "--rerank-top" => rerank_top = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?),
             "--per-file" => per_file = Some(next_flag_usize(flag, inline, &raw_vals, &mut i)?),
             "--json" | "--jsonl" => {}
             unknown if unknown.starts_with('-') => {
@@ -484,8 +478,6 @@ fn parse_search_args(args: &[CliToken], mut root: Option<String>) -> Result<Pars
         lookup,
         strict,
         inline_max_lines,
-        rerank,
-        rerank_top,
         per_file,
     })
 }
@@ -705,8 +697,6 @@ async fn execute_parsed_cli_cmd(
             lookup,
             strict,
             inline_max_lines,
-            rerank,
-            rerank_top,
             per_file,
         } => {
             let eff_root = effective_root(runner, root.as_deref(), top_root)?;
@@ -718,13 +708,10 @@ async fn execute_parsed_cli_cmd(
                 && !lookup
                 && !strict
                 && inline_max_lines.is_none()
-                && !rerank
-                && rerank_top.is_none()
                 && per_file.is_none();
             if uses_brief_mode {
                 let base_opts = SearchOptions {
                     path: PathFilter::from_vec(paths.clone()),
-                    rerank: smgrep_engine::reranker::is_rerank_env_enabled(),
                     ..SearchOptions::default()
                 };
                 match execute_brief_search(
@@ -798,8 +785,6 @@ async fn execute_parsed_cli_cmd(
                         strict,
                         lookup,
                         inline_max_lines,
-                        rerank,
-                        rerank_top,
                         per_file,
                     },
                     section_budget,
@@ -1246,14 +1231,11 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
         let sym_zero = split_and_tokenize_cli("symbol src/foo.rs Foo --start-line 0").unwrap();
         assert!(parse_cli_tokens(&sym_zero[0].1).is_err());
 
-        // #10: cli search preserves --rerank, --rerank-top, --per-file
-        let s_cmds =
-            split_and_tokenize_cli("search \"auth\" --rerank --rerank-top 7 --per-file 1").unwrap();
+        // #10: cli search preserves --per-file
+        let s_cmds = split_and_tokenize_cli("search \"auth\" --per-file 1").unwrap();
         assert!(matches!(
             parse_cli_tokens(&s_cmds[0].1).unwrap(),
             ParsedCliCmd::Search {
-                rerank: true,
-                rerank_top: Some(7),
                 per_file: Some(1),
                 ..
             }
@@ -1465,8 +1447,6 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
                     lookup,
                     strict,
                     inline_max_lines,
-                    rerank,
-                    rerank_top,
                     per_file,
                     ..
                 } => {
@@ -1478,8 +1458,6 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
                         && !lookup
                         && !strict
                         && inline_max_lines.is_none()
-                        && !rerank
-                        && rerank_top.is_none()
                         && per_file.is_none()
                 }
                 other => panic!("expected Search for {raw}, got {other:?}"),
@@ -1522,8 +1500,6 @@ smgrep -r "validateToken|verifySession" --path src/ -m 20 && smgrep outline src/
             "search \"auth\" --inline-max 20",
             "search \"auth\" --lookup",
             "search \"auth\" --strict",
-            "search \"auth\" --rerank",
-            "search \"auth\" --rerank-top 10",
             "search \"auth\" --per-file 1",
         ] {
             assert!(!is_brief_cmd(flagged), "expected non-brief for: {flagged}");

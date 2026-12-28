@@ -26,7 +26,7 @@ use smgrep_core::{
 };
 use smgrep_engine::daemon::{
     current_binary_fingerprint, DaemonClient, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT,
-    DEFAULT_RERANKER_IDLE_SECS, DEFAULT_WORKSPACE_IDLE_SECS,
+    DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::git::{git_diff, git_recent};
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
@@ -79,7 +79,7 @@ One `search` call, no flags, up to 4 English descriptions of the SAME target, ea
 3. Keywords: \"retry backoff max attempts\" \
 4. Symptom, only when fixing a bug (max 25 words): \"requests keep retrying forever after a 401\" \
 Do not repeat the same sentence with synonyms. Do not invent symbol names; if you know the exact name, use `symbol` or `regex`. Read the result before searching again. \
-Flagless `search` returns the same brief code output as `smgrep \"...\"` (top files, more candidates, `# Other functions`, bounded by the MCP byte cap); passing `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switches to the legacy locator/150L-inline list; \
+Flagless `search` returns the same brief code output as `smgrep \"...\"` (top files, more candidates, `# Other functions`, bounded by the MCP byte cap); passing `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, or `--strict` switches to the legacy locator/150L-inline list; \
 `execute` ONLY for LSP (`refs`/`def`/`diag`/`rename`) and AST/literal `edit`. \
 Use host `read_file` directly whenever you need to read files or spans not returned inline. Guide: skill://smgrep/cli-hybrid.md.";
 
@@ -92,9 +92,9 @@ One `search` call, no flags, up to 4 English descriptions of the SAME target, ea
 3. Keywords: \"retry backoff max attempts\" \
 4. Symptom, only when fixing a bug (max 25 words): \"requests keep retrying forever after a 401\" \
 Do not repeat the same sentence with synonyms. Do not invent symbol names; if you know the exact name, use `symbol` or `regex`. Read the result before searching again. \
-Flagless `search` returns the same brief output as `smgrep \"...\"` (top files, more candidates, `# Other functions`, byte-capped); `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switch to the legacy locator/150L-inline list. Guide: skill://smgrep/cli-hybrid.md.";
+Flagless `search` returns the same brief output as `smgrep \"...\"` (top files, more candidates, `# Other functions`, byte-capped); `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, or `--strict` switch to the legacy locator/150L-inline list. Guide: skill://smgrep/cli-hybrid.md.";
 
-pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<q1>\" [\"<q2>\" \"<q3>\" \"<q4>\"] [--path P1,P2]` (one flagless call: up to 4 English angles of SAME target — question, behavior <=20w, keywords, symptom <=25w only for bugs; no synonyms/invented symbols; read before searching again; brief output, byte-capped; `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, `--rerank`/`--rerank-top` switch to legacy locator/150L-inline), `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Use `symbol` (byte-bounded) or host `read_file` for large spans.";
+pub const CLI_TOOL_DESCRIPTION: &str = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<q1>\" [\"<q2>\" \"<q3>\" \"<q4>\"] [--path P1,P2]` (one flagless call: up to 4 English angles of SAME target — question, behavior <=20w, keywords, symptom <=25w only for bugs; no synonyms/invented symbols; read before searching again; brief output, byte-capped; `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict` switch to legacy locator/150L-inline), `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Use `symbol` (byte-bounded) or host `read_file` for large spans.";
 
 pub const CLI_HYBRID_EXECUTE_DTS: &str = r#"Limits: refs/diag limit=25 (0->50); diag<=25 paths (warns on cut).
 type O={root?:string};
@@ -177,7 +177,6 @@ impl DaemonSandboxBackend {
             &self.runtime_dir,
             port,
             DEFAULT_DAEMON_IDLE_SECS,
-            DEFAULT_RERANKER_IDLE_SECS,
             DEFAULT_WORKSPACE_IDLE_SECS,
         )
         .await?;
@@ -815,7 +814,7 @@ impl SmgrepMcpService {
 
     #[tool(
         name = "cli",
-        description = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<q1>\" [\"<q2>\" \"<q3>\" \"<q4>\"] [--path P1,P2]` (one flagless call: up to 4 English angles of SAME target — question, behavior <=20w, keywords, symptom <=25w only for bugs; no synonyms/invented symbols; read before searching again; brief output, byte-capped; `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, `--rerank`/`--rerank-top` switch to legacy locator/150L-inline), `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Use `symbol` (byte-bounded) or host `read_file` for large spans. Use `execute` for LSP/edits only."
+        description = "Closed read-only batch `smgrep` locator/symbol reader (output capped, no OS shell). Chain with newlines or `&&` (max 8): `search \"<q1>\" [\"<q2>\" \"<q3>\" \"<q4>\"] [--path P1,P2]` (one flagless call: up to 4 English angles of SAME target — question, behavior <=20w, keywords, symptom <=25w only for bugs; no synonyms/invented symbols; read before searching again; brief output, byte-capped; `-o`, `-c`, `-m`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict` switch to legacy locator/150L-inline), `regex \"<patA|patB>\" [paths...] [-F] [-i] [-w] [-l|-o] [-C N] [--glob G] [--path P1,P2] [-m N] [--inline-max N | --no-inline]`, `files`, `outline <paths...>`, `symbol <path:sym1,sym2...>`, `status`. Use `symbol` (byte-bounded) or host `read_file` for large spans. Use `execute` for LSP/edits only."
     )]
     async fn cli(
         &self,

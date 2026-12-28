@@ -256,8 +256,6 @@ pub(crate) struct FlatStatus {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct JsSearchOpts {
-    rerank: Option<bool>,
-    rerank_top: Option<usize>,
     strict: Option<bool>,
     snippet_lines: Option<usize>,
     snippet_terms: Option<Vec<String>>,
@@ -402,8 +400,6 @@ pub struct DirectSearchOpts {
     pub strict: bool,
     pub lookup: bool,
     pub inline_max_lines: Option<usize>,
-    pub rerank: bool,
-    pub rerank_top: Option<usize>,
     pub per_file: Option<usize>,
 }
 

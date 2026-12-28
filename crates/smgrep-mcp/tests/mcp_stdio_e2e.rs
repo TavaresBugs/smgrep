@@ -5,10 +5,9 @@ use rmcp::ServiceExt;
 use serde_json::{json, Value};
 use smgrep_engine::daemon::{
     start_daemon, DaemonClient, DaemonConfig, EmbedderFactory, IndexRequest, ModelPool,
-    RerankerFactory, RunningDaemon,
+    RunningDaemon,
 };
 use smgrep_engine::embedder::{Embedder, MockEmbedder};
-use smgrep_engine::reranker::{MockReranker, Reranker};
 use smgrep_mcp::{
     run_cli_direct_command_with_config, skill_sha256_hex, DaemonSandboxBackend, McpToolset,
     SmgrepMcpService, EMBEDDED_SKILL_MD, SKILL_RESOURCE_URI,
@@ -26,9 +25,7 @@ fn mock_model_pool() -> Arc<ModelPool> {
     let emb_factory: EmbedderFactory = Arc::new(|model_id: &str| {
         Ok(Box::new(MockEmbedder::new(model_id, 64)) as Box<dyn Embedder>)
     });
-    let rerank_factory: RerankerFactory =
-        Arc::new(|| Ok(Box::new(MockReranker) as Box<dyn Reranker>));
-    Arc::new(ModelPool::with_factories(emb_factory, rerank_factory))
+    Arc::new(ModelPool::with_factory(emb_factory))
 }
 
 fn run_git(dir: &Path, args: &[&str]) {
@@ -131,7 +128,6 @@ impl TestMcpHarness {
                 runtime_dir: runtime.path().to_path_buf(),
                 debounce_ms: 80,
                 daemon_idle_secs: 0,
-                reranker_idle_secs: 0,
                 workspace_idle_secs: 0,
                 idle_check_interval_ms: 500,
                 lsp: Default::default(),

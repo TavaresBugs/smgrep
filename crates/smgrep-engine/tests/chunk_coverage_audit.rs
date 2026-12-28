@@ -2,7 +2,7 @@
 //!
 //! Drop into `crates/smgrep-engine/tests/chunk_coverage_audit.rs`.
 //!
-//! 1) Static coverage + embedder/reranker truncation audit (Code vs Markdown separated, all cuts listed):
+//! 1) Static coverage + embedder truncation audit (Code vs Markdown separated, all cuts listed):
 //!    cargo test -p smgrep-engine --test chunk_coverage_audit audit_chunk_coverage_ast_vs_lines65 -- --nocapture
 //!    SMGREP_AUDIT_ROOT=/tmp/bench_whisper cargo test -p smgrep-engine --test chunk_coverage_audit audit_chunk_coverage_ast_vs_lines65 -- --nocapture
 //!
@@ -13,7 +13,6 @@
 //!    cargo test -p smgrep-engine --test chunk_coverage_audit audit_end_to_end_loss_funnel -- --nocapture
 //!
 //! Optional env vars for Test 2:
-//!   SMGREP_FUNNEL_RERANK=1   -> enable Qwen3 rerank on the dense pass (matches `smgrep "..." --rerank`)
 //!   SMGREP_FUNNEL_INDEX=1    -> build/update the index first if not ready
 
 use serde::{Deserialize, Serialize};
@@ -31,7 +30,6 @@ use smgrep_engine::ignore_rules::build_walker;
 use smgrep_engine::language::Language;
 use smgrep_engine::models::resolve_model_spec;
 use smgrep_engine::outline::extract_outline_from_str;
-use smgrep_engine::reranker::{QwenLlamaReranker, Reranker, RERANK_MAX_DOC_CHARS};
 use smgrep_engine::store::IndexOptions;
 use smgrep_engine::LocalEngine;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,8 +38,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-/// Mirrors `search.rs:182` (max 2 chunks per file entering Qwen3 rerank slice).
-const RERANK_MAX_CHUNKS_PER_FILE: usize = 2;
 /// Mirrors `store.rs:822` (`size_bytes > 2 * 1024 * 1024`).
 const MAX_INDEXABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Mirrors `embedder/llama_server.rs:272` (`max_doc_toks * 3`).
@@ -71,7 +67,6 @@ struct ModeAudit {
     chunks_over_max_chars: usize,
     oversized_chunk_examples: Vec<String>,
     // Truncation pressure across models
-    chunks_truncated_reranker_1500: usize,
     chunks_truncated_embed_512t: usize,  // ~1536 chars (512t)
     chunks_truncated_embed_2048t: usize, // ~6144 chars (embeddinggemma-2 2048t)
     // Non-container symbol integrity (Code vs Markdown strictly separated)
@@ -269,9 +264,6 @@ fn audit_mode(files: &[(String, String)], mode: ChunkMode, mode_name: &'static s
                     ch.start_line, ch.end_line, ch.symbol
                 ));
             }
-            if chars > RERANK_MAX_DOC_CHARS {
-                report.chunks_truncated_reranker_1500 += 1;
-            }
             if chars > embed_512_chars {
                 report.chunks_truncated_embed_512t += 1;
             }
@@ -409,11 +401,9 @@ fn print_static_report(r: &ModeAudit) {
         r.chunks_over_max_chars
     );
     println!(
-        "Silent truncation exposure: Reranker (>1500c): {}/{} ({:.1}%) | Embed 512t (>1536c): {} ({:.1}%) | Embed 2048t (>6144c): {} ({:.1}%)",
-        r.chunks_truncated_reranker_1500,
-        r.total_chunks,
-        pct(r.chunks_truncated_reranker_1500, r.total_chunks),
+        "Silent truncation exposure: Embed 512t (>1536c): {}/{} ({:.1}%) | Embed 2048t (>6144c): {} ({:.1}%)",
         r.chunks_truncated_embed_512t,
+        r.total_chunks,
         pct(r.chunks_truncated_embed_512t, r.total_chunks),
         r.chunks_truncated_embed_2048t,
         pct(r.chunks_truncated_embed_2048t, r.total_chunks)
@@ -560,7 +550,6 @@ struct FunnelReport {
     embedder_max_tokens: usize,
     embedder_max_doc_chars: usize,
     chunk_mode: String,
-    rerank_enabled: bool,
     total_queries: usize,
     stage_summary: StageSummary,
     death_stage_counts: BTreeMap<String, usize>,
@@ -577,8 +566,6 @@ struct StageSummary {
     stage1b_embed_visible_ge95: usize,
     stage2_retrieval_top40_ge50: usize,
     stage2_retrieval_top40_ge95: usize,
-    stage3_rerank_visible_ge50: usize,
-    stage3_rerank_visible_ge95: usize,
     stage4_brief_stdout_ge50: usize,
     stage4_brief_stdout_ge95: usize,
     stage4_all_spans_ge50_count: usize,
@@ -615,8 +602,6 @@ struct QueryFunnelTrace {
     stage2_sem_rank: Option<usize>,
     stage2_hybrid_rank: Option<usize>,
     stage2_best_top40_cov: f64,
-    stage3_entered_2_per_file_cap: bool,
-    stage3_rerank_1500c_visible_cov: f64,
     stage4_brief_stdout_cov: f64,
     stage4_all_spans_ge50: bool,
     stage4_mean_span_cov: f64,
@@ -640,12 +625,11 @@ struct SpanTrace {
     stage1a_chunk_cov: f64,
     stage1b_embed_visible_cov: f64,
     stage2_top40_cov: f64,
-    stage3_rerank_visible_cov: f64,
     stage4_stdout_cov: f64,
 }
 
 /// Computes the last 1-based line number of `ch` that fits inside `max_chars` characters
-/// (modeling silent prefix truncation by the embedder or reranker).
+/// (modeling silent prefix truncation by the embedder).
 fn visible_end_line_within_chars(ch: &CodeChunk, header_chars: usize, max_chars: usize) -> usize {
     if max_chars <= header_chars {
         return 0;
@@ -896,18 +880,6 @@ fn norm_query_path(p: &str) -> String {
         .to_string()
 }
 
-fn hit_to_chunk_approx(hit: &SearchHit) -> CodeChunk {
-    CodeChunk {
-        path: norm_query_path(&hit.path),
-        start_line: hit.start_line,
-        end_line: hit.end_line,
-        symbol: hit.symbol.clone(),
-        kind: hit.kind.clone(),
-        signature: hit.signature.clone(),
-        content: hit.content.clone().unwrap_or_default(),
-    }
-}
-
 #[test]
 fn audit_end_to_end_loss_funnel() {
     let Ok(repo_root_str) =
@@ -915,7 +887,7 @@ fn audit_end_to_end_loss_funnel() {
     else {
         println!(
             "Skipping end-to-end funnel: set SMGREP_FUNNEL_REPO (or SMGREP_FUNNEL_ROOT)=/path/to/indexed/repo \
-             (and optionally SMGREP_FUNNEL_QUERIES, SMGREP_FUNNEL_OUT, SMGREP_FUNNEL_RERANK=1)"
+             (and optionally SMGREP_FUNNEL_QUERIES, SMGREP_FUNNEL_OUT)"
         );
         return;
     };
@@ -926,10 +898,6 @@ fn audit_end_to_end_loss_funnel() {
     let out_path = std::env::var("SMGREP_FUNNEL_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp/smgrep_funnel_report.json"));
-    let enable_rerank = matches!(
-        std::env::var("SMGREP_FUNNEL_RERANK").ok().as_deref(),
-        Some("1" | "true" | "TRUE")
-    );
     let auto_index = matches!(
         std::env::var("SMGREP_FUNNEL_INDEX").ok().as_deref(),
         Some("1" | "true" | "TRUE")
@@ -1001,19 +969,6 @@ fn audit_end_to_end_loss_funnel() {
 
     let mut embedder = create_embedder(&status.model)
         .unwrap_or_else(|e| panic!("create_embedder({}): {e}", status.model));
-    let mut reranker: Option<QwenLlamaReranker> = if enable_rerank {
-        match QwenLlamaReranker::new() {
-            Ok(rr) => Some(rr),
-            Err(err) => {
-                eprintln!(
-                    "warning: Qwen3 reranker unavailable ({err}); falling back without rerank"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     let mut summary = StageSummary {
         repo_commit: repo_commit.clone(),
@@ -1059,50 +1014,29 @@ fn audit_end_to_end_loss_funnel() {
         let mut sem_hits: Vec<SearchHit> = Vec::new();
         let mut hyb_hits: Vec<SearchHit> = Vec::new();
         let mut desc: Vec<DescriptionHits> = Vec::with_capacity(active_descs.len());
-        let mut rerank_slice: Vec<CodeChunk> = Vec::new();
 
         for text in active_descs {
             let sem_opts = SearchOptions {
                 mode: SearchMode::Sem,
-                rerank: enable_rerank,
                 content: true,
                 limit: HITS_PER_SEARCH,
                 ..SearchOptions::default()
             };
             let hyb_opts = SearchOptions {
                 mode: SearchMode::Hybrid,
-                rerank: false,
                 content: true,
                 limit: HITS_PER_SEARCH,
                 ..SearchOptions::default()
             };
             let (s_hits, h_hits) = engine
-                .search_brief_pair_with_backends(
-                    &text,
-                    &sem_opts,
-                    &hyb_opts,
-                    embedder.as_mut(),
-                    reranker.as_mut().map(|r| r as &mut dyn Reranker),
-                )
+                .search_brief_pair_with_backends(&text, &sem_opts, &hyb_opts, embedder.as_mut())
                 .unwrap_or_else(|e| panic!("paired search failed for {}: {e}", q.id));
 
-            // Stage 3: replicate exact `search.rs:178-193` 2-chunks-per-file cap on dense candidates
-            let mut per_file_cnt: HashMap<String, usize> = HashMap::new();
-            for h in &s_hits {
-                let p = norm_query_path(&h.path);
-                let cnt = per_file_cnt.entry(p).or_insert(0);
-                if *cnt >= RERANK_MAX_CHUNKS_PER_FILE {
-                    continue;
-                }
-                *cnt += 1;
-                rerank_slice.push(hit_to_chunk_approx(h));
-            }
             sem_hits.extend(s_hits.iter().cloned());
             hyb_hits.extend(h_hits.iter().cloned());
             desc.push(DescriptionHits {
                 text,
                 searches: vec![s_hits, h_hits],
-                reranked: enable_rerank,
             });
         }
 
@@ -1171,11 +1105,9 @@ fn audit_end_to_end_loss_funnel() {
         let mut best_s1a = 0.0f64;
         let mut best_s1b = 0.0f64;
         let mut best_s2 = 0.0f64;
-        let mut best_s3 = 0.0f64;
         let mut best_s4 = 0.0f64;
         let mut all_spans_ge50 = !spans.is_empty();
         let mut sum_s4 = 0.0f64;
-        let mut entered_cap_any = false;
         let mut sem_rank: Option<usize> = None;
         let mut hyb_rank: Option<usize> = None;
         let mut span_details = Vec::with_capacity(spans.len());
@@ -1229,31 +1161,12 @@ fn audit_end_to_end_loss_funnel() {
                 }
             }
 
-            // Stage 3: reranker cap (2/file) + 1500 char prefix (`File: <path>\n<body>`)
-            let mut s3 = 0.0f64;
-            for ch in &rerank_slice {
-                if ch.path == *file {
-                    let raw_cov = span_overlap_ratio(ch.start_line, ch.end_line, *cs, *ce);
-                    if raw_cov >= 0.5 {
-                        entered_cap_any = true;
-                    }
-                    let header_chars = "File: ".len() + ch.path.chars().count() + 1;
-                    let vis_end =
-                        visible_end_line_within_chars(ch, header_chars, RERANK_MAX_DOC_CHARS);
-                    let rr_cov = span_overlap_ratio(ch.start_line, vis_end, *cs, *ce);
-                    if rr_cov > s3 {
-                        s3 = rr_cov;
-                    }
-                }
-            }
-
             // Stage 4: exact printed stdout coverage
             let s4 = printed_lines_coverage(&printed_lines, &non_blank_by_file, file, *cs, *ce);
 
             best_s1a = best_s1a.max(s1a);
             best_s1b = best_s1b.max(s1b);
             best_s2 = best_s2.max(s2);
-            best_s3 = best_s3.max(s3);
             best_s4 = best_s4.max(s4);
             sum_s4 += s4;
             if s4 < 0.50 {
@@ -1268,7 +1181,6 @@ fn audit_end_to_end_loss_funnel() {
                 stage1a_chunk_cov: (s1a * 1000.0).round() / 1000.0,
                 stage1b_embed_visible_cov: (s1b * 1000.0).round() / 1000.0,
                 stage2_top40_cov: (s2 * 1000.0).round() / 1000.0,
-                stage3_rerank_visible_cov: (s3 * 1000.0).round() / 1000.0,
                 stage4_stdout_cov: (s4 * 1000.0).round() / 1000.0,
             });
         }
@@ -1309,12 +1221,6 @@ fn audit_end_to_end_loss_funnel() {
         if best_s2 >= 0.95 {
             summary.stage2_retrieval_top40_ge95 += 1;
         }
-        if best_s3 >= 0.50 {
-            summary.stage3_rerank_visible_ge50 += 1;
-        }
-        if best_s3 >= 0.95 {
-            summary.stage3_rerank_visible_ge95 += 1;
-        }
         if best_s4 >= 0.50 {
             summary.stage4_brief_stdout_ge50 += 1;
         }
@@ -1347,8 +1253,6 @@ fn audit_end_to_end_loss_funnel() {
             "died_stage1b_embedder_trunc"
         } else if best_s2 < 0.50 {
             "died_stage2_retrieval_top40"
-        } else if enable_rerank && best_s3 < 0.50 {
-            "died_stage3_reranker_blind"
         } else if any_expected_file_printed {
             "died_stage4_wrong_chunk_or_excerpt"
         } else {
@@ -1370,8 +1274,6 @@ fn audit_end_to_end_loss_funnel() {
             stage2_sem_rank: sem_rank,
             stage2_hybrid_rank: hyb_rank,
             stage2_best_top40_cov: (best_s2 * 1000.0).round() / 1000.0,
-            stage3_entered_2_per_file_cap: entered_cap_any,
-            stage3_rerank_1500c_visible_cov: (best_s3 * 1000.0).round() / 1000.0,
             stage4_brief_stdout_cov: (best_s4 * 1000.0).round() / 1000.0,
             stage4_all_spans_ge50: all_spans_ge50,
             stage4_mean_span_cov: (mean_span_cov * 1000.0).round() / 1000.0,
@@ -1412,14 +1314,13 @@ fn audit_end_to_end_loss_funnel() {
 
     println!("\n=== End-to-End Loss Funnel ({nq} queries) ===");
     println!(
-        "Repo: {} ({}) | Model: {} ({}t / ~{} chars) | ChunkMode: {:?} | Rerank: {}",
+        "Repo: {} ({}) | Model: {} ({}t / ~{} chars) | ChunkMode: {:?}",
         repo_root.display(),
         &repo_commit[..repo_commit.len().min(12)],
         status.model,
         model_max_tokens,
         embedder_max_doc_chars,
-        chunk_cfg.mode,
-        enable_rerank
+        chunk_cfg.mode
     );
     println!(
         "Stage 0  Discovery:              {:3}/{nq} ({:5.1}%)",
@@ -1446,13 +1347,6 @@ fn audit_end_to_end_loss_funnel() {
         pct(summary.stage2_retrieval_top40_ge50, nq),
         summary.stage2_retrieval_top40_ge95,
         pct(summary.stage2_retrieval_top40_ge95, nq)
-    );
-    println!(
-        "Stage 3  Reranker (2/file+1500c): {:3} ({:5.1}%) / {:3} ({:5.1}%)",
-        summary.stage3_rerank_visible_ge50,
-        pct(summary.stage3_rerank_visible_ge50, nq),
-        summary.stage3_rerank_visible_ge95,
-        pct(summary.stage3_rerank_visible_ge95, nq)
     );
     println!(
         "Stage 4  Brief stdout (>=50/95%): {:3} ({:5.1}%) / {:3} ({:5.1}%) | all_spans>=50%: {:3} ({:5.1}%)",
@@ -1500,7 +1394,6 @@ fn audit_end_to_end_loss_funnel() {
         embedder_max_tokens: model_max_tokens,
         embedder_max_doc_chars,
         chunk_mode: format!("{:?}", chunk_cfg.mode),
-        rerank_enabled: enable_rerank,
         total_queries: nq,
         stage_summary: summary,
         death_stage_counts: death_counts,

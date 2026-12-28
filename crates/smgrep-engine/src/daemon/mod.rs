@@ -1,4 +1,4 @@
-//! Multi-repository HTTP daemon (`axum`), shared ONNX/GGUF model pool,
+//! Multi-repository HTTP daemon (`axum`), shared GGUF model pool,
 //! per-workspace incremental file watching, and global idle-shutdown policy.
 
 pub mod client;
@@ -15,9 +15,9 @@ pub use discovery::{
     is_daemon_binary_stale, is_pid_alive, read_discovery, remove_discovery_force,
     remove_discovery_if_pid, write_discovery_atomic, DaemonConfig, DEFAULT_DAEMON_HOST,
     DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_DEBOUNCE_MS, DEFAULT_EMBEDDER_IDLE_SECS,
-    DEFAULT_RERANKER_IDLE_SECS, DEFAULT_WORKSPACE_IDLE_SECS,
+    DEFAULT_WORKSPACE_IDLE_SECS,
 };
-pub use pool::{EmbedderFactory, ModelPool, RerankerFactory};
+pub use pool::{EmbedderFactory, ModelPool};
 pub use protocol::{
     FilesRequest, GitDiffRequest, GitRecentRequest, IndexRequest, LspDefRequest, LspDiagRequest,
     LspEditRequest, LspHoverRequest, LspHoverResponse, LspRefsRequest, LspRenameRequest,

@@ -1,0 +1,2811 @@
+{
+  "schema": "smgrep-chart-data-v1",
+  "label": "suite_v1, desenvolvimento",
+  "caveat": "Dados de suite_v1, desenvolvimento — nao usar como validacao final held-out (suite_v2).",
+  "suite": "suite_v1.json",
+  "suite_sha256": "e74c5f00d5c1c44e65a799d4c0c68fa4804913e054e10a5a25ad6c3b28dfcc3d",
+  "surface": "mcp-cli-24576",
+  "source_runs_dir": "benchmarks/runs/official-v1",
+  "arms": [
+    {
+      "name": "base",
+      "label": "base (suite_v1, desenvolvimento)",
+      "env": {},
+      "generated_at": "2026-12-28T12:00:15Z",
+      "binary_sha256": null,
+      "index": {
+        "typeorm": {
+          "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+          "index_sec": 107.82,
+          "total_files": 3763,
+          "total_chunks": 8399,
+          "model": "embeddinggemma-2-q8-768",
+          "dimensions": 768
+        },
+        "cli": {
+          "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+          "index_sec": 147.17,
+          "total_files": 1461,
+          "total_chunks": 9253,
+          "model": "embeddinggemma-2-q8-768",
+          "dimensions": 768
+        }
+      },
+      "parity_vs_brief": {
+        "mcp-cli-24576": {
+          "total": 1500,
+          "identical_byte_for_byte": 1500,
+          "diff_count": 0,
+          "diff_keys": []
+        }
+      },
+      "command_checks": {
+        "n": 14,
+        "passed": 14,
+        "pass_pct": 100.0,
+        "ok_full": 14,
+        "ok_full_pct": 100.0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 4083.0,
+          "max": 14381
+        },
+        "latency_ms": {
+          "p50": 19.04,
+          "p95": 46.37
+        }
+      }
+    },
+    {
+      "name": "A",
+      "label": "A (suite_v1, desenvolvimento)",
+      "env": {
+        "SMGREP_EXP_CHUNK_HEADER": "1"
+      },
+      "generated_at": "2026-12-28T12:13:39Z",
+      "binary_sha256": null,
+      "index": {
+        "typeorm": {
+          "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+          "index_sec": 114.93,
+          "total_files": 3763,
+          "total_chunks": 8399,
+          "model": "embeddinggemma-2-q8-768",
+          "dimensions": 768
+        },
+        "cli": {
+          "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+          "index_sec": 145.9,
+          "total_files": 1461,
+          "total_chunks": 9253,
+          "model": "embeddinggemma-2-q8-768",
+          "dimensions": 768
+        }
+      },
+      "parity_vs_brief": {
+        "mcp-cli-24576": {
+          "total": 1500,
+          "identical_byte_for_byte": 1500,
+          "diff_count": 0,
+          "diff_keys": []
+        }
+      },
+      "command_checks": {
+        "n": 14,
+        "passed": 14,
+        "pass_pct": 100.0,
+        "ok_full": 14,
+        "ok_full_pct": 100.0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 4083.0,
+          "max": 14381
+        },
+        "latency_ms": {
+          "p50": 19.09,
+          "p95": 46.85
+        }
+      }
+    },
+    {
+      "name": "A_leftover",
+      "label": "A_leftover (suite_v1, desenvolvimento)",
+      "env": {
+        "SMGREP_EXP_CHUNK_HEADER": "1",
+        "SMGREP_EXP_LEFTOVER_FILL": "1"
+      },
+      "generated_at": "2026-12-28T12:26:40Z",
+      "binary_sha256": null,
+      "index": {
+        "typeorm": {
+          "commit": "49574856aae9455beb6ba9d3b412262f858d50d6",
+          "index_sec": 109.95,
+          "total_files": 3763,
+          "total_chunks": 8399,
+          "model": "embeddinggemma-2-q8-768",
+          "dimensions": 768
+        },
+        "cli": {
+          "commit": "0c8853fe5d5b5ec65e967daaf026b1f8ea130771",
+          "index_sec": 144.7,
+          "total_files": 1461,
+          "total_chunks": 9253,
+          "model": "embeddinggemma-2-q8-768",
+          "dimensions": 768
+        }
+      },
+      "parity_vs_brief": {
+        "mcp-cli-24576": {
+          "total": 1500,
+          "identical_byte_for_byte": 1500,
+          "diff_count": 0,
+          "diff_keys": []
+        }
+      },
+      "command_checks": {
+        "n": 14,
+        "passed": 14,
+        "pass_pct": 100.0,
+        "ok_full": 14,
+        "ok_full_pct": 100.0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 4083.0,
+          "max": 14381
+        },
+        "latency_ms": {
+          "p50": 19.74,
+          "p95": 51.86
+        }
+      }
+    }
+  ],
+  "by_k": {
+    "1": {
+      "base": {
+        "n": 400,
+        "counts": {
+          "ok_full": 300,
+          "cut_partial": 8,
+          "ref_only": 66,
+          "wrong_span": 20,
+          "retrieval_miss": 6,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 75.0,
+          "cut_partial": 2.0,
+          "ref_only": 16.5,
+          "wrong_span": 5.0,
+          "retrieval_miss": 1.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 76.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14085.5,
+          "p95": 19417.9,
+          "max": 21865,
+          "total": 5657883
+        },
+        "latency_ms": {
+          "p50": 74.5,
+          "p95": 181.76,
+          "max": 224.07
+        }
+      },
+      "A": {
+        "n": 400,
+        "counts": {
+          "ok_full": 311,
+          "cut_partial": 11,
+          "ref_only": 56,
+          "wrong_span": 16,
+          "retrieval_miss": 6,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 77.75,
+          "cut_partial": 2.75,
+          "ref_only": 14.0,
+          "wrong_span": 4.0,
+          "retrieval_miss": 1.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 78.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14085.5,
+          "p95": 18860.3,
+          "max": 20281,
+          "total": 5703625
+        },
+        "latency_ms": {
+          "p50": 73.62,
+          "p95": 192.22,
+          "max": 234.64
+        }
+      },
+      "A_leftover": {
+        "n": 400,
+        "counts": {
+          "ok_full": 319,
+          "cut_partial": 10,
+          "ref_only": 50,
+          "wrong_span": 14,
+          "retrieval_miss": 7,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 79.75,
+          "cut_partial": 2.5,
+          "ref_only": 12.5,
+          "wrong_span": 3.5,
+          "retrieval_miss": 1.75,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 80.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15059.0,
+          "p95": 19158.5,
+          "max": 20656,
+          "total": 5914096
+        },
+        "latency_ms": {
+          "p50": 72.56,
+          "p95": 185.13,
+          "max": 225.79
+        }
+      }
+    },
+    "2": {
+      "base": {
+        "n": 600,
+        "counts": {
+          "ok_full": 480,
+          "cut_partial": 10,
+          "ref_only": 87,
+          "wrong_span": 20,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 80.0,
+          "cut_partial": 1.67,
+          "ref_only": 14.5,
+          "wrong_span": 3.33,
+          "retrieval_miss": 0.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 80.83,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15060.0,
+          "p95": 19323.3,
+          "max": 20980,
+          "total": 8851116
+        },
+        "latency_ms": {
+          "p50": 103.81,
+          "p95": 240.19,
+          "max": 308.82
+        }
+      },
+      "A": {
+        "n": 600,
+        "counts": {
+          "ok_full": 500,
+          "cut_partial": 15,
+          "ref_only": 67,
+          "wrong_span": 15,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 83.33,
+          "cut_partial": 2.5,
+          "ref_only": 11.17,
+          "wrong_span": 2.5,
+          "retrieval_miss": 0.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 83.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14883.0,
+          "p95": 19272.6,
+          "max": 20934,
+          "total": 8806784
+        },
+        "latency_ms": {
+          "p50": 106.25,
+          "p95": 244.63,
+          "max": 301.51
+        }
+      },
+      "A_leftover": {
+        "n": 600,
+        "counts": {
+          "ok_full": 512,
+          "cut_partial": 15,
+          "ref_only": 57,
+          "wrong_span": 13,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 85.33,
+          "cut_partial": 2.5,
+          "ref_only": 9.5,
+          "wrong_span": 2.17,
+          "retrieval_miss": 0.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 85.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15977.0,
+          "p95": 19374.3,
+          "max": 21336,
+          "total": 9241580
+        },
+        "latency_ms": {
+          "p50": 104.38,
+          "p95": 241.34,
+          "max": 304.78
+        }
+      }
+    },
+    "3": {
+      "base": {
+        "n": 400,
+        "counts": {
+          "ok_full": 331,
+          "cut_partial": 6,
+          "ref_only": 54,
+          "wrong_span": 8,
+          "retrieval_miss": 1,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 82.75,
+          "cut_partial": 1.5,
+          "ref_only": 13.5,
+          "wrong_span": 2.0,
+          "retrieval_miss": 0.25,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 83.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14510.0,
+          "p95": 19051.6,
+          "max": 20464,
+          "total": 5791164
+        },
+        "latency_ms": {
+          "p50": 134.83,
+          "p95": 320.19,
+          "max": 367.18
+        }
+      },
+      "A": {
+        "n": 400,
+        "counts": {
+          "ok_full": 349,
+          "cut_partial": 8,
+          "ref_only": 37,
+          "wrong_span": 4,
+          "retrieval_miss": 2,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 87.25,
+          "cut_partial": 2.0,
+          "ref_only": 9.25,
+          "wrong_span": 1.0,
+          "retrieval_miss": 0.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 87.25,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14452.0,
+          "p95": 19086.8,
+          "max": 20740,
+          "total": 5824685
+        },
+        "latency_ms": {
+          "p50": 137.69,
+          "p95": 300.72,
+          "max": 355.79
+        }
+      },
+      "A_leftover": {
+        "n": 400,
+        "counts": {
+          "ok_full": 353,
+          "cut_partial": 8,
+          "ref_only": 33,
+          "wrong_span": 4,
+          "retrieval_miss": 2,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 88.25,
+          "cut_partial": 2.0,
+          "ref_only": 8.25,
+          "wrong_span": 1.0,
+          "retrieval_miss": 0.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 88.25,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15695.0,
+          "p95": 19272.0,
+          "max": 21280,
+          "total": 6086517
+        },
+        "latency_ms": {
+          "p50": 135.24,
+          "p95": 304.8,
+          "max": 387.33
+        }
+      }
+    },
+    "4": {
+      "base": {
+        "n": 100,
+        "counts": {
+          "ok_full": 84,
+          "cut_partial": 1,
+          "ref_only": 13,
+          "wrong_span": 2,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 84.0,
+          "cut_partial": 1.0,
+          "ref_only": 13.0,
+          "wrong_span": 2.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 85.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14585.0,
+          "p95": 18950.5,
+          "max": 19859,
+          "total": 1437289
+        },
+        "latency_ms": {
+          "p50": 164.31,
+          "p95": 362.89,
+          "max": 403.56
+        }
+      },
+      "A": {
+        "n": 100,
+        "counts": {
+          "ok_full": 88,
+          "cut_partial": 2,
+          "ref_only": 9,
+          "wrong_span": 1,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 88.0,
+          "cut_partial": 2.0,
+          "ref_only": 9.0,
+          "wrong_span": 1.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 88.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14008.5,
+          "p95": 18969.5,
+          "max": 20723,
+          "total": 1432991
+        },
+        "latency_ms": {
+          "p50": 169.42,
+          "p95": 362.37,
+          "max": 409.76
+        }
+      },
+      "A_leftover": {
+        "n": 100,
+        "counts": {
+          "ok_full": 90,
+          "cut_partial": 2,
+          "ref_only": 7,
+          "wrong_span": 1,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 90.0,
+          "cut_partial": 2.0,
+          "ref_only": 7.0,
+          "wrong_span": 1.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 90.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15013.0,
+          "p95": 19039.9,
+          "max": 20723,
+          "total": 1492296
+        },
+        "latency_ms": {
+          "p50": 165.26,
+          "p95": 336.53,
+          "max": 396.38
+        }
+      }
+    }
+  },
+  "by_size_k1": {
+    "short": {
+      "base": {
+        "n": 144,
+        "counts": {
+          "ok_full": 123,
+          "cut_partial": 2,
+          "ref_only": 14,
+          "wrong_span": 2,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 85.42,
+          "cut_partial": 1.39,
+          "ref_only": 9.72,
+          "wrong_span": 1.39,
+          "retrieval_miss": 2.08,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 86.11,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 12202.0,
+          "p95": 18043.4,
+          "max": 19388,
+          "total": 1739552
+        },
+        "latency_ms": {
+          "p50": 65.86,
+          "p95": 132.49,
+          "max": 194.48
+        }
+      },
+      "A": {
+        "n": 144,
+        "counts": {
+          "ok_full": 123,
+          "cut_partial": 2,
+          "ref_only": 14,
+          "wrong_span": 2,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 85.42,
+          "cut_partial": 1.39,
+          "ref_only": 9.72,
+          "wrong_span": 1.39,
+          "retrieval_miss": 2.08,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 86.11,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 12385.5,
+          "p95": 18424.8,
+          "max": 19561,
+          "total": 1784759
+        },
+        "latency_ms": {
+          "p50": 67.32,
+          "p95": 144.61,
+          "max": 188.69
+        }
+      },
+      "A_leftover": {
+        "n": 144,
+        "counts": {
+          "ok_full": 126,
+          "cut_partial": 1,
+          "ref_only": 12,
+          "wrong_span": 2,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 87.5,
+          "cut_partial": 0.69,
+          "ref_only": 8.33,
+          "wrong_span": 1.39,
+          "retrieval_miss": 2.08,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 88.19,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 12836.0,
+          "p95": 18592.0,
+          "max": 19561,
+          "total": 1859898
+        },
+        "latency_ms": {
+          "p50": 65.67,
+          "p95": 129.07,
+          "max": 177.19
+        }
+      }
+    },
+    "medium": {
+      "base": {
+        "n": 160,
+        "counts": {
+          "ok_full": 129,
+          "cut_partial": 1,
+          "ref_only": 16,
+          "wrong_span": 11,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 80.62,
+          "cut_partial": 0.62,
+          "ref_only": 10.0,
+          "wrong_span": 6.88,
+          "retrieval_miss": 1.88,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 80.62,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14265.5,
+          "p95": 19817.0,
+          "max": 21865,
+          "total": 2362396
+        },
+        "latency_ms": {
+          "p50": 71.66,
+          "p95": 181.49,
+          "max": 217.74
+        }
+      },
+      "A": {
+        "n": 160,
+        "counts": {
+          "ok_full": 128,
+          "cut_partial": 1,
+          "ref_only": 18,
+          "wrong_span": 10,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 80.0,
+          "cut_partial": 0.62,
+          "ref_only": 11.25,
+          "wrong_span": 6.25,
+          "retrieval_miss": 1.88,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 80.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14237.0,
+          "p95": 18853.3,
+          "max": 20281,
+          "total": 2349556
+        },
+        "latency_ms": {
+          "p50": 71.97,
+          "p95": 190.4,
+          "max": 234.64
+        }
+      },
+      "A_leftover": {
+        "n": 160,
+        "counts": {
+          "ok_full": 131,
+          "cut_partial": 1,
+          "ref_only": 16,
+          "wrong_span": 8,
+          "retrieval_miss": 4,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 81.88,
+          "cut_partial": 0.62,
+          "ref_only": 10.0,
+          "wrong_span": 5.0,
+          "retrieval_miss": 2.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 81.88,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15510.5,
+          "p95": 19034.1,
+          "max": 20281,
+          "total": 2447073
+        },
+        "latency_ms": {
+          "p50": 71.08,
+          "p95": 182.73,
+          "max": 219.91
+        }
+      }
+    },
+    "long": {
+      "base": {
+        "n": 96,
+        "counts": {
+          "ok_full": 48,
+          "cut_partial": 5,
+          "ref_only": 36,
+          "wrong_span": 7,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 50.0,
+          "cut_partial": 5.21,
+          "ref_only": 37.5,
+          "wrong_span": 7.29,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 53.12,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 16884.0,
+          "p95": 19581.8,
+          "max": 20511,
+          "total": 1555935
+        },
+        "latency_ms": {
+          "p50": 95.16,
+          "p95": 192.36,
+          "max": 224.07
+        }
+      },
+      "A": {
+        "n": 96,
+        "counts": {
+          "ok_full": 60,
+          "cut_partial": 8,
+          "ref_only": 24,
+          "wrong_span": 4,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 62.5,
+          "cut_partial": 8.33,
+          "ref_only": 25.0,
+          "wrong_span": 4.17,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 62.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 17276.0,
+          "p95": 19450.5,
+          "max": 19961,
+          "total": 1569310
+        },
+        "latency_ms": {
+          "p50": 93.22,
+          "p95": 204.13,
+          "max": 231.55
+        }
+      },
+      "A_leftover": {
+        "n": 96,
+        "counts": {
+          "ok_full": 62,
+          "cut_partial": 8,
+          "ref_only": 22,
+          "wrong_span": 4,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 64.58,
+          "cut_partial": 8.33,
+          "ref_only": 22.92,
+          "wrong_span": 4.17,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 64.58,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 17524.5,
+          "p95": 19506.8,
+          "max": 20656,
+          "total": 1607125
+        },
+        "latency_ms": {
+          "p50": 95.39,
+          "p95": 202.27,
+          "max": 225.79
+        }
+      }
+    },
+    "all": {
+      "base": {
+        "n": 400,
+        "counts": {
+          "ok_full": 300,
+          "cut_partial": 8,
+          "ref_only": 66,
+          "wrong_span": 20,
+          "retrieval_miss": 6,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 75.0,
+          "cut_partial": 2.0,
+          "ref_only": 16.5,
+          "wrong_span": 5.0,
+          "retrieval_miss": 1.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 76.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14085.5,
+          "p95": 19417.9,
+          "max": 21865,
+          "total": 5657883
+        },
+        "latency_ms": {
+          "p50": 74.5,
+          "p95": 181.76,
+          "max": 224.07
+        }
+      },
+      "A": {
+        "n": 400,
+        "counts": {
+          "ok_full": 311,
+          "cut_partial": 11,
+          "ref_only": 56,
+          "wrong_span": 16,
+          "retrieval_miss": 6,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 77.75,
+          "cut_partial": 2.75,
+          "ref_only": 14.0,
+          "wrong_span": 4.0,
+          "retrieval_miss": 1.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 78.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14085.5,
+          "p95": 18860.3,
+          "max": 20281,
+          "total": 5703625
+        },
+        "latency_ms": {
+          "p50": 73.62,
+          "p95": 192.22,
+          "max": 234.64
+        }
+      },
+      "A_leftover": {
+        "n": 400,
+        "counts": {
+          "ok_full": 319,
+          "cut_partial": 10,
+          "ref_only": 50,
+          "wrong_span": 14,
+          "retrieval_miss": 7,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 79.75,
+          "cut_partial": 2.5,
+          "ref_only": 12.5,
+          "wrong_span": 3.5,
+          "retrieval_miss": 1.75,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 80.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15059.0,
+          "p95": 19158.5,
+          "max": 20656,
+          "total": 5914096
+        },
+        "latency_ms": {
+          "p50": 72.56,
+          "p95": 185.13,
+          "max": 225.79
+        }
+      }
+    }
+  },
+  "by_style_k1": {
+    "conversational": {
+      "base": {
+        "n": 100,
+        "counts": {
+          "ok_full": 84,
+          "cut_partial": 2,
+          "ref_only": 10,
+          "wrong_span": 2,
+          "retrieval_miss": 2,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 84.0,
+          "cut_partial": 2.0,
+          "ref_only": 10.0,
+          "wrong_span": 2.0,
+          "retrieval_miss": 2.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 85.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14179.0,
+          "p95": 19514.2,
+          "max": 21865,
+          "total": 1451051
+        },
+        "latency_ms": {
+          "p50": 77.33,
+          "p95": 179.47,
+          "max": 192.1
+        }
+      },
+      "A": {
+        "n": 100,
+        "counts": {
+          "ok_full": 86,
+          "cut_partial": 4,
+          "ref_only": 6,
+          "wrong_span": 2,
+          "retrieval_miss": 2,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 86.0,
+          "cut_partial": 4.0,
+          "ref_only": 6.0,
+          "wrong_span": 2.0,
+          "retrieval_miss": 2.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 86.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14181.0,
+          "p95": 19033.0,
+          "max": 19624,
+          "total": 1461056
+        },
+        "latency_ms": {
+          "p50": 73.6,
+          "p95": 191.32,
+          "max": 228.35
+        }
+      },
+      "A_leftover": {
+        "n": 100,
+        "counts": {
+          "ok_full": 86,
+          "cut_partial": 4,
+          "ref_only": 6,
+          "wrong_span": 2,
+          "retrieval_miss": 2,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 86.0,
+          "cut_partial": 4.0,
+          "ref_only": 6.0,
+          "wrong_span": 2.0,
+          "retrieval_miss": 2.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 86.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15853.0,
+          "p95": 19158.5,
+          "max": 19624,
+          "total": 1513209
+        },
+        "latency_ms": {
+          "p50": 74.36,
+          "p95": 183.89,
+          "max": 211.92
+        }
+      }
+    },
+    "behavior": {
+      "base": {
+        "n": 100,
+        "counts": {
+          "ok_full": 80,
+          "cut_partial": 3,
+          "ref_only": 15,
+          "wrong_span": 2,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 80.0,
+          "cut_partial": 3.0,
+          "ref_only": 15.0,
+          "wrong_span": 2.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 82.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14207.0,
+          "p95": 18796.6,
+          "max": 21462,
+          "total": 1442799
+        },
+        "latency_ms": {
+          "p50": 77.38,
+          "p95": 180.55,
+          "max": 224.07
+        }
+      },
+      "A": {
+        "n": 100,
+        "counts": {
+          "ok_full": 82,
+          "cut_partial": 4,
+          "ref_only": 13,
+          "wrong_span": 1,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 82.0,
+          "cut_partial": 4.0,
+          "ref_only": 13.0,
+          "wrong_span": 1.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 83.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14237.0,
+          "p95": 18619.7,
+          "max": 20281,
+          "total": 1450600
+        },
+        "latency_ms": {
+          "p50": 77.42,
+          "p95": 192.28,
+          "max": 205.79
+        }
+      },
+      "A_leftover": {
+        "n": 100,
+        "counts": {
+          "ok_full": 84,
+          "cut_partial": 4,
+          "ref_only": 11,
+          "wrong_span": 1,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 84.0,
+          "cut_partial": 4.0,
+          "ref_only": 11.0,
+          "wrong_span": 1.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 85.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15147.0,
+          "p95": 18652.7,
+          "max": 20281,
+          "total": 1505976
+        },
+        "latency_ms": {
+          "p50": 74.42,
+          "p95": 183.52,
+          "max": 225.79
+        }
+      }
+    },
+    "keywords": {
+      "base": {
+        "n": 100,
+        "counts": {
+          "ok_full": 74,
+          "cut_partial": 0,
+          "ref_only": 18,
+          "wrong_span": 7,
+          "retrieval_miss": 1,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 74.0,
+          "cut_partial": 0.0,
+          "ref_only": 18.0,
+          "wrong_span": 7.0,
+          "retrieval_miss": 1.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 74.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 13858.0,
+          "p95": 19421.5,
+          "max": 20730,
+          "total": 1390453
+        },
+        "latency_ms": {
+          "p50": 70.84,
+          "p95": 171.74,
+          "max": 198.23
+        }
+      },
+      "A": {
+        "n": 100,
+        "counts": {
+          "ok_full": 79,
+          "cut_partial": 0,
+          "ref_only": 14,
+          "wrong_span": 6,
+          "retrieval_miss": 1,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 79.0,
+          "cut_partial": 0.0,
+          "ref_only": 14.0,
+          "wrong_span": 6.0,
+          "retrieval_miss": 1.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 79.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 13920.0,
+          "p95": 19146.3,
+          "max": 20052,
+          "total": 1416337
+        },
+        "latency_ms": {
+          "p50": 69.74,
+          "p95": 194.04,
+          "max": 229.74
+        }
+      },
+      "A_leftover": {
+        "n": 100,
+        "counts": {
+          "ok_full": 80,
+          "cut_partial": 0,
+          "ref_only": 14,
+          "wrong_span": 5,
+          "retrieval_miss": 1,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 80.0,
+          "cut_partial": 0.0,
+          "ref_only": 14.0,
+          "wrong_span": 5.0,
+          "retrieval_miss": 1.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 80.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14453.0,
+          "p95": 19273.6,
+          "max": 20052,
+          "total": 1462457
+        },
+        "latency_ms": {
+          "p50": 68.58,
+          "p95": 186.38,
+          "max": 219.91
+        }
+      }
+    },
+    "bug_symptom": {
+      "base": {
+        "n": 100,
+        "counts": {
+          "ok_full": 62,
+          "cut_partial": 3,
+          "ref_only": 23,
+          "wrong_span": 9,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 62.0,
+          "cut_partial": 3.0,
+          "ref_only": 23.0,
+          "wrong_span": 9.0,
+          "retrieval_miss": 3.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 63.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 13705.5,
+          "p95": 19180.9,
+          "max": 20232,
+          "total": 1373580
+        },
+        "latency_ms": {
+          "p50": 75.47,
+          "p95": 185.56,
+          "max": 221.6
+        }
+      },
+      "A": {
+        "n": 100,
+        "counts": {
+          "ok_full": 64,
+          "cut_partial": 3,
+          "ref_only": 23,
+          "wrong_span": 7,
+          "retrieval_miss": 3,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 64.0,
+          "cut_partial": 3.0,
+          "ref_only": 23.0,
+          "wrong_span": 7.0,
+          "retrieval_miss": 3.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 64.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 13705.5,
+          "p95": 18525.8,
+          "max": 19729,
+          "total": 1375632
+        },
+        "latency_ms": {
+          "p50": 72.75,
+          "p95": 192.2,
+          "max": 234.64
+        }
+      },
+      "A_leftover": {
+        "n": 100,
+        "counts": {
+          "ok_full": 69,
+          "cut_partial": 2,
+          "ref_only": 19,
+          "wrong_span": 6,
+          "retrieval_miss": 4,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 69.0,
+          "cut_partial": 2.0,
+          "ref_only": 19.0,
+          "wrong_span": 6.0,
+          "retrieval_miss": 4.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 69.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14871.0,
+          "p95": 19338.2,
+          "max": 20656,
+          "total": 1432454
+        },
+        "latency_ms": {
+          "p50": 72.16,
+          "p95": 185.7,
+          "max": 216.62
+        }
+      }
+    }
+  },
+  "by_repo_k1": {
+    "cli": {
+      "base": {
+        "n": 200,
+        "counts": {
+          "ok_full": 169,
+          "cut_partial": 1,
+          "ref_only": 24,
+          "wrong_span": 6,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 84.5,
+          "cut_partial": 0.5,
+          "ref_only": 12.0,
+          "wrong_span": 3.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 84.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 13186.0,
+          "p95": 18553.0,
+          "max": 20106,
+          "total": 2649811
+        },
+        "latency_ms": {
+          "p50": 62.17,
+          "p95": 93.71,
+          "max": 148.37
+        }
+      },
+      "A": {
+        "n": 200,
+        "counts": {
+          "ok_full": 172,
+          "cut_partial": 1,
+          "ref_only": 20,
+          "wrong_span": 7,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 86.0,
+          "cut_partial": 0.5,
+          "ref_only": 10.0,
+          "wrong_span": 3.5,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 86.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 13458.0,
+          "p95": 18544.5,
+          "max": 20052,
+          "total": 2706924
+        },
+        "latency_ms": {
+          "p50": 62.2,
+          "p95": 94.04,
+          "max": 133.26
+        }
+      },
+      "A_leftover": {
+        "n": 200,
+        "counts": {
+          "ok_full": 177,
+          "cut_partial": 1,
+          "ref_only": 16,
+          "wrong_span": 6,
+          "retrieval_miss": 0,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 88.5,
+          "cut_partial": 0.5,
+          "ref_only": 8.0,
+          "wrong_span": 3.0,
+          "retrieval_miss": 0.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 88.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 14196.0,
+          "p95": 18771.0,
+          "max": 20052,
+          "total": 2832848
+        },
+        "latency_ms": {
+          "p50": 62.19,
+          "p95": 95.32,
+          "max": 121.54
+        }
+      }
+    },
+    "typeorm": {
+      "base": {
+        "n": 200,
+        "counts": {
+          "ok_full": 131,
+          "cut_partial": 7,
+          "ref_only": 42,
+          "wrong_span": 14,
+          "retrieval_miss": 6,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 65.5,
+          "cut_partial": 3.5,
+          "ref_only": 21.0,
+          "wrong_span": 7.0,
+          "retrieval_miss": 3.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 67.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15431.5,
+          "p95": 19796.8,
+          "max": 21865,
+          "total": 3008072
+        },
+        "latency_ms": {
+          "p50": 100.34,
+          "p95": 192.22,
+          "max": 224.07
+        }
+      },
+      "A": {
+        "n": 200,
+        "counts": {
+          "ok_full": 139,
+          "cut_partial": 10,
+          "ref_only": 36,
+          "wrong_span": 9,
+          "retrieval_miss": 6,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 69.5,
+          "cut_partial": 5.0,
+          "ref_only": 18.0,
+          "wrong_span": 4.5,
+          "retrieval_miss": 3.0,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 70.0,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 15372.5,
+          "p95": 19110.1,
+          "max": 20281,
+          "total": 2996701
+        },
+        "latency_ms": {
+          "p50": 97.06,
+          "p95": 203.44,
+          "max": 234.64
+        }
+      },
+      "A_leftover": {
+        "n": 200,
+        "counts": {
+          "ok_full": 142,
+          "cut_partial": 9,
+          "ref_only": 34,
+          "wrong_span": 8,
+          "retrieval_miss": 7,
+          "tool_error": 0
+        },
+        "pcts": {
+          "ok_full": 71.0,
+          "cut_partial": 4.5,
+          "ref_only": 17.0,
+          "wrong_span": 4.0,
+          "retrieval_miss": 3.5,
+          "tool_error": 0.0
+        },
+        "critical_ok_pct": 71.5,
+        "truncated_count": 0,
+        "budget_violations": 0,
+        "bytes": {
+          "p50": 16331.5,
+          "p95": 19338.8,
+          "max": 20656,
+          "total": 3081248
+        },
+        "latency_ms": {
+          "p50": 96.57,
+          "p95": 197.95,
+          "max": 225.79
+        }
+      }
+    }
+  },
+  "paired_comparisons": {
+    "A_vs_base": [
+      {
+        "k": 1,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 85.42,
+        "cand_pct": 85.42,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 1,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 80.62,
+        "cand_pct": 80.0,
+        "diff_pp": -0.62,
+        "ci95_low_pp": -1.85,
+        "ci95_high_pp": 0.6,
+        "up": 0,
+        "down": 1
+      },
+      {
+        "k": 1,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 50.0,
+        "cand_pct": 62.5,
+        "diff_pp": 12.5,
+        "ci95_low_pp": 1.08,
+        "ci95_high_pp": 23.92,
+        "up": 9,
+        "down": 1
+      },
+      {
+        "k": 1,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 75.0,
+        "cand_pct": 77.75,
+        "diff_pp": 2.75,
+        "ci95_low_pp": -0.2,
+        "ci95_high_pp": 5.7,
+        "up": 9,
+        "down": 2
+      },
+      {
+        "k": 2,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 91.2,
+        "cand_pct": 90.74,
+        "diff_pp": -0.46,
+        "ci95_low_pp": -1.37,
+        "ci95_high_pp": 0.44,
+        "up": 0,
+        "down": 1
+      },
+      {
+        "k": 2,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 88.33,
+        "cand_pct": 87.92,
+        "diff_pp": -0.42,
+        "ci95_low_pp": -1.84,
+        "ci95_high_pp": 1.01,
+        "up": 1,
+        "down": 2
+      },
+      {
+        "k": 2,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 49.31,
+        "cand_pct": 64.58,
+        "diff_pp": 15.28,
+        "ci95_low_pp": 2.55,
+        "ci95_high_pp": 28.01,
+        "up": 11,
+        "down": 2
+      },
+      {
+        "k": 2,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 80.0,
+        "cand_pct": 83.33,
+        "diff_pp": 3.33,
+        "ci95_low_pp": -0.01,
+        "ci95_high_pp": 6.68,
+        "up": 12,
+        "down": 5
+      },
+      {
+        "k": 3,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 93.06,
+        "cand_pct": 93.06,
+        "diff_pp": 0.0,
+        "ci95_low_pp": -1.95,
+        "ci95_high_pp": 1.95,
+        "up": 1,
+        "down": 1
+      },
+      {
+        "k": 3,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 91.88,
+        "cand_pct": 91.88,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 3,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 52.08,
+        "cand_pct": 70.83,
+        "diff_pp": 18.75,
+        "ci95_low_pp": 2.0,
+        "ci95_high_pp": 35.5,
+        "up": 11,
+        "down": 2
+      },
+      {
+        "k": 3,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 82.75,
+        "cand_pct": 87.25,
+        "diff_pp": 4.5,
+        "ci95_low_pp": 0.19,
+        "ci95_high_pp": 8.81,
+        "up": 12,
+        "down": 3
+      },
+      {
+        "k": 4,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 91.67,
+        "cand_pct": 91.67,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 92.5,
+        "cand_pct": 92.5,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 58.33,
+        "cand_pct": 75.0,
+        "diff_pp": 16.67,
+        "ci95_low_pp": -2.6,
+        "ci95_high_pp": 35.93,
+        "up": 5,
+        "down": 1
+      },
+      {
+        "k": 4,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 84.0,
+        "cand_pct": 88.0,
+        "diff_pp": 4.0,
+        "ci95_low_pp": -0.76,
+        "ci95_high_pp": 8.76,
+        "up": 5,
+        "down": 1
+      }
+    ],
+    "A_leftover_vs_A": [
+      {
+        "k": 1,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 85.42,
+        "cand_pct": 87.5,
+        "diff_pp": 2.08,
+        "ci95_low_pp": -0.21,
+        "ci95_high_pp": 4.37,
+        "up": 3,
+        "down": 0
+      },
+      {
+        "k": 1,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 80.0,
+        "cand_pct": 81.88,
+        "diff_pp": 1.88,
+        "ci95_low_pp": -0.19,
+        "ci95_high_pp": 3.94,
+        "up": 3,
+        "down": 0
+      },
+      {
+        "k": 1,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 62.5,
+        "cand_pct": 64.58,
+        "diff_pp": 2.08,
+        "ci95_low_pp": -0.74,
+        "ci95_high_pp": 4.91,
+        "up": 2,
+        "down": 0
+      },
+      {
+        "k": 1,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 77.75,
+        "cand_pct": 79.75,
+        "diff_pp": 2.0,
+        "ci95_low_pp": 0.66,
+        "ci95_high_pp": 3.34,
+        "up": 8,
+        "down": 0
+      },
+      {
+        "k": 2,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 90.74,
+        "cand_pct": 93.06,
+        "diff_pp": 2.31,
+        "ci95_low_pp": -0.91,
+        "ci95_high_pp": 5.54,
+        "up": 2,
+        "down": 0
+      },
+      {
+        "k": 2,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 87.92,
+        "cand_pct": 89.58,
+        "diff_pp": 1.67,
+        "ci95_low_pp": -0.61,
+        "ci95_high_pp": 3.95,
+        "up": 2,
+        "down": 0
+      },
+      {
+        "k": 2,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 64.58,
+        "cand_pct": 66.67,
+        "diff_pp": 2.08,
+        "ci95_low_pp": -2.0,
+        "ci95_high_pp": 6.17,
+        "up": 1,
+        "down": 0
+      },
+      {
+        "k": 2,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 83.33,
+        "cand_pct": 85.33,
+        "diff_pp": 2.0,
+        "ci95_low_pp": 0.25,
+        "ci95_high_pp": 3.75,
+        "up": 5,
+        "down": 0
+      },
+      {
+        "k": 3,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 93.06,
+        "cand_pct": 94.44,
+        "diff_pp": 1.39,
+        "ci95_low_pp": -1.33,
+        "ci95_high_pp": 4.11,
+        "up": 1,
+        "down": 0
+      },
+      {
+        "k": 3,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 91.88,
+        "cand_pct": 91.88,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 3,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 70.83,
+        "cand_pct": 72.92,
+        "diff_pp": 2.08,
+        "ci95_low_pp": -2.0,
+        "ci95_high_pp": 6.17,
+        "up": 1,
+        "down": 0
+      },
+      {
+        "k": 3,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 87.25,
+        "cand_pct": 88.25,
+        "diff_pp": 1.0,
+        "ci95_low_pp": -0.38,
+        "ci95_high_pp": 2.38,
+        "up": 2,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 91.67,
+        "cand_pct": 94.44,
+        "diff_pp": 2.78,
+        "ci95_low_pp": -2.67,
+        "ci95_high_pp": 8.22,
+        "up": 1,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 92.5,
+        "cand_pct": 92.5,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 75.0,
+        "cand_pct": 79.17,
+        "diff_pp": 4.17,
+        "ci95_low_pp": -4.0,
+        "ci95_high_pp": 12.33,
+        "up": 1,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 88.0,
+        "cand_pct": 90.0,
+        "diff_pp": 2.0,
+        "ci95_low_pp": -0.76,
+        "ci95_high_pp": 4.76,
+        "up": 2,
+        "down": 0
+      }
+    ],
+    "A_leftover_vs_base": [
+      {
+        "k": 1,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 85.42,
+        "cand_pct": 87.5,
+        "diff_pp": 2.08,
+        "ci95_low_pp": -0.21,
+        "ci95_high_pp": 4.37,
+        "up": 3,
+        "down": 0
+      },
+      {
+        "k": 1,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 80.62,
+        "cand_pct": 81.88,
+        "diff_pp": 1.25,
+        "ci95_low_pp": -0.46,
+        "ci95_high_pp": 2.96,
+        "up": 2,
+        "down": 0
+      },
+      {
+        "k": 1,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 50.0,
+        "cand_pct": 64.58,
+        "diff_pp": 14.58,
+        "ci95_low_pp": 2.45,
+        "ci95_high_pp": 26.71,
+        "up": 9,
+        "down": 1
+      },
+      {
+        "k": 1,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 75.0,
+        "cand_pct": 79.75,
+        "diff_pp": 4.75,
+        "ci95_low_pp": 1.51,
+        "ci95_high_pp": 7.99,
+        "up": 14,
+        "down": 1
+      },
+      {
+        "k": 2,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 91.2,
+        "cand_pct": 93.06,
+        "diff_pp": 1.85,
+        "ci95_low_pp": -0.68,
+        "ci95_high_pp": 4.38,
+        "up": 2,
+        "down": 0
+      },
+      {
+        "k": 2,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 88.33,
+        "cand_pct": 89.58,
+        "diff_pp": 1.25,
+        "ci95_low_pp": -0.9,
+        "ci95_high_pp": 3.4,
+        "up": 3,
+        "down": 1
+      },
+      {
+        "k": 2,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 49.31,
+        "cand_pct": 66.67,
+        "diff_pp": 17.36,
+        "ci95_low_pp": 3.96,
+        "ci95_high_pp": 30.77,
+        "up": 11,
+        "down": 2
+      },
+      {
+        "k": 2,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 80.0,
+        "cand_pct": 85.33,
+        "diff_pp": 5.33,
+        "ci95_low_pp": 1.68,
+        "ci95_high_pp": 8.99,
+        "up": 16,
+        "down": 3
+      },
+      {
+        "k": 3,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 93.06,
+        "cand_pct": 94.44,
+        "diff_pp": 1.39,
+        "ci95_low_pp": -1.96,
+        "ci95_high_pp": 4.74,
+        "up": 2,
+        "down": 1
+      },
+      {
+        "k": 3,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 91.88,
+        "cand_pct": 91.88,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 3,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 52.08,
+        "cand_pct": 72.92,
+        "diff_pp": 20.83,
+        "ci95_low_pp": 3.47,
+        "ci95_high_pp": 38.2,
+        "up": 11,
+        "down": 2
+      },
+      {
+        "k": 3,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 82.75,
+        "cand_pct": 88.25,
+        "diff_pp": 5.5,
+        "ci95_low_pp": 0.9,
+        "ci95_high_pp": 10.1,
+        "up": 13,
+        "down": 3
+      },
+      {
+        "k": 4,
+        "size_bucket": "short",
+        "n": 36,
+        "base_pct": 91.67,
+        "cand_pct": 94.44,
+        "diff_pp": 2.78,
+        "ci95_low_pp": -2.67,
+        "ci95_high_pp": 8.22,
+        "up": 1,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "medium",
+        "n": 40,
+        "base_pct": 92.5,
+        "cand_pct": 92.5,
+        "diff_pp": 0.0,
+        "ci95_low_pp": 0.0,
+        "ci95_high_pp": 0.0,
+        "up": 0,
+        "down": 0
+      },
+      {
+        "k": 4,
+        "size_bucket": "long",
+        "n": 24,
+        "base_pct": 58.33,
+        "cand_pct": 79.17,
+        "diff_pp": 20.83,
+        "ci95_low_pp": 0.47,
+        "ci95_high_pp": 41.2,
+        "up": 6,
+        "down": 1
+      },
+      {
+        "k": 4,
+        "size_bucket": "all",
+        "n": 100,
+        "base_pct": 84.0,
+        "cand_pct": 90.0,
+        "diff_pp": 6.0,
+        "ci95_low_pp": 0.56,
+        "ci95_high_pp": 11.44,
+        "up": 7,
+        "down": 1
+      }
+    ]
+  },
+  "examples": {
+    "note": "Deterministic selection (suite_v1, desenvolvimento), sorted by size_bucket/repo/id/style; at most 1 style per target per bucket.",
+    "improved_base_to_A": [
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-20",
+        "repo": "cli",
+        "file": "pkg/cmd/pr/edit/edit.go",
+        "symbol": "editRun",
+        "kind": "function",
+        "span": "285-449",
+        "size_bucket": "long",
+        "style": "behavior",
+        "k": 1,
+        "command": "search \"Updates a pull request after filtering self-reviewers and uploading body attachments.\"",
+        "queries": [
+          "Updates a pull request after filtering self-reviewers and uploading body attachments."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 14022,
+            "elapsed_ms": 90.48,
+            "truncated": false,
+            "stdout_bytes": 14022,
+            "stdout_preview": "./pkg/cmd/pr/edit/edit.go:483-549 (67L) [updatePullRequest] (98.5%)\n483 | \t\t\t\t})\n484 | \t\t\t}\n485 | \t\t}\n486 | \t\treturn prompter.MultiSelectSearchResult{\n487 | \t\t\tKeys:        keys,\n488 | \t\t\tLabels:      labels,\n489 | \t\t\tMoreResults: moreResults,\n490 | \t\t\tErr:         nil,\n491 | \t\t}\n492 | \t}\n493 | \treturn searchFunc\n494 | }\n496 | func updatePullRequest(httpClient *http.Client, repo ghrepo.Interface, id string, number int, editable shared.Editable) error {\n497 | \tvar wg errgroup.Group\n498 | \twg.Go(func() error {\n499 | \t\treturn shared.UpdateIssue(httpClient, repo, id, true, editable)\n500 | \t})\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 14635,
+            "elapsed_ms": 92.51,
+            "truncated": false,
+            "stdout_bytes": 14635,
+            "stdout_preview": "./pkg/cmd/pr/edit/edit.go:483-549 (67L) [updatePullRequest] (98.4%)\n483 | \t\t\t\t})\n484 | \t\t\t}\n485 | \t\t}\n486 | \t\treturn prompter.MultiSelectSearchResult{\n487 | \t\t\tKeys:        keys,\n488 | \t\t\tLabels:      labels,\n489 | \t\t\tMoreResults: moreResults,\n490 | \t\t\tErr:         nil,\n491 | \t\t}\n492 | \t}\n493 | \treturn searchFunc\n494 | }\n496 | func updatePullRequest(httpClient *http.Client, repo ghrepo.Interface, id string, number int, editable shared.Editable) error {\n497 | \tvar wg errgroup.Group\n498 | \twg.Go(func() error {\n499 | \t\treturn shared.UpdateIssue(httpClient, repo, id, true, editable)\n500 | \t})\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 14635,
+            "elapsed_ms": 92.93,
+            "truncated": false,
+            "stdout_bytes": 14635,
+            "stdout_preview": "./pkg/cmd/pr/edit/edit.go:483-549 (67L) [updatePullRequest] (98.4%)\n483 | \t\t\t\t})\n484 | \t\t\t}\n485 | \t\t}\n486 | \t\treturn prompter.MultiSelectSearchResult{\n487 | \t\t\tKeys:        keys,\n488 | \t\t\tLabels:      labels,\n489 | \t\t\tMoreResults: moreResults,\n490 | \t\t\tErr:         nil,\n491 | \t\t}\n492 | \t}\n493 | \treturn searchFunc\n494 | }\n496 | func updatePullRequest(httpClient *http.Client, repo ghrepo.Interface, id string, number int, editable shared.Editable) error {\n497 | \tvar wg errgroup.Group\n498 | \twg.Go(func() error {\n499 | \t\treturn shared.UpdateIssue(httpClient, repo, id, true, editable)\n500 | \t})\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-24",
+        "repo": "cli",
+        "file": "pkg/cmd/pr/create/create.go",
+        "symbol": "NewCmdCreate",
+        "kind": "function",
+        "span": "205-425",
+        "size_bucket": "long",
+        "style": "keywords",
+        "k": 1,
+        "command": "search \"pull request create flags conflict validation completion\"",
+        "queries": ["pull request create flags conflict validation completion"],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 10898,
+            "elapsed_ms": 68.03,
+            "truncated": false,
+            "stdout_bytes": 10898,
+            "stdout_preview": "./pkg/cmd/pr/create/create.go:1386-1406 (21L) [requestableReviewersForCompletion] (98.4%)\n1386 | func requestableReviewersForCompletion(opts *CreateOptions) ([]string, error) {\n1387 | \thttpClient, err := opts.HttpClient()\n1388 | \tif err != nil {\n1389 | \t\treturn nil, err\n1390 | \t}\n1392 | \tremotes, err := getRemotes(opts)\n1393 | \tif err != nil {\n1394 | \t\treturn nil, err\n1395 | \t}\n1396 | \trepoContext, err := ghContext.ResolveRemotesToRepos(remotes, api.NewClientFromHTTP(httpClient), opts.RepoOverride)\n1397 | \tif err != nil {\n1398 | \t\treturn nil, err\n1399 | \t}\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 17089,
+            "elapsed_ms": 80.91,
+            "truncated": false,
+            "stdout_bytes": 17089,
+            "stdout_preview": "./pkg/cmd/pr/create/create.go:1386-1406 (21L) [requestableReviewersForCompletion] (97.7%)\n1386 | func requestableReviewersForCompletion(opts *CreateOptions) ([]string, error) {\n1387 | \thttpClient, err := opts.HttpClient()\n1388 | \tif err != nil {\n1389 | \t\treturn nil, err\n1390 | \t}\n1392 | \tremotes, err := getRemotes(opts)\n1393 | \tif err != nil {\n1394 | \t\treturn nil, err\n1395 | \t}\n1396 | \trepoContext, err := ghContext.ResolveRemotesToRepos(remotes, api.NewClientFromHTTP(httpClient), opts.RepoOverride)\n1397 | \tif err != nil {\n1398 | \t\treturn nil, err\n1399 | \t}\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 17089,
+            "elapsed_ms": 82.0,
+            "truncated": false,
+            "stdout_bytes": 17089,
+            "stdout_preview": "./pkg/cmd/pr/create/create.go:1386-1406 (21L) [requestableReviewersForCompletion] (97.7%)\n1386 | func requestableReviewersForCompletion(opts *CreateOptions) ([]string, error) {\n1387 | \thttpClient, err := opts.HttpClient()\n1388 | \tif err != nil {\n1389 | \t\treturn nil, err\n1390 | \t}\n1392 | \tremotes, err := getRemotes(opts)\n1393 | \tif err != nil {\n1394 | \t\treturn nil, err\n1395 | \t}\n1396 | \trepoContext, err := ghContext.ResolveRemotesToRepos(remotes, api.NewClientFromHTTP(httpClient), opts.RepoOverride)\n1397 | \tif err != nil {\n1398 | \t\treturn nil, err\n1399 | \t}\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-45",
+        "repo": "cli",
+        "file": "pkg/cmd/skills/install/install.go",
+        "symbol": "installRun",
+        "kind": "function",
+        "span": "254-512",
+        "size_bucket": "long",
+        "style": "keywords",
+        "k": 1,
+        "command": "search \"skill installation speculative head tree upstream redirect\"",
+        "queries": ["skill installation speculative head tree upstream redirect"],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 12766,
+            "elapsed_ms": 90.43,
+            "truncated": false,
+            "stdout_bytes": 12766,
+            "stdout_preview": "./pkg/cmd/skills/install/install.go:1375-1450 (76L) [checkUpstreamProvenance] (98.8%)\n1375 | // checkUpstreamProvenance inspects the skill's SKILL.md to check if it\n1376 | // contains github-repo metadata pointing to a different repository, indicating\n1377 | // the skill was re-published from an upstream source. When SKILL.md is already\n1378 | // in blobCache, no network call is made; otherwise it is fetched via the blobs\n1379 | // API and cached so installer.Install does not download it a second time.\n1380 | // In interactive mode, the user is asked whether to install from the\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 18657,
+            "elapsed_ms": 90.14,
+            "truncated": false,
+            "stdout_bytes": 18657,
+            "stdout_preview": "./pkg/cmd/skills/install/install.go:1375-1450 (76L) [checkUpstreamProvenance] (98.6%)\n1375 | // checkUpstreamProvenance inspects the skill's SKILL.md to check if it\n1376 | // contains github-repo metadata pointing to a different repository, indicating\n1377 | // the skill was re-published from an upstream source. When SKILL.md is already\n1378 | // in blobCache, no network call is made; otherwise it is fetched via the blobs\n1379 | // API and cached so installer.Install does not download it a second time.\n1380 | // In interactive mode, the user is asked whether to install from the\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 18657,
+            "elapsed_ms": 83.96,
+            "truncated": false,
+            "stdout_bytes": 18657,
+            "stdout_preview": "./pkg/cmd/skills/install/install.go:1375-1450 (76L) [checkUpstreamProvenance] (98.6%)\n1375 | // checkUpstreamProvenance inspects the skill's SKILL.md to check if it\n1376 | // contains github-repo metadata pointing to a different repository, indicating\n1377 | // the skill was re-published from an upstream source. When SKILL.md is already\n1378 | // in blobCache, no network call is made; otherwise it is fetched via the blobs\n1379 | // API and cached so installer.Install does not download it a second time.\n1380 | // In interactive mode, the user is asked whether to install from the\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      }
+    ],
+    "regressed_base_to_A": [
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-48",
+        "repo": "cli",
+        "file": "pkg/cmd/codespace/create.go",
+        "symbol": "Create",
+        "kind": "method",
+        "span": "129-352",
+        "size_bucket": "long",
+        "style": "conversational",
+        "k": 1,
+        "command": "search \"How does provisioning a new GitHub Codespace handle devcontainer selection, web mode shortcuts, machine picking, and extra-permissions authorization errors?\"",
+        "queries": [
+          "How does provisioning a new GitHub Codespace handle devcontainer selection, web mode shortcuts, machine picking, and extra-permissions authorization errors?"
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 18925,
+            "elapsed_ms": 59.26,
+            "truncated": false,
+            "stdout_bytes": 18925,
+            "stdout_preview": "./pkg/cmd/codespace/root.go:1-50 (50L) [NewCmdCodespace] (96.9%)\n 1 | package codespace\n 3 | import (\n 4 | \tcodespacesAPI \"github.com/cli/cli/v2/internal/codespaces/api\"\n 6 | \t\"github.com/cli/cli/v2/pkg/cmdutil\"\n 7 | \t\"github.com/spf13/cobra\"\n 8 | )\n10 | type ghExecutable struct {\n11 | \texecutablePath string\n12 | }\n14 | func (e *ghExecutable) Executable() string {\n15 | \treturn e.executablePath\n16 | }\n18 | func NewCmdCodespace(f *cmdutil.Factory) *cobra.Command {\n19 | \troot := &cobra.Command{\n20 | \t\tUse:     \"codespace\",\n21 | \t\tShort:   \"Connect to and manage codespaces\",\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 17901,
+            "elapsed_ms": 58.49,
+            "truncated": false,
+            "stdout_bytes": 17901,
+            "stdout_preview": "./pkg/cmd/codespace/root.go:1-50 (50L) [NewCmdCodespace] (97.4%)\n 1 | package codespace\n 3 | import (\n 4 | \tcodespacesAPI \"github.com/cli/cli/v2/internal/codespaces/api\"\n 6 | \t\"github.com/cli/cli/v2/pkg/cmdutil\"\n 7 | \t\"github.com/spf13/cobra\"\n 8 | )\n10 | type ghExecutable struct {\n11 | \texecutablePath string\n12 | }\n14 | func (e *ghExecutable) Executable() string {\n15 | \treturn e.executablePath\n16 | }\n18 | func NewCmdCodespace(f *cmdutil.Factory) *cobra.Command {\n19 | \troot := &cobra.Command{\n20 | \t\tUse:     \"codespace\",\n21 | \t\tShort:   \"Connect to and manage codespaces\",\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 17901,
+            "elapsed_ms": 60.87,
+            "truncated": false,
+            "stdout_bytes": 17901,
+            "stdout_preview": "./pkg/cmd/codespace/root.go:1-50 (50L) [NewCmdCodespace] (97.4%)\n 1 | package codespace\n 3 | import (\n 4 | \tcodespacesAPI \"github.com/cli/cli/v2/internal/codespaces/api\"\n 6 | \t\"github.com/cli/cli/v2/pkg/cmdutil\"\n 7 | \t\"github.com/spf13/cobra\"\n 8 | )\n10 | type ghExecutable struct {\n11 | \texecutablePath string\n12 | }\n14 | func (e *ghExecutable) Executable() string {\n15 | \treturn e.executablePath\n16 | }\n18 | func NewCmdCodespace(f *cmdutil.Factory) *cobra.Command {\n19 | \troot := &cobra.Command{\n20 | \t\tUse:     \"codespace\",\n21 | \t\tShort:   \"Connect to and manage codespaces\",\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "TO-13",
+        "repo": "typeorm",
+        "file": "packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts",
+        "symbol": "transformJoins",
+        "kind": "method",
+        "span": "304-365",
+        "size_bucket": "medium",
+        "style": "keywords",
+        "k": 1,
+        "command": "search \"joined row relation hydration inheritance null\"",
+        "queries": ["joined row relation hydration inheritance null"],
+        "arms": {
+          "base": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 17721,
+            "elapsed_ms": 75.39,
+            "truncated": false,
+            "stdout_bytes": 17721,
+            "stdout_preview": "./packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts:475-526 (52L) [createValueMapFromJoinColumns] (98.7%)\n475 |     private createValueMapFromJoinColumns(\n476 |         relation: RelationMetadata,\n477 |         parentAlias: string,\n478 |         rawSqlResults: any[],\n479 |     ): ObjectLiteral {\n480 |         let columns: ColumnMetadata[]\n481 |         if (relation.isManyToOne || relation.isOneToOneOwner) {\n482 |             columns = relation.entityMetadata.primaryColumns.map(\n483 |                 (joinColumn) => joinColumn,\n484 |             )\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 19131,
+            "elapsed_ms": 75.25,
+            "truncated": false,
+            "stdout_bytes": 19131,
+            "stdout_preview": "./packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts:475-526 (52L) [createValueMapFromJoinColumns] (98.5%)\n475 |     private createValueMapFromJoinColumns(\n476 |         relation: RelationMetadata,\n477 |         parentAlias: string,\n478 |         rawSqlResults: any[],\n479 |     ): ObjectLiteral {\n480 |         let columns: ColumnMetadata[]\n481 |         if (relation.isManyToOne || relation.isOneToOneOwner) {\n482 |             columns = relation.entityMetadata.primaryColumns.map(\n483 |                 (joinColumn) => joinColumn,\n484 |             )\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 19131,
+            "elapsed_ms": 75.96,
+            "truncated": false,
+            "stdout_bytes": 19131,
+            "stdout_preview": "./packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts:475-526 (52L) [createValueMapFromJoinColumns] (98.5%)\n475 |     private createValueMapFromJoinColumns(\n476 |         relation: RelationMetadata,\n477 |         parentAlias: string,\n478 |         rawSqlResults: any[],\n479 |     ): ObjectLiteral {\n480 |         let columns: ColumnMetadata[]\n481 |         if (relation.isManyToOne || relation.isOneToOneOwner) {\n482 |             columns = relation.entityMetadata.primaryColumns.map(\n483 |                 (joinColumn) => joinColumn,\n484 |             )\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      }
+    ],
+    "improved_A_to_A_leftover": [
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-46",
+        "repo": "cli",
+        "file": "pkg/cmd/agent-task/shared/log.go",
+        "symbol": "renderLogEntry",
+        "kind": "function",
+        "span": "91-269",
+        "size_bucket": "long",
+        "style": "bug_symptom",
+        "k": 1,
+        "command": "search \"Viewing agent task logs prints duplicate incomplete tool calls mid-stream before arguments finish.\"",
+        "queries": [
+          "Viewing agent task logs prints duplicate incomplete tool calls mid-stream before arguments finish."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 7144,
+            "elapsed_ms": 46.9,
+            "truncated": false,
+            "stdout_bytes": 7144,
+            "stdout_preview": "./pkg/cmd/agent-task/shared/log.go:516-580 (65L) [strReplaceToolArgs] (97.7%) [anchor 520-580]\n516 | \t\tIndex        int    `json:\"index\"`\n517 | \t} `json:\"choices\"`\n518 | }\n520 | // Tool call arguments are JSON encoded inside each log entry, so decoding them\n521 | // can produce control characters. Fields that get printed are Untrusted.\n523 | type runSetupToolArgs struct {\n524 | \tName iostreams.Untrusted `json:\"name\"`\n525 | }\n527 | type bashToolArgs struct {\n528 | \tCommand     iostreams.Untrusted `json:\"command\"`\n529 | \tDescription iostreams.Untrusted `json:\"description\"`\n530 | }\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 7144,
+            "elapsed_ms": 45.97,
+            "truncated": false,
+            "stdout_bytes": 7144,
+            "stdout_preview": "./pkg/cmd/agent-task/shared/log.go:516-580 (65L) [strReplaceToolArgs] (97.5%) [anchor 520-580]\n516 | \t\tIndex        int    `json:\"index\"`\n517 | \t} `json:\"choices\"`\n518 | }\n520 | // Tool call arguments are JSON encoded inside each log entry, so decoding them\n521 | // can produce control characters. Fields that get printed are Untrusted.\n523 | type runSetupToolArgs struct {\n524 | \tName iostreams.Untrusted `json:\"name\"`\n525 | }\n527 | type bashToolArgs struct {\n528 | \tCommand     iostreams.Untrusted `json:\"command\"`\n529 | \tDescription iostreams.Untrusted `json:\"description\"`\n530 | }\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 15027,
+            "elapsed_ms": 48.44,
+            "truncated": false,
+            "stdout_bytes": 15027,
+            "stdout_preview": "./pkg/cmd/agent-task/shared/log.go:516-580 (65L) [strReplaceToolArgs] (97.5%) [anchor 520-580]\n516 | \t\tIndex        int    `json:\"index\"`\n517 | \t} `json:\"choices\"`\n518 | }\n520 | // Tool call arguments are JSON encoded inside each log entry, so decoding them\n521 | // can produce control characters. Fields that get printed are Untrusted.\n523 | type runSetupToolArgs struct {\n524 | \tName iostreams.Untrusted `json:\"name\"`\n525 | }\n527 | type bashToolArgs struct {\n528 | \tCommand     iostreams.Untrusted `json:\"command\"`\n529 | \tDescription iostreams.Untrusted `json:\"description\"`\n530 | }\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-47",
+        "repo": "cli",
+        "file": "pkg/cmd/extension/browse/model.go",
+        "symbol": "Update",
+        "kind": "method",
+        "span": "145-362",
+        "size_bucket": "long",
+        "style": "bug_symptom",
+        "k": 1,
+        "command": "search \"The extension browser overwrites the preview pane with a stale README from a previously selected item.\"",
+        "queries": [
+          "The extension browser overwrites the preview pane with a stale README from a previously selected item."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 12530,
+            "elapsed_ms": 67.73,
+            "truncated": false,
+            "stdout_bytes": 12530,
+            "stdout_preview": "./pkg/cmd/extension/browse/model.go:720-729 (10L) [readmePaneView] (98.1%)\n720 | func (m *browseModel) readmePaneView() string {\n721 | \tstyle := lipgloss.NewStyle().\n722 | \t\tBorder(lipgloss.NormalBorder()).\n723 | \t\tWidth(m.readme.Width() + 2).\n724 | \t\tHeight(m.readme.Height() + 2)\n725 | \tif m.colors.Enabled {\n726 | \t\tstyle = style.BorderForeground(lipgloss.Color(\"5\"))\n727 | \t}\n728 | \treturn style.Render(m.readme.View())\n729 | }\n\n./pkg/cmd/extension/browse/model.go:606-635 (30L) [loadSelectedReadme] (97.9%)\n606 | func (m *browseModel) loadSelectedReadme() tea.Cmd {\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 12507,
+            "elapsed_ms": 66.45,
+            "truncated": false,
+            "stdout_bytes": 12507,
+            "stdout_preview": "./pkg/cmd/extension/browse/model.go:720-729 (10L) [readmePaneView] (98.1%)\n720 | func (m *browseModel) readmePaneView() string {\n721 | \tstyle := lipgloss.NewStyle().\n722 | \t\tBorder(lipgloss.NormalBorder()).\n723 | \t\tWidth(m.readme.Width() + 2).\n724 | \t\tHeight(m.readme.Height() + 2)\n725 | \tif m.colors.Enabled {\n726 | \t\tstyle = style.BorderForeground(lipgloss.Color(\"5\"))\n727 | \t}\n728 | \treturn style.Render(m.readme.View())\n729 | }\n\n./pkg/cmd/extension/browse/model.go:606-635 (30L) [loadSelectedReadme] (97.9%)\n606 | func (m *browseModel) loadSelectedReadme() tea.Cmd {\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 19563,
+            "elapsed_ms": 68.21,
+            "truncated": false,
+            "stdout_bytes": 19563,
+            "stdout_preview": "./pkg/cmd/extension/browse/model.go:720-729 (10L) [readmePaneView] (98.1%)\n720 | func (m *browseModel) readmePaneView() string {\n721 | \tstyle := lipgloss.NewStyle().\n722 | \t\tBorder(lipgloss.NormalBorder()).\n723 | \t\tWidth(m.readme.Width() + 2).\n724 | \t\tHeight(m.readme.Height() + 2)\n725 | \tif m.colors.Enabled {\n726 | \t\tstyle = style.BorderForeground(lipgloss.Color(\"5\"))\n727 | \t}\n728 | \treturn style.Render(m.readme.View())\n729 | }\n\n./pkg/cmd/extension/browse/model.go:606-635 (30L) [loadSelectedReadme] (97.9%)\n606 | func (m *browseModel) loadSelectedReadme() tea.Cmd {\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-18",
+        "repo": "cli",
+        "file": "pkg/cmd/codespace/ssh.go",
+        "symbol": "selectSSHKeys",
+        "kind": "function",
+        "span": "323-380",
+        "size_bucket": "medium",
+        "style": "bug_symptom",
+        "k": 1,
+        "command": "search \"Connecting to a codespace via SSH generates a new keypair despite a valid key in SSH config.\"",
+        "queries": [
+          "Connecting to a codespace via SSH generates a new keypair despite a valid key in SSH config."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 11038,
+            "elapsed_ms": 49.45,
+            "truncated": false,
+            "stdout_bytes": 11038,
+            "stdout_preview": "./pkg/cmd/codespace/ssh.go:467-550 (84L) [firstConfiguredKeyPair] (97.4%)\n467 | \treturn nil\n468 | }\n470 | // firstConfiguredKeyPair reads the effective configuration for a localhost\n471 | // connection and returns the first valid key pair which would be tried for authentication\n472 | func firstConfiguredKeyPair(\n473 | \tctx context.Context,\n474 | \tcustomConfigFile string,\n475 | \tcustomHost string,\n476 | ) (*ssh.KeyPair, error) {\n477 | \tsshExe, err := safeexec.LookPath(\"ssh\")\n478 | \tif err != nil {\n479 | \t\treturn nil, fmt.Errorf(\"could not find ssh executable: %w\", err)\n480 | \t}\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 11038,
+            "elapsed_ms": 45.28,
+            "truncated": false,
+            "stdout_bytes": 11038,
+            "stdout_preview": "./pkg/cmd/codespace/ssh.go:467-550 (84L) [firstConfiguredKeyPair] (97.4%)\n467 | \treturn nil\n468 | }\n470 | // firstConfiguredKeyPair reads the effective configuration for a localhost\n471 | // connection and returns the first valid key pair which would be tried for authentication\n472 | func firstConfiguredKeyPair(\n473 | \tctx context.Context,\n474 | \tcustomConfigFile string,\n475 | \tcustomHost string,\n476 | ) (*ssh.KeyPair, error) {\n477 | \tsshExe, err := safeexec.LookPath(\"ssh\")\n478 | \tif err != nil {\n479 | \t\treturn nil, fmt.Errorf(\"could not find ssh executable: %w\", err)\n480 | \t}\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ok_full",
+            "coverage_pct": 100.0,
+            "critical_ok": true,
+            "bytes": 14279,
+            "elapsed_ms": 44.08,
+            "truncated": false,
+            "stdout_bytes": 14279,
+            "stdout_preview": "./pkg/cmd/codespace/ssh.go:467-550 (84L) [firstConfiguredKeyPair] (97.4%)\n467 | \treturn nil\n468 | }\n470 | // firstConfiguredKeyPair reads the effective configuration for a localhost\n471 | // connection and returns the first valid key pair which would be tried for authentication\n472 | func firstConfiguredKeyPair(\n473 | \tctx context.Context,\n474 | \tcustomConfigFile string,\n475 | \tcustomHost string,\n476 | ) (*ssh.KeyPair, error) {\n477 | \tsshExe, err := safeexec.LookPath(\"ssh\")\n478 | \tif err != nil {\n479 | \t\treturn nil, fmt.Errorf(\"could not find ssh executable: %w\", err)\n480 | \t}\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      }
+    ],
+    "regressed_A_to_A_leftover": [],
+    "multi_phrase_gain_k1_to_k4": [
+      {
+        "label": "suite_v1, desenvolvimento",
+        "arm": "A_leftover",
+        "id": "CLI-09",
+        "repo": "cli",
+        "file": "pkg/cmd/project/item-edit/item_edit.go",
+        "symbol": "runEditItem",
+        "span": "225-255",
+        "size_bucket": "short",
+        "k1_style": "keywords",
+        "k1": {
+          "outcome": "ref_only",
+          "coverage_pct": 0.0,
+          "bytes": 11726,
+          "queries": ["project item edit field resolution dispatch draft"],
+          "stdout_preview": "./pkg/cmd/project/item-edit/item_edit.go:257-364 (108L) [resolveItemEditNames] (97.0%)\n257 | // resolveItemEditNames turns the name-based addressing flags into the node IDs\n258 | // used by the field-value mutations: it resolves the project from\n259 | // owner + number, the item from --url, the field from --field, and (for\n... [preview truncated]"
+        },
+        "k4_style": "conversational+behavior+keywords+bug_symptom",
+        "k4": {
+          "outcome": "ok_full",
+          "coverage_pct": 100.0,
+          "bytes": 13422,
+          "queries": [
+            "How does the project item edit command resolve name-based identifiers and dispatch between clearing, draft updates, and field edits?",
+            "Resolves project item identifiers and dispatches clearing, draft edits, or typed field updates.",
+            "project item edit field resolution dispatch draft",
+            "Editing a project item exits with success when no edit flags were supplied."
+          ],
+          "stdout_preview": "./pkg/cmd/project/item-edit/item_edit.go:390-454 (65L) [buildClearItem] (96.2%)\n390 | \treturn &UpdateProjectV2FieldValue{}, map[string]any{\n391 | \t\t\"input\": githubv4.UpdateProjectV2ItemFieldValueInput{\n392 | \t\t\tProjectID: githubv4.ID(config.opts.projectID),\n393 | \t\t\tItemID:    githubv4.ID(config.opts.itemID),\n394 | \t\t\tFieldID:   githubv4.ID(config.opts.fieldID),\n395 | \t\t\tValue:     value,\n... [preview truncated]"
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "arm": "A_leftover",
+        "id": "CLI-11",
+        "repo": "cli",
+        "file": "internal/skills/discovery/discovery.go",
+        "symbol": "matchSkillConventions",
+        "span": "468-525",
+        "size_bucket": "medium",
+        "k1_style": "conversational",
+        "k1": {
+          "outcome": "cut_partial",
+          "coverage_pct": 53.06,
+          "bytes": 13455,
+          "queries": [
+            "How does skill discovery classify a repository file path into standard, namespaced, plugin, or root skill layouts?"
+          ],
+          "stdout_preview": "./internal/skills/discovery/discovery.go:414-498 (85L) [IsSkillPath] (97.2%) [full symbol: matchSkillConventions lines 468-525 (58L; shown 414-498)]\n414 | // skillMatch represents a matched SKILL.md file and its convention.\n415 | type skillMatch struct {\n416 | \tentry      treeEntry\n417 | \tname       string\n418 | \tnamespace  string\n419 | \tskillDir   string\n420 | \tconvention string\n421 | }\n... [preview truncated]"
+        },
+        "k4_style": "conversational+behavior+keywords+bug_symptom",
+        "k4": {
+          "outcome": "ok_full",
+          "coverage_pct": 100.0,
+          "bytes": 15471,
+          "queries": [
+            "How does skill discovery classify a repository file path into standard, namespaced, plugin, or root skill layouts?",
+            "Classifies repository skill markdown paths into standard, namespaced, plugin, or root conventions.",
+            "skill discovery path convention namespace plugin nested",
+            "Repository skill discovery misclassifies a skill inside a nested plugins folder as a generic nested skill."
+          ],
+          "stdout_preview": "./internal/skills/discovery/discovery.go:445-530 (86L) [matchSkillConventions] (96.6%)\n445 | // IsSkillPath reports whether a skill selector looks like a repo-relative path\n446 | // rather than a simple skill name.\n447 | func IsSkillPath(name string) bool {\n448 | \tname = strings.TrimSuffix(name, \"/\")\n449 | \tif name == \"\" {\n450 | \t\treturn false\n451 | \t}\n... [preview truncated]"
+        }
+      }
+    ],
+    "still_failing_at_k4": [
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "CLI-21",
+        "repo": "cli",
+        "file": "pkg/cmd/release/create/create.go",
+        "symbol": "createRun",
+        "kind": "function",
+        "span": "231-571",
+        "size_bucket": "long",
+        "style": "conversational+behavior+keywords+bug_symptom",
+        "k": 4,
+        "command": "search \"How does the release create command safely upload assets by creating a temporary draft release and cleaning it up on failure?\" \"Creates a release with assets via a temporary draft, rolling back if upload fails.\" \"release create draft asset upload publish rollback\" \"Creating a release with assets leaves an orphaned draft behind when asset upload fails.\"",
+        "queries": [
+          "How does the release create command safely upload assets by creating a temporary draft release and cleaning it up on failure?",
+          "Creates a release with assets via a temporary draft, rolling back if upload fails.",
+          "release create draft asset upload publish rollback",
+          "Creating a release with assets leaves an orphaned draft behind when asset upload fails."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 10909,
+            "elapsed_ms": 171.65,
+            "truncated": false,
+            "stdout_bytes": 10909,
+            "stdout_preview": "./pkg/cmd/release/shared/upload.go:141-218 (78L) [uploadAsset] (95.1%)\n141 | func uploadWithDelete(ctx context.Context, httpClient *http.Client, hostname string, uploadURL safeurl.SafeURL, a AssetForUpload) error {\n142 | \tif a.ExistingURL != nil && a.ExistingURL.String() != \"\" {\n143 | \t\tif err := deleteAsset(ctx, httpClient, hostname, a.ExistingURL); err != nil {\n144 | \t\t\treturn err\n145 | \t\t}\n146 | \t}\n147 | \tbo := backoff.NewConstantBackOff(retryInterval)\n148 | \treturn backoff.Retry(func() error {\n149 | \t\t_, err := uploadAsset(ctx, httpClient, uploadURL, a)\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 10737,
+            "elapsed_ms": 172.35,
+            "truncated": false,
+            "stdout_bytes": 10737,
+            "stdout_preview": "./pkg/cmd/release/upload/upload.go:33-139 (107L) [uploadRun] (97.0%)\n 33 | func NewCmdUpload(f *cmdutil.Factory, runF func(*UploadOptions) error) *cobra.Command {\n 34 | \topts := &UploadOptions{\n 35 | \t\tIO:         f.IOStreams,\n 36 | \t\tHttpClient: f.HttpClient,\n 37 | \t}\n 39 | \tcmd := &cobra.Command{\n 40 | \t\tUse:   \"upload <tag> <files>...\",\n 41 | \t\tShort: \"Upload assets to a release\",\n 42 | \t\tLong: heredoc.Docf(`\n 43 | \t\t\tUpload asset files to a GitHub Release.\n 45 | \t\t\tTo define a display label for an asset, append text starting with %[1]s#%[1]s after the\n 46 | \t\t\tfile name.\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 10737,
+            "elapsed_ms": 178.01,
+            "truncated": false,
+            "stdout_bytes": 10737,
+            "stdout_preview": "./pkg/cmd/release/upload/upload.go:33-139 (107L) [uploadRun] (97.0%)\n 33 | func NewCmdUpload(f *cmdutil.Factory, runF func(*UploadOptions) error) *cobra.Command {\n 34 | \topts := &UploadOptions{\n 35 | \t\tIO:         f.IOStreams,\n 36 | \t\tHttpClient: f.HttpClient,\n 37 | \t}\n 39 | \tcmd := &cobra.Command{\n 40 | \t\tUse:   \"upload <tag> <files>...\",\n 41 | \t\tShort: \"Upload assets to a release\",\n 42 | \t\tLong: heredoc.Docf(`\n 43 | \t\t\tUpload asset files to a GitHub Release.\n 45 | \t\t\tTo define a display label for an asset, append text starting with %[1]s#%[1]s after the\n 46 | \t\t\tfile name.\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "TO-22",
+        "repo": "typeorm",
+        "file": "packages/typeorm/src/metadata-builder/EntityMetadataBuilder.ts",
+        "symbol": "build",
+        "kind": "method",
+        "span": "75-435",
+        "size_bucket": "long",
+        "style": "conversational+behavior+keywords+bug_symptom",
+        "k": 4,
+        "command": "search \"How does TypeORM orchestrate the full entity metadata assembly pipeline including inheritance order, join-column unique constraints, junction tables, and generated columns?\" \"Orchestrates full entity metadata assembly across inheritance, relations, junction tables, and dialect-specific constraints.\" \"metadata pipeline inheritance unique index junction closure\" \"Single-table inheritance child descriptors miss inherited parent columns during metadata assembly.\"",
+        "queries": [
+          "How does TypeORM orchestrate the full entity metadata assembly pipeline including inheritance order, join-column unique constraints, junction tables, and generated columns?",
+          "Orchestrates full entity metadata assembly across inheritance, relations, junction tables, and dialect-specific constraints.",
+          "metadata pipeline inheritance unique index junction closure",
+          "Single-table inheritance child descriptors miss inherited parent columns during metadata assembly."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 16211,
+            "elapsed_ms": 154.4,
+            "truncated": false,
+            "stdout_bytes": 16211,
+            "stdout_preview": "./packages/typeorm/src/metadata/EntityMetadata.ts:51-117 (67L) [EntityMetadata] (97.0%)\n 51 |     /**\n 52 |      * Metadata arguments used to build this entity metadata.\n 53 |      */\n 54 |     tableMetadataArgs: TableMetadataArgs\n 56 |     /**\n 57 |      * If entity's table is a closure-typed table, then this entity will have a closure junction table metadata.\n 58 |      */\n 59 |     closureJunctionTable: EntityMetadata\n 61 |     /**\n 62 |      * If this is entity metadata for a junction closure table then its owner closure table metadata will be set here.\n 63 |      */\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 16515,
+            "elapsed_ms": 173.73,
+            "truncated": false,
+            "stdout_bytes": 16515,
+            "stdout_preview": "./packages/typeorm/src/metadata/EntityMetadata.ts:51-117 (67L) [EntityMetadata] (96.4%)\n 51 |     /**\n 52 |      * Metadata arguments used to build this entity metadata.\n 53 |      */\n 54 |     tableMetadataArgs: TableMetadataArgs\n 56 |     /**\n 57 |      * If entity's table is a closure-typed table, then this entity will have a closure junction table metadata.\n 58 |      */\n 59 |     closureJunctionTable: EntityMetadata\n 61 |     /**\n 62 |      * If this is entity metadata for a junction closure table then its owner closure table metadata will be set here.\n 63 |      */\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 16515,
+            "elapsed_ms": 146.41,
+            "truncated": false,
+            "stdout_bytes": 16515,
+            "stdout_preview": "./packages/typeorm/src/metadata/EntityMetadata.ts:51-117 (67L) [EntityMetadata] (96.4%)\n 51 |     /**\n 52 |      * Metadata arguments used to build this entity metadata.\n 53 |      */\n 54 |     tableMetadataArgs: TableMetadataArgs\n 56 |     /**\n 57 |      * If entity's table is a closure-typed table, then this entity will have a closure junction table metadata.\n 58 |      */\n 59 |     closureJunctionTable: EntityMetadata\n 61 |     /**\n 62 |      * If this is entity metadata for a junction closure table then its owner closure table metadata will be set here.\n 63 |      */\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      },
+      {
+        "label": "suite_v1, desenvolvimento",
+        "id": "TO-25",
+        "repo": "typeorm",
+        "file": "packages/typeorm/src/query-builder/InsertQueryBuilder.ts",
+        "symbol": "createInsertExpression",
+        "kind": "method",
+        "span": "432-768",
+        "size_bucket": "long",
+        "style": "conversational+behavior+keywords+bug_symptom",
+        "k": 4,
+        "command": "search \"How does TypeORM generate SQL INSERT statements covering dialect upsert clauses, default values, returning syntax, and SQL Server identity insertion?\" \"Generates SQL INSERT statements covering dialect upserts, default rows, returning clauses, and SQL Server identity toggles.\" \"insert upsert conflict duplicate key identity spanner\" \"Upserting with an empty overwrite list fails on MySQL instead of ignoring duplicate rows.\"",
+        "queries": [
+          "How does TypeORM generate SQL INSERT statements covering dialect upsert clauses, default values, returning syntax, and SQL Server identity insertion?",
+          "Generates SQL INSERT statements covering dialect upserts, default rows, returning clauses, and SQL Server identity toggles.",
+          "insert upsert conflict duplicate key identity spanner",
+          "Upserting with an empty overwrite list fails on MySQL instead of ignoring duplicate rows."
+        ],
+        "arms": {
+          "base": {
+            "outcome": "ref_only",
+            "coverage_pct": 0.0,
+            "critical_ok": false,
+            "bytes": 14630,
+            "elapsed_ms": 397.74,
+            "truncated": false,
+            "stdout_bytes": 14630,
+            "stdout_preview": "./packages/typeorm/src/query-builder/ReturningResultsEntityUpdator.ts:144-291 (148L) [insert] (97.0%)\n144 |     /**\n145 |      * Updates entities with a special columns after insertion query execution.\n146 |      *\n147 |      * @param insertResult\n148 |      * @param entities\n149 |      */\n150 |     async insert(\n151 |         insertResult: InsertResult,\n152 |         entities: ObjectLiteral[],\n153 |     ): Promise<void> {\n154 |         const metadata = this.expressionMap.mainAlias!.metadata\n155 |         let insertionColumns = metadata.getInsertionReturningColumns()\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A": {
+            "outcome": "cut_partial",
+            "coverage_pct": 70.35,
+            "critical_ok": false,
+            "bytes": 20723,
+            "elapsed_ms": 381.95,
+            "truncated": false,
+            "stdout_bytes": 20723,
+            "stdout_preview": "./packages/typeorm/src/query-builder/InsertQueryBuilder.ts:533-768 (236L) [createInsertExpression] (95.7%) [full symbol: createInsertExpression lines 432-768 (337L; shown 533-768)]\n533 |                     const {\n534 |                         overwrite,\n535 |                         columns,\n536 |                         conflict,\n537 |                         skipUpdateIfNoValuesChanged,\n538 |                         indexPredicate,\n539 |                     } = this.expressionMap.onUpdate\n541 |                     let conflictTarget = \"ON CONFLICT\"\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          },
+          "A_leftover": {
+            "outcome": "cut_partial",
+            "coverage_pct": 70.35,
+            "critical_ok": false,
+            "bytes": 20723,
+            "elapsed_ms": 370.11,
+            "truncated": false,
+            "stdout_bytes": 20723,
+            "stdout_preview": "./packages/typeorm/src/query-builder/InsertQueryBuilder.ts:533-768 (236L) [createInsertExpression] (95.7%) [full symbol: createInsertExpression lines 432-768 (337L; shown 533-768)]\n533 |                     const {\n534 |                         overwrite,\n535 |                         columns,\n536 |                         conflict,\n537 |                         skipUpdateIfNoValuesChanged,\n538 |                         indexPredicate,\n539 |                     } = this.expressionMap.onUpdate\n541 |                     let conflictTarget = \"ON CONFLICT\"\n... [preview truncated]",
+            "stdout_preview_truncated": true
+          }
+        }
+      }
+    ]
+  }
+}

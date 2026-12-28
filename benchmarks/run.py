@@ -118,6 +118,7 @@ SUBCOMMANDS = (
     "dump-candidates",
     "replay",
     "compare",
+    "chart-data",
     "legacy",
 )
 
@@ -1069,6 +1070,16 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def resolve_binary_sha256(binary_cmd: str) -> str | None:
+    cand = Path(binary_cmd)
+    if cand.is_file():
+        return sha256_file(cand.resolve())
+    found = shutil.which(binary_cmd)
+    if found:
+        return sha256_file(Path(found).resolve())
+    return None
 
 
 def suite_sha_path(suite_path: Path) -> Path:
@@ -2584,6 +2595,7 @@ def cmd_eval(argv: list[str]) -> int:
         extra_env[k.strip()] = v
 
     binary_cmd = str(Path(args.binary).resolve()) if Path(args.binary).exists() else args.binary
+    binary_sha = resolve_binary_sha256(binary_cmd)
 
     suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
     if not sha_ok and not args.allow_unfrozen:
@@ -2625,6 +2637,8 @@ def cmd_eval(argv: list[str]) -> int:
     stdout_by_surface: dict[str, dict[str, str]] = {s: {} for s in surfaces}
     raw_store: dict[str, Any] = {
         "suite_sha256": suite_sha,
+        "binary": binary_cmd,
+        "binary_sha256": binary_sha,
         **({"env": extra_env} if extra_env else {}),
         "surfaces": {s: {} for s in surfaces},
     }
@@ -2905,6 +2919,8 @@ def cmd_eval(argv: list[str]) -> int:
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "suite": args.suite.name,
         "suite_sha256": suite_sha,
+        "binary": binary_cmd,
+        "binary_sha256": binary_sha,
         "styles": eval_styles,
         **({"combined_from_styles": styles} if (args.combine_styles or args.eval_both) else {}),
         **(
@@ -3175,17 +3191,14 @@ def _pct_delta(old: float, new: float) -> str:
     return f"{((new - old) / old) * 100.0:+.1f}%"
 
 
-def print_paired_function_ci(base_surf: dict[str, Any], cand_surf: dict[str, Any]) -> None:
-    """Paired 95% interval of the candidate - base ok_full difference, one sample per function.
-
-    For each k, a function scores the fraction of its k-phrase combinations returned in full,
-    so the 4 styles of one function are never counted as 4 independent samples.
-    """
+def compute_paired_function_ci(
+    base_surf: dict[str, Any], cand_surf: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """Compute paired 95% CI of candidate - base ok_full difference, one sample per function."""
     bmap = {(r["id"], r["style"]): r for r in base_surf.get("records", [])}
     cmap = {(r["id"], r["style"]): r for r in cand_surf.get("records", [])}
     if set(bmap) != set(cmap):
-        print(f"\nPaired CI skipped: record keys differ ({len(set(bmap) ^ set(cmap))} unmatched).")
-        return
+        return None
 
     groups: dict[tuple[int, str, str], list[tuple[bool, bool]]] = {}
     for (tid, style), rec in bmap.items():
@@ -3194,9 +3207,7 @@ def print_paired_function_ci(base_surf: dict[str, Any], cand_surf: dict[str, Any
             (rec["outcome"] == "ok_full", cmap[(tid, style)]["outcome"] == "ok_full")
         )
 
-    print("\nPaired by function (ok_full, percentage points, 95% normal approximation):")
-    print("| k | Size | n | base | cand | diff | 95% interval | up / down |")
-    print("| ---: | :--- | ---: | ---: | ---: | ---: | :---: | :---: |")
+    rows: list[dict[str, Any]] = []
     for k in sorted({g[0] for g in groups}):
         for size in ("short", "medium", "long", "all"):
             pairs = [v for g, v in groups.items() if g[0] == k and size in (g[1], "all")]
@@ -3209,11 +3220,45 @@ def print_paired_function_ci(base_surf: dict[str, Any], cand_surf: dict[str, Any
             mean = sum(diffs) / n
             var = sum((d - mean) ** 2 for d in diffs) / (n - 1)
             half = 1.96 * (var / n) ** 0.5
-            print(
-                f"| {k} | {size} | {n} | {100 * sum(base) / n:.1f} | {100 * sum(cand) / n:.1f} "
-                f"| {100 * mean:+.1f} | [{100 * (mean - half):+.1f}, {100 * (mean + half):+.1f}] "
-                f"| {sum(d > 0 for d in diffs)} / {sum(d < 0 for d in diffs)} |"
+            rows.append(
+                {
+                    "k": k,
+                    "size_bucket": size,
+                    "n": n,
+                    "base_pct": round(100.0 * sum(base) / n, 2),
+                    "cand_pct": round(100.0 * sum(cand) / n, 2),
+                    "diff_pp": round(100.0 * mean, 2),
+                    "ci95_low_pp": round(100.0 * (mean - half), 2),
+                    "ci95_high_pp": round(100.0 * (mean + half), 2),
+                    "up": sum(d > 0 for d in diffs),
+                    "down": sum(d < 0 for d in diffs),
+                }
             )
+    return rows
+
+
+def print_paired_function_ci(base_surf: dict[str, Any], cand_surf: dict[str, Any]) -> None:
+    """Paired 95% interval of the candidate - base ok_full difference, one sample per function.
+
+    For each k, a function scores the fraction of its k-phrase combinations returned in full,
+    so the 4 styles of one function are never counted as 4 independent samples.
+    """
+    rows = compute_paired_function_ci(base_surf, cand_surf)
+    if rows is None:
+        bmap = {(r["id"], r["style"]): r for r in base_surf.get("records", [])}
+        cmap = {(r["id"], r["style"]): r for r in cand_surf.get("records", [])}
+        print(f"\nPaired CI skipped: record keys differ ({len(set(bmap) ^ set(cmap))} unmatched).")
+        return
+
+    print("\nPaired by function (ok_full, percentage points, 95% normal approximation):")
+    print("| k | Size | n | base | cand | diff | 95% interval | up / down |")
+    print("| ---: | :--- | ---: | ---: | ---: | ---: | :---: | :---: |")
+    for row in rows:
+        print(
+            f"| {row['k']} | {row['size_bucket']} | {row['n']} | {row['base_pct']:.1f} | {row['cand_pct']:.1f} "
+            f"| {row['diff_pp']:+.1f} | [{row['ci95_low_pp']:+.1f}, {row['ci95_high_pp']:+.1f}] "
+            f"| {row['up']} / {row['down']} |"
+        )
 
 
 def compare_summaries(
@@ -3379,6 +3424,7 @@ def cmd_dump_candidates(argv: list[str]) -> int:
         extra_env[k.strip()] = v
 
     binary_cmd = str(Path(args.binary).resolve()) if Path(args.binary).exists() else args.binary
+    binary_sha = resolve_binary_sha256(binary_cmd)
     suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
     if not sha_ok and not args.allow_unfrozen:
         print(f"Error: {sha_msg} (pass --allow-unfrozen to override)", file=sys.stderr)
@@ -3533,6 +3579,8 @@ def cmd_dump_candidates(argv: list[str]) -> int:
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "suite": args.suite.name,
         "suite_sha256": suite_sha,
+        "binary": binary_cmd,
+        "binary_sha256": binary_sha,
         "env": extra_env,
         "surface": args.surface,
         "repos": selected_repos,
@@ -3590,6 +3638,7 @@ def cmd_replay(argv: list[str]) -> int:
         extra_env[k.strip()] = v
 
     binary_cmd = str(Path(args.binary).resolve()) if Path(args.binary).exists() else args.binary
+    binary_sha = resolve_binary_sha256(binary_cmd)
     suite_sha, sha_ok, sha_msg = verify_suite_sha(args.suite, required=not args.allow_unfrozen)
     if not sha_ok and not args.allow_unfrozen:
         print(f"Error: {sha_msg} (pass --allow-unfrozen to override)", file=sys.stderr)
@@ -3646,6 +3695,8 @@ def cmd_replay(argv: list[str]) -> int:
     combined_records_by_surface: dict[str, list[dict[str, Any]]] = {s: [] for s in surfaces}
     raw_store: dict[str, Any] = {
         "suite_sha256": suite_sha,
+        "binary": binary_cmd,
+        "binary_sha256": binary_sha,
         "replay_from": str(args.candidates),
         **({"env": merged_env} if merged_env else {}),
         "surfaces": {s: {} for s in surfaces},
@@ -3798,6 +3849,8 @@ def cmd_replay(argv: list[str]) -> int:
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "suite": args.suite.name,
         "suite_sha256": suite_sha,
+        "binary": binary_cmd,
+        "binary_sha256": binary_sha,
         "replay_from": str(args.candidates),
         "styles": eval_styles,
         **({"combined_from_styles": styles} if (args.combine_styles or args.eval_both) else {}),
@@ -3885,6 +3938,355 @@ def cmd_replay(argv: list[str]) -> int:
     return 0
 
 
+def _truncate_preview(text: str, max_chars: int = 600) -> str:
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    idx = cut.rfind("\n")
+    if idx < max_chars // 2:
+        idx = cut.rfind(" ")
+    if idx >= max_chars // 2:
+        cut = cut[:idx]
+    return cut.rstrip() + "\n... [preview truncated]"
+
+
+def _build_example_entry(
+    label: str,
+    target: dict[str, Any],
+    style: str,
+    k: int,
+    arm_names: list[str],
+    rec_maps: dict[str, dict[tuple[str, str], dict[str, Any]]],
+    raw_maps: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    tid = target["id"]
+    raw_key = f"{tid}:{style}"
+    ref_raw = raw_maps[arm_names[0]].get(raw_key, {})
+    arms_out: dict[str, Any] = {}
+    for arm in arm_names:
+        rec = rec_maps[arm][(tid, style)]
+        raw_entry = raw_maps[arm].get(raw_key, {})
+        stdout = raw_entry.get("stdout", "")
+        arms_out[arm] = {
+            "outcome": rec["outcome"],
+            "coverage_pct": rec["coverage_pct"],
+            "critical_ok": rec["critical_ok"],
+            "bytes": rec["bytes"],
+            "elapsed_ms": rec["elapsed_ms"],
+            "truncated": rec["truncated"],
+            "stdout_bytes": len(stdout.encode("utf-8")),
+            "stdout_preview": _truncate_preview(stdout, 600),
+            "stdout_preview_truncated": len(stdout) > 600,
+        }
+    return {
+        "label": label,
+        "id": tid,
+        "repo": target["repo"],
+        "file": target["file"],
+        "symbol": target["symbol"],
+        "kind": target["kind"],
+        "span": f"{target['start_line']}-{target['end_line']}",
+        "size_bucket": target["size_bucket"],
+        "style": style,
+        "k": k,
+        "command": ref_raw.get("command", ""),
+        "queries": ref_raw.get("queries", []),
+        "arms": arms_out,
+    }
+
+
+def cmd_chart_data(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="benchmarks/run.py chart-data",
+        description="Deterministically build chart_data.json and concrete examples from saved run directories (no GPU/eval).",
+    )
+    parser.add_argument(
+        "--runs-dir",
+        type=Path,
+        default=ROOT / "benchmarks" / "runs" / "official-v1",
+    )
+    parser.add_argument(
+        "--arms",
+        default="base,A,A_leftover",
+        help="Comma-separated arm directory names under --runs-dir (default: base,A,A_leftover).",
+    )
+    parser.add_argument(
+        "--suite",
+        type=Path,
+        default=ROOT / "benchmarks" / "suite_v1.json",
+    )
+    parser.add_argument(
+        "--surface",
+        default="mcp-cli-24576",
+    )
+    parser.add_argument(
+        "--label",
+        default="suite_v1, desenvolvimento",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "benchmarks" / "chart_data.json",
+    )
+    args = parser.parse_args(argv)
+
+    arm_names = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if len(arm_names) < 2:
+        print("Error: --arms requires at least 2 arm names", file=sys.stderr)
+        return 2
+
+    suite_data = json.loads(args.suite.read_text(encoding="utf-8"))
+    tmap = {t["id"]: t for t in suite_data["targets"]}
+    suite_sha_expected = hashlib.sha256(args.suite.read_bytes()).hexdigest()
+
+    summaries: dict[str, dict[str, Any]] = {}
+    rec_maps: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    raw_maps: dict[str, dict[str, Any]] = {}
+
+    for arm in arm_names:
+        arm_dir = args.runs_dir / arm
+        s_path = arm_dir / "summary.json"
+        r_path = arm_dir / "raw.json"
+        if not s_path.is_file() or not r_path.is_file():
+            print(f"Error: missing summary.json or raw.json under {arm_dir}", file=sys.stderr)
+            return 2
+        s_data = json.loads(s_path.read_text(encoding="utf-8"))
+        if s_data.get("suite_sha256") != suite_sha_expected:
+            print(
+                f"Error: suite_sha256 mismatch for arm {arm!r}: "
+                f"{s_data.get('suite_sha256')} != {suite_sha_expected}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.surface not in s_data.get("surfaces", {}):
+            print(f"Error: surface {args.surface!r} not found in {s_path}", file=sys.stderr)
+            return 2
+        r_data = json.loads(r_path.read_text(encoding="utf-8"))
+        summaries[arm] = s_data
+        rec_maps[arm] = {
+            (rec["id"], rec["style"]): rec for rec in s_data["surfaces"][args.surface]["records"]
+        }
+        raw_maps[arm] = r_data.get("surfaces", {}).get(args.surface, {})
+
+    def _compact_bucket(d: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "n": d["n"],
+            "counts": {k: d["counts"][k] for k in OUTCOME_ORDER},
+            "pcts": {k: d["pcts"][k] for k in OUTCOME_ORDER},
+            "critical_ok_pct": d.get("critical_ok_pct"),
+            "truncated_count": d.get("truncated_count"),
+            "budget_violations": d.get("budget_violations"),
+            "bytes": d.get("bytes"),
+            "latency_ms": d.get("latency_ms"),
+        }
+
+    k_keys = sorted(summaries[arm_names[0]]["surfaces"][args.surface].get("by_k", {}).keys(), key=int)
+    by_k: dict[str, Any] = {}
+    for k in k_keys:
+        by_k[k] = {
+            arm: _compact_bucket(summaries[arm]["surfaces"][args.surface]["by_k"][k]["overall"])
+            for arm in arm_names
+        }
+
+    by_size_k1: dict[str, Any] = {}
+    by_style_k1: dict[str, Any] = {}
+    by_repo_k1: dict[str, Any] = {}
+    if "1" in k_keys:
+        ref_k1 = summaries[arm_names[0]]["surfaces"][args.surface]["by_k"]["1"]
+        for sz in ("short", "medium", "long"):
+            by_size_k1[sz] = {
+                arm: _compact_bucket(summaries[arm]["surfaces"][args.surface]["by_k"]["1"]["by_size"][sz])
+                for arm in arm_names
+            }
+        by_size_k1["all"] = by_k["1"]
+        for st in ref_k1["by_style"]:
+            by_style_k1[st] = {
+                arm: _compact_bucket(summaries[arm]["surfaces"][args.surface]["by_k"]["1"]["by_style"][st])
+                for arm in arm_names
+            }
+        for repo in sorted(ref_k1["by_repo"]):
+            by_repo_k1[repo] = {
+                arm: _compact_bucket(summaries[arm]["surfaces"][args.surface]["by_k"]["1"]["by_repo"][repo])
+                for arm in arm_names
+            }
+
+    paired_comparisons: dict[str, Any] = {}
+    pairs_to_compare: list[tuple[str, str]] = []
+    for i in range(len(arm_names) - 1):
+        pairs_to_compare.append((arm_names[i], arm_names[i + 1]))
+    if len(arm_names) >= 3:
+        pairs_to_compare.append((arm_names[0], arm_names[-1]))
+    for b_arm, c_arm in pairs_to_compare:
+        paired_comparisons[f"{c_arm}_vs_{b_arm}"] = compute_paired_function_ci(
+            summaries[b_arm]["surfaces"][args.surface],
+            summaries[c_arm]["surfaces"][args.surface],
+        )
+
+    all_k1_keys = sorted(
+        [(tid, st) for (tid, st), r in rec_maps[arm_names[0]].items() if r.get("k") == 1],
+        key=lambda x: (tmap[x[0]]["repo"], x[0], x[1]),
+    )
+    size_rank = {"long": 0, "medium": 1, "short": 2}
+
+    def _pick_examples(pred: Any, limit: int, prefer_long: bool = True) -> list[dict[str, Any]]:
+        matches = [key for key in all_k1_keys if pred(key)]
+        if prefer_long:
+            matches.sort(key=lambda x: (size_rank.get(tmap[x[0]]["size_bucket"], 9), tmap[x[0]]["repo"], x[0], x[1]))
+        out: list[dict[str, Any]] = []
+        seen_targets: set[str] = set()
+        for tid, st in matches:
+            if tid in seen_targets:
+                continue
+            seen_targets.add(tid)
+            out.append(_build_example_entry(args.label, tmap[tid], st, 1, arm_names, rec_maps, raw_maps))
+            if len(out) >= limit:
+                break
+        return out
+
+    examples: dict[str, Any] = {
+        "note": f"Deterministic selection ({args.label}), sorted by size_bucket/repo/id/style; at most 1 style per target per bucket.",
+    }
+    if len(arm_names) >= 2:
+        a0, a1 = arm_names[0], arm_names[1]
+        examples[f"improved_{a0}_to_{a1}"] = _pick_examples(
+            lambda key: rec_maps[a0][key]["outcome"] != "ok_full" and rec_maps[a1][key]["outcome"] == "ok_full",
+            3,
+        )
+        examples[f"regressed_{a0}_to_{a1}"] = _pick_examples(
+            lambda key: rec_maps[a0][key]["outcome"] == "ok_full" and rec_maps[a1][key]["outcome"] != "ok_full",
+            2,
+        )
+    if len(arm_names) >= 3:
+        a1, a2 = arm_names[1], arm_names[2]
+        examples[f"improved_{a1}_to_{a2}"] = _pick_examples(
+            lambda key: rec_maps[a1][key]["outcome"] != "ok_full" and rec_maps[a2][key]["outcome"] == "ok_full",
+            3,
+        )
+        examples[f"regressed_{a1}_to_{a2}"] = _pick_examples(
+            lambda key: rec_maps[a1][key]["outcome"] == "ok_full" and rec_maps[a2][key]["outcome"] != "ok_full",
+            2,
+        )
+
+    last_arm = arm_names[-1]
+    k4_keys = sorted(
+        [(tid, st) for (tid, st), r in rec_maps[last_arm].items() if r.get("k") == 4],
+        key=lambda x: (tmap[x[0]]["repo"], x[0]),
+    )
+    k1_to_k4: list[dict[str, Any]] = []
+    for tid, st4 in k4_keys:
+        if rec_maps[last_arm][(tid, st4)]["outcome"] != "ok_full":
+            continue
+        failed_k1 = [
+            st1
+            for (t1, st1) in all_k1_keys
+            if t1 == tid and rec_maps[last_arm][(t1, st1)]["outcome"] != "ok_full"
+        ]
+        if failed_k1:
+            k1_st = failed_k1[0]
+            k1_to_k4.append(
+                {
+                    "label": args.label,
+                    "arm": last_arm,
+                    "id": tid,
+                    "repo": tmap[tid]["repo"],
+                    "file": tmap[tid]["file"],
+                    "symbol": tmap[tid]["symbol"],
+                    "span": f"{tmap[tid]['start_line']}-{tmap[tid]['end_line']}",
+                    "size_bucket": tmap[tid]["size_bucket"],
+                    "k1_style": k1_st,
+                    "k1": {
+                        "outcome": rec_maps[last_arm][(tid, k1_st)]["outcome"],
+                        "coverage_pct": rec_maps[last_arm][(tid, k1_st)]["coverage_pct"],
+                        "bytes": rec_maps[last_arm][(tid, k1_st)]["bytes"],
+                        "queries": raw_maps[last_arm].get(f"{tid}:{k1_st}", {}).get("queries", []),
+                        "stdout_preview": _truncate_preview(
+                            raw_maps[last_arm].get(f"{tid}:{k1_st}", {}).get("stdout", ""), 400
+                        ),
+                    },
+                    "k4_style": st4,
+                    "k4": {
+                        "outcome": rec_maps[last_arm][(tid, st4)]["outcome"],
+                        "coverage_pct": rec_maps[last_arm][(tid, st4)]["coverage_pct"],
+                        "bytes": rec_maps[last_arm][(tid, st4)]["bytes"],
+                        "queries": raw_maps[last_arm].get(f"{tid}:{st4}", {}).get("queries", []),
+                        "stdout_preview": _truncate_preview(
+                            raw_maps[last_arm].get(f"{tid}:{st4}", {}).get("stdout", ""), 400
+                        ),
+                    },
+                }
+            )
+            if len(k1_to_k4) >= 2:
+                break
+    examples["multi_phrase_gain_k1_to_k4"] = k1_to_k4
+
+    regressed_ids = {
+        item["id"]
+        for key, items in examples.items()
+        if key.startswith("regressed_") and isinstance(items, list)
+        for item in items
+    }
+    k4_fail_candidates = sorted(
+        [
+            (tid, st4)
+            for (tid, st4) in k4_keys
+            if rec_maps[last_arm][(tid, st4)]["outcome"] != "ok_full"
+        ],
+        key=lambda x: (
+            1 if x[0] in regressed_ids else 0,
+            size_rank.get(tmap[x[0]]["size_bucket"], 9),
+            tmap[x[0]]["repo"],
+            x[0],
+            x[1],
+        ),
+    )
+    still_failing_k4: list[dict[str, Any]] = []
+    seen_k4_fail: set[str] = set()
+    for tid, st4 in k4_fail_candidates:
+        if tid in seen_k4_fail:
+            continue
+        seen_k4_fail.add(tid)
+        still_failing_k4.append(
+            _build_example_entry(args.label, tmap[tid], st4, 4, arm_names, rec_maps, raw_maps)
+        )
+        if len(still_failing_k4) >= 3:
+            break
+    examples["still_failing_at_k4"] = still_failing_k4
+
+    payload: dict[str, Any] = {
+        "schema": "smgrep-chart-data-v1",
+        "label": args.label,
+        "caveat": f"Dados de {args.label} — nao usar como validacao final held-out (suite_v2).",
+        "suite": args.suite.name,
+        "suite_sha256": suite_sha_expected,
+        "surface": args.surface,
+        "source_runs_dir": str(args.runs_dir.relative_to(ROOT)) if args.runs_dir.is_relative_to(ROOT) else str(args.runs_dir),
+        "arms": [
+            {
+                "name": arm,
+                "label": f"{arm} ({args.label})",
+                "env": summaries[arm].get("env", {}),
+                "generated_at": summaries[arm].get("generated_at"),
+                "binary_sha256": summaries[arm].get("binary_sha256"),
+                "index": summaries[arm].get("index"),
+                "parity_vs_brief": summaries[arm].get("parity_vs_brief"),
+                "command_checks": summaries[arm]["surfaces"][args.surface].get("command_checks", {}).get("overall"),
+            }
+            for arm in arm_names
+        ],
+        "by_k": by_k,
+        "by_size_k1": by_size_k1,
+        "by_style_k1": by_style_k1,
+        "by_repo_k1": by_repo_k1,
+        "paired_comparisons": paired_comparisons,
+        "examples": examples,
+    }
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Saved chart data ({args.label}) -> {args.out}")
+    return 0
+
+
 def cmd_compare(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="benchmarks/run.py compare",
@@ -3913,6 +4315,7 @@ def main() -> None:
             "  dump-candidates  Index once per repo and dump raw k=1 candidates for offline replay\n"
             "  replay           Replay pre-dumped candidates on CPU via `smgrep replay-brief`\n"
             "  compare          Diff candidate summary JSON against a saved baseline JSON\n"
+            "  chart-data       Build deterministic chart_data.json + examples from saved runs\n"
             "  legacy    Original Whisper benchmark (also invoked by passing --corpus/--tools directly)"
         )
         return
@@ -3932,6 +4335,8 @@ def main() -> None:
         sys.exit(cmd_replay(rest))
     if cmd == "compare":
         sys.exit(cmd_compare(rest))
+    if cmd == "chart-data":
+        sys.exit(cmd_chart_data(rest))
     if cmd == "legacy":
         legacy_main(rest)
         return

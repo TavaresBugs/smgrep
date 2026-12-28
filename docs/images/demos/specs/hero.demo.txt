@@ -1,0 +1,32 @@
+title: smgrep gets two descriptions and prints the numbered code that does each one
+header: This Repository · EmbeddingGemma 2 · Output Shortened
+output: hero.svg
+command: smgrep "reject a path outside the project" "split a file into AST symbol chunks"
+---
+./crates/smgrep-engine/src/chunker.rs:860-1013 (154L) [chunk_file_content_ast] (97.2%)
+ 860 | fn chunk_file_content_ast(
+ 861 |     rel_path: &str,
+ 862 |     lines: &[&str],
+ 863 |     symbols: &[SymbolOutline],
+ 864 |     lang: Language,
+ 865 |     cfg: ChunkerConfig,
+ 866 | ) -> Vec<CodeChunk> {
+ 867 |     let n = lines.len();
+ 868 |     let max_chars = cfg.max_chunk_chars.max(256);
+ 869 |     let target_lines = cfg.target_lines.max(AST_MIN_STANDALONE_LINES);
+ 871 |     // Drop container symbols that enclose other extracted symbols so classes/impls do not duplicate methods.
+         ...
+
+./crates/smgrep-core/src/lib.rs:992-1098 (107L) [resolve_workspace_path] (96.3%)
+ 992 | /// Resolves a relative path inside the workspace through the single canonical validator:
+ 993 | /// 1. Pure lexical check before any syscall (closes existence oracle);
+ 994 | /// 2. Symlink checks on every ancestor component and the target (external or broken symlinks
+ 995 | ///    return the exact same `WorkspacePathError::Escape`);
+ 996 | /// 3. Returns `WorkspacePathError::NotFound` only when the file does not exist inside the workspace.
+ 997 | pub fn resolve_workspace_path_checked(
+ 998 |     workspace_root: &Path,
+ 999 |     raw: &str,
+1000 | ) -> std::result::Result<PathBuf, WorkspacePathError> {
+         ...
+
+# 3 more code blocks (4 files total), then 10 more candidates

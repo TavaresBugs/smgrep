@@ -11,6 +11,22 @@ Single reproducible benchmark harness in [`benchmarks/run.py`](run.py). Do not c
 
 `legacy` mode (`--corpus ... --tools ...`) remains intact for the Whisper suite and `make svgs-check`. Product tests and `SMGREP_MAX_OUTPUT_BYTES` continue to enforce custom byte caps (including `9,500 B`).
 
+> **Note on `benchmarks/baselines/main.json`:** That saved baseline (`mcp-cli-24576 = 38.75%` = `155/400`, vs `brief = 75.0%` = `300/400`) is a **pre-parity** snapshot recorded before MCP `cli` flagless `search` adopted `brief.rs` parity. Do not compare it directly against post-parity `mcp-cli-24576` runs.
+
+## Subcommands
+
+All live subcommands of `benchmarks/run.py`:
+
+| Subcommand   | Purpose                                                                                |
+| :----------- | :------------------------------------------------------------------------------------- |
+| `density`    | Inspect candidate repo static/AST density (no index, no search)                        |
+| `setup`      | Clone and checkout pinned repos declared in a suite JSON                               |
+| `validate`   | Validate suite schema, SHA-256, symbol leaks, command checks, and exact AST gold spans |
+| `eval`       | Run mechanical Phase 1 benchmark (`mcp-cli-24576`, `brief`)                            |
+| `compare`    | Diff a candidate summary JSON against a saved baseline JSON (paired 95% CI)            |
+| `chart-data` | Build deterministic `chart_data.json` and concrete examples from saved run directories |
+| `legacy`     | Original Whisper benchmark (also invoked by passing `--corpus`/`--tools` directly)     |
+
 ## Daily Commands
 
 ```bash
@@ -34,6 +50,9 @@ python3 benchmarks/run.py eval \
 
 # 5. Diff any candidate summary against a baseline (prints paired 95% CI per function)
 python3 benchmarks/run.py compare benchmarks/baselines/main.json benchmarks/runs/latest/summary.json --fail-on-regression
+
+# 6. Build chart_data.json deterministically from saved run directories (no GPU/eval)
+python3 benchmarks/run.py chart-data --runs-dir benchmarks/runs/official-v1 --arms base,A,A_leftover --out benchmarks/chart_data.json
 
 # Smoke check only the first N targets per repo (cannot be combined with --save-baseline)
 python3 benchmarks/run.py eval --suite benchmarks/suite_v1.json --limit-targets 2 --out benchmarks/runs/smoke/summary.json

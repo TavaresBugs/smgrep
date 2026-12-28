@@ -1,0 +1,15 @@
+title: AST symbol outline listing names and line ranges without loading function bodies
+header: AST Outline · Output Shortened
+output: outline.svg
+width: 760
+min-height: 294
+font-size: 13.8
+command: smgrep outline crates/smgrep-engine/src/daemon/pool.rs
+---
+crates/smgrep-engine/src/daemon/pool.rs (12 symbols)
+  12-12 | pub type EmbedderFactory = Arc<dyn Fn(&str) -> Result<Box<dyn Embedder>> + Send + Sync>;
+  16-19 | struct LoadedEmbedder
+  21-25 | pub struct ModelPool
+ 27-137 | impl ModelPool
+  28-32 | pub fn new_default() -> Self
+         ...

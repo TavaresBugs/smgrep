@@ -34,8 +34,34 @@ FONT_SIZE = "15.2"
 HIT_HEADER_RE = re.compile(
     r"^(\./\S+?)(\s+\([^)]+\))(\s+\[[^\]]+\])(.*)$"
 )
-NUM_LINE_RE = re.compile(r"^(\s*\d+\s+\|\s)(.*)$")
+BARE_PATH_RE = re.compile(r"^\./\S+$")
+OUTLINE_HEADER_RE = re.compile(r"^([^\s]+\.[A-Za-z0-9_]+)(\s+\(\d+\s+symbols?\))$")
+NUM_LINE_RE = re.compile(r"^(\s*\d+(?:-\d+)?\s+\|\s)(.*)$")
 CUT_LINE_RE = re.compile(r"^\.\.\.(\s.*)?$")
+
+
+def _card_chrome(width: int) -> dict[str, object]:
+    if width < 1000:
+        return {
+            "padding_x": 26,
+            "dot_r": 5.5,
+            "dot_xs": (26, 44, 62),
+            "header_y": 28,
+            "header_font_size": "12",
+            "top_y": 76,
+            "cmd_gap": 32,
+            "divider_pad": 20,
+        }
+    return {
+        "padding_x": 28,
+        "dot_r": 6,
+        "dot_xs": (28, 48, 68),
+        "header_y": 29,
+        "header_font_size": "13.5",
+        "top_y": 78,
+        "cmd_gap": 36,
+        "divider_pad": 22,
+    }
 
 
 def _parse_line_set(raw: str) -> set[int]:
@@ -68,29 +94,50 @@ def parse_spec(spec_path: Path) -> dict[str, object]:
         key, val = line.split(":", 1)
         meta[key.strip().lower()] = val.strip()
 
-    for required in ("title", "header", "command"):
+    for required in ("title", "header"):
         if not meta.get(required):
             raise ValueError(f"{spec_path}: missing required key {required!r}")
 
     output_name = meta.get("output") or f"{spec_path.name.removesuffix('.demo.txt')}.svg"
     body_lines = body_raw.rstrip("\n").splitlines()
+    command = meta.get("command", "")
+    if not command and not any(line.startswith("$ ") for line in body_lines):
+        raise ValueError(f"{spec_path}: missing required key 'command' (or any '$ ' line in body)")
+
+    width = int(meta["width"]) if meta.get("width") else WIDTH
+    min_height = int(meta["min-height"]) if meta.get("min-height") else 0
+    font_size = meta.get("font-size") or FONT_SIZE
+    line_step = int(meta["line-step"]) if meta.get("line-step") else LINE_STEP
+    chrome = _card_chrome(width)
+    padding_x = int(chrome["padding_x"])  # type: ignore[arg-type]
+    if meta.get("max-chars"):
+        max_chars = int(meta["max-chars"])
+    elif width == WIDTH and font_size == FONT_SIZE:
+        max_chars = MAX_CHARS
+    else:
+        max_chars = int((width - 2 * padding_x) / (float(font_size) * 0.605))
 
     return {
         "title": meta["title"],
         "header": meta["header"],
-        "command": meta["command"],
+        "command": command,
         "output": output_name,
+        "width": width,
+        "min_height": min_height,
+        "font_size": font_size,
+        "line_step": line_step,
+        "max_chars": max_chars,
         "highlight": _parse_line_set(meta.get("highlight", "")),
         "highlight_warn": _parse_line_set(meta.get("highlight-warn", "")),
         "lines": body_lines,
     }
 
 
-def _truncate_display(line: str) -> str:
+def _truncate_display(line: str, max_chars: int = MAX_CHARS) -> str:
     expanded = line.expandtabs(TAB_SIZE)
-    if len(expanded) <= MAX_CHARS:
+    if len(expanded) <= max_chars:
         return expanded
-    keep = max(0, MAX_CHARS - len(TRUNC_SUFFIX))
+    keep = max(0, max_chars - len(TRUNC_SUFFIX))
     return expanded[:keep] + TRUNC_SUFFIX
 
 
@@ -105,35 +152,51 @@ def _render_tspan(text: str, fill: str, weight: str | None = None) -> str:
     return f"<tspan {attrs}>{_esc(text)}</tspan>"
 
 
-def _render_command_line(y: int, command: str) -> str:
-    display = _truncate_display(f"$ {command}")
+def _render_command_line(
+    y: int,
+    command: str,
+    padding_x: int = PADDING_X,
+    font_size: str = FONT_SIZE,
+    max_chars: int = MAX_CHARS,
+) -> str:
+    display = _truncate_display(f"$ {command}", max_chars)
     if display.startswith("$ "):
         body = display[2:]
         return (
-            f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" xml:space="preserve">'
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" xml:space="preserve">'
             f'{_render_tspan("$", "#30D158", "700")}{_render_tspan(" " + body, "#F5F5F7", "500")}'
             "</text>"
         )
     return (
-        f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" '
+        f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" '
         f'fill="#F5F5F7" font-weight="500" xml:space="preserve">{_esc(display)}</text>'
     )
 
 
-def _render_body_line(y: int, raw_line: str, is_warn: bool) -> str:
-    line = _truncate_display(raw_line)
+def _render_body_line(
+    y: int,
+    raw_line: str,
+    is_warn: bool,
+    padding_x: int = PADDING_X,
+    font_size: str = FONT_SIZE,
+    max_chars: int = MAX_CHARS,
+) -> str:
+    if raw_line.startswith("$ "):
+        return _render_command_line(y, raw_line[2:], padding_x, font_size, max_chars)
+
+    line = _truncate_display(raw_line, max_chars)
     if not line.strip():
         return ""
 
     if CUT_LINE_RE.match(line.strip()):
         return (
-            f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" '
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" '
             f'fill="#6E6E73" xml:space="preserve">{_esc(line)}</text>'
         )
 
     if line.startswith("# "):
         return (
-            f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" '
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" '
             f'fill="#A1A1AA" xml:space="preserve">{_esc(line)}</text>'
         )
 
@@ -160,9 +223,24 @@ def _render_body_line(y: int, raw_line: str, is_warn: bool) -> str:
             else:
                 parts.append(_render_tspan(rest_part, "#6E6E73"))
         return (
-            f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" xml:space="preserve">'
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" xml:space="preserve">'
             + "".join(parts)
             + "</text>"
+        )
+
+    if BARE_PATH_RE.match(line):
+        return (
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" '
+            f'fill="#64D2FF" xml:space="preserve">{_esc(line)}</text>'
+        )
+
+    m_outline = OUTLINE_HEADER_RE.match(line)
+    if m_outline:
+        path_part, count_part = m_outline.groups()
+        return (
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" xml:space="preserve">'
+            f'{_render_tspan(path_part, "#64D2FF")}{_render_tspan(count_part, "#6E6E73")}'
+            "</text>"
         )
 
     m_num = NUM_LINE_RE.match(line)
@@ -171,13 +249,13 @@ def _render_body_line(y: int, raw_line: str, is_warn: bool) -> str:
         stripped = code.lstrip()
         code_color = "#A1A1AA" if stripped.startswith(("//", "///")) else "#F5F5F7"
         return (
-            f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" xml:space="preserve">'
+            f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" xml:space="preserve">'
             f'{_render_tspan(prefix, "#6E6E73")}{_render_tspan(code, code_color)}'
             "</text>"
         )
 
     return (
-        f'<text x="{PADDING_X}" y="{y}" font-family="{FONT_FAMILY}" font-size="{FONT_SIZE}" '
+        f'<text x="{padding_x}" y="{y}" font-family="{FONT_FAMILY}" font-size="{font_size}" '
         f'fill="#F5F5F7" xml:space="preserve">{_esc(line)}</text>'
     )
 
@@ -202,50 +280,73 @@ def render_demo(spec: dict[str, object], out_path: Path) -> None:
     title = str(spec["title"])
     header = str(spec["header"])
     command = str(spec["command"])
+    width = int(spec["width"])  # type: ignore[arg-type]
+    min_height = int(spec["min_height"])  # type: ignore[arg-type]
+    font_size = str(spec["font_size"])
+    line_step = int(spec["line_step"])  # type: ignore[arg-type]
+    max_chars = int(spec["max_chars"])  # type: ignore[arg-type]
     body_lines: list[str] = spec["lines"]  # type: ignore[assignment]
     highlight: set[int] = spec["highlight"]  # type: ignore[assignment]
     highlight_warn: set[int] = spec["highlight_warn"]  # type: ignore[assignment]
 
-    first_body_y = TOP_Y + CMD_GAP
-    height = first_body_y + max(len(body_lines) - 1, 0) * LINE_STEP + BOTTOM_PAD
+    chrome = _card_chrome(width)
+    padding_x = int(chrome["padding_x"])  # type: ignore[arg-type]
+    dot_r = chrome["dot_r"]
+    dot_xs: tuple[int, int, int] = chrome["dot_xs"]  # type: ignore[assignment]
+    header_y = int(chrome["header_y"])  # type: ignore[arg-type]
+    header_font_size = str(chrome["header_font_size"])
+    top_y = int(chrome["top_y"])  # type: ignore[arg-type]
+    cmd_gap = int(chrome["cmd_gap"])  # type: ignore[arg-type]
+    divider_pad = int(chrome["divider_pad"])  # type: ignore[arg-type]
+
+    first_body_y = top_y + cmd_gap if command else top_y
+    height = max(min_height, first_body_y + max(len(body_lines) - 1, 0) * line_step + BOTTOM_PAD)
 
     out_lines: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" width="{WIDTH}" height="{height}" role="img" aria-labelledby="title">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-labelledby="title">',
         f'<title id="title">{_esc(title)}</title>',
         '<defs><style>text{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;}</style></defs>',
-        f'<rect x="1" y="1" width="{WIDTH - 2}" height="{height - 2}" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>',
-        '<circle cx="28" cy="24" r="6" fill="#FF5F56"/>',
-        '<circle cx="48" cy="24" r="6" fill="#FFBD2E"/>',
-        '<circle cx="68" cy="24" r="6" fill="#27C93F"/>',
-        f'<text x="1172" y="29" text-anchor="end" font-family="{FONT_FAMILY}" font-size="13.5" fill="#A1A1AA">{_esc(header)}</text>',
-        '<line x1="22" y1="44" x2="1178" y2="44" stroke="#27272A" stroke-width="1"/>',
+        f'<rect x="1" y="1" width="{width - 2}" height="{height - 2}" rx="14" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>',
+        f'<circle cx="{dot_xs[0]}" cy="24" r="{dot_r}" fill="#FF5F56"/>',
+        f'<circle cx="{dot_xs[1]}" cy="24" r="{dot_r}" fill="#FFBD2E"/>',
+        f'<circle cx="{dot_xs[2]}" cy="24" r="{dot_r}" fill="#27C93F"/>',
+        f'<text x="{width - padding_x}" y="{header_y}" text-anchor="end" font-family="{FONT_FAMILY}" font-size="{header_font_size}" fill="#A1A1AA">{_esc(header)}</text>',
+        f'<line x1="{divider_pad}" y1="44" x2="{width - divider_pad}" y2="44" stroke="#27272A" stroke-width="1"/>',
     ]
 
     for start, end in _group_ranges(highlight):
-        y_top = first_body_y + (start - 1) * LINE_STEP - 18
-        h_box = (end - start + 1) * LINE_STEP - 2
+        y_top = first_body_y + (start - 1) * line_step - 18
+        h_box = (end - start + 1) * line_step - 2
         out_lines.append(
-            f'<rect x="18" y="{y_top}" width="{WIDTH - 36}" height="{h_box}" rx="6" fill="#102218" stroke="#1F4D34" stroke-width="1"/>'
+            f'<rect x="18" y="{y_top}" width="{width - 36}" height="{h_box}" rx="6" fill="#102218" stroke="#1F4D34" stroke-width="1"/>'
         )
         out_lines.append(
             f'<rect x="18" y="{y_top}" width="3.5" height="{h_box}" rx="2" fill="#30D158"/>'
         )
 
     for start, end in _group_ranges(highlight_warn):
-        y_top = first_body_y + (start - 1) * LINE_STEP - 18
-        h_box = (end - start + 1) * LINE_STEP - 2
+        y_top = first_body_y + (start - 1) * line_step - 18
+        h_box = (end - start + 1) * line_step - 2
         out_lines.append(
-            f'<rect x="18" y="{y_top}" width="{WIDTH - 36}" height="{h_box}" rx="6" fill="#241B0D" stroke="#5C4218" stroke-width="1"/>'
+            f'<rect x="18" y="{y_top}" width="{width - 36}" height="{h_box}" rx="6" fill="#241B0D" stroke="#5C4218" stroke-width="1"/>'
         )
         out_lines.append(
             f'<rect x="18" y="{y_top}" width="3.5" height="{h_box}" rx="2" fill="#FFBD2E"/>'
         )
 
-    out_lines.append(_render_command_line(TOP_Y, command))
+    if command:
+        out_lines.append(_render_command_line(top_y, command, padding_x, font_size, max_chars))
 
     for idx, raw_line in enumerate(body_lines, start=1):
-        y = first_body_y + (idx - 1) * LINE_STEP
-        rendered = _render_body_line(y, raw_line, is_warn=(idx in highlight_warn))
+        y = first_body_y + (idx - 1) * line_step
+        rendered = _render_body_line(
+            y,
+            raw_line,
+            is_warn=(idx in highlight_warn),
+            padding_x=padding_x,
+            font_size=font_size,
+            max_chars=max_chars,
+        )
         if rendered:
             out_lines.append(rendered)
 

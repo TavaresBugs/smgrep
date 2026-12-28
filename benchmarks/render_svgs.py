@@ -183,9 +183,10 @@ def render_console_svg(data: dict[str, Any], out_path: Path, sample_id: str = "q
     gpu_idx = results.get("smgrep-gpu", {}).get("index", {})
     gpu_idx_s = round_half_up(float(gpu_idx.get("index_sec", 0.0)), 1)
     gpu_chunks = gpu_idx.get("total_chunks", 155)
+    query_count = int(queries_meta.get("query_count", 104))
     footer_y = h - 10
     lines.append(
-        f'  <text x="20" y="{footer_y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#71717A">Verbatim stdout from benchmarks/results.json (104 queries). GPU: EmbeddingGemma 2 (768d, {gpu_idx_s}s idx, {gpu_chunks} chunks; *.tiktoken skipped). Cloud requires auth.</text>'
+        f'  <text x="20" y="{footer_y}" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11" fill="#71717A">Verbatim stdout from benchmarks/results.json ({query_count} queries). GPU: EmbeddingGemma 2 (768d, {gpu_idx_s}s idx, {gpu_chunks} chunks; *.tiktoken skipped). Cloud requires auth.</text>'
     )
     lines.append("</svg>")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,7 +204,7 @@ def render_chart_svg(data: dict[str, Any], out_path: Path) -> None:
     meta = data.get("benchmark", {})
     hw = meta.get("hardware", {})
     gpu_name = str(hw.get("gpu_name", "GPU")).replace("NVIDIA GeForce ", "").replace(" GPU", "")
-    query_count = int(meta.get("total_queries", 104))
+    query_count = int(meta.get("query_count", 104))
 
     def get_vram_delta(key: str) -> str:
         idx = results.get(key, {}).get("index", {})

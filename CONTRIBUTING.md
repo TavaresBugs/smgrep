@@ -7,7 +7,7 @@ Contributions are welcome!
 ```bash
 git clone https://github.com/TavaresBugs/smgrep.git
 cd smgrep
-make check   # runs cargo fmt, prettier, typos, cargo deny, clippy -D warnings, cargo test, SVG check, and repo hygiene check
+make check   # runs fmt, prettier, typos, cargo deny, cargo audit (requires cargo-audit; run in CI), clippy -D warnings, cargo test, SVG check, and repo hygiene check
 ```
 
 > **Note:** `llama-server` (from `llama.cpp`) is only required at runtime for real embeddings and indexing; no ONNX Runtime or CUDA SDK is needed to build or run `cargo test --workspace`.
@@ -27,11 +27,11 @@ All visual assets live under `docs/images/`:
   ```bash
   python3 benchmarks/render_svgs.py
   ```
-- **Terminal demos (`docs/images/demos/`):** generated deterministically from spec files in `docs/images/demos/specs/*.demo.txt` matching the `docs/images/demos/hero.svg` style. Never type or edit captured output by hand; mark omissions explicitly.
+- **Terminal demos (`docs/images/demos/`):** all demo SVGs are generated deterministically from spec files in `docs/images/demos/specs/*.demo.txt`. Never type or edit captured output by hand; mark omissions explicitly.
   ```bash
   python3 scripts/render_demos.py
   ```
-- **Static diagrams and logo (`docs/images/logo.svg`, `docs/images/overview.svg`, `docs/images/architecture.svg`)** and the existing README demos without spec files (`hero.svg`, `quick-start.svg`, `paths.svg`, `regex.svg`, `outline.svg`, `symbol.svg`) are versioned directly as SVGs.
+- **Static diagrams and logo (`docs/images/logo.svg`, `docs/images/overview.svg`, `docs/images/architecture.svg`)** are versioned directly as SVGs.
 
 CI verifies deterministic output with:
 

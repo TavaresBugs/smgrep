@@ -74,6 +74,10 @@ const MIN_UNCOVERED_EXTRA_LINES: usize = 5;
 const MAX_HARVESTED_EXTRA_SLICES: usize = 2;
 /// Maximum unshown non-container functions listed per shown file in `# Other functions in shown files`.
 const MAX_OTHER_FUNCTIONS_PER_FILE: usize = 30;
+/// Top ranked chunks inspected by optional `SMGREP_EXP_LEFTOVER_FILL`.
+const LEFTOVER_FILL_TOP_K: usize = 5;
+/// Maximum whole extra functions appended by optional `SMGREP_EXP_LEFTOVER_FILL`.
+const LEFTOVER_FILL_MAX_EXTRAS: usize = 2;
 
 const CHECK_NOTE: &str = "Check: ranking is a guess. For each part of the question, the code above must do it itself, \
 not only call or mention it. If not, open the candidate that does, or search the name being called.";
@@ -85,6 +89,7 @@ struct BriefMergeConfig {
     code_files: usize,
     tail_excerpt_lines: usize,
     tail_excerpt_explicit: bool,
+    exp_leftover_fill: bool,
 }
 
 impl Default for BriefMergeConfig {
@@ -95,6 +100,7 @@ impl Default for BriefMergeConfig {
             code_files: CODE_FILES,
             tail_excerpt_lines: TAIL_EXCERPT_LINES,
             tail_excerpt_explicit: false,
+            exp_leftover_fill: false,
         }
     }
 }
@@ -130,6 +136,7 @@ impl BriefMergeConfig {
         let keep_anchor = std::env::var("SMGREP_BRIEF_KEEP_TOP1_ANCHOR").ok();
         let code_files = std::env::var("SMGREP_BRIEF_CODE_FILES").ok();
         let tail_lines = std::env::var("SMGREP_BRIEF_TAIL_EXCERPT_LINES").ok();
+        let exp_leftover_fill = std::env::var("SMGREP_EXP_LEFTOVER_FILL").ok();
         Self {
             max_chunks_per_file: parse_max_chunks_per_file(max_chunks.as_deref()),
             keep_top1_anchor: parse_keep_top1_anchor(keep_anchor.as_deref()),
@@ -139,6 +146,7 @@ impl BriefMergeConfig {
                 .as_deref()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .is_some(),
+            exp_leftover_fill: parse_keep_top1_anchor(exp_leftover_fill.as_deref()),
         }
     }
 
@@ -2719,12 +2727,14 @@ fn detect_possible_forwarder(
     Some(display)
 }
 
-type RenderedBriefBlocks = (
-    Vec<RenderedBlock>,
-    Vec<String>,
-    HashMap<String, Vec<LineWindow>>,
-    Vec<String>,
-);
+struct RenderedBriefBlocks {
+    blocks: Vec<RenderedBlock>,
+    shown_file_order: Vec<String>,
+    printed_ranges: HashMap<String, Vec<LineWindow>>,
+    demoted_refs: Vec<String>,
+    used_code_chars: usize,
+    had_budget_truncation: bool,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_planned_blocks(
@@ -2747,6 +2757,7 @@ fn render_planned_blocks(
     let mut use_whole = vec![false; n];
     let mut budgets = vec![0usize; n];
     let mut rem = max_code_chars;
+    let mut had_budget_truncation = false;
 
     // P2b whole-or-reference allocation in rank order:
     // B1 enters whole only when whole(B1) + unit(B2) fits in max_code_chars; otherwise B1 falls back
@@ -2780,6 +2791,7 @@ fn render_planned_blocks(
             use_whole[0] = false;
             budgets[0] = rem;
             rem = 0;
+            had_budget_truncation = true;
         }
     }
 
@@ -2793,6 +2805,7 @@ fn render_planned_blocks(
     let mut shown_file_order: Vec<String> = Vec::new();
     let mut printed_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut demoted_refs: Vec<String> = Vec::new();
+    let mut used_code_chars = 0usize;
 
     for (idx, prep) in preps.into_iter().enumerate() {
         let file_lines = root.and_then(|r| lines_cache.get(r, prep.pb.path));
@@ -2805,17 +2818,19 @@ fn render_planned_blocks(
         let rendered = if use_whole[idx] {
             prep.whole_hit.as_ref().and_then(|wh| {
                 let span = wh.end_line.saturating_sub(wh.start_line) + 1;
-                excerpt_with_budget(wh, stems, span, true, budget).map(|(s, e, body, _)| {
-                    let hdr = format_search_hit_header(
-                        &wh.path,
-                        s,
-                        e,
-                        wh.symbol.as_deref(),
-                        wh.score,
-                        wh.match_pct,
-                    );
-                    (s, e, hdr, body, vec![(s, e)])
-                })
+                excerpt_with_budget(wh, stems, span, true, budget).map(
+                    |(s, e, body, body_chars)| {
+                        let hdr = format_search_hit_header(
+                            &wh.path,
+                            s,
+                            e,
+                            wh.symbol.as_deref(),
+                            wh.score,
+                            wh.match_pct,
+                        );
+                        (s, e, hdr, body, body_chars, vec![(s, e)])
+                    },
+                )
             })
         } else if prep.is_stitched {
             match (file_lines, prep.open_span) {
@@ -2829,7 +2844,7 @@ fn render_planned_blocks(
                         budget,
                     );
                     format_windows_with_budget(prep.pb.path, fl, &wins, budget).map(
-                        |(s, e, body, _, rwins)| {
+                        |(s, e, body, body_chars, rwins)| {
                             let sym_name = prep
                                 .pb
                                 .enclosing
@@ -2844,7 +2859,7 @@ fn render_planned_blocks(
                                 prep.pb.primary_hit.score,
                                 prep.pb.primary_hit.match_pct,
                             );
-                            (s, e, hdr, body, rwins)
+                            (s, e, hdr, body, body_chars, rwins)
                         },
                     )
                 }
@@ -2859,7 +2874,7 @@ fn render_planned_blocks(
                 prep.base_keep_preamble,
                 budget,
             )
-            .map(|(s, e, body, _)| {
+            .map(|(s, e, body, body_chars)| {
                 let mut hdr = format_search_hit_header(
                     &prep.base_hit.path,
                     s,
@@ -2871,14 +2886,15 @@ fn render_planned_blocks(
                 if let Some((orig_lo, orig_hi)) = expanded_anchor {
                     let _ = write!(hdr, " [anchor {orig_lo}-{orig_hi}]");
                 }
-                (s, e, hdr, body, vec![(s, e)])
+                (s, e, hdr, body, body_chars, vec![(s, e)])
             })
         };
 
-        let Some((start, end, header, mut body, rendered_windows)) = rendered else {
+        let Some((start, end, header, mut body, body_chars, rendered_windows)) = rendered else {
             demoted_refs.push(demoted_ref_line(&prep.pb, file_lines));
             continue;
         };
+        used_code_chars = used_code_chars.saturating_add(body_chars);
         if !body.ends_with("\n\n") {
             if !body.ends_with('\n') {
                 body.push('\n');
@@ -3025,7 +3041,139 @@ fn render_planned_blocks(
         }
     }
 
-    (blocks, shown_file_order, printed_ranges, demoted_refs)
+    RenderedBriefBlocks {
+        blocks,
+        shown_file_order,
+        printed_ranges,
+        demoted_refs,
+        used_code_chars,
+        had_budget_truncation,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_leftover_functions(
+    root: &Path,
+    descriptions: &[DescriptionHits],
+    stems: &HashSet<String>,
+    outline_cache: &mut OutlineCache,
+    lines_cache: &mut FileLinesCache,
+    mut block_strs: Vec<String>,
+    all_listed: &[String],
+    shown_file_order: &[String],
+    mut printed_ranges: HashMap<String, Vec<LineWindow>>,
+    mut standard: String,
+    mut cur_used_chars: usize,
+    max_output_bytes: Option<usize>,
+) -> String {
+    let scored = score_descriptions(descriptions);
+    let ranked = rank_scored_hits(&scored);
+    let shown_refs: Vec<&str> = shown_file_order.iter().map(String::as_str).collect();
+    let mut extras_added = 0usize;
+    let mut seen_symbols: HashSet<(String, usize, usize)> = HashSet::new();
+
+    for (_, _, hit) in ranked.into_iter().take(LEFTOVER_FILL_TOP_K) {
+        if extras_added >= LEFTOVER_FILL_MAX_EXTRAS {
+            break;
+        }
+        if is_visual_hit(hit) || hit.content.is_none() {
+            continue;
+        }
+        if !shown_file_order.iter().any(|p| p == hit.path.as_str()) {
+            continue;
+        }
+        let (h_lo, h_hi) = hit_bounds(hit);
+        let Some(sym) = find_enclosing_symbol(
+            Some(root),
+            outline_cache,
+            lines_cache,
+            &hit.path,
+            h_lo,
+            h_hi,
+        ) else {
+            continue;
+        };
+        if !matches!(sym.kind.as_str(), "function" | "method") {
+            continue;
+        }
+        let existing_ranges = printed_ranges
+            .get(hit.path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if covered_fraction(sym.sym_start, sym.sym_end, existing_ranges) >= 0.50 {
+            continue;
+        }
+        let sym_key = (hit.path.clone(), sym.sym_start, sym.sym_end);
+        if seen_symbols.contains(&sym_key) {
+            continue;
+        }
+        let Some(fl) = lines_cache.get(root, &hit.path).filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        let t_lo = sym.sym_start.clamp(1, fl.len());
+        let t_hi = sym.sym_end.clamp(t_lo, fl.len());
+        let span = t_hi - t_lo + 1;
+        let mut wh = hit.clone();
+        wh.start_line = t_lo;
+        wh.end_line = t_hi;
+        wh.symbol = Some(sym.name.clone());
+        wh.content = Some(fl[t_lo - 1..t_hi].join("\n"));
+
+        let wc = measure_single_chars(&wh, stems, span, true);
+        if wc == 0 || cur_used_chars.saturating_add(wc) > MAX_CODE_CHARS {
+            continue;
+        }
+        let remaining_chars = MAX_CODE_CHARS.saturating_sub(cur_used_chars);
+        let Some((s, e, mut body, body_chars)) =
+            excerpt_with_budget(&wh, stems, span, true, remaining_chars)
+        else {
+            continue;
+        };
+        if s > t_lo || e < t_hi {
+            continue;
+        }
+        if !body.ends_with("\n\n") {
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push('\n');
+        }
+        let header =
+            format_search_hit_header(&wh.path, s, e, wh.symbol.as_deref(), wh.score, wh.match_pct);
+        let rendered_block = RenderedBlock {
+            header,
+            body,
+            extra_ranges: Vec::new(),
+        }
+        .into_string();
+
+        let mut cand_blocks = block_strs.clone();
+        cand_blocks.push(rendered_block);
+        let mut cand_printed = printed_ranges.clone();
+        cand_printed
+            .entry(hit.path.clone())
+            .or_default()
+            .push((s, e));
+        let cand_printed_refs: HashMap<&str, Vec<(usize, usize)>> = cand_printed
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let cand_others =
+            format_other_functions_section(root, &shown_refs, &cand_printed_refs, outline_cache);
+        let cand_standard = assemble_brief_standard(&cand_blocks, all_listed, &cand_others);
+        if max_output_bytes.is_some_and(|cap| cand_standard.len() > cap) {
+            continue;
+        }
+
+        seen_symbols.insert(sym_key);
+        block_strs = cand_blocks;
+        printed_ranges = cand_printed;
+        standard = cand_standard;
+        cur_used_chars = cur_used_chars.saturating_add(body_chars);
+        extras_added += 1;
+    }
+
+    standard
 }
 
 fn try_push_single<'a>(
@@ -3438,7 +3586,7 @@ fn render_brief_inner_with_options(
                        budget: usize,
                        outline_cache: &mut OutlineCache,
                        lines_cache: &mut FileLinesCache| {
-        let (blocks, shown_file_order, printed_ranges, demoted_refs) = render_planned_blocks(
+        let rendered = render_planned_blocks(
             root,
             sel,
             cfg,
@@ -3448,13 +3596,22 @@ fn render_brief_inner_with_options(
             lines_cache,
             budget,
         );
-        let block_strs: Vec<String> = blocks.into_iter().map(RenderedBlock::into_string).collect();
-        let keep_overflow = LISTED_FILES.saturating_sub(demoted_refs.len());
-        let mut all_listed = demoted_refs;
+        let block_strs: Vec<String> = rendered
+            .blocks
+            .into_iter()
+            .map(RenderedBlock::into_string)
+            .collect();
+        let keep_overflow = LISTED_FILES.saturating_sub(rendered.demoted_refs.len());
+        let mut all_listed = rendered.demoted_refs;
         all_listed.extend(listed_lines.iter().take(keep_overflow).cloned());
         let others = if let Some(r) = root {
-            let shown_refs: Vec<&str> = shown_file_order.iter().map(String::as_str).collect();
-            let printed_refs: HashMap<&str, Vec<(usize, usize)>> = printed_ranges
+            let shown_refs: Vec<&str> = rendered
+                .shown_file_order
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let printed_refs: HashMap<&str, Vec<(usize, usize)>> = rendered
+                .printed_ranges
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone()))
                 .collect();
@@ -3462,22 +3619,64 @@ fn render_brief_inner_with_options(
         } else {
             String::new()
         };
-        (block_strs, all_listed, others)
+        (
+            block_strs,
+            all_listed,
+            others,
+            rendered.shown_file_order,
+            rendered.printed_ranges,
+            rendered.used_code_chars,
+            rendered.had_budget_truncation,
+        )
     };
 
-    let (block_strs, all_listed, others) = render_pass(
+    let (
+        block_strs,
+        all_listed,
+        others,
+        shown_file_order,
+        printed_ranges,
+        used_code_chars,
+        had_budget_truncation,
+    ) = render_pass(
         selected,
         MAX_CODE_CHARS,
         &mut outline_cache,
         &mut lines_cache,
     );
-    let standard = assemble_brief_standard(&block_strs, &all_listed, &others);
+    let mut standard = assemble_brief_standard(&block_strs, &all_listed, &others);
+    if opts
+        .max_output_bytes
+        .is_none_or(|cap| standard.len() <= cap)
+    {
+        if cfg.exp_leftover_fill
+            && !cfg.is_single_per_file()
+            && !had_budget_truncation
+            && used_code_chars < MAX_CODE_CHARS
+            && !shown_file_order.is_empty()
+        {
+            if let Some(r) = root {
+                standard = append_leftover_functions(
+                    r,
+                    descriptions,
+                    &stems,
+                    &mut outline_cache,
+                    &mut lines_cache,
+                    block_strs,
+                    &all_listed,
+                    &shown_file_order,
+                    printed_ranges,
+                    standard,
+                    used_code_chars,
+                    opts.max_output_bytes,
+                );
+            }
+        }
+        return standard;
+    }
     let Some(cap) = opts.max_output_bytes else {
         return standard;
     };
-    if standard.len() <= cap {
-        return standard;
-    }
 
     let reserve_check = if cap >= CHECK_NOTE.len() + 256 {
         CHECK_NOTE.len() + 1
@@ -3506,7 +3705,7 @@ fn render_brief_inner_with_options(
             &mut lines_cache,
         );
         let pass_blocks_bytes: usize = pass.0.iter().map(String::len).sum();
-        final_pass = pass;
+        final_pass = (pass.0, pass.1, pass.2);
         if pass_blocks_bytes <= body_cap || code_budget <= 128 || attempt == 2 {
             break;
         }
@@ -6853,7 +7052,7 @@ mod tests {
             } else {
                 vec![p_blk, f_blk]
             };
-            let (blocks, _, _, _) = render_planned_blocks(
+            let blocks = render_planned_blocks(
                 Some(&dir),
                 selected,
                 cfg,
@@ -6862,7 +7061,8 @@ mod tests {
                 &mut outline_cache,
                 &mut lines_cache,
                 MAX_CODE_CHARS,
-            );
+            )
+            .blocks;
             assert_eq!(blocks.len(), 2);
             for b in &blocks {
                 assert!(
@@ -6883,7 +7083,7 @@ mod tests {
         let huge_hit = make_hit("huge.rs", 1, 65, "huge_fn", 0.9, &big_lines);
         let mut outline_cache = OutlineCache::default();
         let mut lines_cache = FileLinesCache::default();
-        let (blocks, _, _, _) = render_planned_blocks(
+        let blocks = render_planned_blocks(
             Some(&dir),
             vec![make_blk(&huge_hit, None)],
             cfg,
@@ -6892,7 +7092,8 @@ mod tests {
             &mut outline_cache,
             &mut lines_cache,
             MAX_CODE_CHARS,
-        );
+        )
+        .blocks;
         assert_eq!(blocks.len(), 1);
         assert!(
             blocks[0]
@@ -7458,6 +7659,243 @@ mod tests {
             capped_1500.len()
         );
         assert!(capped_1500.contains("src/big_0.rs:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_leftover_fixture(tag: &str) -> (std::path::PathBuf, Vec<DescriptionHits>) {
+        let dir = std::env::temp_dir().join(format!(
+            "smgrep-brief-leftover-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let make_fn = |name: &str, body: &str| {
+            format!("pub fn {name}(x: i32) -> i32 {{\n    let v = {body};\n    v + x\n}}\n")
+        };
+        let f_a = [
+            make_fn("fn_a1", "x + 1"),
+            "\n".repeat(40),
+            make_fn("fn_a2", "x + 2"),
+            "\n".repeat(40),
+            make_fn("fn_a3", "x + 3"),
+            "\n".repeat(40),
+            make_fn("fn_a4", "x + 4"),
+            "\n".repeat(40),
+            make_fn("fn_a5", "x + 5"),
+        ]
+        .join("");
+        let f_b = make_fn("fn_b1", "x * 2");
+        let f_c = make_fn("fn_c1", "x * 3");
+        let f_d = make_fn("fn_d1", "x * 4");
+        let f_e = make_fn("fn_e1", "x * 5");
+
+        std::fs::write(dir.join("src/a.rs"), &f_a).unwrap();
+        std::fs::write(dir.join("src/b.rs"), &f_b).unwrap();
+        std::fs::write(dir.join("src/c.rs"), &f_c).unwrap();
+        std::fs::write(dir.join("src/d.rs"), &f_d).unwrap();
+        std::fs::write(dir.join("src/e.rs"), &f_e).unwrap();
+
+        let slice_of = |path: &str, src: &str, name: &str| {
+            let lines: Vec<&str> = src.lines().collect();
+            let start = lines
+                .iter()
+                .position(|l| l.contains(&format!("pub fn {name}(")))
+                .unwrap()
+                + 1;
+            let content = lines[start - 1..start + 3].join("\n");
+            SearchHit {
+                symbol: Some(name.into()),
+                kind: Some("function".into()),
+                score: 0.2,
+                ..hit(path, start, &content)
+            }
+        };
+
+        // Top 5 ranked chunks: a1 (1), a2 (2), a3 (3, 3rd chunk in shown file!), a4 (4, 4th chunk!), b1 (5).
+        // Rank 6: a5 (must NOT be added because rank > 5).
+        // c1, d1, e1 appear after top 5.
+        let descs = vec![asked(
+            "leftover functions",
+            vec![vec![
+                slice_of("src/a.rs", &f_a, "fn_a1"),
+                slice_of("src/a.rs", &f_a, "fn_a2"),
+                slice_of("src/a.rs", &f_a, "fn_a3"),
+                slice_of("src/a.rs", &f_a, "fn_a4"),
+                slice_of("src/b.rs", &f_b, "fn_b1"),
+                slice_of("src/a.rs", &f_a, "fn_a5"),
+                slice_of("src/c.rs", &f_c, "fn_c1"),
+                slice_of("src/d.rs", &f_d, "fn_d1"),
+                slice_of("src/e.rs", &f_e, "fn_e1"),
+            ]],
+        )];
+        (dir, descs)
+    }
+
+    #[test]
+    fn exp_leftover_fill_off_matches_default_identically() {
+        let (dir, descs) = make_leftover_fixture("off");
+        let default_out = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig::default(),
+            BriefRenderOptions::default(),
+        );
+        let explicit_off = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig {
+                exp_leftover_fill: false,
+                ..BriefMergeConfig::default()
+            },
+            BriefRenderOptions::default(),
+        );
+        assert_eq!(default_out, explicit_off);
+        let code_sec = default_out
+            .split("# More candidates")
+            .next()
+            .unwrap()
+            .split("# Other functions")
+            .next()
+            .unwrap();
+        assert!(!code_sec.contains("pub fn fn_a3("));
+        assert!(!code_sec.contains("pub fn fn_a4("));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exp_leftover_fill_appends_whole_functions_without_altering_normal_blocks_and_updates_other_functions(
+    ) {
+        let (dir, descs) = make_leftover_fixture("on");
+        let off_out = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig::default(),
+            BriefRenderOptions::default(),
+        );
+        let on_out = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig {
+                exp_leftover_fill: true,
+                ..BriefMergeConfig::default()
+            },
+            BriefRenderOptions::default(),
+        );
+
+        let split_code_prefix = |s: &str| {
+            s.split("# More candidates")
+                .next()
+                .unwrap()
+                .split("# Other functions")
+                .next()
+                .unwrap()
+                .split("Check: ranking is a guess.")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let off_code = split_code_prefix(&off_out);
+        let on_code = split_code_prefix(&on_out);
+
+        assert!(
+            on_code.starts_with(&off_code),
+            "normal code blocks must remain byte-for-byte intact:\nOFF:\n{off_code}\nON:\n{on_code}"
+        );
+        let extra = &on_code[off_code.len()..];
+        assert!(
+            extra.contains("pub fn fn_a3(") && extra.contains("v + x"),
+            "expected whole fn_a3 appended:\n{extra}"
+        );
+        assert!(
+            extra.contains("pub fn fn_a4(") && extra.contains("v + x"),
+            "expected whole fn_a4 appended:\n{extra}"
+        );
+        assert!(
+            !on_code.contains("pub fn fn_a5("),
+            "rank > 5 fn_a5 must NOT be appended:\n{on_code}"
+        );
+
+        let on_others = on_out
+            .split("# Other functions in shown files")
+            .nth(1)
+            .unwrap_or("");
+        assert!(
+            !on_others.contains("fn_a3"),
+            "fn_a3 still in Other functions:\n{on_others}"
+        );
+        assert!(
+            !on_others.contains("fn_a4"),
+            "fn_a4 still in Other functions:\n{on_others}"
+        );
+        assert!(
+            on_others.contains("fn_a5"),
+            "fn_a5 should remain in Other functions:\n{on_others}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exp_leftover_fill_skips_when_reallocated_or_capped_by_max_output_bytes() {
+        let (dir, descs) = make_leftover_fixture("cap");
+        let off_std = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig::default(),
+            BriefRenderOptions::default(),
+        );
+        let on_std = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig {
+                exp_leftover_fill: true,
+                ..BriefMergeConfig::default()
+            },
+            BriefRenderOptions::default(),
+        );
+        assert!(on_std.len() > off_std.len());
+
+        // Case (a): cap smaller than standard output -> reallocation/cut triggered -> add nothing.
+        let tight_cap = off_std.len().saturating_sub(100);
+        let off_tight = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig::default(),
+            BriefRenderOptions {
+                max_output_bytes: Some(tight_cap),
+            },
+        );
+        let on_tight = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig {
+                exp_leftover_fill: true,
+                ..BriefMergeConfig::default()
+            },
+            BriefRenderOptions {
+                max_output_bytes: Some(tight_cap),
+            },
+        );
+        assert_eq!(off_tight, on_tight);
+        assert!(on_tight.len() <= tight_cap);
+
+        // Case (b): standard output fits, but adding extras would exceed cap -> skip extras.
+        let fit_std_only = off_std.len();
+        let on_fit_only = render_brief_inner_with_options(
+            Some(&dir),
+            &descs,
+            BriefMergeConfig {
+                exp_leftover_fill: true,
+                ..BriefMergeConfig::default()
+            },
+            BriefRenderOptions {
+                max_output_bytes: Some(fit_std_only),
+            },
+        );
+        assert_eq!(off_std, on_fit_only);
+        assert!(on_fit_only.len() <= fit_std_only);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

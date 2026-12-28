@@ -47,6 +47,22 @@ python3 benchmarks/run.py eval --suite benchmarks/suite_v1.json --limit-targets 
 - **Command checks per repo** inside MCP `cli`: at least one `outline`, `symbol`, `regex`, and `chain` (`&&`-chained batch).
 - **Independent review before searching:** a separate agent audits 20 gold targets before freezing `<suite>.sha256` and running the first `eval`.
 
+## Phase 4 Validation Criteria (`suite_v2`)
+
+Pre-registered before running any `index`, `search`, or `eval` on `suite_v2`:
+
+- **Frozen suite:** [`suite_v2.json`](suite_v2.json) (`cargo`, `sqlalchemy`, `prometheus`; `300` targets: `102 short`, `102 medium`, `96 long`; `1,200` English queries; `21` `command_checks`).
+- **Frozen SHA-256 ([`suite_v2.sha256`](suite_v2.sha256)):** `b5f8f42581e33500812883d7e18651ae88f90dc97ec9cd3688dd6221886cf587`.
+- **Primary decision criterion:** `1` phrase (`k=1`), surface `mcp-cli-24576`, paired 95% CI per function (`benchmarks/run.py compare`).
+- **`A` vs `base` (`SMGREP_EXP_CHUNK_HEADER=1`):**
+  - `long` (`n=96`): paired 95% CI strictly above zero (`lower_bound > 0.0 pp`).
+  - `short` (`n=102`) and `medium` (`n=102`): max loss `-1.0 pp` each (`diff >= -1.0 pp`).
+- **`A+sobra` vs `A` (`SMGREP_EXP_LEFTOVER_FILL=1`):**
+  - overall (`n=300`): paired 95% CI strictly above zero (`lower_bound > 0.0 pp`).
+  - `bytes p50`: at most `+10%` vs `A`.
+- **4-phrase guardrail (`k=4`):** neither `A` (vs `base`) nor `A+sobra` (vs `A`) may have fewer `ok_full`.
+- **Operational guardrails:** `0` `tool_error`, `0` MCP budget violations, no `command_checks` regression, and never tune engine or search logic from `suite_v2` outputs.
+
 ## Outcomes & Metrics
 
 Every search `(target, style)` lands in exactly one mutually exclusive bucket:

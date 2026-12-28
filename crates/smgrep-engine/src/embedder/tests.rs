@@ -288,50 +288,42 @@ fn resolve_embed_runtime_inputs_fails_fast_before_model_resolution() {
 
 #[test]
 fn llama_server_embedder_fails_fast_when_binary_missing_without_touching_cache() {
-    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (k, v) in self.0.drain(..) {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
+    const CHILD: &str = "SMGREP_TEST_MISSING_LLAMA_SERVER_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let spec = resolve_model_spec("embeddinggemma-2-q8-768").unwrap();
+        let err = match LlamaServerEmbedder::new_with_mmproj(spec, None) {
+            Ok(_) => panic!("expected missing llama-server error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("`llama-server` binary not found"),
+            "unexpected error: {err}"
+        );
+        return;
     }
 
-    let _guard = ENV_LOCK
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap();
-    let _restore = EnvRestore(
-        [
-            "PATH",
-            "HOME",
-            "USERPROFILE",
-            "SMGREP_LLAMA_SERVER",
-            "SMGREP_LLAMA_SERVER_BIN",
-        ]
-        .into_iter()
-        .map(|k| (k, std::env::var_os(k)))
-        .collect(),
-    );
-
+    // An empty PATH in this process would hide python3/git from tests on other threads, so the
+    // check runs in a child process with its own environment.
     let empty_home = tempfile::TempDir::new().unwrap();
-    std::env::set_var("PATH", "");
-    std::env::set_var("HOME", empty_home.path());
-    std::env::set_var("USERPROFILE", empty_home.path());
-    std::env::remove_var("SMGREP_LLAMA_SERVER");
-    std::env::remove_var("SMGREP_LLAMA_SERVER_BIN");
-
-    let spec = resolve_model_spec("embeddinggemma-2-q8-768").unwrap();
-    let err = match LlamaServerEmbedder::new_with_mmproj(spec, None) {
-        Ok(_) => panic!("expected missing llama-server error"),
-        Err(e) => e,
-    };
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "embedder::tests::llama_server_embedder_fails_fast_when_binary_missing_without_touching_cache",
+        ])
+        .env(CHILD, "1")
+        .env("PATH", "")
+        .env("HOME", empty_home.path())
+        .env("USERPROFILE", empty_home.path())
+        .env_remove("SMGREP_LLAMA_SERVER")
+        .env_remove("SMGREP_LLAMA_SERVER_BIN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // "1 passed" also catches a renamed test, where the child would match nothing and exit 0.
     assert!(
-        err.to_string().contains("`llama-server` binary not found"),
-        "unexpected error: {err}"
+        out.status.success() && stdout.contains("1 passed"),
+        "child test failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
         !empty_home.path().join(".cache").join("smgrep").exists(),

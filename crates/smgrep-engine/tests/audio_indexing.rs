@@ -131,15 +131,14 @@ fn audio_indexing_guards_missing_ffmpeg_non_audio_model_and_mmproj_failure() {
 }
 
 #[test]
+#[ignore = "needs ffmpeg on PATH; run with --ignored"]
 fn audio_indexing_windows_truncation_corrupt_isolation_and_cleanup_with_ffmpeg() {
     let _guard = ENV_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap();
 
-    if detect_ffmpeg_bin().is_none() {
-        return;
-    }
+    assert!(detect_ffmpeg_bin().is_some(), "ffmpeg not found on PATH");
 
     let dir = TempDir::new().unwrap();
     let root = dir.path();

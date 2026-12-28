@@ -10,7 +10,7 @@
 //!    SMGREP_FUNNEL_ROOT=/tmp/bench_whisper \
 //!    SMGREP_FUNNEL_QUERIES=benchmarks/queries.json \
 //!    SMGREP_FUNNEL_OUT=/tmp/smgrep_funnel_report.json \
-//!    cargo test -p smgrep-engine --test chunk_coverage_audit audit_end_to_end_loss_funnel -- --nocapture
+//!    cargo test -p smgrep-engine --test chunk_coverage_audit audit_end_to_end_loss_funnel -- --ignored --nocapture
 //!
 //! Optional env vars for Test 2:
 //!   SMGREP_FUNNEL_INDEX=1    -> build/update the index first if not ready
@@ -881,16 +881,14 @@ fn norm_query_path(p: &str) -> String {
 }
 
 #[test]
+#[ignore = "benchmark over a real indexed repo; set SMGREP_FUNNEL_REPO and run with --ignored"]
 fn audit_end_to_end_loss_funnel() {
-    let Ok(repo_root_str) =
-        std::env::var("SMGREP_FUNNEL_REPO").or_else(|_| std::env::var("SMGREP_FUNNEL_ROOT"))
-    else {
-        println!(
-            "Skipping end-to-end funnel: set SMGREP_FUNNEL_REPO (or SMGREP_FUNNEL_ROOT)=/path/to/indexed/repo \
-             (and optionally SMGREP_FUNNEL_QUERIES, SMGREP_FUNNEL_OUT)"
+    let repo_root_str = std::env::var("SMGREP_FUNNEL_REPO")
+        .or_else(|_| std::env::var("SMGREP_FUNNEL_ROOT"))
+        .expect(
+            "set SMGREP_FUNNEL_REPO (or SMGREP_FUNNEL_ROOT)=/path/to/indexed/repo \
+             (and optionally SMGREP_FUNNEL_QUERIES, SMGREP_FUNNEL_OUT)",
         );
-        return;
-    };
     let repo_root = PathBuf::from(&repo_root_str);
     let queries_path = std::env::var("SMGREP_FUNNEL_QUERIES")
         .map(PathBuf::from)

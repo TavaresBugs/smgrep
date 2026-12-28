@@ -7,9 +7,18 @@ description: Find and read code by meaning in this repository. Use before grep o
 
 ## Start here
 
-Write queries in English. If the user asks in another language, translate the intent to English while keeping code identifiers and literal strings unchanged:
+Write queries in English. If the user asks in another language, translate the intent to English while keeping code identifiers and literal strings unchanged.
 
-    smgrep "retry failed HTTP requests"
+One `search` call, no flags, up to 4 English descriptions of the SAME target, each from a different angle:
+
+1. Question: "how does the client decide when to retry a request?"
+2. Behavior (max 20 words): "retries failed requests with increasing delay"
+3. Keywords: "retry backoff max attempts"
+4. Symptom, only when fixing a bug (max 25 words): "requests keep retrying forever after a 401"
+
+Do not repeat the same sentence with synonyms. Do not invent symbol names; if you know the exact name, use `symbol` or `regex`. Read the result before searching again.
+
+    smgrep "how does the client decide when to retry a request?" "retries failed requests with increasing delay" "retry backoff max attempts" "requests keep retrying forever after a 401"
 
 It prints code for up to 5 results and lists more candidates.
 
@@ -21,13 +30,13 @@ It prints code for up to 5 results and lists more candidates.
 
 Run through the `cli` tool (shell: `smgrep cli "..."`). Chain up to 8 with `&&`.
 
-| Need                                                 | Command                                     |
-| ---------------------------------------------------- | ------------------------------------------- |
-| Only file paths, by meaning                          | `search -o "concept"`                       |
-| Search by meaning (no shell)                         | `search "concept" ["part 2"]`               |
-| Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r`) |
-| File structure without bodies                        | `outline path1 path2`                       |
-| Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                       |
+| Need                                                 | Command                                                |
+| ---------------------------------------------------- | ------------------------------------------------------ |
+| Only file paths, by meaning                          | `search -o "concept"`                                  |
+| Search by meaning (no shell)                         | `search "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]` |
+| Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r`)            |
+| File structure without bodies                        | `outline path1 path2`                                  |
+| Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                                  |
 
 Flagless `cli` `search` uses the same brief output as `smgrep "..."` (code of top files + more candidates + `# Other functions`, bounded by `SMGREP_MAX_OUTPUT_BYTES`; `--path` and `--root` stay on brief). Passing `-o`, `-c`, `-m`/`--limit`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, `--strict`, or `--rerank`/`--rerank-top` switches `cli search` to the legacy locator/150L-inline list.
 

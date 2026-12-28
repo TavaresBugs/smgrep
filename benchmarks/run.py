@@ -4021,7 +4021,7 @@ def cmd_chart_data(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--label",
-        default="suite_v1, desenvolvimento",
+        default="Development suite (v1), not held-out",
     )
     parser.add_argument(
         "--out",
@@ -4255,7 +4255,7 @@ def cmd_chart_data(argv: list[str]) -> int:
     payload: dict[str, Any] = {
         "schema": "smgrep-chart-data-v1",
         "label": args.label,
-        "caveat": f"Dados de {args.label} — nao usar como validacao final held-out (suite_v2).",
+        "caveat": f"{args.label} — do not use as final held-out validation (suite_v2).",
         "suite": args.suite.name,
         "suite_sha256": suite_sha_expected,
         "surface": args.surface,

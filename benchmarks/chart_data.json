@@ -1,7 +1,7 @@
 {
   "schema": "smgrep-chart-data-v1",
-  "label": "suite_v1, desenvolvimento",
-  "caveat": "Dados de suite_v1, desenvolvimento — nao usar como validacao final held-out (suite_v2).",
+  "label": "Development suite (v1), not held-out",
+  "caveat": "Development suite (v1), not held-out — do not use as final held-out validation (suite_v2).",
   "suite": "suite_v1.json",
   "suite_sha256": "e74c5f00d5c1c44e65a799d4c0c68fa4804913e054e10a5a25ad6c3b28dfcc3d",
   "surface": "mcp-cli-24576",
@@ -9,7 +9,7 @@
   "arms": [
     {
       "name": "base",
-      "label": "base (suite_v1, desenvolvimento)",
+      "label": "base (Development suite (v1), not held-out)",
       "env": {},
       "generated_at": "2026-12-28T12:00:15Z",
       "binary_sha256": null,
@@ -58,7 +58,7 @@
     },
     {
       "name": "A",
-      "label": "A (suite_v1, desenvolvimento)",
+      "label": "A (Development suite (v1), not held-out)",
       "env": {
         "SMGREP_EXP_CHUNK_HEADER": "1"
       },
@@ -109,7 +109,7 @@
     },
     {
       "name": "A_leftover",
-      "label": "A_leftover (suite_v1, desenvolvimento)",
+      "label": "A_leftover (Development suite (v1), not held-out)",
       "env": {
         "SMGREP_EXP_CHUNK_HEADER": "1",
         "SMGREP_EXP_LEFTOVER_FILL": "1"
@@ -2167,10 +2167,10 @@
     ]
   },
   "examples": {
-    "note": "Deterministic selection (suite_v1, desenvolvimento), sorted by size_bucket/repo/id/style; at most 1 style per target per bucket.",
+    "note": "Deterministic selection (Development suite (v1), not held-out), sorted by size_bucket/repo/id/style; at most 1 style per target per bucket.",
     "improved_base_to_A": [
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-20",
         "repo": "cli",
         "file": "pkg/cmd/pr/edit/edit.go",
@@ -2221,7 +2221,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-24",
         "repo": "cli",
         "file": "pkg/cmd/pr/create/create.go",
@@ -2270,7 +2270,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-45",
         "repo": "cli",
         "file": "pkg/cmd/skills/install/install.go",
@@ -2321,7 +2321,7 @@
     ],
     "regressed_base_to_A": [
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-48",
         "repo": "cli",
         "file": "pkg/cmd/codespace/create.go",
@@ -2372,7 +2372,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "TO-13",
         "repo": "typeorm",
         "file": "packages/typeorm/src/query-builder/transformer/RawSqlResultsToEntityTransformer.ts",
@@ -2423,7 +2423,7 @@
     ],
     "improved_A_to_A_leftover": [
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-46",
         "repo": "cli",
         "file": "pkg/cmd/agent-task/shared/log.go",
@@ -2474,7 +2474,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-47",
         "repo": "cli",
         "file": "pkg/cmd/extension/browse/model.go",
@@ -2525,7 +2525,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-18",
         "repo": "cli",
         "file": "pkg/cmd/codespace/ssh.go",
@@ -2579,7 +2579,7 @@
     "regressed_A_to_A_leftover": [],
     "multi_phrase_gain_k1_to_k4": [
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "arm": "A_leftover",
         "id": "CLI-09",
         "repo": "cli",
@@ -2610,7 +2610,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "arm": "A_leftover",
         "id": "CLI-11",
         "repo": "cli",
@@ -2645,7 +2645,7 @@
     ],
     "still_failing_at_k4": [
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "CLI-21",
         "repo": "cli",
         "file": "pkg/cmd/release/create/create.go",
@@ -2699,7 +2699,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "TO-22",
         "repo": "typeorm",
         "file": "packages/typeorm/src/metadata-builder/EntityMetadataBuilder.ts",
@@ -2753,7 +2753,7 @@
         }
       },
       {
-        "label": "suite_v1, desenvolvimento",
+        "label": "Development suite (v1), not held-out",
         "id": "TO-25",
         "repo": "typeorm",
         "file": "packages/typeorm/src/query-builder/InsertQueryBuilder.ts",

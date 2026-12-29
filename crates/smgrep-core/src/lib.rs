@@ -376,7 +376,8 @@ pub struct FileEntry {
 
 /// Flexible scope filter for `smg.search`:
 /// accepts either a single `string` (e.g. `"crates/"`, `"!docs/"`) or a `string[]` list
-/// (e.g. `["src/", "lib/"]`, `["src/", "!src/generated/"]`).
+/// (e.g. `["src/", "lib/"]`, `["src/", "!src/generated/"]`). Each entry may also be a
+/// comma-separated list (`"src,lib"`), as in `--path src,lib`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum PathFilter {
@@ -386,10 +387,17 @@ pub enum PathFilter {
 
 impl PathFilter {
     pub fn to_patterns(&self) -> Vec<String> {
-        match self {
-            PathFilter::Single(s) => vec![s.clone()],
-            PathFilter::Multiple(v) => v.clone(),
-        }
+        let entries = match self {
+            PathFilter::Single(s) => std::slice::from_ref(s),
+            PathFilter::Multiple(v) => v.as_slice(),
+        };
+        entries
+            .iter()
+            .flat_map(|entry| entry.split(','))
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_string)
+            .collect()
     }
 
     pub fn from_vec(mut v: Vec<String>) -> Option<Self> {

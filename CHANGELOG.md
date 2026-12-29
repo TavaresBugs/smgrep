@@ -14,6 +14,8 @@
 
 - **Clear upgrade path for removed models:** An index built with a model this version does not ship (such as `mxbai-xsmall`, the `v1.2.1` release default) now makes `smgrep index` and semantic search name `smgrep index --switch-model`, and `smgrep status` reports `unsupported model` instead of suggesting a plain `smgrep index`.
 - **Private keys split across Git hunks:** `smgrep diff --patch` now redacts key lines when a hunk shows only the middle or the end of a PEM block (including in the `@@` heading), and an unclosed block no longer hides later hunks of the same file.
+- **Search in several folders at once:** `search "..." --path src,crates` (documented for the MCP `cli` tool) treated the list as one folder and answered `No results`. Every semantic search entry point now splits comma-separated paths, as `regex` already did.
+- **`smgrep init` no longer hides code next to images:** A top-level folder with 25+ images was ignored whole, even when it held the application source. `init` now ignores only folders where every file is already skipped by default, with patterns anchored to that folder.
 - **Fail-fast `llama-server` check:** Verifies `llama-server` is installed before downloading the ~296 MB `EmbeddingGemma 2` GGUF model.
 - **Patch diff secret redaction:** Redacts inline credential patterns and PEM private key blocks in `patch.rs:compute_compact_diff` (matching `git.rs`).
 - **Outline ignore override parity:** `handle_outline` now honors `x-smgrep-allow-ignored-read` consistently with `read`.

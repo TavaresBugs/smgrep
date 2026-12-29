@@ -60,7 +60,7 @@ struct SearchArgs {
     /// Maximum hits returned (default: 8 for semantic search, 20 with -r)
     #[arg(short = 'm', long)]
     limit: Option<usize>,
-    /// Filter results by relative path prefix (repeatable on semantic search; supports !prefix exclusion)
+    /// Filter results by relative path prefix (repeatable or comma-separated on semantic search; supports !prefix exclusion)
     #[arg(long)]
     path: Vec<String>,
     /// Emit compact JSON array output (default: ./path:start-end (NL) [sym] (XX.X%), ./path [visual ...], or ./path [MM:SS-MM:SS, audio])

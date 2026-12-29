@@ -121,11 +121,7 @@ fn resolve_search_scope(store: &HybridStore, opts: &SearchOptions) -> Result<Opt
         .path
         .as_ref()
         .map(|p| p.to_patterns())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+        .unwrap_or_default();
 
     let allowed_ids = if !path_patterns.is_empty() {
         let ids = store.chunk_ids_matching_filters(&path_patterns)?;
@@ -994,6 +990,7 @@ pub fn extract_centered_snippet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smgrep_core::PathFilter;
 
     fn dummy_chunk(
         path: &str,
@@ -1256,6 +1253,47 @@ mod tests {
         assert!((hygiene_multiplier(&nb, "punctuation", false, false) - 0.45).abs() < 1e-6);
         assert!((hygiene_multiplier(&nb, "notebook", false, true) - 1.0).abs() < 1e-6);
         assert!((hygiene_multiplier(&src, "punctuation", false, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn path_scope_accepts_comma_separated_folders() {
+        use crate::store::{index_workspace, IndexOptions, INDEX_DIR_NAME};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        for folder in ["src", "crates", "docs"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(
+                root.join(folder).join("item.rs"),
+                format!("pub fn from_{folder}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let mut emb = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
+        let store = HybridStore::open(&root.join(INDEX_DIR_NAME)).unwrap();
+        let ids = |path: PathFilter| {
+            let opts = SearchOptions {
+                path: Some(path),
+                ..SearchOptions::default()
+            };
+            resolve_search_scope(&store, &opts)
+                .unwrap()
+                .map(|scope| scope.allowed_ids.map(|ids| ids.len()))
+        };
+
+        assert_eq!(ids("src,crates".into()), Some(Some(2)));
+        assert_eq!(ids(" src/ , crates ,".into()), Some(Some(2)));
+        assert_eq!(ids("!docs,!src".into()), Some(Some(1)));
+        assert_eq!(
+            ids(PathFilter::Multiple(vec![
+                "src".into(),
+                "crates,docs".into()
+            ])),
+            Some(Some(3))
+        );
+        assert_eq!(ids(".".into()), Some(None), "`.` means the whole workspace");
+        assert_eq!(ids("missing".into()), None);
     }
 
     #[test]

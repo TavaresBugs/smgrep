@@ -3,6 +3,7 @@
 //! Zero-dependency TOML subset parser so `smgrep` keeps fast offline Rust builds while
 //! letting every user customize `verify` commands, `repo_map` token budget, and search defaults.
 
+use crate::ignore_rules::is_default_noise_entry;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use smgrep_core::resolve_workspace_path_checked;
@@ -260,85 +261,107 @@ pub fn detect_stacks(root: &Path) -> Vec<String> {
     stacks
 }
 
-fn detect_noisy_asset_dirs(root: &Path) -> Vec<String> {
-    let mut asset_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut vendor_dirs: BTreeSet<String> = BTreeSet::new();
-    walk_for_noise(root, root, 0, &mut asset_counts, &mut vendor_dirs);
+/// Folders holding at least this many images/fonts/minified bundles are worth skipping whole.
+const MIN_ASSETS_PER_NOISY_DIR: usize = 25;
+const MAX_NOISE_SCAN_DEPTH: usize = 6;
 
-    let mut out: Vec<String> = vendor_dirs.into_iter().collect();
-    for (dir, count) in asset_counts {
-        if count >= 25 && !out.iter().any(|existing| dir.starts_with(existing)) {
-            out.push(format!("{dir}/"));
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+#[derive(Default)]
+struct NoiseScan {
+    /// Root-anchored `.gitignore` patterns for asset-only folders.
+    asset_dirs: BTreeSet<String>,
+    vendor_dirs: BTreeSet<String>,
 }
 
-fn walk_for_noise(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    asset_counts: &mut BTreeMap<String, usize>,
-    vendor_dirs: &mut BTreeSet<String>,
-) {
-    if depth > 6 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+struct DirNoise {
+    /// Every file below is already skipped by default, so ignoring the folder hides nothing.
+    only_noise: bool,
+    assets: usize,
+}
+
+fn detect_noisy_asset_dirs(root: &Path) -> Vec<String> {
+    let mut scan = NoiseScan::default();
+    scan_dir_noise(root, root, 0, &mut scan);
+    scan.vendor_dirs.extend(scan.asset_dirs);
+    scan.vendor_dirs.into_iter().collect()
+}
+
+/// Finds the topmost folders made only of default-skipped files. Anything the scan cannot
+/// see (too deep, unreadable, symlinked) counts as code, so its parents are never ignored.
+fn scan_dir_noise(root: &Path, dir: &Path, depth: usize, scan: &mut NoiseScan) -> DirNoise {
+    let mut noise = DirNoise {
+        only_noise: true,
+        assets: 0,
     };
-    for entry in entries.flatten() {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) if depth <= MAX_NOISE_SCAN_DEPTH => entries,
+        _ => {
+            noise.only_noise = false;
+            return noise;
+        }
+    };
+    let mut asset_only_children = Vec::new();
+    for entry in entries {
+        let Ok((entry, file_type)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
+            noise.only_noise = false;
+            continue;
+        };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(
-            name.as_str(),
-            ".git" | ".smgrep" | "node_modules" | "target" | ".next" | ".venv" | "__pycache__"
-        ) {
+        if !file_type.is_dir() {
+            noise.assets += usize::from(is_asset_filename(&name));
+            noise.only_noise &= file_type.is_file() && is_default_noise_entry(&name, false);
             continue;
         }
-        if path.is_dir() {
-            if matches!(name.as_str(), "vendor" | "fixtures") {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let s = rel.to_string_lossy().replace('\\', "/");
-                    if name == "vendor" {
-                        vendor_dirs.insert("**/vendor/".to_string());
-                    } else if s.contains("tests/fixtures") {
-                        vendor_dirs.insert(format!("{s}/"));
-                    }
-                }
-            }
-            walk_for_noise(root, &path, depth + 1, asset_counts, vendor_dirs);
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        let is_asset = lower.ends_with(".svg")
-            || lower.ends_with(".png")
-            || lower.ends_with(".jpg")
-            || lower.ends_with(".webp")
-            || lower.ends_with(".woff2")
-            || lower.ends_with(".min.js")
-            || lower.ends_with(".min.css");
-        if is_asset {
-            if let Ok(rel_dir) = dir.strip_prefix(root) {
-                let mut comps = rel_dir.components();
-                let bucket = match (comps.next(), comps.next(), comps.next()) {
-                    (Some(a), Some(b), Some(c)) if a.as_os_str() == "apps" => format!(
-                        "{}/{}/{}",
-                        a.as_os_str().to_string_lossy(),
-                        b.as_os_str().to_string_lossy(),
-                        c.as_os_str().to_string_lossy()
-                    ),
-                    (Some(a), _, _) => a.as_os_str().to_string_lossy().to_string(),
-                    _ => String::new(),
-                };
-                if !bucket.is_empty() {
-                    *asset_counts.entry(bucket).or_insert(0) += 1;
-                }
+        let rel = rel_slash_path(root, &path);
+        if name == "vendor" {
+            scan.vendor_dirs.insert("**/vendor/".to_string());
+        } else if name == "fixtures" && rel.contains("tests/fixtures") {
+            scan.vendor_dirs.insert(format!("{rel}/"));
+        } else if !is_default_noise_entry(&name, true) {
+            let child = scan_dir_noise(root, &path, depth + 1, scan);
+            noise.assets += child.assets;
+            noise.only_noise &= child.only_noise;
+            if child.only_noise && child.assets >= MIN_ASSETS_PER_NOISY_DIR {
+                asset_only_children.push(rel);
             }
         }
     }
+    if dir == root || !noise.only_noise {
+        scan.asset_dirs.extend(
+            asset_only_children
+                .iter()
+                .map(|rel| format!("/{}/", escape_gitignore(rel))),
+        );
+    }
+    noise
+}
+
+fn is_asset_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".svg", ".png", ".jpg", ".webp", ".woff2", ".min.js", ".min.css",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn rel_slash_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Escapes glob characters so folders like `app/[id]` are matched literally.
+fn escape_gitignore(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn default_verify_commands(root: &Path, stacks: &[String]) -> Vec<String> {
@@ -833,6 +856,75 @@ mod tests {
         let cfg = RepoConfig::load(root);
         assert_eq!(cfg.repo_map_max_tokens, 1200);
         assert_eq!(cfg.verify_commands, vec!["cargo test"]);
+    }
+
+    fn listed_files(root: &Path) -> Vec<String> {
+        let opts = smgrep_core::FilesOptions {
+            glob: None,
+            path: None,
+            limit: 10_000,
+        };
+        let mut paths: Vec<String> = crate::files::list_files(root, &opts)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn write_file(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+
+    #[test]
+    fn init_never_hides_code_stored_next_to_many_images() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let res = "composeApp/src/commonMain/composeResources";
+        for i in 0..30 {
+            write_file(root, &format!("{res}/drawable/icon{i}.png"));
+            write_file(root, &format!("tests/snapshots/out{i}.svg"));
+        }
+        write_file(root, &format!("{res}/values/strings.xml"));
+        write_file(root, "tests/login.rs");
+        // Deeper than the scan depth, so the scan cannot see this file.
+        write_file(
+            root,
+            "composeApp/src/commonMain/kotlin/com/demo/app/features/Player.kt",
+        );
+
+        let before = listed_files(root);
+        assert_eq!(before.len(), 3, "{before:?}");
+        let report = init_workspace(root, false).unwrap();
+        assert_eq!(listed_files(root), before);
+        assert_eq!(
+            report.noisy_dirs,
+            vec![format!("/{res}/drawable/"), "/tests/snapshots/".to_string()]
+        );
+    }
+
+    #[test]
+    fn init_asset_rules_match_only_the_detected_folder() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for i in 0..30 {
+            write_file(root, &format!("icons/{i}.svg"));
+            write_file(root, &format!("app/[id]/img/{i}.png"));
+        }
+        write_file(root, "app/[id]/page.tsx");
+        write_file(root, "app/i/img/loader.ts");
+        write_file(root, "src/icons/Icon.tsx");
+
+        let before = listed_files(root);
+        let report = init_workspace(root, false).unwrap();
+        assert_eq!(listed_files(root), before);
+        assert_eq!(report.noisy_dirs, vec!["/app/\\[id\\]/img/", "/icons/"]);
+        let matcher = crate::ignore_rules::build_ignore_matcher(root).unwrap();
+        assert!(matcher.matched("app/[id]/img", true).is_ignore());
+        assert!(matcher.matched("icons", true).is_ignore());
     }
 
     #[test]

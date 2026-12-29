@@ -28,6 +28,7 @@ smgrep repo-map
 ```bash
 smgrep "retry a failed request" "give up after too many tries"   # up to 5 code blocks across >=3 files when available (within 16,000 chars) + 10 more candidates
 smgrep "retry logic" --path src/                                  # only under src/
+smgrep "retry logic" --path src,crates                            # under either folder (`!docs` excludes one)
 smgrep "retry logic" -m 5                                         # locations only, top 5
 smgrep -o "retry logic"                                           # unique file paths only
 smgrep -c "retry logic" -m 4                                      # locations with the matched code
@@ -86,7 +87,7 @@ smgrep index
 
 - **Built-in noise guard (zero config):** automatically skips framework caches (`.next/`, `.nuxt/`, `.svelte-kit/`, `.turbo/`, `.vite/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`), lockfiles, `next-env.d.ts`, `*.min.{js,cjs,mjs,css}`, `*.map`, `*.tiktoken` BPE tables, binary/media/font/archive/DB assets, and files `> 2 MB`. Notice `hygiene_multiplier` also downranks `.md` (`0.55` unless scoped to docs), data/notebook files (`.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb`, `0.45`), legal/packaging boilerplate (`0.45` via `is_boilerplate_rel_path`), and test blocks (`0.45` unless the query mentions tests).
 
-`smgrep init` additionally scans for directories with high asset/fixture volume (for example `apps/web/public/` with thousands of SVG icons or `tests/fixtures/`) and writes a tailored `.smgrepignore`. Edit `.smgrepignore` using standard `.gitignore` syntax to exclude project-specific generated folders or large datasets.
+`smgrep init` additionally scans for folders that hold only assets (for example `apps/web/public/icons/` with thousands of SVG icons) and for `tests/fixtures/`, and writes a tailored `.smgrepignore`. A folder that also contains code, XML, or other indexable files is never ignored because of its images. Edit `.smgrepignore` using standard `.gitignore` syntax to exclude project-specific generated folders or large datasets.
 
 ## 3. Adapting `.smgrep.toml` to Your Stack
 

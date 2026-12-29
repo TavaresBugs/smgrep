@@ -1,0 +1,150 @@
+{
+  "suite": "suite_v2",
+  "suite_sha256": "4351820d9548fc40d83ab042258ea0fd8643a7503904df0b8641ebe094c2cf38",
+  "surface": "terminal, 16,000 characters",
+  "rows": {
+    "vague": {
+      "n": 300,
+      "whole": 77,
+      "named": 165
+    },
+    "one": {
+      "n": 1200,
+      "whole": 660,
+      "named": 948
+    },
+    "pair": {
+      "n": 300,
+      "whole": 213,
+      "named": 272
+    },
+    "name_only": {
+      "n": 300,
+      "whole": 212,
+      "named": 250
+    },
+    "two_targets": {
+      "n": 300,
+      "whole": 168,
+      "named": 247
+    },
+    "folder_top": {
+      "n": 300,
+      "whole": 219,
+      "named": 272
+    },
+    "folder": {
+      "n": 300,
+      "whole": 236,
+      "named": 276
+    },
+    "folder_exact": {
+      "n": 300,
+      "whole": 238,
+      "named": 276
+    },
+    "file": {
+      "n": 300,
+      "whole": 266,
+      "named": 290
+    },
+    "question_folder": {
+      "n": 300,
+      "whole": 208,
+      "named": 267
+    },
+    "portuguese": {
+      "n": 30,
+      "whole": 12,
+      "named": 21
+    },
+    "portuguese_same_in_english": {
+      "n": 30,
+      "whole": 19,
+      "named": 28
+    },
+    "trio_with_project_name": {
+      "n": 300,
+      "whole": 202,
+      "named": 265
+    },
+    "trio_without_project_name": {
+      "n": 300,
+      "whole": 210,
+      "named": 270
+    },
+    "four_without_project_name": {
+      "n": 300,
+      "whole": 209,
+      "named": 269
+    }
+  },
+  "after_init": {
+    "cargo": {
+      "pair": {
+        "n": 100,
+        "whole": 74,
+        "named": 97
+      },
+      "pair_folder": {
+        "n": 100,
+        "whole": 83,
+        "named": 96
+      },
+      "four": {
+        "n": 100,
+        "whole": 73,
+        "named": 96
+      },
+      "four_folder": {
+        "n": 100,
+        "whole": 83,
+        "named": 96
+      }
+    },
+    "sqlalchemy": {
+      "pair": {
+        "n": 100,
+        "whole": 67,
+        "named": 83
+      },
+      "pair_folder": {
+        "n": 100,
+        "whole": 75,
+        "named": 85
+      },
+      "four": {
+        "n": 100,
+        "whole": 65,
+        "named": 83
+      },
+      "four_folder": {
+        "n": 100,
+        "whole": 73,
+        "named": 85
+      }
+    },
+    "prometheus": {
+      "pair": {
+        "n": 100,
+        "whole": 74,
+        "named": 93
+      },
+      "pair_folder": {
+        "n": 100,
+        "whole": 78,
+        "named": 96
+      },
+      "four": {
+        "n": 100,
+        "whole": 69,
+        "named": 92
+      },
+      "four_folder": {
+        "n": 100,
+        "whole": 73,
+        "named": 94
+      }
+    }
+  }
+}

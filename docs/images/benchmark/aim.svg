@@ -1,0 +1,34 @@
+<svg width="1020" height="406" viewBox="0 0 1020 406" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The Closer You Aim, the More You Find">
+<rect x="1" y="1" width="1018" height="404" rx="16" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<text x="36" y="34" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E6E73" letter-spacing="1.2">HOW YOU SEARCH</text>
+<text x="36" y="59" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#F5F5F7" >The Closer You Aim, the More You Find</text>
+<text x="984" y="58" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#A1A1AA" text-anchor="end">Whole function in the first answer</text>
+<line x1="36" y1="78" x2="984" y2="78" stroke="#1F1F24"/>
+<text x="36" y="112" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >A Vague Request</text>
+<text x="36" y="129" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >4 loose words</text>
+<rect x="250" y="107" width="640" height="12" rx="6" fill="#1C1C20" />
+<rect x="250" y="107" width="164.3" height="12" rx="6" fill="#636366" />
+<text x="984" y="119" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#A1A1AA" text-anchor="end">26%</text>
+<text x="36" y="164" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >One Description</text>
+<text x="36" y="181" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >average of the 4 kinds</text>
+<rect x="250" y="159" width="640" height="12" rx="6" fill="#1C1C20" />
+<rect x="250" y="159" width="352.0" height="12" rx="6" fill="#636366" />
+<text x="984" y="171" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#A1A1AA" text-anchor="end">55%</text>
+<text x="36" y="216" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >Question + What It Does</text>
+<text x="36" y="233" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >the whole project</text>
+<rect x="250" y="211" width="640" height="12" rx="6" fill="#1C1C20" />
+<rect x="250" y="211" width="454.4" height="12" rx="6" fill="#30D158" />
+<text x="984" y="223" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#30D158" text-anchor="end">71%</text>
+<text x="36" y="268" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >+ The Right Folder</text>
+<text x="36" y="285" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >--path src/net</text>
+<rect x="250" y="263" width="640" height="12" rx="6" fill="#1C1C20" />
+<rect x="250" y="263" width="503.5" height="12" rx="6" fill="#30D158" />
+<text x="984" y="275" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#30D158" text-anchor="end">79%</text>
+<text x="36" y="320" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >+ The Right File</text>
+<text x="36" y="337" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >--path src/net/client.ts</text>
+<rect x="250" y="315" width="640" height="12" rx="6" fill="#1C1C20" />
+<rect x="250" y="315" width="567.5" height="12" rx="6" fill="#30D158" />
+<text x="984" y="327" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#30D158" text-anchor="end">89%</text>
+<line x1="36" y1="364" x2="984" y2="364" stroke="#1F1F24"/>
+<text x="36" y="386" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#6E6E73" >300 functions of cargo, sqlalchemy and prometheus · suite_v2 · best case: the folder or file is the right one</text>
+</svg>

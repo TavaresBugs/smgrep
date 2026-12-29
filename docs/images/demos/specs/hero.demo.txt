@@ -1,32 +1,28 @@
-title: smgrep gets two descriptions and prints the numbered code that does each one
+title: smgrep gets a question and a behavior and prints the whole function, with line numbers
 header: This Repository · EmbeddingGemma 2 · Output Shortened
 output: hero.svg
-command: smgrep "reject a path outside the project" "split a file into AST symbol chunks"
+command: smgrep "how are paths outside the project rejected?" "resolves a path and refuses it when it leaves the workspace"
 ---
-./crates/smgrep-engine/src/chunker.rs:805-908 (104L) [build_ast_segments] (97.3%)
-805 |     sym: Option<&'a SymbolOutline>,
-806 | }
-808 | fn build_ast_segments<'a>(
-809 |     lines: &[&str],
-810 |     chosen: &[&'a SymbolOutline],
-811 |     lang: Language,
-812 |     max_chars: usize,
-813 | ) -> Vec<AstSegment<'a>> {
-814 |     let n = lines.len();
-815 |     let mut segments: Vec<AstSegment<'a>> = Vec::new();
-816 |     let mut cursor = 0usize;
+./crates/smgrep-core/src/lib.rs:1025-1131 (107L) [resolve_workspace_path] (94.6%)
+1025 | /// Resolves a relative path inside the workspace through the single canonical validator:
+1026 | /// 1. Pure lexical check before any syscall (closes existence oracle);
+1027 | /// 2. Symlink checks on every ancestor component and the target (external or broken symlinks
+1028 | ///    return the exact same `WorkspacePathError::Escape`);
+1029 | /// 3. Returns `WorkspacePathError::NotFound` only when the file does not exist inside the workspace.
+1030 | pub fn resolve_workspace_path_checked(
+1031 |     workspace_root: &Path,
+1032 |     raw: &str,
+1033 | ) -> std::result::Result<PathBuf, WorkspacePathError> {
+1034 |     let clean_rel = validate_rel_path_lexical(raw).map_err(|_| WorkspacePathError::Escape)?;
+1035 |     let canon_root = workspace_root.canonicalize().map_err(|e| {
          ...
 
-./crates/smgrep-core/src/lib.rs:1017-1123 (107L) [resolve_workspace_path] (96.3%)
-1017 | /// Resolves a relative path inside the workspace through the single canonical validator:
-1018 | /// 1. Pure lexical check before any syscall (closes existence oracle);
-1019 | /// 2. Symlink checks on every ancestor component and the target (external or broken symlinks
-1020 | ///    return the exact same `WorkspacePathError::Escape`);
-1021 | /// 3. Returns `WorkspacePathError::NotFound` only when the file does not exist inside the workspace.
-1022 | pub fn resolve_workspace_path_checked(
-1023 |     workspace_root: &Path,
-1024 |     raw: &str,
-1025 | ) -> std::result::Result<PathBuf, WorkspacePathError> {
+./crates/smgrep-engine/src/suggest.rs:1-81 (81L) [resolve_workspace_path_with_suggestions] (95.7%)
+ 1 | //! Central helper for self-correcting error suggestions ("Did you mean...?").
+ 2 | //!
+ 3 | //! - Missing file **inside** workspace: suggests up to 3 closest relative paths
+ 4 | //!   honoring `.gitignore`, `.ckignore`, and `.smgrepignore` (`Closest: ...`).
+ 5 | //! - **Strict security rule**: NEVER suggests paths on path traversal attempts
          ...
 
-# 2 more code blocks (3 files total), then 10 more candidates
+# 3 more code blocks (4 files total), then 10 more candidates

@@ -6,9 +6,9 @@ min-height: 294
 font-size: 13.8
 command: smgrep symbol crates/smgrep-engine/src/brief.rs:clip
 ---
-./crates/smgrep-engine/src/brief.rs:660-664 (5L) [function clip]
-660 | fn clip(text: &str, max_chars: usize) -> &str {
-661 |     text.char_indices()
-662 |         .nth(max_chars)
-663 |         .map_or(text, |(end, _)| &text[..end])
-664 | }
+./crates/smgrep-engine/src/brief.rs:498-502 (5L) [function clip]
+498 | fn clip(text: &str, max_chars: usize) -> &str {
+499 |     text.char_indices()
+500 |         .nth(max_chars)
+501 |         .map_or(text, |(end, _)| &text[..end])
+502 | }

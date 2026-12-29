@@ -23,11 +23,11 @@ make check   # runs fmt, prettier, typos, cargo deny, cargo audit (requires carg
 
 All visual assets live under `docs/images/`:
 
-- **Benchmark charts (`docs/images/benchmark/`):** generated deterministically from `benchmarks/results.json` and `benchmarks/chart_data.json`.
+- **Benchmark charts (`docs/images/benchmark/`):** generated deterministically from `benchmarks/results.json` and `benchmarks/usage.json`.
   ```bash
   python3 benchmarks/render_svgs.py
   ```
-- **Terminal demos (`docs/images/demos/`):** all demo SVGs are generated deterministically from spec files in `docs/images/demos/specs/*.demo.txt`. Never type or edit captured output by hand; mark omissions explicitly. Capture with the default settings from an index built with them: `env -u SMGREP_EXP_CHUNK_HEADER -u SMGREP_EXP_LEFTOVER_FILL smgrep --no-daemon index --force`.
+- **Terminal demos (`docs/images/demos/`):** all demo SVGs are generated deterministically from spec files in `docs/images/demos/specs/*.demo.txt`. Never type or edit captured output by hand; mark omissions explicitly. Capture from a fresh index: `smgrep --no-daemon index --force`.
   ```bash
   python3 scripts/render_demos.py
   ```

@@ -5,77 +5,75 @@ description: Find and read code by meaning in this repository. Use before grep o
 
 # smgrep
 
-## Start here
+Finds code by what it does and prints it. Three steps, usually one or two commands.
 
-Write queries in English. If the user asks in another language, translate the intent to English while keeping code identifiers and literal strings unchanged.
+## 1. Describe the target from several angles, in one search
 
-- **If you have a shell:** search directly with `smgrep "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]` (and `smgrep -r "A|B" --path <dir>` for exact text; or `smgrep regex "A|B" [paths]`).
-- **If you have no shell:** use the MCP `cli` tool (`search "<angle1>" ...`, `regex`, `outline`, `symbol`).
-- **For Code Mode / LSP:** use the MCP `execute` tool (`smg.*` — `refs`, `def`, `diag`, `rename`, `edit`, multi-step calls).
+    smgrep "how does the client decide when to retry a request?" "retries failed requests with increasing delay" "retry backoff max attempts"
 
-One `search` call, no flags, up to 4 English descriptions of the SAME target, each from a different angle:
+Give up to 4 descriptions of the SAME target. Write them in English even when the user does not, and keep code identifiers and literal strings as they are.
 
 1. Question: "how does the client decide when to retry a request?"
 2. Behavior (max 20 words): "retries failed requests with increasing delay"
-3. Keywords: "retry backoff max attempts"
+3. Keywords, without the project's own name: "retry backoff max attempts"
 4. Symptom, only when fixing a bug (max 25 words): "requests keep retrying forever after a 401"
 
-Do not repeat the same sentence with synonyms. Do not invent symbol names; if you know the exact name, use `symbol` or `regex`. Read the result before searching again. If the output is saved to a file, read the entire file before answering or searching again.
+Do not repeat one sentence with synonyms and do not invent names.
 
-    smgrep "how does the client decide when to retry a request?" "retries failed requests with increasing delay" "retry backoff max attempts" "requests keep retrying forever after a 401"
+**The closer you aim, the more you find:**
 
-It prints up to 5 code blocks across >=3 files when available and lists more candidates.
+| If you have                     | Do this                                                                       |
+| :------------------------------ | :---------------------------------------------------------------------------- |
+| Only a vague idea, 3 or 4 words | First say what the code does, to what and when. A vague search usually misses |
+| Two different targets           | Two searches. Mixed in one, they push each other out                          |
+| The folder                      | Add `--path src/net` (several: `--path src,lib`)                              |
+| The file                        | Add `--path src/net/client.ts`. This finds the most                           |
+| The exact name                  | `smgrep symbol file:name`, or `smgrep -r "name"` to find the file             |
 
-- Ranking is a guess. If the code shown only calls or mentions what you need, open the candidate that does it.
-- If something is cut or missing, read just that part with `symbol` or by its line range. If the output has "# Other functions in shown files", pick from there.
-- Do not reread code already printed.
+## 2. Check what came back
 
-## Other commands
+The output is already limited. Read all of it and never cut it with `head`: the other candidates are at the end.
 
-When you have a shell, run `smgrep` directly (`smgrep -r`, `smgrep cli "..."`). Without a shell, use the MCP `cli` tool (chain up to 8 commands with `&&`).
+Ranking is a guess. The code must do every part of what was asked, not only call it, mention it or do something similar.
 
-| Need                                                 | Command                                                                           |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Only file paths, by meaning                          | `search -o "concept"`                                                             |
-| Search by meaning (no shell)                         | `search "<angle1>" ["<angle2>" "<angle3>" "<angle4>"]`                            |
-| Exact text, strings, config keys                     | `regex "A\|B" [paths]` (shell: `smgrep -r "A\|B" --path <dir>` or `smgrep regex`) |
-| File structure without bodies                        | `outline path1 path2`                                                             |
-| Read whole functions (no 150-line cap; byte-bounded) | `symbol path fn1 fn2`                                                             |
+| What you see                             | Do this                                                                                                                             |
+| :--------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
+| The function that does all of it, whole  | Answer. Do not reread it or search again to confirm                                                                                 |
+| Its name, but cut or without code        | Step 3                                                                                                                              |
+| Code that fits only part of the question | Open the likeliest entry of `# More candidates` or `# Other functions in shown files`                                               |
+| Nothing close                            | Search once more with `--path` on another likely folder, or `smgrep -r "word"` for a word the code must contain. Do not just reword |
 
-Flagless `cli` `search` uses the same brief output as `smgrep "..."` (code of top files + more candidates + `# Other functions`, bounded by `SMGREP_MAX_OUTPUT_BYTES`; `--path` and `--root` stay on brief). Passing `-o`, `-c`, `-m`/`--limit`, `--mode`/`--hybrid`/`--sem`/`--lex`, `--snippet`, `--per-file`, `--inline-max`/`--no-inline`, `--lookup`, or `--strict` switches `cli search` to the legacy locator/150L-inline list.
+## 3. Read the whole function by name
 
-Known name: use `regex`, not semantic search.
+    smgrep symbol src/net/client.ts:sendWithRetry,backoff
 
-If there is no `cli` tool (default MCP toolset), use the `search` and `grep` tools.
+It prints complete functions, long ones too. Prefer it to guessing line ranges with `sed`.
 
-## Code Mode (`execute`)
+## Commands
 
-Use it to chain several steps in one call:
+| Need                                | Command                                   |
+| :---------------------------------- | :---------------------------------------- |
+| Code by meaning                     | `smgrep "<angle>" "<angle>" [--path dir]` |
+| A name, text or config key you know | `smgrep -r "nameA\|nameB" [--path dir]`   |
+| One or more whole functions         | `smgrep symbol file:fn1,fn2`              |
+| The functions of a file             | `smgrep outline file1 file2`              |
+| Only file paths, by meaning         | `smgrep -o "<angle>"`                     |
+
+**No shell?** The MCP `cli` tool takes the same commands without the first word, up to 8 joined by `&&`: `search "<angle>" "<angle>" --path dir`, `regex "nameA|nameB" dir`, `symbol file:fn1,fn2`, `outline file`. Other options of `search` switch to a list of locations without this output. If your tools are `search` and `grep` instead of `cli`, use those.
+
+## References and edits (`execute`)
+
+Use the MCP `execute` tool when text search is not enough: `smg.refs` (real callers), `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`. With `--toolset hybrid` it also has `smg.repoMap`, `smg.outline`, `smg.read` and `smg.status`.
 
 ```js
-const syms = await smg.outline("src/auth.ts");
-const f = syms.find((s) => s.name === "verifyToken");
-return {
-  code: await smg.read("src/auth.ts", f.start, f.end),
-  refs: await smg.refs("src/auth.ts", f.name, { limit: 100 }),
-};
+return await smg.refs("src/auth.ts", "verifyToken", { limit: 100 });
 ```
 
-| Need                                 | Functions                                              |
-| ------------------------------------ | ------------------------------------------------------ |
-| Structure and reading                | `smg.repoMap`, `smg.outline`, `smg.read`, `smg.status` |
-| References, definitions, diagnostics | `smg.refs`, `smg.def`, `smg.diag`                      |
-| Changes                              | `smg.rename`, `smg.edit`                               |
-
-Limits (warnings are printed when results are cut):
-
-- `smg.read(path, start, end)` defaults to a 150-line window. `smg.read(path, symbol)` returns the full AST symbol bounded by `SMGREP_MAX_OUTPUT_BYTES` (default 24 KB).
-- When reading by name, `startLine` only picks between symbols with the same name. It does not continue a cut one.
-- `smg.refs` and `smg.diag` return 25 results by default (`limit: 0` defaults to 50). Pass `{ limit }` when you need more.
-- `smg.outline` and `smg.diag` process only the first 25 paths.
+`smg.refs` and `smg.diag` return 25 results unless you pass `limit`. Safe edits, renames, images, audio and trust are in `references/workflows.md`.
 
 ## Limits
 
-- One search at a time, never in parallel (the machine heats up).
-- Do not reindex unless the index is missing or reports a model mismatch.
-- If `smgrep` output is saved to a file, read the entire file before answering or searching again.
+- One search at a time, never in parallel.
+- Reindex only if the index is missing or the model does not match.
+- If translations, generated files or docs crowd the answer, use `--path` on the code folder and tell the user that `smgrep init` can leave them out.
+- If the output was saved to a file, read that whole file before answering or searching again.

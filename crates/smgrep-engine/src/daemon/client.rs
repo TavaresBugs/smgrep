@@ -630,11 +630,5 @@ fn attach_client_env_headers(mut req: reqwest::RequestBuilder) -> reqwest::Reque
             }
         }
     }
-    if let Ok(raw) = std::env::var("SMGREP_CHUNK_MODE") {
-        let lower = raw.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "ast" | "lines65" | "lines") {
-            req = req.header("x-smgrep-chunk-mode", lower);
-        }
-    }
     req
 }

@@ -688,10 +688,6 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
         key: "SMGREP_LMDB_MAP_MB",
         prev: std::env::var_os("SMGREP_LMDB_MAP_MB"),
     };
-    let _guard_chunk = EnvVarReset {
-        key: "SMGREP_CHUNK_MODE",
-        prev: std::env::var_os("SMGREP_CHUNK_MODE"),
-    };
 
     for key in [
         "SMGREP_TRUST_FILE",
@@ -699,7 +695,6 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
         "SMGREP_ALLOW_IGNORED_READ",
         "SMGREP_MAX_OUTPUT_BYTES",
         "SMGREP_LMDB_MAP_MB",
-        "SMGREP_CHUNK_MODE",
     ] {
         std::env::remove_var(key);
     }
@@ -1033,7 +1028,6 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "true");
     std::env::set_var("SMGREP_MAX_OUTPUT_BYTES", "80");
     std::env::set_var("SMGREP_LMDB_MAP_MB", "512");
-    std::env::set_var("SMGREP_CHUNK_MODE", "lines65");
     capture_client
         .read(ws.path(), "src/long.rs", 1, 1)
         .await
@@ -1060,10 +1054,6 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
             hdrs.get("x-smgrep-lmdb-map-mb").map(String::as_str),
             Some("512")
         );
-        assert_eq!(
-            hdrs.get("x-smgrep-chunk-mode").map(String::as_str),
-            Some("lines65")
-        );
     }
     std::env::set_var("SMGREP_ALLOW_IGNORED_READ", "false");
     capture_client
@@ -1085,7 +1075,6 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
         "SMGREP_ALLOW_IGNORED_READ",
         "SMGREP_MAX_OUTPUT_BYTES",
         "SMGREP_LMDB_MAP_MB",
-        "SMGREP_CHUNK_MODE",
     ] {
         std::env::remove_var(key);
     }
@@ -1230,9 +1219,8 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     );
     std::env::remove_var("SMGREP_ALLOW_IGNORED_READ");
 
-    // 6. Raw HTTP header + DaemonClient index with SMGREP_CHUNK_MODE and SMGREP_LMDB_MAP_MB.
-    // 140L fn_alpha + 90L fn_beta (231L total): AST keeps 2 chunks (both <= 150L);
-    // Lines65 (max_lines=100) MUST emit at least 3 chunks.
+    // 6. Raw HTTP index with the LMDB map size header.
+    // 140L fn_alpha + 90L fn_beta (231L total) keep one chunk each (both <= 150L).
     let ws_idx = TempDir::new().unwrap();
     fs::create_dir_all(ws_idx.path().join("src")).unwrap();
     let mut multi_src = String::from("pub fn fn_alpha() -> usize {\n    let mut s = 0;\n");
@@ -1246,10 +1234,9 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
     multi_src.push_str("    t\n}\n");
     fs::write(ws_idx.path().join("src/two_fns.rs"), multi_src).unwrap();
 
-    let ast_hdr_resp = raw_http
+    let index_resp = raw_http
         .post(format!("{}/v1/index", daemon.info.base_url()))
         .bearer_auth(&daemon.info.token)
-        .header("x-smgrep-chunk-mode", "ast")
         .header("x-smgrep-lmdb-map-mb", "64")
         .json(&serde_json::json!({
             "root": ws_idx.path(),
@@ -1260,33 +1247,10 @@ async fn p1_25_running_daemon_honors_client_env_overrides_for_verify_and_read() 
         .send()
         .await
         .unwrap();
-    assert!(ast_hdr_resp.status().is_success());
-    let rep_ast: smgrep_engine::store::IndexReport = ast_hdr_resp.json().await.unwrap();
+    assert!(index_resp.status().is_success());
+    let indexed: smgrep_engine::store::IndexReport = index_resp.json().await.unwrap();
 
-    let l65_hdr_resp = raw_http
-        .post(format!("{}/v1/index", daemon.info.base_url()))
-        .bearer_auth(&daemon.info.token)
-        .header("x-smgrep-chunk-mode", "lines65")
-        .header("x-smgrep-lmdb-map-mb", "64")
-        .json(&serde_json::json!({
-            "root": ws_idx.path(),
-            "model": "embeddinggemma-2-q8-768",
-            "force": true,
-            "switch_model": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(l65_hdr_resp.status().is_success());
-    let rep_lines65: smgrep_engine::store::IndexReport = l65_hdr_resp.json().await.unwrap();
-
-    assert_eq!(rep_ast.total_chunks, 2, "AST mode should yield 2 fn chunks");
-    assert!(
-        rep_lines65.total_chunks > rep_ast.total_chunks,
-        "x-smgrep-chunk-mode=lines65 header must override running daemon chunk mode (ast={}, lines65={})",
-        rep_ast.total_chunks,
-        rep_lines65.total_chunks
-    );
+    assert_eq!(indexed.total_chunks, 2, "one chunk per function");
 
     client.shutdown().await.unwrap();
     daemon.join_handle.await.unwrap().unwrap();

@@ -50,9 +50,9 @@ jobs:
         run: |
           mkdir -p dist/pkg
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/${{ matrix.bin_name }}"
-          cp LICENSE README.md docs/CAPABILITIES.md dist/pkg/
+          cp LICENSE NOTICE README.md docs/CAPABILITIES.md dist/pkg/
           archive="smgrep-${GITHUB_REF_NAME}-${{ matrix.asset_os }}.tar.gz"
-          tar -C dist/pkg -czf "dist/${archive}" "${{ matrix.bin_name }}" LICENSE README.md CAPABILITIES.md
+          tar -C dist/pkg -czf "dist/${archive}" "${{ matrix.bin_name }}" LICENSE NOTICE README.md CAPABILITIES.md
           (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
           rm -rf dist/pkg
 
@@ -62,7 +62,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/${{ matrix.bin_name }}"
-          Copy-Item LICENSE, README.md, docs/CAPABILITIES.md dist/pkg/
+          Copy-Item LICENSE, NOTICE, README.md, docs/CAPABILITIES.md dist/pkg/
           $archive = "smgrep-${env:GITHUB_REF_NAME}-${{ matrix.asset_os }}.zip"
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force
           $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()

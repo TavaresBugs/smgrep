@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Prebuilt Linux binary for older systems:** It is now built on Ubuntu 22.04 and opens with glibc 2.35 or newer. The `v2.0.0` one needs glibc 2.38, so it does not open on Ubuntu 22.04 or Debian 12.
+
 ## v2.0.0
 
 ### Breaking Changes

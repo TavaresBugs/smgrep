@@ -570,78 +570,71 @@ impl Embedder for LlamaServerEmbedder {
         let num_batches = batches.len();
 
         let t_http = Instant::now();
-        let workers = self.gguf_cfg.parallel_slots.clamp(1, 8).min(batches.len());
         let mut out = vec![Vec::new(); texts.len()];
-
-        if workers <= 1 {
-            for batch in batches {
-                let batch_texts: Vec<String> =
-                    batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
-                let vecs = request_embeddings_resilient_on_port(port, spec, &batch_texts)?;
-                if vecs.len() != batch.len() {
-                    bail!(
-                        "Vector count ({}) mismatched batch size ({})",
-                        vecs.len(),
-                        batch.len()
-                    );
-                }
-                for (orig_idx, vec) in batch.into_iter().zip(vecs) {
-                    out[orig_idx] = vec;
-                }
+        type Placed = Vec<(usize, Vec<f32>)>;
+        let embed_batch = |batch: &[usize]| -> Result<Placed> {
+            let batch_texts: Vec<String> =
+                batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
+            let vecs = request_embeddings_resilient_on_port(port, spec, &batch_texts)?;
+            if vecs.len() != batch.len() {
+                bail!(
+                    "Vector count ({}) mismatched batch size ({})",
+                    vecs.len(),
+                    batch.len()
+                );
             }
-        } else {
-            type WorkerBatchOut = Result<Vec<(usize, Vec<f32>)>>;
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let mut results: Vec<WorkerBatchOut> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(s.spawn(|| -> WorkerBatchOut {
+            Ok(batch.iter().copied().zip(vecs).collect())
+        };
+
+        let slots = self.gguf_cfg.parallel_slots.clamp(1, 8);
+        let (short, long) = batches.split_at(concurrent_batch_count(
+            &batches,
+            &lengths,
+            slots,
+            self.gguf_cfg.ubatch_size,
+        ));
+        let workers = slots.min(short.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Result<Placed>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
                         let mut local = Vec::new();
-                        loop {
-                            let b_idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if b_idx >= batches.len() {
-                                break;
-                            }
-                            let batch = &batches[b_idx];
-                            let batch_texts: Vec<String> =
-                                batch.iter().map(|&idx| prepared[idx].0.clone()).collect();
-                            let vecs =
-                                request_embeddings_resilient_on_port(port, spec, &batch_texts)?;
-                            if vecs.len() != batch.len() {
-                                bail!(
-                                    "Vector count ({}) mismatched batch size ({})",
-                                    vecs.len(),
-                                    batch.len()
-                                );
-                            }
-                            for (&orig_idx, vec) in batch.iter().zip(vecs) {
-                                local.push((orig_idx, vec));
-                            }
+                        while let Some(batch) =
+                            short.get(next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        {
+                            local.extend(embed_batch(batch)?);
                         }
                         Ok(local)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(anyhow!("Embedding worker thread panicked")))
                     })
-                    .collect()
-            });
-            for res in results.drain(..) {
-                for (orig_idx, vec) in res? {
-                    out[orig_idx] = vec;
-                }
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow!("Embedding worker thread panicked")))
+                })
+                .collect()
+        });
+        for res in results {
+            for (orig_idx, vec) in res? {
+                out[orig_idx] = vec;
+            }
+        }
+        for batch in long {
+            for (orig_idx, vec) in embed_batch(batch)? {
+                out[orig_idx] = vec;
             }
         }
 
         let http_ms = t_http.elapsed().as_millis();
         tracing::info!(
-            "LlamaServerEmbedder embedded {} chunks ({} tokens, {} batches, workers={}): prep={}ms http={}ms",
+            "LlamaServerEmbedder embedded {} chunks ({} tokens, {} batches, {} one at a time, workers={}): prep={}ms http={}ms",
             texts.len(),
             total_tokens,
             num_batches,
+            long.len(),
             workers,
             prep_ms,
             http_ms
@@ -711,6 +704,25 @@ pub fn llama_server_embed_args(gguf_path: &Path, port: u16) -> Vec<String> {
     let cfg = llama_gguf_config(crate::models::DEFAULT_MODEL_ID)
         .expect("default embeddinggemma-2 preset exists");
     llama_server_embed_args_for(gguf_path, port, &cfg, None)
+}
+
+/// How many of the leading batches may be sent at the same time.
+///
+/// `llama-server` fills each `-ub` pass starting from its first slot. While one long text fits and
+/// four do not, a busy first slot keeps the others waiting for as long as requests keep coming, and
+/// the starved request hits the time limit. So batches run together only while every slot fits in
+/// one pass. Batches come sorted by length, so the last index of each is its longest text.
+pub(super) fn concurrent_batch_count(
+    batches: &[Vec<usize>],
+    lengths: &[usize],
+    slots: usize,
+    ubatch_tokens: usize,
+) -> usize {
+    batches.partition_point(|batch| {
+        batch
+            .last()
+            .is_none_or(|&idx| lengths[idx].saturating_mul(slots) <= ubatch_tokens)
+    })
 }
 
 pub(super) fn pack_ubatch_indices(
@@ -1269,7 +1281,39 @@ fn verify_gguf_header_and_optional_sha256(path: &Path, expected_sha: &str) -> Re
     Ok(())
 }
 
+/// Linux reports a socket timeout as `Resource temporarily unavailable (os error 11)`, which tells
+/// the user nothing. Name the server, the request and the limit instead.
 pub(crate) fn http_request_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    payload: Option<&JsonValue>,
+    timeout: Duration,
+) -> Result<(u16, JsonValue)> {
+    http_request_json_raw(port, method, path, payload, timeout).map_err(|err| {
+        if is_timeout_error(&err) {
+            err.context(format!(
+                "llama-server did not answer {method} {path} within {}s",
+                timeout.as_secs_f32()
+            ))
+        } else {
+            err
+        }
+    })
+}
+
+pub(super) fn is_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        })
+    })
+}
+
+fn http_request_json_raw(
     port: u16,
     method: &str,
     path: &str,

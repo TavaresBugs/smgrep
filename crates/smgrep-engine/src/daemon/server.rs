@@ -419,7 +419,6 @@ struct ClientEnvOverrides {
     allow_ignored_read: Option<bool>,
     max_output_bytes: Option<usize>,
     lmdb_map_mb: Option<usize>,
-    chunk_mode: Option<String>,
 }
 
 impl ClientEnvOverrides {
@@ -447,16 +446,11 @@ impl ClientEnvOverrides {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 1);
 
-        let chunk_mode = header_str("x-smgrep-chunk-mode")
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| matches!(s.as_str(), "ast" | "lines65" | "lines"));
-
         Self {
             verify_timeout_secs,
             allow_ignored_read,
             max_output_bytes,
             lmdb_map_mb,
-            chunk_mode,
         }
     }
 }
@@ -503,10 +497,6 @@ async fn handle_index(
 ) -> std::result::Result<Json<IndexReport>, ApiError> {
     state.touch_global();
     let env_ov = ClientEnvOverrides::from_headers(&headers);
-    let chunk_mode = env_ov.chunk_mode.as_deref().map(|m| match m {
-        "lines65" | "lines" => crate::chunker::ChunkMode::Lines65,
-        _ => crate::chunker::ChunkMode::Ast,
-    });
     let lmdb_map_mb = env_ov.lmdb_map_mb;
     let ws = state
         .get_or_register_workspace(&req.root, false)
@@ -542,7 +532,7 @@ async fn handle_index(
     let _write_guard = ws.index_lock.write().await;
     let mut emb_guard = Arc::clone(&emb_arc).lock_owned().await;
     let report = tokio::task::spawn_blocking(move || {
-        index_workspace_with_overrides(&root, emb_guard.as_mut(), &opts, lmdb_map_mb, chunk_mode)
+        index_workspace_with_overrides(&root, emb_guard.as_mut(), &opts, lmdb_map_mb)
     })
     .await
     .map_err(|e| ApiError::internal(anyhow!("{e}")))?
@@ -1428,14 +1418,12 @@ mod tests {
         );
         headers.insert("x-smgrep-max-output-bytes", HeaderValue::from_static("256"));
         headers.insert("x-smgrep-lmdb-map-mb", HeaderValue::from_static("1024"));
-        headers.insert("x-smgrep-chunk-mode", HeaderValue::from_static("LINES65"));
 
         let ov = ClientEnvOverrides::from_headers(&headers);
         assert_eq!(ov.verify_timeout_secs, Some(12));
         assert_eq!(ov.allow_ignored_read, Some(true));
         assert_eq!(ov.max_output_bytes, Some(256));
         assert_eq!(ov.lmdb_map_mb, Some(1024));
-        assert_eq!(ov.chunk_mode.as_deref(), Some("lines65"));
 
         let mut bad = HeaderMap::new();
         bad.insert(
@@ -1445,13 +1433,11 @@ mod tests {
         bad.insert("x-smgrep-allow-ignored-read", HeaderValue::from_static("0"));
         bad.insert("x-smgrep-max-output-bytes", HeaderValue::from_static("0"));
         bad.insert("x-smgrep-lmdb-map-mb", HeaderValue::from_static("0"));
-        bad.insert("x-smgrep-chunk-mode", HeaderValue::from_static("invalid"));
 
         let bad_ov = ClientEnvOverrides::from_headers(&bad);
         assert_eq!(bad_ov.verify_timeout_secs, None);
         assert_eq!(bad_ov.allow_ignored_read, Some(false));
         assert_eq!(bad_ov.max_output_bytes, None);
         assert_eq!(bad_ov.lmdb_map_mb, None);
-        assert_eq!(bad_ov.chunk_mode, None);
     }
 }

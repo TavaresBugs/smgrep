@@ -106,9 +106,14 @@ pub struct IndexManifest {
     pub model_id: String,
     pub dimensions: usize,
     pub chunk_max_chars: usize,
-    /// Whether split chunks were embedded with `SMGREP_EXP_CHUNK_HEADER` on.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exp_chunk_header: bool,
+    /// Whether split chunks were embedded with their parent header. Always on for new indexes;
+    /// missing (`false`) in indexes built before it became the default.
+    #[serde(
+        default,
+        rename = "exp_chunk_header",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub chunk_header: bool,
     pub next_chunk_id: u32,
     pub files: BTreeMap<String, FileRecord>,
 }
@@ -120,7 +125,7 @@ impl IndexManifest {
             model_id: model_id.to_string(),
             dimensions,
             chunk_max_chars: DEFAULT_MAX_CHUNK_CHARS,
-            exp_chunk_header: false,
+            chunk_header: true,
             next_chunk_id: 1,
             files: BTreeMap::new(),
         }
@@ -587,12 +592,6 @@ struct MediaFileInput {
     size_bytes: u64,
 }
 
-fn is_exp_chunk_header_enabled() -> bool {
-    std::env::var("SMGREP_EXP_CHUNK_HEADER")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-}
-
 fn clip_utf8_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -1040,7 +1039,6 @@ fn sync_code_files(
     inputs: DiscoveredInputs,
     manifest: &mut IndexManifest,
     embedder: &mut dyn Embedder,
-    chunk_mode: Option<crate::chunker::ChunkMode>,
     batch: &mut StagedIndexBatch,
 ) -> Result<MediaQueues> {
     let DiscoveredInputs {
@@ -1070,26 +1068,17 @@ fn sync_code_files(
         }
     }
 
-    let mut chunker_cfg = ChunkerConfig::from_env();
-    if let Some(mode) = chunk_mode {
-        chunker_cfg.mode = mode;
-    }
-    let env_chunk_header = is_exp_chunk_header_enabled();
-    if manifest.files.is_empty() {
-        if manifest.exp_chunk_header != env_chunk_header {
-            manifest.exp_chunk_header = env_chunk_header;
+    let chunker_cfg = ChunkerConfig::default();
+    if !manifest.chunk_header {
+        if manifest.files.is_empty() {
+            manifest.chunk_header = true;
             batch.manifest_dirty = true;
+        } else {
+            push_warn(
+                &mut batch.warnings,
+                "This index predates parent headers on long functions and keeps working without them; run `smgrep index --force` once to find long functions better.".to_string(),
+            );
         }
-    } else if manifest.exp_chunk_header != env_chunk_header {
-        let state = |on: bool| if on { "on" } else { "off" };
-        push_warn(
-            &mut batch.warnings,
-            format!(
-                "Index was built with SMGREP_EXP_CHUNK_HEADER {} and stays that way (now {} in the environment); run `smgrep index --force` to rebuild it.",
-                state(manifest.exp_chunk_header),
-                state(env_chunk_header)
-            ),
-        );
     }
     if manifest.files.is_empty() {
         if manifest.chunk_max_chars != chunker_cfg.max_chunk_chars {
@@ -1145,10 +1134,10 @@ fn sync_code_files(
         files_to_process.push((rel, sha, mtime_secs, mtime_nanos, size_bytes, content));
     }
 
-    let exp_chunk_header = manifest.exp_chunk_header;
+    let chunk_header = manifest.chunk_header;
     for (rel, sha, mtime_secs, mtime_nanos, size_bytes, content) in &files_to_process {
         let chunks = chunk_file_content(rel, content, chunker_cfg);
-        let embed_headers = if exp_chunk_header {
+        let embed_headers = if chunk_header {
             build_split_chunk_embed_headers(rel, content, &chunks)
         } else {
             Vec::new()
@@ -1184,7 +1173,7 @@ fn sync_code_files(
             if let Some(ref extras) = single_chunk_extras {
                 batch.staged_extra_symbols.insert(id, extras.clone());
             }
-            if exp_chunk_header {
+            if chunk_header {
                 batch
                     .staged_embed_headers
                     .push(embed_headers.get(idx).cloned().flatten());
@@ -1643,16 +1632,15 @@ pub fn index_workspace(
     embedder: &mut dyn Embedder,
     opts: &IndexOptions,
 ) -> Result<IndexReport> {
-    index_workspace_with_overrides(workspace_root, embedder, opts, None, None)
+    index_workspace_with_overrides(workspace_root, embedder, opts, None)
 }
 
-/// Runs incremental indexing with optional per-request LMDB map size and chunk mode overrides.
+/// Runs incremental indexing with optional a per-request LMDB map size override.
 pub fn index_workspace_with_overrides(
     workspace_root: &Path,
     embedder: &mut dyn Embedder,
     opts: &IndexOptions,
     lmdb_map_mb: Option<usize>,
-    chunk_mode: Option<crate::chunker::ChunkMode>,
 ) -> Result<IndexReport> {
     let start = Instant::now();
     let canon_root = workspace_root
@@ -1670,7 +1658,7 @@ pub fn index_workspace_with_overrides(
         let repo_cfg = RepoConfig::load(&canon_root);
         let inputs = discover_workspace_inputs(&canon_root, &repo_cfg);
         let mut batch = StagedIndexBatch::default();
-        let media = sync_code_files(inputs, &mut manifest, embedder, chunk_mode, &mut batch)?;
+        let media = sync_code_files(inputs, &mut manifest, embedder, &mut batch)?;
         sync_visual_index(
             &canon_root,
             &repo_cfg,
@@ -2421,9 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn p2_33_small_index_builds_single_descendant_and_overrides_work() {
-        use crate::chunker::ChunkMode;
-
+    fn p2_33_small_index_builds_single_descendant_with_map_size_override() {
         let mut source = String::new();
         for i in 0..4 {
             source.push_str(&format!("pub fn worker_fn_{i}(input: i32) -> i32 {{\n"));
@@ -2435,61 +2421,26 @@ mod tests {
         }
         assert!(source.lines().count() >= 120);
 
-        let dir_ast = TempDir::new().unwrap();
-        fs::create_dir_all(dir_ast.path().join("src")).unwrap();
-        fs::write(dir_ast.path().join("src/workers.rs"), &source).unwrap();
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/workers.rs"), &source).unwrap();
 
-        let mut emb_ast = crate::embedder::MockEmbedder::new("mock-v1", 64);
-        let rep_ast = index_workspace_with_overrides(
-            dir_ast.path(),
-            &mut emb_ast,
+        let mut emb = crate::embedder::MockEmbedder::new("mock-v1", 64);
+        let report = index_workspace_with_overrides(
+            dir.path(),
+            &mut emb,
             &IndexOptions::default(),
             Some(64),
-            Some(ChunkMode::Ast),
         )
         .unwrap();
-        assert_eq!(
-            rep_ast.total_chunks, 4,
-            "Ast mode should emit 4 function chunks"
-        );
+        assert_eq!(report.total_chunks, 4, "one chunk per function");
 
-        let store_ast =
-            HybridStore::open_with_map_size(&dir_ast.path().join(INDEX_DIR_NAME), 64 * 1024 * 1024)
+        let store =
+            HybridStore::open_with_map_size(&dir.path().join(INDEX_DIR_NAME), 64 * 1024 * 1024)
                 .unwrap();
-        let qvec = emb_ast.embed_query("worker_fn_2").unwrap();
-        let hits = store_ast.vector_search(&qvec, 5).unwrap();
+        let qvec = emb.embed_query("worker_fn_2").unwrap();
+        let hits = store.vector_search(&qvec, 5).unwrap();
         assert!(!hits.is_empty(), "vector_search must return results");
-
-        let dir_lines = TempDir::new().unwrap();
-        fs::create_dir_all(dir_lines.path().join("src")).unwrap();
-        fs::write(dir_lines.path().join("src/workers.rs"), &source).unwrap();
-
-        let mut emb_lines = crate::embedder::MockEmbedder::new("mock-v1", 64);
-        let rep_lines = index_workspace_with_overrides(
-            dir_lines.path(),
-            &mut emb_lines,
-            &IndexOptions::default(),
-            Some(64),
-            Some(ChunkMode::Lines65),
-        )
-        .unwrap();
-        assert_ne!(
-            rep_lines.total_chunks, rep_ast.total_chunks,
-            "Lines65 override should differ from Ast chunk count (ast={}, lines={})",
-            rep_ast.total_chunks, rep_lines.total_chunks
-        );
-
-        let store_lines = HybridStore::open_with_map_size(
-            &dir_lines.path().join(INDEX_DIR_NAME),
-            64 * 1024 * 1024,
-        )
-        .unwrap();
-        let qvec_lines = emb_lines.embed_query("worker_fn_2").unwrap();
-        let hits_lines = store_lines.vector_search(&qvec_lines, 5).unwrap();
-        assert!(
-            !hits_lines.is_empty(),
-            "vector_search must return results for Lines65 index"
-        );
     }
 
     #[test]
@@ -2719,15 +2670,13 @@ mod tests {
             crate::embedder::MockEmbedder::new(DEFAULT_MODEL_ID, 768),
             Vec::new(),
         );
-        // Whatever the environment says, a new index records it.
-        let env = is_exp_chunk_header_enabled();
         let first = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
         assert!(first.warnings.is_empty(), "{:?}", first.warnings);
         let mut manifest = IndexManifest::load(&index_dir).unwrap().unwrap();
-        assert_eq!(manifest.exp_chunk_header, env);
+        assert!(manifest.chunk_header, "new indexes always carry headers");
 
         for built_with in [true, false] {
-            manifest.exp_chunk_header = built_with;
+            manifest.chunk_header = built_with;
             manifest.save(&index_dir).unwrap();
             fs::write(root.join("b.rs"), long_fn(&format!("beta_{built_with}"))).unwrap();
             let report = index_workspace(root, &mut emb, &IndexOptions::default()).unwrap();
@@ -2737,10 +2686,10 @@ mod tests {
             let warned = report
                 .warnings
                 .iter()
-                .any(|w| w.contains("SMGREP_EXP_CHUNK_HEADER") && w.contains("--force"));
-            assert_eq!(warned, built_with != env, "{:?}", report.warnings);
+                .any(|w| w.contains("predates parent headers") && w.contains("--force"));
+            assert_eq!(warned, !built_with, "{:?}", report.warnings);
             manifest = IndexManifest::load(&index_dir).unwrap().unwrap();
-            assert_eq!(manifest.exp_chunk_header, built_with);
+            assert_eq!(manifest.chunk_header, built_with);
         }
     }
 }

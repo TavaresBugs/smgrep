@@ -123,7 +123,7 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// What the code does, in your own words (up to 4 independent concepts; avoid paraphrasing one flow across descriptions). Prints the code of the best files. With -r/--regex: one pattern
+    /// What the code does, in your own words. Works best as 2 to 4 descriptions of one target: a question, what it does, keywords, a bug symptom. Prints the code of the best files. With -r/--regex: one pattern
     #[arg(value_name = "QUERY")]
     query: Vec<String>,
 
@@ -143,8 +143,8 @@ struct Cli {
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum McpToolsetArg {
-    #[default]
     Hybrid,
+    #[default]
     #[value(name = "cli-hybrid")]
     CliHybrid,
     Cli,
@@ -260,7 +260,7 @@ enum Commands {
     },
     /// Semantic search, same as `smgrep "<query>"`: prints code by default; -o, -m, -c, --snippet, --per-file, --strict, --json, --jsonl, or a mode flag print locations
     Search {
-        /// What the code does (up to 4 independent concepts; avoid paraphrasing one flow across descriptions)
+        /// What the code does. Works best as 2 to 4 descriptions of one target: a question, what it does, keywords, a bug symptom
         #[arg(required = true)]
         query: Vec<String>,
         #[command(flatten)]
@@ -372,12 +372,12 @@ enum Commands {
             default_value_t = false
         )]
         no_verify: bool,
-        /// Select MCP tool surface (`hybrid`: 3 tools; `cli`: 1 batched locator tool; `cli-hybrid`: `cli` + LSP `execute`)
+        /// Select MCP tool surface (`cli-hybrid`: `cli` + LSP `execute`; `cli`: 1 batched locator tool; `hybrid`: 3 older tools)
         #[arg(
             long = "toolset",
             env = "SMGREP_MCP_TOOLSET",
             value_enum,
-            default_value_t = McpToolsetArg::Hybrid
+            default_value_t = McpToolsetArg::CliHybrid
         )]
         toolset: McpToolsetArg,
         /// Include LSP/atomic-edit `execute` tool alongside `--toolset cli`
@@ -1314,6 +1314,16 @@ mod tests {
         let lex_cmd = Cli::try_parse_from(["smgrep", "--lex", "--jsonl", "backoff"]).unwrap();
         assert!(lex_cmd.search.lex);
         assert!(lex_cmd.search.jsonl);
+
+        // A plain `smgrep mcp` must open the surface we document and benchmark.
+        let mcp_cmd = Cli::try_parse_from(["smgrep", "mcp"]).unwrap();
+        assert!(matches!(
+            mcp_cmd.command,
+            Some(Commands::Mcp {
+                toolset: McpToolsetArg::CliHybrid,
+                ..
+            })
+        ));
 
         let clean_cmd = Cli::try_parse_from(["smgrep", "clean", "--json"]).unwrap();
         assert!(matches!(

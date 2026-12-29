@@ -27,8 +27,7 @@ pub const LISTED_FILES: usize = 10;
 pub const EXCERPT_LINES: usize = 50;
 /// Default line cap for displayed code blocks 3..5 (variant C: meets avg_chars and mcf bounds).
 pub const TAIL_EXCERPT_LINES: usize = 30;
-/// Public constant retained for API compatibility, `parse_tail_excerpt_lines` clamping, and the
-/// `v0` primary-hit window bound for top fused blocks in `prepare_block`.
+/// Public constant retained for API compatibility and the `v0` primary-hit window bound for top fused blocks in `prepare_block`.
 ///
 /// Whole-symbol and stitched `P2b` allocation is governed by `MAX_CODE_CHARS`; removing the
 /// remaining `150L` bound on the fused `v0` window is deferred to a follow-up PR.
@@ -72,86 +71,13 @@ const MIN_UNCOVERED_EXTRA_LINES: usize = 5;
 const MAX_HARVESTED_EXTRA_SLICES: usize = 2;
 /// Maximum unshown non-container functions listed per shown file in `# Other functions in shown files`.
 const MAX_OTHER_FUNCTIONS_PER_FILE: usize = 30;
-/// Top ranked chunks inspected by optional `SMGREP_EXP_LEFTOVER_FILL`.
+/// Top ranked chunks inspected when filling the leftover code budget.
 const LEFTOVER_FILL_TOP_K: usize = 5;
-/// Maximum whole extra functions appended by optional `SMGREP_EXP_LEFTOVER_FILL`.
+/// Maximum whole extra functions appended to the leftover code budget.
 const LEFTOVER_FILL_MAX_EXTRAS: usize = 2;
 
 const CHECK_NOTE: &str = "Check: ranking is a guess. For each part of the question, the code above must do it itself, \
 not only call or mention it. If not, open the candidate that does, or search the name being called.";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BriefMergeConfig {
-    max_chunks_per_file: usize,
-    keep_top1_anchor: bool,
-    code_files: usize,
-    tail_excerpt_lines: usize,
-    tail_excerpt_explicit: bool,
-    exp_leftover_fill: bool,
-}
-
-impl Default for BriefMergeConfig {
-    fn default() -> Self {
-        Self {
-            max_chunks_per_file: 2,
-            keep_top1_anchor: false,
-            code_files: CODE_FILES,
-            tail_excerpt_lines: TAIL_EXCERPT_LINES,
-            tail_excerpt_explicit: false,
-            exp_leftover_fill: false,
-        }
-    }
-}
-
-fn parse_max_chunks_per_file(val: Option<&str>) -> usize {
-    val.and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 2))
-        .unwrap_or(2)
-}
-
-fn parse_code_files(val: Option<&str>) -> usize {
-    val.and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, CODE_FILES))
-        .unwrap_or(CODE_FILES)
-}
-
-fn parse_tail_excerpt_lines(val: Option<&str>) -> usize {
-    val.and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(10, TOP_FULL_EXCERPT_LINES))
-        .unwrap_or(TAIL_EXCERPT_LINES)
-}
-
-fn parse_keep_top1_anchor(val: Option<&str>) -> bool {
-    matches!(
-        val.map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "YES")
-    )
-}
-
-impl BriefMergeConfig {
-    fn from_env() -> Self {
-        let max_chunks = std::env::var("SMGREP_BRIEF_MAX_CHUNKS_PER_FILE").ok();
-        let keep_anchor = std::env::var("SMGREP_BRIEF_KEEP_TOP1_ANCHOR").ok();
-        let code_files = std::env::var("SMGREP_BRIEF_CODE_FILES").ok();
-        let tail_lines = std::env::var("SMGREP_BRIEF_TAIL_EXCERPT_LINES").ok();
-        let exp_leftover_fill = std::env::var("SMGREP_EXP_LEFTOVER_FILL").ok();
-        Self {
-            max_chunks_per_file: parse_max_chunks_per_file(max_chunks.as_deref()),
-            keep_top1_anchor: parse_keep_top1_anchor(keep_anchor.as_deref()),
-            code_files: parse_code_files(code_files.as_deref()),
-            tail_excerpt_lines: parse_tail_excerpt_lines(tail_lines.as_deref()),
-            tail_excerpt_explicit: tail_lines
-                .as_deref()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .is_some(),
-            exp_leftover_fill: parse_keep_top1_anchor(exp_leftover_fill.as_deref()),
-        }
-    }
-
-    fn is_single_per_file(self) -> bool {
-        self.max_chunks_per_file == 1 && !self.keep_top1_anchor
-    }
-}
 
 /// The searches run for one description, each best first.
 #[derive(Debug, Clone, Default)]
@@ -200,7 +126,6 @@ struct ScoredHits<'a> {
     hits: HashMap<HitKey<'a>, &'a SearchHit>,
     total: HashMap<HitKey<'a>, f32>,
     leads: HashSet<&'a str>,
-    top1_anchors: HashSet<HitKey<'a>>,
 }
 
 fn is_compact_type_declaration(hit: &SearchHit) -> bool {
@@ -243,17 +168,11 @@ fn score_descriptions(descriptions: &[DescriptionHits]) -> ScoredHits<'_> {
     let mut hits: HashMap<HitKey, &SearchHit> = HashMap::new();
     let mut total: HashMap<HitKey, f32> = HashMap::new();
     let mut leads: HashSet<&str> = HashSet::new();
-    let mut top1_anchors: HashSet<HitKey> = HashSet::new();
     for description in descriptions {
         let mut own: HashMap<HitKey, f32> = HashMap::new();
         let (sem_w, hyb_w) = (SEM_SEARCH_WEIGHT, HYBRID_SEARCH_WEIGHT);
         for (search_idx, search) in description.searches.iter().enumerate() {
             let weight = if search_idx == 0 { sem_w } else { hyb_w };
-            if search_idx <= 1 {
-                if let Some(first) = search.first() {
-                    top1_anchors.insert((first.path.as_str(), first.start_line, first.end_line));
-                }
-            }
             for (rank, hit) in search.iter().enumerate() {
                 let key = (hit.path.as_str(), hit.start_line, hit.end_line);
                 let type_penalty = if is_compact_type_declaration(hit)
@@ -279,12 +198,7 @@ fn score_descriptions(descriptions: &[DescriptionHits]) -> ScoredHits<'_> {
             );
         }
     }
-    ScoredHits {
-        hits,
-        total,
-        leads,
-        top1_anchors,
-    }
+    ScoredHits { hits, total, leads }
 }
 
 fn is_visual_hit(hit: &SearchHit) -> bool {
@@ -366,7 +280,7 @@ fn rank_scored_hits<'a>(scored: &ScoredHits<'a>) -> Vec<(HitKey<'a>, f32, &'a Se
     ranked
 }
 
-fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) -> BriefPlan<'_> {
+fn select_brief_plan(descriptions: &[DescriptionHits]) -> BriefPlan<'_> {
     let scored = score_descriptions(descriptions);
     let ranked = rank_scored_hits(&scored);
 
@@ -388,22 +302,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         .count();
     let min_distinct = distinct_code_avail
         .min(MIN_DISTINCT_CODE_FILES)
-        .min(cfg.code_files);
-
-    // Best displaced top-1 anchor (Rank #1 in sem or hybrid) per file when flag is enabled.
-    let mut displaced_anchor: HashMap<&str, (HitKey, f32, &SearchHit)> = HashMap::new();
-    if cfg.keep_top1_anchor {
-        for &(key, score, hit) in &ranked {
-            if !scored.top1_anchors.contains(&key) || is_visual_hit(hit) || hit.content.is_none() {
-                continue;
-            }
-            let (p_key, _, p_hit) = primary_by_file[key.0];
-            if key == p_key || hit_contains(p_hit, hit) {
-                continue;
-            }
-            displaced_anchor.entry(key.0).or_insert((key, score, hit));
-        }
-    }
+        .min(CODE_FILES);
 
     let mut entries: Vec<PlannedEntry> = Vec::new();
     let mut code_slots = 0usize;
@@ -412,14 +311,12 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
     let mut seen_files: HashSet<&str> = HashSet::new();
     let mut file_has_fused: HashSet<&str> = HashSet::new();
     let mut file_has_disjoint_second: HashSet<&str> = HashSet::new();
-    let mut reserved_anchors: Vec<(HitKey, f32, &SearchHit)> = Vec::new();
-    let mut reserved_anchor_keys: HashSet<HitKey> = HashSet::new();
 
     for &(key, score, hit) in &ranked {
         let path = key.0;
 
         if is_visual_hit(hit) {
-            if seen_files.insert(path) && code_slots < cfg.code_files {
+            if seen_files.insert(path) && code_slots < CODE_FILES {
                 entries.push(PlannedEntry::Visual(hit));
             }
             continue;
@@ -434,7 +331,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             if hit.content.is_none() {
                 continue;
             }
-            if code_slots + reserved_anchors.len() >= cfg.code_files {
+            if code_slots >= CODE_FILES {
                 continue;
             }
             let idx = entries.len();
@@ -442,28 +339,6 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             primary_entry_idx.insert(path, idx);
             code_slots += 1;
             distinct_code_files += 1;
-
-            // If this file has a displaced top-1 anchor, either fuse it immediately (0 extra slots)
-            // or reserve a slot for it while preserving diversity.
-            if let Some(&(a_key, a_score, a_hit)) = displaced_anchor.get(path) {
-                if can_fuse_adjacent(hit, a_hit) {
-                    entries[idx] = PlannedEntry::Fused {
-                        primary: hit,
-                        secondary: a_hit,
-                    };
-                    file_has_fused.insert(path);
-                    file_has_disjoint_second.insert(path);
-                } else {
-                    let used_after = code_slots + reserved_anchors.len() + 1;
-                    let slots_left_after = cfg.code_files.saturating_sub(used_after);
-                    let distinct_needed = min_distinct.saturating_sub(distinct_code_files);
-                    if used_after <= cfg.code_files && slots_left_after >= distinct_needed {
-                        reserved_anchors.push((a_key, a_score, a_hit));
-                        reserved_anchor_keys.insert(a_key);
-                        file_has_disjoint_second.insert(path);
-                    }
-                }
-            }
             continue;
         }
 
@@ -479,20 +354,8 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
             continue;
         }
 
-        // Reserved disjoint top-1 anchor reaching its natural RRF position.
-        if reserved_anchor_keys.remove(&key) {
-            reserved_anchors.retain(|(k, _, _)| *k != key);
-            entries.push(PlannedEntry::Single(hit));
-            code_slots += 1;
-            continue;
-        }
-
-        if cfg.max_chunks_per_file < 2 {
-            continue;
-        }
-
         let is_adjacent = can_fuse_adjacent(p_hit, hit);
-        let slots_open = code_slots + reserved_anchors.len() < cfg.code_files;
+        let slots_open = code_slots < CODE_FILES;
 
         if is_adjacent {
             // Adjacent fusion consumes 0 extra slots: admit if ahead of remaining code slots
@@ -517,8 +380,7 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         if !slots_open {
             continue;
         }
-        let used_after = code_slots + reserved_anchors.len() + 1;
-        let slots_left_after = cfg.code_files.saturating_sub(used_after);
+        let slots_left_after = CODE_FILES.saturating_sub(code_slots + 1);
         let distinct_needed = min_distinct.saturating_sub(distinct_code_files);
         if slots_left_after < distinct_needed {
             continue;
@@ -539,15 +401,6 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
         }
     }
 
-    // Flush any remaining reserved disjoint top-1 anchors that had lower RRF than later files
-    // (e.g. hybrid #1 when sem weight pushed 3-4 other files ahead of 0.125).
-    for (_, _, a_hit) in reserved_anchors {
-        if code_slots < cfg.code_files {
-            entries.push(PlannedEntry::Single(a_hit));
-            code_slots += 1;
-        }
-    }
-
     // Remaining files (1 hit per file) for overflow slots / `# More candidates`.
     let mut listed_seen: HashSet<&str> = primary_entry_idx.keys().copied().collect();
     for entry in &entries {
@@ -564,18 +417,9 @@ fn select_brief_plan(descriptions: &[DescriptionHits], cfg: BriefMergeConfig) ->
     BriefPlan { entries, overflow }
 }
 
-fn merge_hits_with_config(
-    descriptions: &[DescriptionHits],
-    cfg: BriefMergeConfig,
-) -> Vec<&SearchHit> {
-    if cfg.is_single_per_file() {
-        let scored = score_descriptions(descriptions);
-        let mut merged = best_per_file(&scored.total, &scored.hits);
-        merged.sort_by_key(|hit| !scored.leads.contains(hit.path.as_str()));
-        return merged;
-    }
-
-    let plan = select_brief_plan(descriptions, cfg);
+/// Merges every search of every description into one list (up to 2 chunks per file).
+pub fn merge_hits(descriptions: &[DescriptionHits]) -> Vec<&SearchHit> {
+    let plan = select_brief_plan(descriptions);
     let mut out: Vec<&SearchHit> = Vec::with_capacity(plan.entries.len() + plan.overflow.len());
     for entry in plan.entries {
         match entry {
@@ -588,12 +432,6 @@ fn merge_hits_with_config(
     }
     out.extend(plan.overflow);
     out
-}
-
-/// Merges every search of every description into one list (up to 2 chunks per file by default,
-/// with `SMGREP_BRIEF_MAX_CHUNKS_PER_FILE=1` rollback and optional `SMGREP_BRIEF_KEEP_TOP1_ANCHOR=1`).
-pub fn merge_hits(descriptions: &[DescriptionHits]) -> Vec<&SearchHit> {
-    merge_hits_with_config(descriptions, BriefMergeConfig::from_env())
 }
 
 /// The first 5 letters of each word worth matching, so "answers" also finds "answered".
@@ -1419,7 +1257,7 @@ pub fn render_brief_with_options(
     descriptions: &[DescriptionHits],
     opts: BriefRenderOptions,
 ) -> String {
-    render_brief_inner_with_options(root, descriptions, BriefMergeConfig::from_env(), opts)
+    render_brief_inner_with_options(root, descriptions, opts)
 }
 
 fn merge_windows(mut windows: Vec<(usize, usize)>, max_gap: usize) -> Vec<(usize, usize)> {
@@ -1792,30 +1630,26 @@ fn prepare_block<'a>(
     lines_cache: &mut FileLinesCache,
     pb: PlannedCodeBlock<'a>,
     idx: usize,
-    cfg: BriefMergeConfig,
     stems: &HashSet<String>,
     max_code_chars: usize,
 ) -> PreparedBlock<'a> {
     let is_top_block = idx < MIN_WINDOW_TOP_N;
-    let tail_cap_explicit = cfg.tail_excerpt_explicit && !is_top_block;
     let floor_cap = if is_top_block {
         MIN_WINDOW_LINES
     } else {
-        cfg.tail_excerpt_lines
+        TAIL_EXCERPT_LINES
     };
 
     let (base_hit, base_keep_preamble, anchor) = if pb.is_fused {
         let secondary = pb.secondary_hit.unwrap();
         let v0_max_lines = if is_top_block {
             TOP_FULL_EXCERPT_LINES
-        } else if tail_cap_explicit {
-            cfg.tail_excerpt_lines
         } else {
             pb.primary_hit
                 .content
                 .as_deref()
                 .map(|c| c.lines().count())
-                .unwrap_or(cfg.tail_excerpt_lines)
+                .unwrap_or(TAIL_EXCERPT_LINES)
         };
         let v0_hit = if is_top_block {
             root.and_then(|r| expand_min_window(r, pb.primary_hit))
@@ -1828,8 +1662,6 @@ fn prepare_block<'a>(
                 .map(|(s, e, _, _)| (s, e));
         let fused = fuse_adjacent_hits(root, pb.primary_hit, secondary, v0_window);
         (fused, true, None)
-    } else if tail_cap_explicit {
-        (pb.primary_hit.clone(), false, None)
     } else if pb.enclosing.is_none() && is_top_block {
         match root.and_then(|r| expand_min_window(r, pb.primary_hit)) {
             Some((exp, orig_lo, orig_hi)) => (exp, true, Some((orig_lo, orig_hi))),
@@ -1840,23 +1672,18 @@ fn prepare_block<'a>(
     };
 
     let (b_lo, b_hi) = hit_bounds(&base_hit);
-    let raw_base_lines = base_hit
+    let base_lines = base_hit
         .content
         .as_deref()
         .map(|c| c.lines().count())
         .unwrap_or(0);
-    let base_lines = if tail_cap_explicit {
-        raw_base_lines.min(cfg.tail_excerpt_lines)
-    } else {
-        raw_base_lines
-    };
     let file_lines = root.and_then(|r| lines_cache.get(r, pb.path));
 
     let mut is_stitched = false;
     let mut open_span = None;
     let mut matched_windows = None;
     let mut extras_clamped = Vec::new();
-    if !tail_cap_explicit && !pb.extra_match_ranges.is_empty() {
+    if !pb.extra_match_ranges.is_empty() {
         if let Some(fl) = file_lines.filter(|l| !l.is_empty()) {
             let open_lo_raw = match pb.enclosing.as_ref() {
                 Some(sym) if b_lo < sym.sym_start && sym.sym_start - b_lo > 10 => sym.sym_start,
@@ -1902,32 +1729,29 @@ fn prepare_block<'a>(
 
     let mut whole_hit = None;
     let mut whole_cost = None;
-    if !tail_cap_explicit {
-        if let (Some(sym), Some(fl)) = (pb.enclosing.as_ref(), file_lines.filter(|l| !l.is_empty()))
-        {
-            if !(b_lo <= sym.sym_start && sym.sym_end <= b_hi) {
-                let lead_lo = if b_lo < sym.sym_start && sym.sym_start - b_lo <= 10 {
-                    b_lo
-                } else {
-                    sym.sym_start
-                };
-                let trail_hi = if b_hi > sym.sym_end && b_hi - sym.sym_end <= 10 {
-                    b_hi
-                } else {
-                    sym.sym_end
-                };
-                let t_lo = lead_lo.clamp(1, fl.len());
-                let t_hi = trail_hi.clamp(t_lo, fl.len());
-                let span = t_hi - t_lo + 1;
-                let mut wh = pb.primary_hit.clone();
-                wh.start_line = t_lo;
-                wh.end_line = t_hi;
-                wh.symbol = Some(sym.name.clone());
-                wh.content = Some(fl[t_lo - 1..t_hi].join("\n"));
-                let wc = measure_single_chars(&wh, stems, span, true);
-                whole_hit = Some(wh);
-                whole_cost = Some(wc);
-            }
+    if let (Some(sym), Some(fl)) = (pb.enclosing.as_ref(), file_lines.filter(|l| !l.is_empty())) {
+        if !(b_lo <= sym.sym_start && sym.sym_end <= b_hi) {
+            let lead_lo = if b_lo < sym.sym_start && sym.sym_start - b_lo <= 10 {
+                b_lo
+            } else {
+                sym.sym_start
+            };
+            let trail_hi = if b_hi > sym.sym_end && b_hi - sym.sym_end <= 10 {
+                b_hi
+            } else {
+                sym.sym_end
+            };
+            let t_lo = lead_lo.clamp(1, fl.len());
+            let t_hi = trail_hi.clamp(t_lo, fl.len());
+            let span = t_hi - t_lo + 1;
+            let mut wh = pb.primary_hit.clone();
+            wh.start_line = t_lo;
+            wh.end_line = t_hi;
+            wh.symbol = Some(sym.name.clone());
+            wh.content = Some(fl[t_lo - 1..t_hi].join("\n"));
+            let wc = measure_single_chars(&wh, stems, span, true);
+            whole_hit = Some(wh);
+            whole_cost = Some(wc);
         }
     }
 
@@ -2728,7 +2552,6 @@ struct RenderedBriefBlocks {
 fn render_planned_blocks(
     root: Option<&Path>,
     selected: Vec<PlannedCodeBlock<'_>>,
-    cfg: BriefMergeConfig,
     stems: &HashSet<String>,
     query_project_symbols: &HashSet<&str>,
     outline_cache: &mut OutlineCache,
@@ -2738,7 +2561,7 @@ fn render_planned_blocks(
     let preps: Vec<PreparedBlock<'_>> = selected
         .into_iter()
         .enumerate()
-        .map(|(idx, pb)| prepare_block(root, lines_cache, pb, idx, cfg, stems, max_code_chars))
+        .map(|(idx, pb)| prepare_block(root, lines_cache, pb, idx, stems, max_code_chars))
         .collect();
     let n = preps.len();
     let mut admitted = vec![false; n];
@@ -3399,18 +3222,13 @@ fn assemble_brief_bounded(
 }
 
 #[cfg(test)]
-fn render_brief_inner(
-    root: Option<&Path>,
-    descriptions: &[DescriptionHits],
-    cfg: BriefMergeConfig,
-) -> String {
-    render_brief_inner_with_options(root, descriptions, cfg, BriefRenderOptions::default())
+fn render_brief_inner(root: Option<&Path>, descriptions: &[DescriptionHits]) -> String {
+    render_brief_inner_with_options(root, descriptions, BriefRenderOptions::default())
 }
 
 fn render_brief_inner_with_options(
     root: Option<&Path>,
     descriptions: &[DescriptionHits],
-    cfg: BriefMergeConfig,
     opts: BriefRenderOptions,
 ) -> String {
     let mut outline_cache = OutlineCache::default();
@@ -3420,144 +3238,109 @@ fn render_brief_inner_with_options(
     let mut listed_lines: Vec<String> = Vec::new();
     let mut listed_count = 0usize;
 
-    if cfg.is_single_per_file() {
-        let merged = merge_hits_with_config(descriptions, cfg);
-        if merged.is_empty() {
-            return "No results. Try other words, or `smgrep -r` with a name or literal text.\n"
-                .into();
-        }
-        for hit in merged.into_iter().take(cfg.code_files + LISTED_FILES) {
-            if let Some(header) = format_visual_hit_header(
-                &hit.path,
-                hit.start_line,
-                hit.symbol.as_deref(),
-                hit.signature.as_deref(),
-                hit.kind.as_deref(),
-                hit.score,
-                hit.match_pct,
-            ) {
-                listed_lines.push(header);
-                continue;
-            }
-            if !try_push_single(
-                root,
-                cfg.code_files,
-                hit,
-                &mut selected,
-                &mut outline_cache,
-                &mut lines_cache,
-            ) {
-                listed_lines.push(one_line(hit));
-            }
-        }
-    } else {
-        let plan = select_brief_plan(descriptions, cfg);
-        if plan.entries.is_empty() && plan.overflow.is_empty() {
-            return "No results. Try other words, or `smgrep -r` with a name or literal text.\n"
-                .into();
-        }
-        for entry in plan.entries {
-            match entry {
-                PlannedEntry::Visual(hit) => {
-                    if listed_count < LISTED_FILES {
-                        if let Some(header) = format_visual_hit_header(
-                            &hit.path,
-                            hit.start_line,
-                            hit.symbol.as_deref(),
-                            hit.signature.as_deref(),
-                            hit.kind.as_deref(),
-                            hit.score,
-                            hit.match_pct,
-                        ) {
-                            listed_lines.push(header);
-                            listed_count += 1;
-                        }
-                    }
-                }
-                PlannedEntry::Single(hit) => {
-                    if !try_push_single(
-                        root,
-                        cfg.code_files,
-                        hit,
-                        &mut selected,
-                        &mut outline_cache,
-                        &mut lines_cache,
-                    ) && listed_count < LISTED_FILES
-                    {
-                        listed_lines.push(one_line(hit));
-                        listed_count += 1;
-                    }
-                }
-                PlannedEntry::Fused { primary, secondary } => {
-                    if selected.len() < cfg.code_files {
-                        let (p_lo, p_hi) = hit_bounds(primary);
-                        let (s_lo, s_hi) = hit_bounds(secondary);
-                        let enclosing = find_enclosing_symbol(
-                            root,
-                            &mut outline_cache,
-                            &mut lines_cache,
-                            &primary.path,
-                            p_lo.min(s_lo),
-                            p_hi.max(s_hi),
-                        );
-                        selected.push(PlannedCodeBlock {
-                            path: primary.path.as_str(),
-                            primary_hit: primary,
-                            secondary_hit: Some(secondary),
-                            is_fused: true,
-                            enclosing,
-                            extra_match_ranges: Vec::new(),
-                        });
-                    } else if listed_count < LISTED_FILES {
-                        listed_lines.push(one_line(primary));
+    let plan = select_brief_plan(descriptions);
+    if plan.entries.is_empty() && plan.overflow.is_empty() {
+        return "No results. Try other words, or `smgrep -r` with a name or literal text.\n".into();
+    }
+    for entry in plan.entries {
+        match entry {
+            PlannedEntry::Visual(hit) => {
+                if listed_count < LISTED_FILES {
+                    if let Some(header) = format_visual_hit_header(
+                        &hit.path,
+                        hit.start_line,
+                        hit.symbol.as_deref(),
+                        hit.signature.as_deref(),
+                        hit.kind.as_deref(),
+                        hit.score,
+                        hit.match_pct,
+                    ) {
+                        listed_lines.push(header);
                         listed_count += 1;
                     }
                 }
             }
-        }
-        for hit in plan.overflow {
-            if let Some(header) = format_visual_hit_header(
-                &hit.path,
-                hit.start_line,
-                hit.symbol.as_deref(),
-                hit.signature.as_deref(),
-                hit.kind.as_deref(),
-                hit.score,
-                hit.match_pct,
-            ) {
-                if listed_count < LISTED_FILES {
-                    listed_lines.push(header);
-                    listed_count += 1;
-                }
-                continue;
-            }
-            if !try_push_single(
-                root,
-                cfg.code_files,
-                hit,
-                &mut selected,
-                &mut outline_cache,
-                &mut lines_cache,
-            ) {
-                if listed_count < LISTED_FILES {
+            PlannedEntry::Single(hit) => {
+                if !try_push_single(
+                    root,
+                    CODE_FILES,
+                    hit,
+                    &mut selected,
+                    &mut outline_cache,
+                    &mut lines_cache,
+                ) && listed_count < LISTED_FILES
+                {
                     listed_lines.push(one_line(hit));
                     listed_count += 1;
-                } else {
-                    break;
                 }
+            }
+            PlannedEntry::Fused { primary, secondary } => {
+                if selected.len() < CODE_FILES {
+                    let (p_lo, p_hi) = hit_bounds(primary);
+                    let (s_lo, s_hi) = hit_bounds(secondary);
+                    let enclosing = find_enclosing_symbol(
+                        root,
+                        &mut outline_cache,
+                        &mut lines_cache,
+                        &primary.path,
+                        p_lo.min(s_lo),
+                        p_hi.max(s_hi),
+                    );
+                    selected.push(PlannedCodeBlock {
+                        path: primary.path.as_str(),
+                        primary_hit: primary,
+                        secondary_hit: Some(secondary),
+                        is_fused: true,
+                        enclosing,
+                        extra_match_ranges: Vec::new(),
+                    });
+                } else if listed_count < LISTED_FILES {
+                    listed_lines.push(one_line(primary));
+                    listed_count += 1;
+                }
+            }
+        }
+    }
+    for hit in plan.overflow {
+        if let Some(header) = format_visual_hit_header(
+            &hit.path,
+            hit.start_line,
+            hit.symbol.as_deref(),
+            hit.signature.as_deref(),
+            hit.kind.as_deref(),
+            hit.score,
+            hit.match_pct,
+        ) {
+            if listed_count < LISTED_FILES {
+                listed_lines.push(header);
+                listed_count += 1;
+            }
+            continue;
+        }
+        if !try_push_single(
+            root,
+            CODE_FILES,
+            hit,
+            &mut selected,
+            &mut outline_cache,
+            &mut lines_cache,
+        ) {
+            if listed_count < LISTED_FILES {
+                listed_lines.push(one_line(hit));
+                listed_count += 1;
+            } else {
+                break;
             }
         }
     }
 
-    if !cfg.is_single_per_file() {
-        harvest_extra_symbol_slices(
-            root,
-            descriptions,
-            &mut selected,
-            &mut outline_cache,
-            &mut lines_cache,
-        );
-    }
+    harvest_extra_symbol_slices(
+        root,
+        descriptions,
+        &mut selected,
+        &mut outline_cache,
+        &mut lines_cache,
+    );
 
     let query_project_symbols: HashSet<&str> = descriptions
         .iter()
@@ -3577,7 +3360,6 @@ fn render_brief_inner_with_options(
         let rendered = render_planned_blocks(
             root,
             sel,
-            cfg,
             &stems,
             &query_project_symbols,
             outline_cache,
@@ -3637,9 +3419,7 @@ fn render_brief_inner_with_options(
         .max_output_bytes
         .is_none_or(|cap| standard.len() <= cap)
     {
-        if cfg.exp_leftover_fill
-            && !cfg.is_single_per_file()
-            && !had_budget_truncation
+        if !had_budget_truncation
             && used_code_chars < MAX_CODE_CHARS
             && !shown_file_order.is_empty()
         {
@@ -3753,20 +3533,8 @@ mod tests {
                 vec![b(), hit("src/c.rs", 1, "fn c() {}")],
             ],
         )];
-        // Rollback override (1 chunk/file): strictly one hit per file.
-        let v0 = merge_hits_with_config(
-            &found,
-            BriefMergeConfig {
-                max_chunks_per_file: 1,
-                keep_top1_anchor: false,
-                ..BriefMergeConfig::default()
-            },
-        );
-        assert_eq!(paths(&v0), ["src/b.rs", "src/a.rs", "src/c.rs"]);
-        assert_eq!(v0[1].start_line, 1);
-
-        // Default V1 (2 chunks/file): competitive 2nd chunk in a.rs is included as well.
-        let v1 = merge_hits_with_config(&found, BriefMergeConfig::default());
+        // Up to 2 chunks per file: a competitive 2nd chunk in a.rs is included as well.
+        let v1 = merge_hits(&found);
         assert_eq!(paths(&v1), ["src/b.rs", "src/a.rs", "src/a.rs", "src/c.rs"]);
         assert_eq!(v1[1].start_line, 1);
         assert_eq!(v1[2].start_line, 80);
@@ -3985,28 +3753,7 @@ mod tests {
     }
 
     #[test]
-    fn env_flag_parsers_clamp_and_default_cleanly() {
-        assert_eq!(BriefMergeConfig::default().max_chunks_per_file, 2);
-        assert!(!BriefMergeConfig::default().keep_top1_anchor);
-
-        assert_eq!(parse_max_chunks_per_file(None), 2);
-        assert_eq!(parse_max_chunks_per_file(Some("")), 2);
-        assert_eq!(parse_max_chunks_per_file(Some("invalid")), 2);
-        assert_eq!(parse_max_chunks_per_file(Some("0")), 1);
-        assert_eq!(parse_max_chunks_per_file(Some("1")), 1);
-        assert_eq!(parse_max_chunks_per_file(Some("2")), 2);
-        assert_eq!(parse_max_chunks_per_file(Some("7")), 2);
-
-        assert!(!parse_keep_top1_anchor(None));
-        assert!(!parse_keep_top1_anchor(Some("0")));
-        assert!(!parse_keep_top1_anchor(Some("false")));
-        assert!(parse_keep_top1_anchor(Some("1")));
-        assert!(parse_keep_top1_anchor(Some("true")));
-        assert!(parse_keep_top1_anchor(Some("TRUE")));
-    }
-
-    #[test]
-    fn q18_q32_sem_top1_anchor_is_dropped_in_default_and_kept_with_flags() {
+    fn second_chunk_of_a_file_is_kept_without_evicting_better_files() {
         let chunk_a = hit(
             "whisper/model.py",
             62,
@@ -4034,58 +3781,13 @@ mod tests {
             ],
         )];
 
-        // Rollback override (1 / 0): only chunk B appears, chunk A is dropped.
-        let v0_cfg = BriefMergeConfig {
-            max_chunks_per_file: 1,
-            keep_top1_anchor: false,
-            ..BriefMergeConfig::default()
-        };
-        let v0_merged = merge_hits_with_config(&found, v0_cfg);
-        assert_eq!(
-            v0_merged
-                .iter()
-                .filter(|h| h.path == "whisper/model.py")
-                .map(|h| h.start_line)
-                .collect::<Vec<_>>(),
-            vec![183]
-        );
-        let v0_out = render_brief_inner(None, &found, v0_cfg);
-        assert!(v0_out.contains("183 | class AudioEncoder:"), "{v0_out}");
-        assert!(!v0_out.contains("62 | def sinusoids"), "{v0_out}");
-
-        // Default V1 (2 / 0): both B and A appear.
-        let v1_cfg = BriefMergeConfig::default();
-        assert_eq!(v1_cfg.max_chunks_per_file, 2);
-        assert!(!v1_cfg.keep_top1_anchor);
-        let v1_out = render_brief_inner(None, &found, v1_cfg);
+        // Both B and A appear.
+        let v1_out = render_brief_inner(None, &found);
         assert!(v1_out.contains("183 | class AudioEncoder:"), "{v1_out}");
         assert!(v1_out.contains("62 | def sinusoids"), "{v1_out}");
 
-        // Isolated KEEP_TOP1_ANCHOR (1 / 1): A is preserved even with max_chunks_per_file=1.
-        let anchor_only_cfg = BriefMergeConfig {
-            max_chunks_per_file: 1,
-            keep_top1_anchor: true,
-            ..BriefMergeConfig::default()
-        };
-        let anchor_out = render_brief_inner(None, &found, anchor_only_cfg);
-        assert!(
-            anchor_out.contains("183 | class AudioEncoder:"),
-            "{anchor_out}"
-        );
-        assert!(anchor_out.contains("62 | def sinusoids"), "{anchor_out}");
-
-        // V2 (2 / 1): both B and A appear.
-        let v2_cfg = BriefMergeConfig {
-            max_chunks_per_file: 2,
-            keep_top1_anchor: true,
-            ..BriefMergeConfig::default()
-        };
-        let v2_out = render_brief_inner(None, &found, v2_cfg);
-        assert!(v2_out.contains("183 | class AudioEncoder:"), "{v2_out}");
-        assert!(v2_out.contains("62 | def sinusoids"), "{v2_out}");
-
         // Hybrid #1 anchor case (q16/q57): hybrid #1 alone (0.125) loses RRF rank to sem #1..#5
-        // (0.200..0.133), so V1 drops it while V2 preserves it via top-1 anchor reservation.
+        // (0.200..0.133), so it must not evict five better files.
         let hyb_anchor = hit("whisper/model.py", 331, "def currency_rule():\n    pass");
         let found_hyb = [asked(
             "currency numbers",
@@ -4100,15 +3802,10 @@ mod tests {
                 vec![hyb_anchor.clone(), chunk_b.clone()],
             ],
         )];
-        let v1_hyb = render_brief_inner(None, &found_hyb, v1_cfg);
+        let v1_hyb = render_brief_inner(None, &found_hyb);
         assert!(
             !v1_hyb.contains("331 | def currency_rule"),
-            "V1 should not evict 5 higher-RRF files for 0.125 hybrid-only chunk:\n{v1_hyb}"
-        );
-        let v2_hyb = render_brief_inner(None, &found_hyb, v2_cfg);
-        assert!(
-            v2_hyb.contains("331 | def currency_rule"),
-            "V2 must preserve displaced hybrid #1 anchor:\n{v2_hyb}"
+            "must not evict 5 higher-RRF files for 0.125 hybrid-only chunk:\n{v1_hyb}"
         );
     }
 
@@ -4155,12 +3852,6 @@ mod tests {
             16
         );
 
-        let v1_cfg = BriefMergeConfig {
-            max_chunks_per_file: 2,
-            keep_top1_anchor: false,
-            ..BriefMergeConfig::default()
-        };
-
         // Adjacent (gap=15): fuses into ONE continuous block including real gap line 28 from disk,
         // and consumes only 1 slot so all 5 distinct files are printed as code blocks.
         let found_adj = [asked(
@@ -4174,7 +3865,7 @@ mod tests {
                 make_hit("e.rs", 1, 10),
             ]],
         )];
-        let out_adj = render_brief_inner(Some(&dir), &found_adj, v1_cfg);
+        let out_adj = render_brief_inner(Some(&dir), &found_adj);
         let code_section = out_adj
             .split("# More candidates, code not shown")
             .next()
@@ -4211,7 +3902,7 @@ mod tests {
                 make_hit("e.rs", 1, 10),
             ]],
         )];
-        let out_disjoint = render_brief_inner(None, &found_disjoint, v1_cfg);
+        let out_disjoint = render_brief_inner(None, &found_disjoint);
         let code_disjoint = out_disjoint
             .split("# More candidates, code not shown")
             .next()
@@ -4228,11 +3919,6 @@ mod tests {
 
     #[test]
     fn two_per_file_and_fused_blocks_respect_max_code_chars_budget() {
-        let v2_cfg = BriefMergeConfig {
-            max_chunks_per_file: 2,
-            keep_top1_anchor: true,
-            ..BriefMergeConfig::default()
-        };
         let wide_block = vec!["é".repeat(500); EXCERPT_LINES].join("\n");
         let found = [asked(
             "x",
@@ -4244,7 +3930,7 @@ mod tests {
                 hit("src/w2.rs", 1, &wide_block),
             ]],
         )];
-        let out = render_brief_inner(None, &found, v2_cfg);
+        let out = render_brief_inner(None, &found);
         let code_section = out
             .split("# More candidates, code not shown")
             .next()
@@ -4267,7 +3953,7 @@ mod tests {
                 hit("src/f1.rs", 1, &half_wide),
             ]],
         )];
-        let out_fused = render_brief_inner(None, &found_fused, v2_cfg);
+        let out_fused = render_brief_inner(None, &found_fused);
         let code_fused = out_fused
             .split("# More candidates, code not shown")
             .next()
@@ -4289,11 +3975,6 @@ mod tests {
 
     #[test]
     fn two_per_file_preserves_minimum_file_diversity() {
-        let v1_cfg = BriefMergeConfig {
-            max_chunks_per_file: 2,
-            keep_top1_anchor: false,
-            ..BriefMergeConfig::default()
-        };
         let found = [asked(
             "x",
             vec![vec![
@@ -4307,7 +3988,7 @@ mod tests {
                 hit("src/d.rs", 1, "fn d1() {}"),
             ]],
         )];
-        let out = render_brief_inner(None, &found, v1_cfg);
+        let out = render_brief_inner(None, &found);
         let code_section = out
             .split("# More candidates, code not shown")
             .next()
@@ -4354,16 +4035,7 @@ mod tests {
             "dtw alignment",
             vec![vec![make_hit(83, 105), make_hit(108, 145)]],
         )];
-        let v0_out = render_brief_inner(
-            Some(&dir),
-            &found,
-            BriefMergeConfig {
-                max_chunks_per_file: 1,
-                keep_top1_anchor: false,
-                ..BriefMergeConfig::default()
-            },
-        );
-        let v1_out = render_brief_inner(Some(&dir), &found, BriefMergeConfig::default());
+        let v1_out = render_brief_inner(Some(&dir), &found);
 
         let parse_span = |out: &str| -> (usize, usize) {
             let hdr = out
@@ -4380,13 +4052,7 @@ mod tests {
             (s.parse().unwrap(), e.parse().unwrap())
         };
 
-        let (v0_lo, v0_hi) = parse_span(&v0_out);
         let (v1_lo, v1_hi) = parse_span(&v1_out);
-        assert_eq!((v0_lo, v0_hi), (73, 137), "{v0_out}");
-        assert!(
-            v1_lo <= v0_lo && v1_hi >= v0_hi,
-            "V1 span ({v1_lo}-{v1_hi}) must be a superset of V0 span ({v0_lo}-{v0_hi}):\n{v1_out}"
-        );
         assert_eq!((v1_lo, v1_hi), (73, 145), "{v1_out}");
         assert!(v1_out.contains("73 | let line_73 = 73;"), "{v1_out}");
         assert!(v1_out.contains("145 | let line_145 = 145;"), "{v1_out}");
@@ -4417,7 +4083,6 @@ mod tests {
             let out = render_brief_inner(
                 None,
                 &[asked("step_120", vec![vec![hit("src/mod.rs", 1, &src)]])],
-                BriefMergeConfig::default(),
             );
             assert!(
                 out.contains(&format!("./src/mod.rs:{expect_start}-{expect_end}")),
@@ -4454,7 +4119,7 @@ mod tests {
                 hit("src/third.rs", 1, &make_wide(10, 'c')),
             ]],
         )];
-        let out = render_brief_inner(None, &found, BriefMergeConfig::default());
+        let out = render_brief_inner(None, &found);
         let code_section = out
             .split("# More candidates, code not shown")
             .next()
@@ -4473,7 +4138,7 @@ mod tests {
             "x",
             vec![vec![hit("src/giant.rs", 1, &make_wide(100, 'z'))]],
         )];
-        let out_g = render_brief_inner(None, &giant, BriefMergeConfig::default());
+        let out_g = render_brief_inner(None, &giant);
         assert!(
             out_g.contains("./src/giant.rs:1-") && out_g.contains("omitted — budget)"),
             "oversized top-1 must truncate with omitted marker instead of demoting:\n{out_g}"
@@ -4510,7 +4175,6 @@ mod tests {
         let out = render_brief_inner(
             Some(&dir),
             &[asked("f_125", vec![vec![mk(1, 60), mk(66, 130)]])],
-            BriefMergeConfig::default(),
         );
         assert!(out.contains("./f.rs:1-130 (130L)"), "{out}");
         assert!(
@@ -4550,7 +4214,6 @@ mod tests {
                     hit("other.rs", 1, &wide_lines.join("\n")),
                 ]],
             )],
-            BriefMergeConfig::default(),
         );
         assert!(
             out_b.contains("# More candidates, code not shown\n./other.rs:1-60 (60L)"),
@@ -4607,23 +4270,6 @@ mod tests {
         assert!(!out.contains("  helper_31  "), "{out}");
         assert!(out.contains("  ... (5 more)"), "{out}");
         assert!(out.trim_end().ends_with(CHECK_NOTE), "{out}");
-    }
-
-    #[test]
-    fn code_files_and_tail_excerpt_env_parsers_work() {
-        assert_eq!(parse_code_files(None), CODE_FILES);
-        assert_eq!(parse_code_files(Some("4")), 4);
-        assert_eq!(parse_code_files(Some("0")), 1);
-        assert_eq!(parse_code_files(Some("99")), CODE_FILES);
-
-        assert_eq!(parse_tail_excerpt_lines(None), TAIL_EXCERPT_LINES);
-        assert_eq!(parse_tail_excerpt_lines(Some("50")), 50);
-        assert_eq!(parse_tail_excerpt_lines(Some("30")), 30);
-        assert_eq!(parse_tail_excerpt_lines(Some("3")), 10);
-        assert_eq!(
-            parse_tail_excerpt_lines(Some("999")),
-            TOP_FULL_EXCERPT_LINES
-        );
     }
 
     fn make_1000_line_rs_file() -> (std::path::PathBuf, Vec<String>) {
@@ -4894,7 +4540,7 @@ mod tests {
             "compute monthly ledger totals and format receipt rows",
             vec![vec![h_receipt, h_ledger]],
         )];
-        let plan = select_brief_plan(&found, BriefMergeConfig::default());
+        let plan = select_brief_plan(&found);
         assert_eq!(plan.entries.len(), 2);
         assert!(
             plan.entries
@@ -4980,7 +4626,7 @@ mod tests {
         assert!(can_fuse_adjacent(&h_alpha, &h_beta));
 
         let found = [asked("short alpha beta", vec![vec![h_alpha, h_beta]])];
-        let plan = select_brief_plan(&found, BriefMergeConfig::default());
+        let plan = select_brief_plan(&found);
         assert_eq!(plan.entries.len(), 1);
         assert!(
             matches!(plan.entries[0], PlannedEntry::Fused { .. }),
@@ -5091,9 +4737,7 @@ mod tests {
                 hit("src/b3.rs", 1, &long_body),
             ]],
         )];
-        let cfg = BriefMergeConfig::default();
-        assert!(!cfg.tail_excerpt_explicit);
-        let out = render_brief_inner(None, &found, cfg);
+        let out = render_brief_inner(None, &found);
         assert!(
             out.contains("./src/b3.rs:1-85 (85L)"),
             "expected b3.rs to render all 85 lines when headroom is plentiful:\n{out}"
@@ -5105,101 +4749,6 @@ mod tests {
         assert!(
             !out.contains("omitted"),
             "expected no omitted note for b3.rs when headroom is plentiful:\n{out}"
-        );
-
-        let explicit_cfg = BriefMergeConfig {
-            tail_excerpt_explicit: true,
-            tail_excerpt_lines: 30,
-            ..BriefMergeConfig::default()
-        };
-        let out_exp = render_brief_inner(None, &found, explicit_cfg);
-        assert!(
-            out_exp.contains("./src/b3.rs:") && out_exp.contains("(30L)"),
-            "explicit tail_excerpt_lines=30 must cap b3.rs:\n{out_exp}"
-        );
-    }
-
-    #[test]
-    fn p2_46_d6_keep_top1_anchor_preserves_adjacent_fusion_when_reserving_displaced_anchor() {
-        let make_span_hit = |path: &str, sym: &str, kind: &str, lo: usize, hi: usize| SearchHit {
-            path: path.into(),
-            start_line: lo,
-            end_line: hi,
-            symbol: Some(sym.into()),
-            kind: Some(kind.into()),
-            signature: None,
-            score: 0.9,
-            match_pct: Some(90.0),
-            snippet: None,
-            content: Some(
-                (lo..=hi)
-                    .map(|ln| format!("// {sym} line {ln}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-        };
-
-        let redact_patch = make_span_hit("src/git.rs", "redact_secret_patch", "function", 574, 648);
-        let redact_creds = make_span_hit(
-            "src/git.rs",
-            "redact_inline_credentials",
-            "function",
-            538,
-            572,
-        );
-        let git_output = make_span_hit("src/git.rs", "GitOutput", "struct", 13, 40);
-        let rival1 = make_span_hit("src/rival1.rs", "rival_one", "function", 1, 30);
-        let rival2 = make_span_hit("src/rival2.rs", "rival_two", "function", 1, 30);
-        let rival3 = make_span_hit("src/rival3.rs", "rival_three", "function", 1, 30);
-
-        let found = [asked(
-            "how secret patches and inline credentials are redacted",
-            vec![
-                vec![
-                    redact_patch.clone(),
-                    redact_creds.clone(),
-                    rival1.clone(),
-                    rival2.clone(),
-                    rival3.clone(),
-                ],
-                vec![
-                    git_output.clone(),
-                    rival1.clone(),
-                    rival2.clone(),
-                    rival3.clone(),
-                    redact_patch.clone(),
-                ],
-            ],
-        )];
-
-        let cfg = BriefMergeConfig {
-            keep_top1_anchor: true,
-            ..BriefMergeConfig::default()
-        };
-        let plan = select_brief_plan(&found, cfg);
-
-        let fused_git = plan.entries.iter().find_map(|entry| match entry {
-            PlannedEntry::Fused { primary, secondary } if primary.path == "src/git.rs" => Some((
-                primary.start_line.min(secondary.start_line),
-                primary.end_line.max(secondary.end_line),
-            )),
-            _ => None,
-        });
-        assert_eq!(
-            fused_git,
-            Some((538, 648)),
-            "expected PlannedEntry::Fused covering 538-648 on src/git.rs when keep_top1_anchor=true reserves displaced anchor"
-        );
-
-        let has_git_output = plan.entries.iter().any(|entry| match entry {
-            PlannedEntry::Single(h) => {
-                h.path == "src/git.rs" && h.symbol.as_deref() == Some("GitOutput")
-            }
-            _ => false,
-        });
-        assert!(
-            has_git_output,
-            "expected displaced top1 anchor GitOutput (13-40) to be preserved when slot budget allows"
         );
     }
 
@@ -5598,17 +5147,6 @@ mod tests {
             "no lines should be omitted when total fits inside MAX_CODE_CHARS:\n{out}"
         );
 
-        let explicit_cfg = BriefMergeConfig {
-            tail_excerpt_explicit: true,
-            tail_excerpt_lines: 30,
-            ..BriefMergeConfig::default()
-        };
-        let out_exp = render_brief_inner(Some(&dir), &found, explicit_cfg);
-        assert!(
-            out_exp.contains("(30L) [fn_b3_98]") && out_exp.contains("(30L) [fn_b4_110]"),
-            "explicit tail_excerpt_lines=30 must still cap B3-B5:\n{out_exp}"
-        );
-
         let mut files = HashMap::new();
         files.insert("b1.rs", b1);
         files.insert("b2.rs", b2);
@@ -5616,7 +5154,6 @@ mod tests {
         files.insert("b4.rs", b4);
         files.insert("b5.rs", b5);
         assert_header_matches_lines_and_omissions(&out, &files);
-        assert_header_matches_lines_and_omissions(&out_exp, &files);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6973,7 +6510,6 @@ mod tests {
         }
         let partial_hit = make_hit("cross.rs", 1, 65, "helper_a", 0.9, &lines);
         let full_hit = make_hit("cross.rs", 47, 160, "main_worker_b", 0.95, &lines);
-        let cfg = BriefMergeConfig::from_env();
         let stems = HashSet::new();
         let known_syms = HashSet::new();
 
@@ -6998,7 +6534,6 @@ mod tests {
             let blocks = render_planned_blocks(
                 Some(&dir),
                 selected,
-                cfg,
                 &stems,
                 &known_syms,
                 &mut outline_cache,
@@ -7029,7 +6564,6 @@ mod tests {
         let blocks = render_planned_blocks(
             Some(&dir),
             vec![make_blk(&huge_hit, None)],
-            cfg,
             &stems,
             &known_syms,
             &mut outline_cache,
@@ -7426,7 +6960,7 @@ mod tests {
 
         let assert_plan_has_fused_and_single = |label: &str, order: Vec<SearchHit>| {
             let found = [asked("real target logic", vec![order.clone(), order])];
-            let plan = select_brief_plan(&found, BriefMergeConfig::default());
+            let plan = select_brief_plan(&found);
             let has_fused = plan.entries.iter().any(|entry| match entry {
                 PlannedEntry::Fused { primary, secondary } => {
                     primary.path == "src/target.rs"
@@ -7495,7 +7029,7 @@ mod tests {
                 r4.clone(),
             ],
         );
-        let rendered = render_brief_inner(None, &found_pad, BriefMergeConfig::default());
+        let rendered = render_brief_inner(None, &found_pad);
         let code_section = rendered
             .split("# More candidates, code not shown")
             .next()
@@ -7676,170 +7210,72 @@ mod tests {
         (dir, descs)
     }
 
-    #[test]
-    fn exp_leftover_fill_off_matches_default_identically() {
-        let (dir, descs) = make_leftover_fixture("off");
-        let default_out = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig::default(),
-            BriefRenderOptions::default(),
-        );
-        let explicit_off = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig {
-                exp_leftover_fill: false,
-                ..BriefMergeConfig::default()
-            },
-            BriefRenderOptions::default(),
-        );
-        assert_eq!(default_out, explicit_off);
-        let code_sec = default_out
-            .split("# More candidates")
-            .next()
-            .unwrap()
-            .split("# Other functions")
-            .next()
-            .unwrap();
-        assert!(!code_sec.contains("pub fn fn_a3("));
-        assert!(!code_sec.contains("pub fn fn_a4("));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn code_blocks(out: &str) -> &str {
+        ["# More candidates", "# Other functions", CHECK_NOTE]
+            .iter()
+            .filter_map(|marker| out.find(marker))
+            .min()
+            .map_or(out, |end| &out[..end])
     }
 
     #[test]
-    fn exp_leftover_fill_appends_whole_functions_without_altering_normal_blocks_and_updates_other_functions(
-    ) {
+    fn leftover_budget_appends_whole_functions_after_the_normal_blocks() {
         let (dir, descs) = make_leftover_fixture("on");
-        let off_out = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig::default(),
-            BriefRenderOptions::default(),
-        );
-        let on_out = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig {
-                exp_leftover_fill: true,
-                ..BriefMergeConfig::default()
-            },
-            BriefRenderOptions::default(),
-        );
-
-        let split_code_prefix = |s: &str| {
-            s.split("# More candidates")
-                .next()
-                .unwrap()
-                .split("# Other functions")
-                .next()
-                .unwrap()
-                .split("Check: ranking is a guess.")
-                .next()
-                .unwrap()
-                .to_string()
+        let out =
+            render_brief_inner_with_options(Some(&dir), &descs, BriefRenderOptions::default());
+        let code = code_blocks(&out);
+        let at = |name: &str| {
+            code.find(&format!("pub fn {name}("))
+                .unwrap_or_else(|| panic!("expected whole {name}:\n{code}"))
         };
-        let off_code = split_code_prefix(&off_out);
-        let on_code = split_code_prefix(&on_out);
-
+        let last_normal = ["fn_a1", "fn_b1", "fn_c1"].map(at).into_iter().max();
+        assert!(last_normal < Some(at("fn_a3").min(at("fn_a4"))), "{code}");
         assert!(
-            on_code.starts_with(&off_code),
-            "normal code blocks must remain byte-for-byte intact:\nOFF:\n{off_code}\nON:\n{on_code}"
-        );
-        let extra = &on_code[off_code.len()..];
-        assert!(
-            extra.contains("pub fn fn_a3(") && extra.contains("v + x"),
-            "expected whole fn_a3 appended:\n{extra}"
-        );
-        assert!(
-            extra.contains("pub fn fn_a4(") && extra.contains("v + x"),
-            "expected whole fn_a4 appended:\n{extra}"
-        );
-        assert!(
-            !on_code.contains("pub fn fn_a5("),
-            "rank > 5 fn_a5 must NOT be appended:\n{on_code}"
+            !code.contains("pub fn fn_a5("),
+            "rank > 5 fn_a5 must NOT be appended:\n{code}"
         );
 
-        let on_others = on_out
+        let others = out
             .split("# Other functions in shown files")
             .nth(1)
             .unwrap_or("");
+        assert!(!others.contains("fn_a3") && !others.contains("fn_a4"));
         assert!(
-            !on_others.contains("fn_a3"),
-            "fn_a3 still in Other functions:\n{on_others}"
+            others.contains("fn_a5"),
+            "fn_a5 should remain in Other functions:\n{others}"
         );
-        assert!(
-            !on_others.contains("fn_a4"),
-            "fn_a4 still in Other functions:\n{on_others}"
-        );
-        assert!(
-            on_others.contains("fn_a5"),
-            "fn_a5 should remain in Other functions:\n{on_others}"
-        );
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn exp_leftover_fill_skips_when_reallocated_or_capped_by_max_output_bytes() {
+    fn leftover_budget_never_exceeds_the_byte_cap_or_displaces_normal_blocks() {
         let (dir, descs) = make_leftover_fixture("cap");
-        let off_std = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig::default(),
-            BriefRenderOptions::default(),
-        );
-        let on_std = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig {
-                exp_leftover_fill: true,
-                ..BriefMergeConfig::default()
-            },
-            BriefRenderOptions::default(),
-        );
-        assert!(on_std.len() > off_std.len());
+        let render = |cap: Option<usize>| {
+            render_brief_inner_with_options(
+                Some(&dir),
+                &descs,
+                BriefRenderOptions {
+                    max_output_bytes: cap,
+                },
+            )
+        };
+        let full = render(None);
+        assert_eq!(render(Some(full.len())), full);
 
-        // Case (a): cap smaller than standard output -> reallocation/cut triggered -> add nothing.
-        let tight_cap = off_std.len().saturating_sub(100);
-        let off_tight = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig::default(),
-            BriefRenderOptions {
-                max_output_bytes: Some(tight_cap),
-            },
-        );
-        let on_tight = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig {
-                exp_leftover_fill: true,
-                ..BriefMergeConfig::default()
-            },
-            BriefRenderOptions {
-                max_output_bytes: Some(tight_cap),
-            },
-        );
-        assert_eq!(off_tight, on_tight);
-        assert!(on_tight.len() <= tight_cap);
-
-        // Case (b): standard output fits, but adding extras would exceed cap -> skip extras.
-        let fit_std_only = off_std.len();
-        let on_fit_only = render_brief_inner_with_options(
-            Some(&dir),
-            &descs,
-            BriefMergeConfig {
-                exp_leftover_fill: true,
-                ..BriefMergeConfig::default()
-            },
-            BriefRenderOptions {
-                max_output_bytes: Some(fit_std_only),
-            },
-        );
-        assert_eq!(off_std, on_fit_only);
-        assert!(on_fit_only.len() <= fit_std_only);
-
+        // One byte short: an extra gives way, never a normal block.
+        let short = render(Some(full.len() - 1));
+        assert!(short.len() < full.len());
+        for name in ["fn_a1", "fn_b1", "fn_c1"] {
+            let def = format!("pub fn {name}(");
+            assert!(code_blocks(&short).contains(&def), "{name}:\n{short}");
+        }
+        let extras = |out: &str| {
+            ["pub fn fn_a3(", "pub fn fn_a4("]
+                .iter()
+                .filter(|def| code_blocks(out).contains(**def))
+                .count()
+        };
+        assert_eq!((extras(&full), extras(&short)), (2, 1), "{short}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

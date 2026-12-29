@@ -20,9 +20,9 @@ pub const DEFAULT_OVERLAP_LINES: usize = 10;
 /// Safety character cap per chunk (prevents overflow on long minified lines and stays near the
 /// physical 2048-token window of `embeddinggemma-2` to avoid silent truncation and vector dilution).
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 8000;
-/// Minimum line span for emitting a standalone symbol chunk in `ChunkMode::Ast`.
+/// Minimum line span for emitting a standalone symbol chunk.
 pub const AST_MIN_STANDALONE_LINES: usize = 10;
-/// Maximum line span for emitting a single unsplit symbol chunk in `ChunkMode::Ast`.
+/// Maximum line span for emitting a single unsplit symbol chunk.
 ///
 /// Exists due to the embedder's physical context limit (2048 tokens in `embeddinggemma-2`) and to
 /// prevent vector dilution on very large functions. Larger symbols are split in the index while
@@ -30,30 +30,6 @@ pub const AST_MIN_STANDALONE_LINES: usize = 10;
 pub const AST_MAX_SYMBOL_LINES: usize = 150;
 /// Maximum contiguous leading doc-comment / attribute lines attached to an AST symbol.
 const MAX_LEADING_PREAMBLE_LINES: usize = 25;
-
-/// Chunking strategy (`Ast` symbol-aligned default vs opt-out `Lines65` windowing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChunkMode {
-    Lines65,
-    #[default]
-    Ast,
-}
-
-impl ChunkMode {
-    /// Reads `SMGREP_CHUNK_MODE` (`"lines65"` / `"lines"` opts back into `Lines65`; default is `Ast`).
-    pub fn from_env() -> Self {
-        match std::env::var("SMGREP_CHUNK_MODE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("lines65" | "lines") => Self::Lines65,
-            _ => Self::Ast,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeChunk {
@@ -73,16 +49,6 @@ pub struct ChunkerConfig {
     pub max_lines: usize,
     pub overlap_lines: usize,
     pub max_chunk_chars: usize,
-    pub mode: ChunkMode,
-}
-
-impl ChunkerConfig {
-    pub fn from_env() -> Self {
-        Self {
-            mode: ChunkMode::from_env(),
-            ..Self::default()
-        }
-    }
 }
 
 impl Default for ChunkerConfig {
@@ -93,14 +59,13 @@ impl Default for ChunkerConfig {
             max_lines: DEFAULT_MAX_CHUNK_LINES,
             overlap_lines: DEFAULT_OVERLAP_LINES,
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
-            mode: ChunkMode::Ast,
         }
     }
 }
 
-/// Splits a file into AST symbol-aligned chunks (default `ChunkMode::Ast`: standalone `10..=150L`
-/// symbols, micro definitions grouped, oversized symbols split with parent symbol metadata) or
-/// coherent ~65-line windows (`ChunkMode::Lines65` via `SMGREP_CHUNK_MODE=lines65`).
+/// Splits a file into AST symbol-aligned chunks: standalone `10..=150L` symbols, micro definitions
+/// grouped, oversized symbols split with parent symbol metadata. Markdown and files without symbols
+/// use coherent ~65-line windows instead.
 pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> Vec<CodeChunk> {
     if source.trim().is_empty() {
         return Vec::new();
@@ -124,7 +89,7 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         .collect();
 
     // Whole file fits in 1 coherent chunk (<= 100 lines and <= character cap).
-    // Applied before `ChunkMode::Ast` so short files keep doc-comments attached to their implementation.
+    // Applied before symbol-aligned chunking so short files keep doc-comments attached to their implementation.
     if n <= max_lines && source.len() <= max_chars {
         let content = lines.join("\n");
         if content.trim().is_empty() {
@@ -150,18 +115,17 @@ pub fn chunk_file_content(rel_path: &str, source: &str, cfg: ChunkerConfig) -> V
         );
     }
 
-    let (mut raw_chunks, line_cap) =
-        if cfg.mode == ChunkMode::Ast && lang != Language::Markdown && !symbols.is_empty() {
-            (
-                chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg),
-                AST_MAX_SYMBOL_LINES.max(max_lines),
-            )
-        } else {
-            (
-                chunk_lines_range(rel_path, &lines, &symbols, lang, 0, n, cfg, None),
-                max_lines,
-            )
-        };
+    let (mut raw_chunks, line_cap) = if lang != Language::Markdown && !symbols.is_empty() {
+        (
+            chunk_file_content_ast(rel_path, &lines, &symbols, lang, cfg),
+            AST_MAX_SYMBOL_LINES.max(max_lines),
+        )
+    } else {
+        (
+            chunk_lines_range(rel_path, &lines, &symbols, lang, 0, n, cfg, None),
+            max_lines,
+        )
+    };
 
     if lang == Language::Rust {
         let cfg_test_ranges = find_rust_cfg_test_ranges(&lines);
@@ -1362,10 +1326,7 @@ mod tests {
         }
         src.push_str("    return acc0\n");
 
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("whisper/demo.py", &src, cfg);
         let alpha = chunks
             .iter()
@@ -1403,10 +1364,7 @@ export function decryptSecret(payload: string): string {
   return payload.trim();
 }
 ";
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("src/crypto.ts", src, cfg);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].start_line, 1);
@@ -1422,10 +1380,7 @@ export function decryptSecret(payload: string): string {
         }
         src.push_str("function tail() {\n  return 2;\n}\n");
 
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("src/gap.ts", &src, cfg);
         assert!(
             chunks
@@ -1457,10 +1412,7 @@ export function decryptSecret(payload: string): string {
         for i in 0..40 {
             block.push_str(&format!("const s_{i} = '{}';\n", "a".repeat(250)));
         }
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let block_chunks = chunk_file_content("src/wide_block.ts", &block, cfg);
         assert!(block_chunks.len() >= 2);
         for ch in &block_chunks {
@@ -1547,7 +1499,7 @@ pub fn split_ast_symbol(items: &[i32]) -> i32 {
 ",
         );
 
-        // Pad file over DEFAULT_MAX_CHUNK_LINES so `ChunkMode::Ast` runs instead of the <=100L single-chunk path.
+        // Pad file over DEFAULT_MAX_CHUNK_LINES so symbol-aligned chunking runs instead of the <=100L single-chunk path.
         for idx in 0..8 {
             src.push_str(&format!(
                 "/// Padding helper {idx}.\n#[inline]\npub fn pad_fn_{idx}(x: i32) -> i32 {{\n"
@@ -1558,10 +1510,7 @@ pub fn split_ast_symbol(items: &[i32]) -> i32 {
             src.push_str("    v0 + v9\n}\n\n");
         }
 
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("src/ast_preamble.rs", &src, cfg);
 
         let target = chunks
@@ -1669,10 +1618,7 @@ mod tests {
 ",
         );
 
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("src/with_inline_tests.rs", &src, cfg);
 
         for idx in 0..5 {
@@ -1729,10 +1675,7 @@ mod tests {
         }
         src.push_str("    x0 + x84\n}\n");
 
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("src/micro_docs.rs", &src, cfg);
         let grouped = chunks
             .iter()
@@ -1775,10 +1718,7 @@ mod tests {
             "file must exceed DEFAULT_MAX_CHUNK_LINES to exercise AST chunking"
         );
 
-        let cfg = ChunkerConfig {
-            mode: ChunkMode::Ast,
-            ..ChunkerConfig::default()
-        };
+        let cfg = ChunkerConfig::default();
         let chunks = chunk_file_content("src/foo.rs", &src, cfg);
         assert!(chunks.len() >= 8, "expected standalone method chunks");
         for ch in &chunks {

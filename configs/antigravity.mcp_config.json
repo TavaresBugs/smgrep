@@ -2,7 +2,7 @@
   "mcpServers": {
     "smgrep": {
       "command": "smgrep",
-      "args": ["mcp", "--toolset", "cli-hybrid", "--root", "."],
+      "args": ["mcp", "--root", "."],
       "env": {
         "RUST_LOG": "warn"
       }

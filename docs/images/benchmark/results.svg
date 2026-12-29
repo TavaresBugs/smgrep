@@ -1,0 +1,83 @@
+<svg width="1020" height="656" viewBox="0 0 1020 656" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Was the Whole Function in the First Answer?">
+<rect x="1" y="1" width="1018" height="654" rx="16" fill="#0A0A0C" stroke="#27272A" stroke-width="1.5"/>
+<text x="36" y="34" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E6E73" letter-spacing="1.2">BENCHMARK</text>
+<text x="36" y="59" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="600" fill="#F5F5F7" >Was the Whole Function in the First Answer?</text>
+<text x="984" y="58" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="400" fill="#6E6E73" text-anchor="end">300 functions · 3 public projects</text>
+<rect x="36" y="80" width="948" height="76" rx="12" fill="#111114" stroke="#1F1F24"/>
+<text x="64" y="118" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#30D158" >68%</text>
+<text x="64" y="141" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#A1A1AA" >With 4 Descriptions of the Target</text>
+<line x1="352" y1="96" x2="352" y2="140" stroke="#27272A"/>
+<text x="380" y="118" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#F5F5F7" >55%</text>
+<text x="380" y="141" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#A1A1AA" >With 1 Description</text>
+<line x1="668" y1="96" x2="668" y2="140" stroke="#27272A"/>
+<text x="696" y="118" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#F5F5F7" >90%</text>
+<text x="696" y="141" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#A1A1AA" >Shown or Listed by Name, 4 Descriptions</text>
+<text x="36" y="190" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#A1A1AA" >Whole Function in the First Answer</text>
+<rect x="752" y="182" width="8" height="8" rx="4" fill="#636366" />
+<text x="768" y="190" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#A1A1AA" >1 description</text>
+<rect x="876" y="182" width="8" height="8" rx="4" fill="#30D158" />
+<text x="892" y="190" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#A1A1AA" >4 descriptions</text>
+<line x1="36" y1="202" x2="984" y2="202" stroke="#1F1F24"/>
+<text x="36" y="236" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >cargo</text>
+<text x="36" y="253" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >100 functions</text>
+<rect x="230" y="226" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="226" width="372.0" height="8" rx="4" fill="#636366" />
+<text x="846" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#A1A1AA" >62.0%</text>
+<text x="984" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">248/400</text>
+<rect x="230" y="248" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="248" width="438.0" height="8" rx="4" fill="#30D158" />
+<text x="846" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#30D158" >73.0%</text>
+<text x="984" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">73/100</text>
+<text x="36" y="300" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >sqlalchemy</text>
+<text x="36" y="317" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >100 functions</text>
+<rect x="230" y="290" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="290" width="280.5" height="8" rx="4" fill="#636366" />
+<text x="846" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#A1A1AA" >46.8%</text>
+<text x="984" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">187/400</text>
+<rect x="230" y="312" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="312" width="366.0" height="8" rx="4" fill="#30D158" />
+<text x="846" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#30D158" >61.0%</text>
+<text x="984" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">61/100</text>
+<text x="36" y="364" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >prometheus</text>
+<text x="36" y="381" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >100 functions</text>
+<rect x="230" y="354" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="354" width="337.5" height="8" rx="4" fill="#636366" />
+<text x="846" y="362" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#A1A1AA" >56.2%</text>
+<text x="984" y="362" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">225/400</text>
+<rect x="230" y="376" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="376" width="414.0" height="8" rx="4" fill="#30D158" />
+<text x="846" y="384" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#30D158" >69.0%</text>
+<text x="984" y="384" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">69/100</text>
+<text x="36" y="428" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >Short functions</text>
+<text x="36" y="445" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >up to 50 lines</text>
+<rect x="230" y="418" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="418" width="369.1" height="8" rx="4" fill="#636366" />
+<text x="846" y="426" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#A1A1AA" >61.5%</text>
+<text x="984" y="426" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">251/408</text>
+<rect x="230" y="440" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="440" width="452.9" height="8" rx="4" fill="#30D158" />
+<text x="846" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#30D158" >75.5%</text>
+<text x="984" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">77/102</text>
+<text x="36" y="492" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >Medium functions</text>
+<text x="36" y="509" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >51 to 150 lines</text>
+<rect x="230" y="482" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="482" width="385.3" height="8" rx="4" fill="#636366" />
+<text x="846" y="490" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#A1A1AA" >64.2%</text>
+<text x="984" y="490" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">262/408</text>
+<rect x="230" y="504" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="504" width="494.1" height="8" rx="4" fill="#30D158" />
+<text x="846" y="512" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#30D158" >82.4%</text>
+<text x="984" y="512" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">84/102</text>
+<text x="36" y="556" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#F5F5F7" >Long functions</text>
+<text x="36" y="573" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" >over 150 lines</text>
+<rect x="230" y="546" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="546" width="229.7" height="8" rx="4" fill="#636366" />
+<text x="846" y="554" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#A1A1AA" >38.3%</text>
+<text x="984" y="554" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">147/384</text>
+<rect x="230" y="568" width="600" height="8" rx="4" fill="#1C1C20" />
+<rect x="230" y="568" width="262.5" height="8" rx="4" fill="#30D158" />
+<text x="846" y="576" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#30D158" >43.8%</text>
+<text x="984" y="576" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" fill="#6E6E73" text-anchor="end">42/96</text>
+<line x1="36" y1="614" x2="984" y2="614" stroke="#1F1F24"/>
+<text x="36" y="636" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#6E6E73" >smgrep 2.0.0 · default settings · suite_v2</text>
+</svg>

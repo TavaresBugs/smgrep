@@ -3,7 +3,9 @@
 Single source of truth crossing **runtime MCP `tools/list` + CLI** with `crates/` implementation.
 Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
-## 1. Exposed MCP Surface (`search`, `grep`, + `execute` -> 9 boosted `smg.*`)
+## 1. MCP Surfaces
+
+Plain `smgrep mcp` opens `cli` + `execute` ([below](#default-and-1-tool-surfaces)). `--toolset hybrid` opens the three tools listed first here.
 
 - **Declarative read-only tools:** `search` (hybrid semantic + BM25 + centered `lookup: true` / `mode: "lex"` / `content: true`, automatic unindexed fallback) and `grep` (parallel filtered `grep-searcher` honoring `.gitignore`, `.smgrepignore`, and noise guards; supports `context`, `fixed`, `caseInsensitive`, `word`, `filesOnly`, `glob`, `path`, and file listing when `pattern` is omitted).
 - **Code Mode tool (`execute` -> 9 boosted `smg.*`):** QuickJS sandbox for AST structure/reads, LSP navigation/diagnostics, safe edits, and repo mapping:
@@ -22,10 +24,10 @@ Validated automatically by `crates/smgrep-mcp/tests/mcp_stdio_e2e.rs`.
 
 _(Absorbed into the boosted surface above: `search` + `lookup`; `regex` + `files` -> `grep`; `readSymbol` -> `smg.read(p, sym)`; `hover` -> `smg.def(..., { hover })`; `patch` -> `smg.edit(p, { oldText, newText })`. Legacy QuickJS helpers + `diff`/`recent`/`verify` remain available via CLI or runtime compatibility without bloating `tools/list`.)_
 
-### Alternative 1-Tool / 2-Tool Surfaces (`--toolset cli`, `--with-lsp` / `--toolset cli-hybrid`)
+### Default and 1-Tool Surfaces
 
 - **`--toolset cli` (1 tool: `cli`, no QuickJS/LSP):** chains up to 8 read-only commands via `&&` (`search` w/ `-o`/`-c`/`--no-inline`, `regex`/`-r` w/ `-o`, `files`, `outline`, `symbol <path:sym1,sym2...> [--start-line N]`, `status`) on the warm daemon with partial-batch fault tolerance, `<=150L` Cascade Auto-Inline, and full AST symbol reads (byte-bounded by `SMGREP_MAX_OUTPUT_BYTES`; raw line-range `read` stays disabled; `repo-map`/`diff`/`recent` are omitted from agent `cli`).
-- **`--with-lsp` / `--toolset cli-hybrid` (adds lean `execute` via `CLI_HYBRID_EXECUTE_DTS` + hard `CLI_HYBRID_ALLOWED_METHODS` allowlist):** exposes `cli` plus `execute` scoped strictly to the 5 LSP/edit methods `smg.refs`, `smg.def` (hover kept internal), `smg.diag`, `smg.rename`, and `smg.edit` (with internal `"patch"` for literal edits), blocking `repoMap`/`outline`/`read`/`status`/`search`/`lookup`/`regex`/`files`/`verify`/`hover`/`diff`/`recent` inside QuickJS.
+- **Default, `--toolset cli-hybrid` (adds lean `execute` via `CLI_HYBRID_EXECUTE_DTS` + hard `CLI_HYBRID_ALLOWED_METHODS` allowlist):** exposes `cli` plus `execute` scoped strictly to the 5 LSP/edit methods `smg.refs`, `smg.def` (hover kept internal), `smg.diag`, `smg.rename`, and `smg.edit` (with internal `"patch"` for literal edits), blocking `repoMap`/`outline`/`read`/`status`/`search`/`lookup`/`regex`/`files`/`verify`/`hover`/`diff`/`recent` inside QuickJS.
 
 ## 2. CLI-Only Surface (`smgrep <subcommand>`)
 

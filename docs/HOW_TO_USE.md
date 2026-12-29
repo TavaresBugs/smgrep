@@ -35,11 +35,34 @@ smgrep -c "retry logic" -m 4                                      # locations wi
 smgrep "retry logic" --snippet 5                                  # locations with a 5-line preview
 ```
 
-- Quote each part of the question on its own, up to 4. Each part gets its best files near the top.
+- Describe the same target from 2 to 4 angles, each in its own quotes: a question, what the code does, keywords and, for a bug, the symptom. See [Get better results](#get-better-results).
 - The index is updated before the search. A missing index is created only at the root of a Git repository; anywhere else, run `smgrep index` first.
 - Any flag that shapes the list (`-o`, `-m`, `-c`, `--snippet`, `--per-file`, `--strict`, `--json`, `--jsonl`, `--hybrid`, `--sem`, `--lex`) prints locations and takes one query.
-- Default indexing uses AST symbol-aligned chunks (`ChunkMode::Ast`), and shell/`cli` flagless briefs allocate whole symbols or references via `P2b` within `MAX_CODE_CHARS = 16,000` (with `[matched a-b]` ranges on demoted 1-line references). Set `SMGREP_CHUNK_MODE=lines65` to opt back into fixed 65-line windows.
+- Default indexing uses AST symbol-aligned chunks, and shell/`cli` flagless briefs allocate whole symbols or references via `P2b` within `MAX_CODE_CHARS = 16,000` (with `[matched a-b]` ranges on demoted 1-line references).
 - The order is a guess. Check that the code shown does what you asked, and not only calls it.
+
+### Get better results
+
+SMGrep is as good as the description you give it. Three steps, in this order:
+
+1. **Clean.** Run `smgrep init` and read the `.smgrepignore` it writes. Leave out translations, generated files, test data and vendored code.
+2. **Describe.** Say what the code does, to what and when, from 2 to 4 angles of the same target.
+3. **Aim.** Add `--path` with the folder, or with the file if you know it.
+
+| What weakens a search                                                   | Do this instead                                               | What we measured                                                                  |
+| :---------------------------------------------------------------------- | :------------------------------------------------------------ | :-------------------------------------------------------------------------------- |
+| A vague request of 3 or 4 words                                         | Say what the code does, to what and when                      | 26% whole, against 71% with a question + what it does                             |
+| Only one description                                                    | A question, what it does and keywords, each in its own quotes | 55% on average, against 71% with two                                              |
+| The project's name in the keywords                                      | Leave it out: everything there is about that project          | 67% with it, 70% without                                                          |
+| Two different targets in one search                                     | Two searches                                                  | 56%, against 71%                                                                  |
+| The whole project, when you know the area                               | `--path src/net`, or `--path src/net/client.ts`               | 79% in the right folder, 89% in the right file, against 71%                       |
+| Translations, generated files or docs in the index                      | `smgrep init`, then check what it left out                    | `sqlalchemy` 61% to 65%; `cargo` and `prometheus` did not change                  |
+| Another language                                                        | Describe it in English                                        | 12 of 30 in Portuguese, 19 of 30 in English (small sample)                        |
+| A long function, over 150 lines                                         | `smgrep symbol file:name` prints it whole                     | 44% whole, against 75% for short ones                                             |
+| Searching by meaning for a name you know                                | `smgrep symbol file:name` or `smgrep -r "name"`               | The name alone does as well as two descriptions (71%), but these two do not guess |
+| Cutting the output with `head`, or taking the first block as the answer | Read it all, and check that the code does what you asked      | An agent that did both gave a wrong answer                                        |
+
+"Whole" means the complete function was in the first answer. The folder and the file were always the right ones, so that is the best case: a wrong one hides the answer. How it was measured is in [Benchmark](BENCHMARK.md#the-closer-you-aim-the-more-you-find).
 
 ### Search exact text or regex (no index needed)
 
@@ -80,14 +103,14 @@ smgrep index
 ### Selecting Embedding Presets
 
 - **Default (`embeddinggemma-2-q8-768`, GPU & CPU):** 768d GGUF (`296 MB`, `8k` context, `Apache-2.0`), bidirectional mean pooling + Flash Attention (`-fa on`) + native `title: {path} | text: ` formatting (`~550 MiB` VRAM on GPU; set `SMGREP_LLAMA_NGL=0` for CPU). Best multilingual accuracy and unified multimodal (`[visual]` + `[audio]`) support with zero reranker overhead.
-- **Compact (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (~56% smaller Whisper index on disk).
+- **Compact (`embeddinggemma-2-q8-512` / `embeddinggemma-2-q8-256`):** pass `smgrep index --model embeddinggemma-2-q8-256 --switch-model` for Matryoshka compression (smaller index; quality not measured on the current benchmark).
 - **Upgrading pre-`v2.0.0` indexes:** legacy presets (`nemotron-3.5-embed-*`, `qwen3-emb-0.6b-gguf`, `mxbai-xsmall`) were removed in `v2.0.0`; run `smgrep index --switch-model` to rebuild an older index with `embeddinggemma-2-q8-768`. Until then `smgrep status` reports `unsupported model`, and semantic search and `smgrep index` stop with an error that names this command.
 
 ## 2. Built-in Noise Guard vs. `.smgrepignore`
 
 - **Built-in noise guard (zero config):** automatically skips framework caches (`.next/`, `.nuxt/`, `.svelte-kit/`, `.turbo/`, `.vite/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`), lockfiles, `next-env.d.ts`, `*.min.{js,cjs,mjs,css}`, `*.map`, `*.tiktoken` BPE tables, binary/media/font/archive/DB assets, and files `> 2 MB`. Notice `hygiene_multiplier` also downranks `.md` (`0.55` unless scoped to docs), data/notebook files (`.json`/`.jsonl`/`.tsv`/`.csv`/`.ipynb`, `0.45`), legal/packaging boilerplate (`0.45` via `is_boilerplate_rel_path`), and test blocks (`0.45` unless the query mentions tests).
 
-`smgrep init` additionally scans for folders that hold only assets (for example `apps/web/public/icons/` with thousands of SVG icons) and for `tests/fixtures/`, and writes a tailored `.smgrepignore`. A folder that also contains code, XML, or other indexable files is never ignored because of its images. Edit `.smgrepignore` using standard `.gitignore` syntax to exclude project-specific generated folders or large datasets.
+Run `smgrep init` before the first index. It makes the index smaller, and it helps when docs, translations or generated files talk about the same things as your code ([what we measured](BENCHMARK.md#cleaning-the-index)). It scans for folders that hold only assets (for example `apps/web/public/icons/` with thousands of SVG icons) and for `tests/fixtures/`, and writes a tailored `.smgrepignore`. A folder that also contains code, XML, or other indexable files is never ignored because of its images. Edit `.smgrepignore` using standard `.gitignore` syntax to exclude project-specific generated folders or large datasets.
 
 ## 3. Adapting `.smgrep.toml` to Your Stack
 
@@ -168,16 +191,16 @@ language_id = "zig"
 
 Run `smgrep doctor` to inspect both built-in native LSPs and any `[lsp.*]` entries resolved from `.smgrep.toml`. External bridges (`SMGREP_LSP_COMMAND=serena`) remain available as a global override, alongside Tree-sitter `outline` / `read-symbol` / `repo-map`.
 
-## 5. MCP Server Setup (`--toolset cli`, `--with-lsp`, `--toolset hybrid`)
+## 5. MCP Server Setup
 
-Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). Passing `--toolset cli` exposes a single warm-daemon `cli` batch tool (`search` with `-o`/`-c`/`--no-inline`, `regex`, `files`, `outline`, and batched `symbol path:sym1,sym2`, with `<=150L` cascade auto-inline) without QuickJS or LSP schema overhead; add `--with-lsp` (or `--toolset cli-hybrid`) when you also want `execute` for LSP/atomic edits. Omitting `--toolset` preserves the legacy three-tool surface (`hybrid`: `search`, `grep`, and Code Mode `execute` with 9 `smg.*` helpers including `smg.read`), suited for clients needing strict JSON tool schemas or lacking native `read_file`. See [`EDGES.md`](EDGES.md) for measured latencies and CLI vs. MCP trade-offs:
+Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../configs/antigravity.mcp_config.json) / `.claude.json` / `.codex/config.toml`). It opens two tools: `cli` (`search`, `regex`, `files`, `outline`, `symbol`; `search` prints the same answer as the terminal) and `execute` (references, definitions, diagnostics, rename and safe edits). Use `--toolset cli` to keep only the first, or `--toolset hybrid` for the older three tools (`search`, `grep`, `execute`) when your client needs one strict schema per tool or cannot read files by itself. See [`EDGES.md`](EDGES.md) for measured latencies and CLI vs. MCP trade-offs:
 
 ```json
 {
   "mcpServers": {
     "smgrep": {
       "command": "smgrep",
-      "args": ["mcp", "--toolset", "cli-hybrid", "--root", "/path/to/your/repo"]
+      "args": ["mcp", "--root", "/path/to/your/repo"]
     }
   }
 }
@@ -189,7 +212,7 @@ Add `smgrep` to your MCP client ([`configs/antigravity.mcp_config.json`](../conf
 - **Protected write paths:** `smg.edit` (AST symbol or `{ oldText, newText }` literal patch) and `smg.rename` unconditionally block writes to `.smgrep.toml`, `.smgrepignore`, `.git/`, `.smgrep/`, `node_modules/`, `.venv/`, `venv/`, and secret files: `.env*` (except `.env.example`, `.env.sample`, `.env.template`), SSH keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`), and key/cert/vault files (`.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`).
 - **Auto-approve hardening:** if you configure your MCP client to auto-approve `execute` for read-only research—or want to prevent an agent from modifying test files and running legacy `verify`—pass `--read-only` (and/or `--no-verify`) to `smgrep mcp` (see [`skills/smgrep/SKILL.md`](../skills/smgrep/SKILL.md) for the agent workflow skill and `python3 scripts/package-skill.py` to build a `.skill` bundle):
   ```json
-  "args": ["mcp", "--toolset", "cli-hybrid", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
+  "args": ["mcp", "--root", "/path/to/your/repo", "--read-only", "--no-verify"]
   ```
 
 Example composite `execute` call combining index status, batch AST `outline`, and smart symbol `read` in one round-trip (`smg.*` contracts are listed in [CAPABILITIES.md](CAPABILITIES.md)):
@@ -210,7 +233,8 @@ Agents reach for `grep` by habit. In our tests, an agent with the tool available
 ```markdown
 ## Code search
 
-- To find code by what it does, start with `smgrep "<part of the question>" "<another part>"` (up to 4, in English). It prints the code of the best files.
+- To find code by what it does, start with `smgrep "<question>" "<what the code does>" "<keywords>"`, in English, all about the same target. It prints the code of the best files.
+- Be specific, leave the project's name out, and add `--path <folder or file>` when you know it.
 - Check that the code shown does the job and not only calls it. If not, open the listed candidate that does.
 - When you already know the name or the text, use `smgrep -r "name"`.
 ```
@@ -220,8 +244,10 @@ For MCP, add this instead:
 ```markdown
 ## Code search
 
-- `--toolset cli` (1 tool: `cli`): batch `search` (`-o` / `-c` / `--no-inline`), `regex` (`-o`), `outline`, and complete AST `symbol path:sym1,sym2`; read larger spans via native `read_file`.
-- Add `--with-lsp` (or `--toolset cli-hybrid`) if you also want `execute` (`smg.refs`, `smg.def`, `smg.diag`, `smg.rename`, `smg.edit`).
+- To find code by what it does, start with the smgrep `cli` tool: `search "<question>" "<what the code does>" "<keywords>"`, in English, all about the same target.
+- Be specific, leave the project's name out, and add `--path <folder or file>` when you know it.
+- When you know the name, use `regex` or `symbol path:name`.
+- Use `execute` only for references, definitions, diagnostics, rename and edits.
 ```
 
 The [workflow skill](../skills/smgrep/SKILL.md) (with [troubleshooting](../skills/smgrep/references/workflows.md) and [`cli-hybrid` routing](../skills/smgrep/references/cli-hybrid.md)) covers both. Reading it costs the agent tokens, so the lines above are enough for plain shell use:
@@ -270,12 +296,7 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 
 - `SMGREP_LLAMA_SERVER` / `SMGREP_LLAMA_SERVER_BIN`: explicit `llama-server` binary path (used for both GPU and CPU)
 - `SMGREP_EMBED_GGUF` / `SMGREP_EMBED_MMPROJ`: local `EmbeddingGemma 2` model / `mmproj-BF16.gguf` projector paths for air-gapped environments
-- `SMGREP_CHUNK_MODE`: `ast` (default symbol-aligned chunking) or `lines65` (opt-out fixed 65-line windows)
-- `SMGREP_EXP_CHUNK_HEADER`: opt-in experimental flag (default off pending `suite_v2` evaluation); prepends parent/section header to split chunks during indexing. The index records the setting it was built with and keeps it; `smgrep index --force` rebuilds with the current one
-- `SMGREP_EXP_LEFTOVER_FILL`: opt-in experimental flag (default off pending `suite_v2` evaluation); fills leftover `MAX_CODE_CHARS` budget with up to 2 whole extra functions from top-5 chunks
-- `SMGREP_BRIEF_CODE_FILES`: max code blocks in brief output (`1..=5`, default `5`)
 - `SMGREP_VERIFY_TIMEOUT_SECS`: per-step timeout for `smgrep verify` (default `300` s)
-- `SMGREP_BRIEF_MAX_CHUNKS_PER_FILE` / `SMGREP_BRIEF_KEEP_TOP1_ANCHOR` / `SMGREP_BRIEF_TAIL_EXCERPT_LINES`: advanced shell brief merge and display overrides
 - `SMGREP_MEDIA_TIMEOUT_SECS`: per-file timeout in seconds for `pdftoppm`/`ffmpeg` (default `60` s, probe capped at `15` s)
 - `SMGREP_PDFTOPPM_BIN` / `SMGREP_FFMPEG_BIN`: explicit Poppler `pdftoppm` (`[visual].enabled = true`) and `ffmpeg` (`[audio].enabled = true`) binary paths (empty disables PDF or audio indexing respectively)
 - `SMGREP_LLAMA_NGL`: optional GPU layer offload count passed to `llama-server` (`99` default; set `0` to run all layers on CPU)
@@ -286,7 +307,7 @@ Every CLI inspection/index command (`files`, `outline`, `read`, `read-symbol`, `
 - `SMGREP_EMBEDDER_IDLE_SECS`: override idle unload timeout (`600` s default) for loaded embedder instances
 - `SMGREP_ALLOW_IGNORED_READ`: set to `1`/`true` to permit `read`/`outline` on gitignored files (secrets `.env*`/SSH keys/keystores and `.git`/`.smgrep` always remain blocked)
 - `SMGREP_ROOT`: workspace root override for `smgrep mcp`, taking precedence over `--root`
-- `SMGREP_MCP_TOOLSET`: env equivalent of `smgrep mcp --toolset` (`hybrid` | `cli` | `cli-hybrid`)
+- `SMGREP_MCP_TOOLSET`: env equivalent of `smgrep mcp --toolset` (`cli-hybrid` by default | `cli` | `hybrid`)
 - `SMGREP_MCP_WITH_LSP`: env equivalent of `smgrep mcp --with-lsp` (default `false`)
 - `SMGREP_MCP_READ_ONLY`: env equivalent of `smgrep mcp --read-only` (default `false`)
 - `SMGREP_MCP_NO_VERIFY`: env equivalent of `smgrep mcp --no-verify` (default `false`)

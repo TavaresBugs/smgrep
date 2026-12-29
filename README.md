@@ -13,7 +13,7 @@
 
 Find code by what it does, not by its name. Describe it in your own words and SMGrep prints the code of the best files, so you or your coding agent can read the answer right away. The index and the model stay on your machine: no account, no API key, no uploads.
 
-![Terminal: smgrep gets two descriptions and prints the numbered code that does each one](docs/images/demos/hero.svg)
+![Terminal: smgrep gets a question and a behavior and prints the whole function, with line numbers](docs/images/demos/hero.svg)
 
 ![You or your agent ask, the local index ranks by meaning and by words, and the best code comes back](docs/images/overview.svg)
 
@@ -43,7 +43,7 @@ smgrep "where do we validate file paths"
 
 </details>
 
-To use it from a coding agent, add [a few lines to its instructions](docs/HOW_TO_USE.md#teach-your-agent-when-to-use-it) or connect the [MCP server](docs/HOW_TO_USE.md#5-mcp-server-setup---toolset-cli---with-lsp---toolset-hybrid).
+To use it from a coding agent, add [a few lines to its instructions](docs/HOW_TO_USE.md#teach-your-agent-when-to-use-it) or connect the [MCP server](docs/HOW_TO_USE.md#5-mcp-server-setup).
 
 ## Features
 
@@ -57,28 +57,30 @@ To use it from a coding agent, add [a few lines to its instructions](docs/HOW_TO
 
 Run these inside your project. The [full guide](docs/HOW_TO_USE.md) covers agents, `llama-server` (CPU & GPU), configuration, images and audio.
 
-| Command                            | Does                                                                                                                                                  |
-| :--------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `smgrep "one part" "another part"` | Prints up to 5 code blocks across at least 3 distinct files when available (within `MAX_CODE_CHARS = 16,000`) plus 10 more candidates (up to 4 parts) |
-| `smgrep -o "what it does"`         | Prints only the file paths                                                                                                                            |
-| `smgrep -m 5 "what it does"`       | Prints the 5 best locations, without code                                                                                                             |
-| `smgrep -r "TODO\|FIXME"`          | Searches exact text or regex, no index needed                                                                                                         |
-| `smgrep outline src/main.rs`       | Lists the symbols of a file and their lines                                                                                                           |
-| `smgrep symbol src/auth.ts:login`  | Prints one whole function or type                                                                                                                     |
-| `smgrep doctor`                    | Checks the installation                                                                                                                               |
+| Command                              | Does                                                                                                   |
+| :----------------------------------- | :----------------------------------------------------------------------------------------------------- |
+| `smgrep "a question" "what it does"` | Prints the code of the best files, then 10 more candidates. Describe the same thing from 2 to 4 angles |
+| `smgrep -o "what it does"`           | Prints only the file paths                                                                             |
+| `smgrep -m 5 "what it does"`         | Prints the 5 best locations, without code                                                              |
+| `smgrep -r "TODO\|FIXME"`            | Searches exact text or regex, no index needed                                                          |
+| `smgrep outline src/main.rs`         | Lists the symbols of a file and their lines                                                            |
+| `smgrep symbol src/auth.ts:login`    | Prints one whole function or type                                                                      |
+| `smgrep doctor`                      | Checks the installation                                                                                |
 
 ## Results
 
-In a historical prototype run using `embeddinggemma-2` (GPU, same selection method), a coding agent answered 10 questions about a codebase twice — once with `grep` and once starting with the brief output:
+You describe a function without naming it. Is the whole function in the first answer? Measured on 300 functions of `cargo`, `sqlalchemy` and `prometheus`, with the settings you get after installing, 68% come back whole with four descriptions and 90% are at least listed by name. How you search changes that a lot:
 
-| Measure               |  `grep` |      SMGrep |
-| :-------------------- | ------: | ----------: |
-| Total tokens          | 690,301 | **424,649** |
-| Complete answers      | 10 / 10 |     10 / 10 |
-| Commands per question |     2.5 |         1.9 |
-| Average time          |  14.7 s |      15.1 s |
+![From a vague request to the right file: share of functions returned whole](docs/images/benchmark/aim.svg)
 
-That is **38.5% fewer tokens** (95% interval: 21.0% to 53.1%), with no time saved. The agent was told to start with SMGrep; this run predated `v2.0.0` packaging and used the prototype script (same file selection). [Every test, including the ones that failed, and the limits](docs/BENCHMARK.md#agentic-benchmarks).
+1. **Clean:** run `smgrep init` once, so docs, translations and generated files do not compete with your code.
+2. **Describe:** say the same thing from 2 to 4 angles. A few loose words miss three times out of four.
+3. **Aim:** add `--path` with the folder or the file, if you know it.
+
+- **Long functions are the weak spot.** Over 150 lines, 44% come back whole. `smgrep symbol file:name` prints the rest.
+- **A coding agent used 46% fewer tokens than with `grep`** (95% interval: 36% to 53%) and found the right function as often, 12 of 12. Most of that is cached text: the estimated cost fell about 20%.
+
+[Get better results](docs/HOW_TO_USE.md#get-better-results) · [How it was measured, the limits and how to repeat it](docs/BENCHMARK.md) · [What we tried and dropped](docs/EXPERIMENTS.md)
 
 ## Architecture
 

@@ -330,3 +330,37 @@ fn llama_server_embedder_fails_fast_when_binary_missing_without_touching_cache()
         "cache directory must not be created when llama-server binary is missing"
     );
 }
+
+#[test]
+fn a_server_that_never_answers_is_reported_as_a_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let err = http_request_json(
+        port,
+        "POST",
+        "/v1/embeddings",
+        Some(&json!({"input": ["x"]})),
+        std::time::Duration::from_millis(200),
+    )
+    .unwrap_err();
+    assert!(is_timeout_error(&err));
+    assert_eq!(
+        err.to_string(),
+        "llama-server did not answer POST /v1/embeddings within 0.2s"
+    );
+}
+
+/// Four long texts do not fit in one server pass, so one busy slot starved the others until the
+/// time limit: a project with many long chunks in a row failed to index.
+#[test]
+fn long_batches_are_sent_one_at_a_time() {
+    let lengths = [1990, 100, 512, 513, 200, 1200];
+    let batches = pack_ubatch_indices(&lengths, 2, 4096);
+    assert_eq!(batches, vec![vec![1, 4], vec![2, 3], vec![5, 0]]);
+    assert_eq!(concurrent_batch_count(&batches, &lengths, 4, 2048), 1);
+
+    let short = [100, 200, 512, 512];
+    let batches = pack_ubatch_indices(&short, 2, 4096);
+    assert_eq!(concurrent_batch_count(&batches, &short, 4, 2048), 2);
+    assert_eq!(concurrent_batch_count(&[], &[], 4, 2048), 0);
+}

@@ -145,6 +145,17 @@ def check_edges_invariants(errors: list[str]) -> int:
     return checked
 
 
+def check_plugin_version(errors: list[str]) -> str:
+    """Claude Code only offers an update when the plugin version changes, so it must follow the release."""
+    cargo = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    release = cargo["workspace"]["package"]["version"]
+    manifest = REPO_ROOT / "skills" / ".claude-plugin" / "plugin.json"
+    plugin = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    if plugin != release:
+        errors.append(f"{manifest.relative_to(REPO_ROOT)} has version {plugin}, Cargo.toml has {release}")
+    return release
+
+
 def check_python_syntax(files: list[Path], tmpdir: Path, errors: list[str]) -> int:
     count = 0
     for path in files:
@@ -203,6 +214,7 @@ def main() -> int:
         py_count = check_python_syntax(files, tmpdir, errors)
         skill_entries = check_skill_packaging(tmpdir, errors)
         edges_checks = check_edges_invariants(errors)
+        plugin_version = check_plugin_version(errors)
 
     if errors:
         for err in errors:
@@ -211,7 +223,7 @@ def main() -> int:
 
     print(
         f"repo-check OK: {json_count} json, {toml_count} toml, {link_count} md links, "
-        f"{py_count} python, {skill_entries} skill entries, {edges_checks} edge invariants"
+        f"{py_count} python, {skill_entries} skill entries, {edges_checks} edge invariants, plugin {plugin_version}"
     )
     return 0
 

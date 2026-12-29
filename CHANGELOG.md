@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Claude Code plugin:** `claude plugin marketplace add TavaresBugs/smgrep`, then `claude plugin install smgrep@smgrep`. It brings the skill and tells the agent at the start of each session when to use smgrep. In our runs the agent used it in 8 of 10 tasks with the plugin and in 0 of 11 with the skill alone.
+
 ## v2.0.0
 
 ### Breaking Changes

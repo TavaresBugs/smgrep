@@ -43,7 +43,14 @@ smgrep "where do we validate file paths"
 
 </details>
 
-To use it from a coding agent, add [a few lines to its instructions](docs/HOW_TO_USE.md#teach-your-agent-when-to-use-it) or connect the [MCP server](docs/HOW_TO_USE.md#5-mcp-server-setup).
+In Claude Code, install the plugin. It tells the agent when to use SMGrep, so you do not have to:
+
+```sh
+claude plugin marketplace add TavaresBugs/smgrep
+claude plugin install smgrep@smgrep
+```
+
+For other agents, add [a few lines to their instructions](docs/HOW_TO_USE.md#teach-your-agent-when-to-use-it) or connect the [MCP server](docs/HOW_TO_USE.md#5-mcp-server-setup).
 
 ## Features
 

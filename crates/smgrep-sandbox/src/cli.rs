@@ -4,7 +4,10 @@
 //! [`SandboxRunner`], preventing OS shell injection, unbounded content dumps, and cross-root escapes.
 
 use crate::{
-    cascade::{execute_lookup, execute_read_symbols_partial_with_budget, is_unindexed_error},
+    cascade::{
+        execute_lookup, execute_read_symbols_partial_with_budget, is_unindexed_error,
+        UNINDEXED_NOTE,
+    },
     execute_outline_flat_with_warning, execute_status_flat,
     render::{enforce_byte_budget, render_compact_output},
     resolve_target_root, DirectGrepOpts, DirectSearchOpts, JsLookupOpts, SandboxRunner,
@@ -15,6 +18,7 @@ use smgrep_core::{
     PathFilter, SearchMode, SearchOptions, DEFAULT_MAX_OUTPUT_BYTES, WORKSPACE_ESCAPE_ERR,
 };
 use smgrep_engine::brief::{execute_brief_search, BriefRenderOptions};
+use smgrep_engine::index_scope::IndexScope;
 
 pub const MAX_CLI_BATCH_CMDS: usize = 8;
 
@@ -714,12 +718,23 @@ async fn execute_parsed_cli_cmd(
                     path: PathFilter::from_vec(paths.clone()),
                     ..SearchOptions::default()
                 };
+                let scope = IndexScope::find(&eff_root)?;
+                let root_allowed = resolve_target_root(
+                    &runner.default_root,
+                    &runner.config.allowed_roots,
+                    scope.root().to_str(),
+                )
+                .is_ok();
+                let note = scope
+                    .note(root_allowed)
+                    .map(|note| note + "\n")
+                    .unwrap_or_default();
                 match execute_brief_search(
                     &eff_root,
                     &queries,
                     &base_opts,
                     BriefRenderOptions {
-                        max_output_bytes: Some(section_budget),
+                        max_output_bytes: Some(section_budget.saturating_sub(note.len())),
                     },
                     |text, sem_opts, hyb_opts| {
                         let root_ref = &eff_root;
@@ -733,7 +748,7 @@ async fn execute_parsed_cli_cmd(
                 )
                 .await
                 {
-                    Ok(rendered) => return Ok(rendered),
+                    Ok(rendered) => return Ok(rendered + &note),
                     Err(err) if is_unindexed_error(&err) => {
                         let flat = execute_lookup(
                             runner.backend.as_ref(),
@@ -746,11 +761,12 @@ async fn execute_parsed_cli_cmd(
                             },
                         )
                         .await?;
-                        return Ok(render_compact_output(
+                        let body = render_compact_output(
                             &serde_json::to_value(flat)?,
                             &[],
-                            section_budget,
-                        ));
+                            section_budget.saturating_sub(UNINDEXED_NOTE.len()),
+                        );
+                        return Ok(format!("{UNINDEXED_NOTE}{body}"));
                     }
                     Err(err) => return Err(err),
                 }

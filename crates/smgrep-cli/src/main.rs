@@ -10,15 +10,16 @@ use render::{
     render_status_output, render_trust_list, render_trust_status,
 };
 use smgrep_core::{
-    CleanReport, FileEntry, FilesOptions, GitCommitEntry, GitDiffOptions, GitDiffResult,
-    GitRecentOptions, IndexStatus, PathFilter, ReadSymbolResult, RegexOptions, SearchHit,
-    SearchMode, SearchOptions, SymbolOutline,
+    resolve_workspace_path_checked, CleanReport, FileEntry, FilesOptions, GitCommitEntry,
+    GitDiffOptions, GitDiffResult, GitRecentOptions, IndexStatus, PathFilter, ReadSymbolResult,
+    RegexOptions, SearchHit, SearchMode, SearchOptions, SymbolOutline, WorkspacePathError,
 };
 use smgrep_engine::brief::{execute_brief_search, BriefRenderOptions, MAX_DESCRIPTIONS};
 use smgrep_engine::daemon::{
     default_runtime_dir, remove_discovery_force, run_daemon_foreground, DaemonClient, DaemonConfig,
     IndexRequest, DEFAULT_DAEMON_IDLE_SECS, DEFAULT_DAEMON_PORT, DEFAULT_WORKSPACE_IDLE_SECS,
 };
+use smgrep_engine::index_scope::IndexScope;
 use smgrep_engine::lsp::DEFAULT_LSP_IDLE_SECS;
 use smgrep_engine::models::resolve_model_spec;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
@@ -123,7 +124,7 @@ struct Cli {
     #[arg(long, global = true, env = "SMGREP_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// What the code does, in your own words. Works best as 2 to 4 descriptions of one target: a question, what it does, keywords, a bug symptom. Prints the code of the best files. With -r/--regex: one pattern
+    /// What the code does, in your own words. Works best as 2 to 4 descriptions of one target: a question, what it does, keywords, a bug symptom. Prints the code of the best files. With -r/--regex: one pattern, then files or folders
     #[arg(value_name = "QUERY")]
     query: Vec<String>,
 
@@ -527,6 +528,31 @@ fn single_query(mut queries: Vec<String>, hint: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("a query is required"))
 }
 
+/// Reads `-r "pattern" src lib` as `grep` does: the pattern, then files or folders.
+fn split_regex_args(root: &Path, mut args: Vec<String>) -> Result<(String, Vec<String>)> {
+    let paths = args.split_off(1.min(args.len()));
+    let pattern = single_query(args, "-r takes one pattern")?;
+    for path in paths.iter().flat_map(|p| p.split(',')).map(str::trim) {
+        if let Err(WorkspacePathError::NotFound { .. }) = resolve_workspace_path_checked(root, path)
+        {
+            anyhow::bail!(
+                "no file or folder named `{path}`. -r takes one pattern, then paths; for several patterns, use \"a|b\""
+            );
+        }
+    }
+    Ok((pattern, paths))
+}
+
+/// `a\|b` means "or" in `grep` but a literal `|` here, so an empty answer could mislead.
+fn literal_pipe_hint(pattern: &str, opts: &RegexOptions) -> Option<String> {
+    (!opts.fixed_strings && pattern.contains(r"\|")).then(|| {
+        format!(
+            r#"No match. `\|` is a literal `|` here; if you meant "or", use "{}""#,
+            pattern.replace(r"\|", "|")
+        )
+    })
+}
+
 /// Brings the index up to date before a search. A missing one is only created at the root of a Git
 /// repository, so a search in a home or sub directory never starts indexing it.
 async fn refresh_index(backend: &CliBackend) -> Result<()> {
@@ -557,6 +583,7 @@ async fn refresh_index(backend: &CliBackend) -> Result<()> {
 
 async fn search_brief(
     backend: &CliBackend,
+    scope: &IndexScope,
     mut queries: Vec<String>,
     args: &SearchArgs,
 ) -> Result<String> {
@@ -564,18 +591,43 @@ async fn search_brief(
         eprintln!("warning: using the first {MAX_DESCRIPTIONS} descriptions");
         queries.truncate(MAX_DESCRIPTIONS);
     }
+    let base_opts = scope.widen(build_search_options(args))?;
     refresh_index(backend).await?;
-    let base_opts = build_search_options(args);
-    execute_brief_search(
-        backend.root(),
+    let mut out = execute_brief_search(
+        scope.dir(),
         &queries,
         &base_opts,
         BriefRenderOptions::default(),
         |text, sem_opts, hyb_opts| async move {
-            backend.search_pair(&text, &sem_opts, &hyb_opts).await
+            let (sem, hyb) = backend.search_pair(&text, &sem_opts, &hyb_opts).await?;
+            Ok((scope.localize(sem), scope.localize(hyb)))
         },
     )
-    .await
+    .await?;
+    if let Some(note) = scope.note(true) {
+        out.push_str(&note);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+async fn run_search(
+    backend: &CliBackend,
+    scope: &IndexScope,
+    query: Vec<String>,
+    args: &SearchArgs,
+) -> Result<()> {
+    if wants_brief(args) {
+        print!("{}", search_brief(backend, scope, query, args).await?);
+        return Ok(());
+    }
+    let query = single_query(
+        query,
+        "the output flags take one; drop them to search several parts at once",
+    )?;
+    let opts = scope.widen(build_search_options(args))?;
+    let hits = scope.localize(backend.search(&query, &opts).await?);
+    render_search_hits(&hits, args.files_only, args.json, args.jsonl)
 }
 
 fn init_tracing() {
@@ -813,6 +865,11 @@ fn run_regex_sync(
 ) -> Result<()> {
     let files_only = opts.files_with_matches;
     let matches = LocalEngine::new(root)?.regex_sync(&pattern, &opts)?;
+    if matches.is_empty() {
+        if let Some(hint) = literal_pipe_hint(&pattern, &opts) {
+            eprintln!("{hint}");
+        }
+    }
     render_regex_output(&matches, files_only, json, jsonl)
 }
 
@@ -948,6 +1005,16 @@ async fn run_async_command(
             let report = backend.clean().await?;
             render_clean_output(&report, json)
         }
+        Commands::Search { query, args } => {
+            let scope = IndexScope::find(&root_arg)?;
+            let backend = CliBackend::connect(scope.root(), &runtime_dir, no_daemon).await?;
+            run_search(&backend, &scope, query, &args).await
+        }
+        Commands::Status { json } => {
+            let scope = IndexScope::find(&root_arg)?;
+            let backend = CliBackend::connect(scope.root(), &runtime_dir, no_daemon).await?;
+            render_status_output(&backend.status().await?, json)
+        }
         other => {
             let backend = CliBackend::connect(&root_arg, &runtime_dir, no_daemon).await?;
             dispatch_backend_command(&backend, other).await
@@ -1036,22 +1103,6 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
                 .await?;
             print_index_report(&report, json)?;
         }
-        Commands::Status { json } => {
-            let st = backend.status().await?;
-            render_status_output(&st, json)?;
-        }
-        Commands::Search { query, args } if wants_brief(&args) => {
-            print!("{}", search_brief(backend, query, &args).await?);
-        }
-        Commands::Search { query, args } => {
-            let query = single_query(
-                query,
-                "the output flags take one; drop them to search several parts at once",
-            )?;
-            let opts = build_search_options(&args);
-            let hits = backend.search(&query, &opts).await?;
-            render_search_hits(&hits, args.files_only, args.json, args.jsonl)?;
-        }
         Commands::RepoMap {
             scope,
             max_tokens,
@@ -1118,6 +1169,8 @@ async fn dispatch_backend_command(backend: &CliBackend, command: Commands) -> Re
         | Commands::Init { .. }
         | Commands::Regex { .. }
         | Commands::Mcp { .. }
+        | Commands::Search { .. }
+        | Commands::Status { .. }
         | Commands::Trust { .. } => unreachable!(),
     }
     Ok(())
@@ -1136,10 +1189,10 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             query if cli.regex_mode => {
-                let query = single_query(query, "-r takes one pattern; use --path for paths")?;
+                let (query, paths) = split_regex_args(&cli.root, query)?;
                 let mut opts = build_regex_options(
                     cli.search.path,
-                    Vec::new(),
+                    paths,
                     cli.rx,
                     cli.search.limit.unwrap_or(20),
                 );
@@ -1518,6 +1571,43 @@ mod tests {
         }
         assert!(single_query(vec!["a".into(), "b".into()], "one only").is_err());
         assert_eq!(single_query(vec!["a".into()], "one only").unwrap(), "a");
+    }
+
+    #[test]
+    fn regex_mode_takes_a_pattern_then_paths_like_grep() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let split = |args: &[&str]| {
+            split_regex_args(root, args.iter().map(|a| a.to_string()).collect())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(split(&["foo"]), Ok(("foo".into(), vec![])));
+        assert_eq!(
+            split(&["foo", "src", "src/main.rs,Cargo.toml", "."]),
+            Ok((
+                "foo".into(),
+                vec!["src".into(), "src/main.rs,Cargo.toml".into(), ".".into()]
+            ))
+        );
+        // A second pattern must not be dropped in silence just because another path exists.
+        let err = split(&["foo", "bar", "src"]).unwrap_err();
+        assert!(err.contains("`bar`") && err.contains("a|b"), "{err}");
+
+        let cli = Cli::try_parse_from(["smgrep", "-rn", "foo", "src"]).unwrap();
+        assert!(cli.regex_mode);
+        assert_eq!(cli.query, ["foo", "src"]);
+    }
+
+    #[test]
+    fn an_empty_answer_explains_the_grep_style_or() {
+        let opts = RegexOptions::default();
+        let hint = literal_pipe_hint(r"foo\|bar", &opts).unwrap();
+        assert!(hint.ends_with(r#"use "foo|bar""#), "{hint}");
+        assert!(literal_pipe_hint("foo|bar", &opts).is_none());
+        let literal = RegexOptions {
+            fixed_strings: true,
+            ..RegexOptions::default()
+        };
+        assert!(literal_pipe_hint(r"foo\|bar", &literal).is_none());
     }
 
     #[test]

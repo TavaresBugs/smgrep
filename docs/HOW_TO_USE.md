@@ -29,6 +29,7 @@ smgrep repo-map
 smgrep "retry a failed request" "give up after too many tries"   # up to 5 code blocks across >=3 files when available (within 16,000 chars) + 10 more candidates
 smgrep "retry logic" --path src/                                  # only under src/
 smgrep "retry logic" --path src,crates                            # under either folder (`!docs` excludes one)
+(cd src && smgrep "retry logic")                                  # same as --path src/, with paths that open from src/
 smgrep "retry logic" -m 5                                         # locations only, top 5
 smgrep -o "retry logic"                                           # unique file paths only
 smgrep -c "retry logic" -m 4                                      # locations with the matched code
@@ -68,6 +69,7 @@ SMGrep is as good as the description you give it. Three steps, in this order:
 
 ```bash
 smgrep -r "TODO|FIXME" --glob "*.rs"
+smgrep -r "TODO|FIXME" src lib             # only in these files or folders, as in grep
 smgrep -r -o "verifyToken"                 # unique file paths only
 smgrep -r -F "parse_config(" -C 2          # literal text, 2 lines of context
 ```

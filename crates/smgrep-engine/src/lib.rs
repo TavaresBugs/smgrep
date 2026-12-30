@@ -12,6 +12,7 @@ pub mod embedder;
 pub mod files;
 pub mod git;
 pub mod ignore_rules;
+pub mod index_scope;
 pub mod language;
 pub mod lsp;
 pub mod models;

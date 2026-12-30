@@ -144,7 +144,10 @@ impl SandboxRunner {
                 if opts.files_only {
                     serde_json::to_value(dedup_rel_paths(flat.into_iter().map(|h| h.path)))?
                 } else {
-                    serde_json::to_value(flat)?
+                    let budget = max_output_bytes.saturating_sub(UNINDEXED_NOTE.len());
+                    let body =
+                        render::render_compact_output(&serde_json::to_value(flat)?, &[], budget);
+                    return Ok(format!("{UNINDEXED_NOTE}{body}"));
                 }
             }
             Err(err) => return Err(err),
@@ -1022,6 +1025,10 @@ async fn resolve_match_to_hit(
         content: Some(format_numbered_lines(&text, start)),
     })
 }
+
+/// Without an index a search falls back to words. Said first, so the answer is not taken for a
+/// search by meaning.
+pub(super) const UNINDEXED_NOTE: &str = "No index here: these are matches of single words, not a search by meaning. Run `smgrep index` at the root of the project.\n";
 
 pub(super) fn is_unindexed_error(err: &anyhow::Error) -> bool {
     let low = err.to_string().to_lowercase();

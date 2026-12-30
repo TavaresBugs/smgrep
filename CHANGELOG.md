@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Search from a subfolder:** `smgrep "<description>"`, `smgrep status` and the MCP tools now find the index at the root of the Git repository. The terminal used to answer "not yet indexed", and the MCP `cli` fell back to matches of single words without saying so. The search covers the folder it starts in, prints paths that open from there, and says how to search the whole project.
+- **No index, no silence:** When the MCP has no index to search by meaning and answers with matches of single words, the first line says it.
+- **`smgrep -r "pattern" src lib` works as in `grep`:** The arguments after the pattern are files or folders. It used to be an error that asked for `--path`, which still works.
+- **`smgrep -r 'a\|b'` no longer fails in silence:** In `grep` that means "or"; here `\|` is a literal `|`. An empty answer now says so and shows the pattern to use.
+
 ## v2.0.0
 
 ### Breaking Changes

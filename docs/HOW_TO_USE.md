@@ -230,12 +230,28 @@ return { st, syms, body };
 
 ### Teach your agent when to use it
 
-Agents reach for `grep` by habit. In our tests, an agent with the tool available but optional used it in only 4 of 10 runs, so say it in the instructions file your agent reads (`AGENTS.md` or `CLAUDE.md`):
+Agents reach for `grep` by habit. In our tests, an agent with the tool available but optional used it in only 4 of 10 runs, so tell it.
+
+**Claude Code: install the plugin.** It brings the skill and adds three sentences at the start of each session:
+
+```bash
+claude plugin marketplace add TavaresBugs/smgrep
+claude plugin install smgrep@smgrep
+```
+
+- It needs `smgrep` on your `PATH`. If it is missing, the session says so and gives the install link.
+- Run `smgrep index` once in a new project. The first index can take longer than Claude Code lets a command run.
+- On Windows it needs [Git for Windows](https://gitforwindows.org).
+- It does not block `Read`, `cat` or `grep`, and it does not start the MCP server.
+
+With these sentences, the agent used smgrep in 8 of 10 runs; with the skill alone, in 0 of 11 ([what we measured](EXPERIMENTS.md#became-the-default)).
+
+**Other agents:** say it in the instructions file they read (`AGENTS.md` or `CLAUDE.md`):
 
 ```markdown
 ## Code search
 
-- To find code by what it does, start with `smgrep "<question>" "<what the code does>" "<keywords>"`, in English, all about the same target. It prints the code of the best files.
+- To find code by what it does, start with `smgrep "<question>" "<what the code does>" "<keywords>"`, in English, all about the same target. It prints the code of the best files. Do not cut it with `head`.
 - Be specific, leave the project's name out, and add `--path <folder or file>` when you know it.
 - Check that the code shown does the job and not only calls it. If not, open the listed candidate that does.
 - When you already know the name or the text, use `smgrep -r "name"`.
@@ -254,10 +270,10 @@ For MCP, add this instead:
 
 The [workflow skill](../skills/smgrep/SKILL.md) (with [troubleshooting](../skills/smgrep/references/workflows.md) and [`cli-hybrid` routing](../skills/smgrep/references/cli-hybrid.md)) covers both. Reading it costs the agent tokens, so the lines above are enough for plain shell use:
 
-| Agent       | Copy `skills/smgrep/` to                                                      |
-| :---------- | :---------------------------------------------------------------------------- |
-| Claude Code | `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
-| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally)      |
+| Agent       | Copy `skills/smgrep/` to                                                                                           |
+| :---------- | :----------------------------------------------------------------------------------------------------------------- |
+| Claude Code | Not needed with the plugin. By hand: `.claude/skills/smgrep/` (or package with `python3 scripts/package-skill.py`) |
+| Antigravity | `.agents/skills/smgrep/` (or `~/.gemini/config/skills/smgrep/` globally)                                           |
 
 A single-file mirror is in [`configs/antigravity.skill.md`](../configs/antigravity.skill.md).
 

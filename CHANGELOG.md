@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Claude Code plugin:** `claude plugin marketplace add TavaresBugs/smgrep`, then `claude plugin install smgrep@smgrep`. It brings the skill and tells the agent at the start of each session when to use smgrep. In our runs the agent used it in 8 of 10 tasks with the plugin and in 0 of 11 with the skill alone.
 - **Prebuilt Linux binary for older systems:** It is now built on Ubuntu 22.04 and opens with glibc 2.35 or newer. The `v2.0.0` one needs glibc 2.38, so it does not open on Ubuntu 22.04 or Debian 12.
 - **Search from a subfolder:** `smgrep "<description>"`, `smgrep status` and the MCP tools now find the index at the root of the Git repository. The terminal used to answer "not yet indexed", and the MCP `cli` fell back to matches of single words without saying so. The search covers the folder it starts in, prints paths that open from there, and says how to search the whole project.
 - **No index, no silence:** When the MCP has no index to search by meaning and answers with matches of single words, the first line says it.

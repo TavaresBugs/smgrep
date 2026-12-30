@@ -1,0 +1,14 @@
+{
+  "name": "smgrep",
+  "description": "Local semantic code search for coding agents",
+  "owner": {
+    "name": "TavaresBugs"
+  },
+  "plugins": [
+    {
+      "name": "smgrep",
+      "source": "./skills",
+      "description": "Teaches Claude Code to find code by what it does with smgrep, before grep or opening whole files"
+    }
+  ]
+}

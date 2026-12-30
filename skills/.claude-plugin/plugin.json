@@ -1,0 +1,27 @@
+{
+  "name": "smgrep",
+  "version": "2.0.0",
+  "description": "Teaches Claude Code to find code by what it does with smgrep, before grep or opening whole files",
+  "author": {
+    "name": "TavaresBugs"
+  },
+  "homepage": "https://github.com/TavaresBugs/smgrep",
+  "repository": "https://github.com/TavaresBugs/smgrep",
+  "license": "Apache-2.0",
+  "keywords": ["code-search", "semantic-search"],
+  "skills": "./smgrep",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v smgrep >/dev/null 2>&1; then echo 'To find code by what it does, start with `smgrep \"<question>\" \"<what the code does>\" \"<keywords>\"`, in English and all about the same target, before grep or opening whole files. Run it without `| head`: the output is already limited and the right function may be at the end. When you already know the name or the text, use `smgrep -r \"name\"`.'; else echo '{\"systemMessage\":\"The smgrep plugin needs the smgrep program, which is not on PATH. Install it: https://github.com/TavaresBugs/smgrep#quick-start\",\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"The smgrep program is not on PATH, so its skill does not work yet. Install: https://github.com/TavaresBugs/smgrep#quick-start\"}}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

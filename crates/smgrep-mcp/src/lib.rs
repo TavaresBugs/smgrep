@@ -1490,16 +1490,16 @@ mod tests {
             .await
             .unwrap();
 
-        let run = |allowed_roots: Vec<PathBuf>, command: &str| {
+        let run_in = |dir: &Path, allowed_roots: Vec<PathBuf>, command: &str| {
             let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
             let cfg = SandboxConfig {
                 allowed_roots,
                 ..SandboxConfig::default()
             };
             let command = command.to_string();
-            let web = web.clone();
+            let dir = dir.to_path_buf();
             async move {
-                SandboxRunner::new(backend, web, cfg)
+                SandboxRunner::new(backend, dir, cfg)
                     .cli_direct(DirectCliOpts {
                         command,
                         root: None,
@@ -1507,6 +1507,8 @@ mod tests {
                     .await
             }
         };
+
+        let run = |allowed_roots, command| run_in(&web, allowed_roots, command);
 
         let out = run(Vec::new(), "search \"retry backoff\"").await.unwrap();
         assert!(out.contains("./src/retry.rs:1"), "{out}");
@@ -1528,10 +1530,16 @@ mod tests {
         let err = run(Vec::new(), "search \"retry backoff\" --path ../../api -m 5").await;
         assert!(!format!("{err:?}").contains("tries * 3"), "{err:?}");
 
-        // Without any index, the word matches say what they are.
-        std::fs::remove_dir_all(root.join(".smgrep")).unwrap();
+        // Without any index, the word matches say what they are. This is another project because
+        // Windows cannot delete an index that the daemon has open.
+        let no_index = tempfile::TempDir::new().unwrap();
+        std::fs::copy(
+            web.join("src").join("retry.rs"),
+            no_index.path().join("retry.rs"),
+        )
+        .unwrap();
         for command in ["search \"retry backoff\"", "search \"retry backoff\" -m 5"] {
-            let out = run(Vec::new(), command).await.unwrap();
+            let out = run_in(no_index.path(), Vec::new(), command).await.unwrap();
             assert!(out.starts_with("No index here"), "{command}: {out}");
             assert!(out.contains("retry_backoff"), "{command}: {out}");
         }

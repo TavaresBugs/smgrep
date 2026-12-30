@@ -29,6 +29,7 @@ use smgrep_engine::daemon::{
     DEFAULT_WORKSPACE_IDLE_SECS,
 };
 use smgrep_engine::git::{git_diff, git_recent};
+use smgrep_engine::index_scope::IndexScope;
 use smgrep_engine::repo_map::{RepoMapOptions, RepoMapResult};
 use smgrep_engine::verify::{VerifyOptions, VerifyResult};
 use smgrep_engine::LocalEngine;
@@ -196,7 +197,11 @@ impl SandboxBackend for DaemonSandboxBackend {
         query: &str,
         opts: SearchOptions,
     ) -> Result<Vec<SearchHit>> {
-        self.client().await?.search(root, query, opts).await
+        let scope = IndexScope::find(root)?;
+        let opts = scope.widen(opts)?;
+        let client = self.client().await?;
+        let hits = client.search(scope.root(), query, opts).await?;
+        Ok(scope.localize(hits))
     }
 
     async fn search_pair(
@@ -206,10 +211,13 @@ impl SandboxBackend for DaemonSandboxBackend {
         sem_opts: SearchOptions,
         hybrid_opts: SearchOptions,
     ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
-        self.client()
-            .await?
-            .search_pair(root, query, sem_opts, hybrid_opts)
-            .await
+        let scope = IndexScope::find(root)?;
+        let (sem_opts, hybrid_opts) = (scope.widen(sem_opts)?, scope.widen(hybrid_opts)?);
+        let client = self.client().await?;
+        let (sem, hybrid) = client
+            .search_pair(scope.root(), query, sem_opts, hybrid_opts)
+            .await?;
+        Ok((scope.localize(sem), scope.localize(hybrid)))
     }
 
     async fn regex(
@@ -257,7 +265,8 @@ impl SandboxBackend for DaemonSandboxBackend {
     }
 
     async fn status(&self, root: &Path) -> Result<IndexStatus> {
-        self.client().await?.status(root).await
+        let scope = IndexScope::find(root)?;
+        self.client().await?.status(scope.root()).await
     }
 
     async fn lsp_refs(
@@ -385,15 +394,16 @@ impl SandboxBackend for CliHybridBackend {
         query: &str,
         opts: SearchOptions,
     ) -> Result<Vec<SearchHit>> {
-        if let Some(client) = self.healthy_daemon().await {
-            return client.search(root, query, opts).await;
-        }
-        let status = LocalEngine::new(root)?.status_sync()?;
-        if !status.ready {
-            anyhow::bail!("Workspace not yet indexed");
-        }
-        if self.no_daemon {
-            return LocalEngine::new(root)?.search_sync(query, &opts);
+        if self.healthy_daemon().await.is_none() {
+            let scope = IndexScope::find(root)?;
+            let engine = LocalEngine::new(scope.root())?;
+            if !engine.status_sync()?.ready {
+                anyhow::bail!("Workspace not yet indexed");
+            }
+            if self.no_daemon {
+                let hits = engine.search_sync(query, &scope.widen(opts)?)?;
+                return Ok(scope.localize(hits));
+            }
         }
         self.daemon.search(root, query, opts).await
     }
@@ -405,15 +415,18 @@ impl SandboxBackend for CliHybridBackend {
         sem_opts: SearchOptions,
         hybrid_opts: SearchOptions,
     ) -> Result<(Vec<SearchHit>, Vec<SearchHit>)> {
-        if let Some(client) = self.healthy_daemon().await {
-            return client.search_pair(root, query, sem_opts, hybrid_opts).await;
-        }
-        let status = LocalEngine::new(root)?.status_sync()?;
-        if !status.ready {
-            anyhow::bail!("Workspace not yet indexed");
-        }
-        if self.no_daemon {
-            return LocalEngine::new(root)?.search_brief_pair_sync(query, &sem_opts, &hybrid_opts);
+        if self.healthy_daemon().await.is_none() {
+            let scope = IndexScope::find(root)?;
+            let engine = LocalEngine::new(scope.root())?;
+            if !engine.status_sync()?.ready {
+                anyhow::bail!("Workspace not yet indexed");
+            }
+            if self.no_daemon {
+                let (sem_opts, hybrid_opts) = (scope.widen(sem_opts)?, scope.widen(hybrid_opts)?);
+                let (sem, hybrid) =
+                    engine.search_brief_pair_sync(query, &sem_opts, &hybrid_opts)?;
+                return Ok((scope.localize(sem), scope.localize(hybrid)));
+            }
         }
         self.daemon
             .search_pair(root, query, sem_opts, hybrid_opts)
@@ -477,9 +490,9 @@ impl SandboxBackend for CliHybridBackend {
 
     async fn status(&self, root: &Path) -> Result<IndexStatus> {
         if let Some(client) = self.healthy_daemon().await {
-            return client.status(root).await;
+            return client.status(IndexScope::find(root)?.root()).await;
         }
-        LocalEngine::new(root)?.status_sync()
+        LocalEngine::new(IndexScope::find(root)?.root())?.status_sync()
     }
 
     async fn lsp_refs(
@@ -1426,6 +1439,113 @@ mod tests {
         assert!(!exec_desc.contains("read("));
         assert!(!exec_desc.contains("ReadSym"));
         assert!(exec_desc.contains("declare const smg:{"));
+    }
+
+    /// A session opened in a subfolder must search by meaning with the index of the project, stay
+    /// inside its folder and say so, instead of falling back to word matches in silence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_in_a_subfolder_uses_the_index_of_the_project() {
+        use smgrep_engine::daemon::{start_daemon, DaemonConfig, IndexRequest, ModelPool};
+        use smgrep_engine::embedder::{Embedder, MockEmbedder};
+
+        let runtime = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let web = root.join("apps").join("web");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(web.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::write(
+            web.join("src").join("retry.rs"),
+            "pub fn retry_backoff(tries: u32) -> u32 {\n    tries * 2\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api").join("retry.rs"),
+            "pub fn retry_backoff_server(tries: u32) -> u32 {\n    tries * 3\n}\n",
+        )
+        .unwrap();
+
+        let pool = ModelPool::with_factory(Arc::new(|model: &str| {
+            Ok(Box::new(MockEmbedder::new(model, 768)) as Box<dyn Embedder>)
+        }));
+        let daemon = start_daemon(
+            DaemonConfig {
+                port: 0,
+                runtime_dir: runtime.path().to_path_buf(),
+                ..DaemonConfig::default()
+            },
+            Arc::new(pool),
+        )
+        .await
+        .unwrap();
+        let client = DaemonClient::from_info(&daemon.info);
+        client
+            .index(&IndexRequest {
+                root: root.clone(),
+                model: None,
+                force: false,
+                switch_model: false,
+            })
+            .await
+            .unwrap();
+
+        let run_in = |dir: &Path, allowed_roots: Vec<PathBuf>, command: &str| {
+            let backend = Arc::new(DaemonSandboxBackend::with_client(client.clone()));
+            let cfg = SandboxConfig {
+                allowed_roots,
+                ..SandboxConfig::default()
+            };
+            let command = command.to_string();
+            let dir = dir.to_path_buf();
+            async move {
+                SandboxRunner::new(backend, dir, cfg)
+                    .cli_direct(DirectCliOpts {
+                        command,
+                        root: None,
+                    })
+                    .await
+            }
+        };
+
+        let run = |allowed_roots, command| run_in(&web, allowed_roots, command);
+
+        let out = run(Vec::new(), "search \"retry backoff\"").await.unwrap();
+        assert!(out.contains("./src/retry.rs:1"), "{out}");
+        assert!(!out.contains("retry_backoff_server"), "{out}");
+        assert!(out.ends_with("Searched only apps/web/.\n"), "{out}");
+        assert!(!out.contains("No index here"), "{out}");
+
+        // `--root` is only suggested to a session that may use it.
+        let out = run(vec![root.clone()], "search \"retry backoff\"")
+            .await
+            .unwrap();
+        assert!(out.contains("For the whole project: --root"), "{out}");
+
+        let out = run(Vec::new(), "search \"retry backoff\" --path src -m 5")
+            .await
+            .unwrap();
+        assert!(out.contains("src/retry.rs"), "{out}");
+        assert!(!out.contains("apps/web/src"), "{out}");
+        let err = run(Vec::new(), "search \"retry backoff\" --path ../../api -m 5").await;
+        assert!(!format!("{err:?}").contains("tries * 3"), "{err:?}");
+
+        // Without any index, the word matches say what they are. This is another project because
+        // Windows cannot delete an index that the daemon has open.
+        let no_index = tempfile::TempDir::new().unwrap();
+        std::fs::copy(
+            web.join("src").join("retry.rs"),
+            no_index.path().join("retry.rs"),
+        )
+        .unwrap();
+        for command in ["search \"retry backoff\"", "search \"retry backoff\" -m 5"] {
+            let out = run_in(no_index.path(), Vec::new(), command).await.unwrap();
+            assert!(out.starts_with("No index here"), "{command}: {out}");
+            assert!(out.contains("retry_backoff"), "{command}: {out}");
+        }
+
+        client.shutdown().await.unwrap();
+        daemon.join_handle.await.unwrap().unwrap();
     }
 
     #[tokio::test]

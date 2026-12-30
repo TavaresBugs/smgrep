@@ -131,11 +131,15 @@ impl IndexManifest {
         }
     }
 
+    pub fn exists(index_dir: &Path) -> bool {
+        index_dir.join("manifest.json").is_file()
+    }
+
     pub fn load(index_dir: &Path) -> Result<Option<Self>> {
-        let p = index_dir.join("manifest.json");
-        if !p.is_file() {
+        if !Self::exists(index_dir) {
             return Ok(None);
         }
+        let p = index_dir.join("manifest.json");
         let raw = fs::read_to_string(&p)
             .with_context(|| format!("Failed to read manifest: {}", p.display()))?;
         let manifest: Self = serde_json::from_str(&raw)

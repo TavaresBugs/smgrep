@@ -18,7 +18,7 @@
 | **Semantic search (paths)**           | `search -o "concept"`                                          | Returns deduplicated matching file paths with zero code snippets (`--no-inline`)                                                  |
 | **Semantic search (brief, flagless)** | `search "one part" "another part"`                             | Warm daemon (`~21 ms`); `brief.rs` in both OS shell & `cli` (up to 5 code blocks across >=3 files when available, `16,000` chars) |
 | **Semantic search (flagged)**         | `search "concept" [-c \| -m N \| --no-inline]`                 | Plain location list or `<=150L` cascade auto-inline (`--snippet N` opt-in)                                                        |
-| **Exact search (0 AI)**               | `regex "A\|B" [paths...] [-o]` _(shell: `smgrep -r --path`)_   | `0` embeddings, replaces `rg`; MCP `cli` & `smgrep regex` take positional paths; `<=150L` cascade + `0`-hit fallback              |
+| **Exact search (0 AI)**               | `regex "A\|B" [paths...] [-o]` _(shell: `smgrep -r "A" dir`)_  | `0` embeddings, replaces `rg`; MCP `cli` & `smgrep regex` take positional paths; `<=150L` cascade + `0`-hit fallback              |
 | **Index big files**                   | `outline path1 path2`                                          | Lists AST symbol names + `[Lstart-end]` spans without function bodies (`crates/smgrep-engine/src/outline.rs`)                     |
 | **Read complete AST symbols**         | `symbol path fn1 fn2` _(multi-file: `&&` or `path:sym1,sym2`)_ | Fetches complete AST symbols (no 150-line cap; byte-bounded) in one call without full-file noise                                  |
 | **Exact callers / types / edits**     | `execute`: `smg.refs` / `def` / `diag` / `rename` / `edit`     | Native LSP (default toolset or `hybrid`); prefer over `regex` for real refs, types, and refactors                                 |
@@ -32,8 +32,8 @@ outline src/auth.ts src/errors.ts
 symbol src/auth.ts verifyToken AuthError
 # Multi-file shortcut: symbol src/auth.ts:verifyToken,AuthError src/errors.ts:formatErr
 
-# OS shell `smgrep -r` (single pattern, `--path` required for path filter; POSIX 1-line matches w/ AST tags; no cascade/fallback):
-smgrep -r "AuthError|verifyToken" --path src/auth.ts -m 25
+# OS shell `smgrep -r` (single pattern, then optional files/folders as in `grep`; POSIX 1-line matches w/ AST tags; no cascade/fallback):
+smgrep -r "AuthError|verifyToken" src/auth.ts -m 25
 # OS shell `smgrep regex` subcommand (positional paths supported):
 smgrep regex "AuthError|verifyToken" src/auth.ts src/errors.ts -m 25
 ```

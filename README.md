@@ -21,7 +21,7 @@ One command, one answer. See [how it is built](#architecture).
 
 ## Quick start
 
-Needs [Rust](https://rustup.rs), or a prebuilt binary for Linux (x86-64), macOS (Apple silicon) or Windows (x86-64) from [Releases](https://github.com/TavaresBugs/smgrep/releases), and **`llama-server`** from [`llama.cpp`](https://github.com/ggml-org/llama.cpp), which runs the same `EmbeddingGemma 2` model on **both CPU and GPU**:
+Needs [Rust](https://rustup.rs), or a prebuilt binary for Linux (x86-64; the `v2.0.0` one needs glibc 2.38 or newer, such as Ubuntu 24.04 or Debian 13), macOS (Apple silicon) or Windows (x86-64) from [Releases](https://github.com/TavaresBugs/smgrep/releases), and **`llama-server`** from [`llama.cpp`](https://github.com/ggml-org/llama.cpp), which runs the same `EmbeddingGemma 2` model on **both CPU and GPU**:
 
 - **macOS:** `brew install llama.cpp`
 - **Linux:** `brew install llama.cpp` or place a prebuilt binary from `llama.cpp` Releases into `~/.cache/smgrep/bin/llama-server` (or `PATH`)

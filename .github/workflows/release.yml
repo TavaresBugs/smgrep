@@ -4,12 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  # A change to this file builds and packages all three systems, without publishing.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  PACKAGE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'pr-build' }}
 
 jobs:
   build:
@@ -18,7 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # The oldest image GitHub offers: the binary only opens on a glibc at least as new as this one (2.35).
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset_os: linux-x86_64
             archive_ext: tar.gz
@@ -44,6 +50,10 @@ jobs:
       - name: Build CPU release binary
         run: cargo build --release --locked -p smgrep-cli --target ${{ matrix.target }}
 
+      - name: Check that the binary opens
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin_name }} --version
+
       - name: Package Unix tarball and SHA-256
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
@@ -51,7 +61,7 @@ jobs:
           mkdir -p dist/pkg
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/${{ matrix.bin_name }}"
           cp LICENSE NOTICE README.md docs/CAPABILITIES.md dist/pkg/
-          archive="smgrep-${GITHUB_REF_NAME}-${{ matrix.asset_os }}.tar.gz"
+          archive="smgrep-${PACKAGE_VERSION}-${{ matrix.asset_os }}.tar.gz"
           tar -C dist/pkg -czf "dist/${archive}" "${{ matrix.bin_name }}" LICENSE NOTICE README.md CAPABILITIES.md
           (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
           rm -rf dist/pkg
@@ -63,7 +73,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/pkg/${{ matrix.bin_name }}"
           Copy-Item LICENSE, NOTICE, README.md, docs/CAPABILITIES.md dist/pkg/
-          $archive = "smgrep-${env:GITHUB_REF_NAME}-${{ matrix.asset_os }}.zip"
+          $archive = "smgrep-${env:PACKAGE_VERSION}-${{ matrix.asset_os }}.zip"
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force
           $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
           "$hash  $archive" | Set-Content -Path "dist/$archive.sha256" -NoNewline
@@ -79,8 +89,11 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
